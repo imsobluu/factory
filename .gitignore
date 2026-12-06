@@ -6,6 +6,8 @@ state/
 deploy/oracle/data/
 deploy/oracle/rollout/
 node_modules/
+apps/web/dist/
+apps/desktop/src-tauri/target/
 
 # Local machine overrides & secrets
 factory.local.toml

@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "desktop-settings"
+description = "Read the desktop environment and manage the coordinator URL."
+commands.allow = ["get_desktop_env", "get_coordinator_url", "set_coordinator_url"]

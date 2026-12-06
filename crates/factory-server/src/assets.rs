@@ -1,8 +1,8 @@
 use axum::{http::header, response::IntoResponse};
 
-const INDEX_HTML: &str = include_str!("../../../ui/index.html");
-const STYLES_CSS: &str = include_str!("../../../ui/styles.css");
-const APP_JS: &str = include_str!("../../../ui/app.js");
+const INDEX_HTML: &str = include_str!(env!("FACTORY_UI_INDEX"));
+const STYLES_CSS: &str = include_str!(env!("FACTORY_UI_STYLES"));
+const APP_JS: &str = include_str!(env!("FACTORY_UI_APP"));
 
 fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
     (

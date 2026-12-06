@@ -1,0 +1,125 @@
+import type {
+  CancelResponse, ConfigCatalog, EnqueuePayload, FindingsQuery, FindingsResponse, Health,
+  PlanResponse, ProofPacket, RunDetail, RunsQuery, RunSummary, Stats, StatsQuery, Status, Worker,
+} from '../types/factory';
+
+const tokenKey = 'factory_server_token';
+
+export function loadSessionToken(): string {
+  try {
+    return globalThis.sessionStorage.getItem(tokenKey) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveSessionToken(token: string): void {
+  try {
+    if (token) globalThis.sessionStorage.setItem(tokenKey, token);
+    else globalThis.sessionStorage.removeItem(tokenKey);
+  } catch {
+    // Restricted browser contexts can still keep the token in memory.
+  }
+}
+
+export interface FactoryClientOptions {
+  baseUrl?: string;
+  token?: string;
+}
+
+export class ApiError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+function query(path: string, values: object) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(values)) {
+    if (value !== undefined && value !== '') params.set(key, String(value));
+  }
+  return params.size ? `${path}?${params}` : path;
+}
+
+function runPath(id: string) {
+  if (!id || id === '.' || id === '..') throw new TypeError('Invalid run ID');
+  return `/runs/${encodeURIComponent(id)}`;
+}
+
+export function createFactoryClient({ baseUrl = '', token }: FactoryClientOptions = {}) {
+  const endpoint = baseUrl ? new URL(baseUrl) : null;
+  if (endpoint && ((endpoint.protocol !== 'http:' && endpoint.protocol !== 'https:') ||
+      endpoint.username || endpoint.password || endpoint.search || endpoint.hash)) {
+    throw new TypeError('Factory base URL must be an absolute HTTP(S) URL');
+  }
+  const base = endpoint?.href.replace(/\/+$/, '') ?? '';
+
+  async function request(path: string, init: RequestInit = {}, accept = 'application/json') {
+    const headers = new Headers(init.headers);
+    headers.set('Accept', accept);
+    if (init.body) headers.set('Content-Type', 'application/json');
+    const auth = token ?? loadSessionToken();
+    if (auth) headers.set('Authorization', `Bearer ${auth}`);
+
+    const response = await fetch(`${base}/api/v1${path}`, { ...init, headers, redirect: 'error' });
+    if (response.ok) return response;
+
+    const fallback = `${response.status} ${response.statusText}`.trim();
+    const text = await response.text();
+    let detail = text.slice(0, 220) || fallback;
+    try {
+      const error: unknown = JSON.parse(text);
+      detail = fallback;
+      if (error && typeof error === 'object') {
+        if ('error' in error && typeof error.error === 'string') detail = error.error;
+        else if ('message' in error && typeof error.message === 'string') detail = error.message;
+      }
+    } catch {
+      // Axum can return plain text for request extraction errors.
+    }
+    throw new ApiError(response.status, detail);
+  }
+
+  async function json<T>(path: string, init?: RequestInit): Promise<T> {
+    return (await request(path, init)).json();
+  }
+
+  return {
+    health: (signal?: AbortSignal) => json<Health>('/health', { signal }),
+    status: (details = false, signal?: AbortSignal) =>
+      json<Status>(details ? '/status?details=true' : '/status', { signal }),
+    async config(signal?: AbortSignal): Promise<ConfigCatalog> {
+      const response = await request('/config', { signal }, 'application/toml');
+      return { toml: await response.text(), etag: response.headers.get('etag') };
+    },
+    workers: (signal?: AbortSignal) => json<Worker[]>('/workers', { signal }),
+    runs: (filters: RunsQuery = {}, signal?: AbortSignal) =>
+      json<RunSummary[]>(query('/runs', filters), { signal }),
+    enqueue: (payload: EnqueuePayload, signal?: AbortSignal) =>
+      json<RunSummary>('/runs', { method: 'POST', body: JSON.stringify(payload), signal }),
+    plan: (payload: EnqueuePayload, signal?: AbortSignal) =>
+      json<PlanResponse>('/runs/plan', { method: 'POST', body: JSON.stringify(payload), signal }),
+    run: (id: string, signal?: AbortSignal) => json<RunDetail>(runPath(id), { signal }),
+    proof: (id: string, signal?: AbortSignal) => json<ProofPacket>(`${runPath(id)}/proof`, { signal }),
+    async evidence(id: string, filename: string, signal?: AbortSignal): Promise<Blob> {
+      if (!filename || filename.startsWith('.') || filename.includes('..') ||
+          /[/\\\0:]/.test(filename) || new TextEncoder().encode(filename).length > 255) {
+        throw new TypeError('Invalid evidence filename');
+      }
+      const response = await request(
+        `${runPath(id)}/evidence/${encodeURIComponent(filename)}`, { signal }, '*/*',
+      );
+      return response.blob();
+    },
+    cancel: (id: string, signal?: AbortSignal) =>
+      json<CancelResponse>(`${runPath(id)}/cancel`, { method: 'POST', signal }),
+    stats: (filters: StatsQuery = {}, signal?: AbortSignal) =>
+      json<Stats>(query('/stats', filters), { signal }),
+    findings: (filters: FindingsQuery = {}, signal?: AbortSignal) =>
+      json<FindingsResponse>(query('/findings', filters), { signal }),
+    events: (signal: AbortSignal) => request('/events/stream', { signal }, 'text/event-stream'),
+  };
+}
+
+export type FactoryClient = ReturnType<typeof createFactoryClient>;

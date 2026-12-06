@@ -157,13 +157,13 @@ async fn embedded_ui_assets_have_exact_types_and_security_headers() {
 }
 
 fn assets_len(name: &str) -> usize {
-    fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../ui")
-            .join(name),
-    )
-    .expect("ui asset")
-    .len()
+    let path = Path::new(match name {
+        "index.html" => env!("FACTORY_UI_INDEX"),
+        "styles.css" => env!("FACTORY_UI_STYLES"),
+        "app.js" => env!("FACTORY_UI_APP"),
+        _ => panic!("unknown UI asset: {name}"),
+    });
+    fs::read(path).expect("ui asset").len()
 }
 
 #[tokio::test]

@@ -1,0 +1,343 @@
+export type BlueprintKind = 'bugfix' | 'feature' | 'security' | 'gc' | 'compact';
+export type RiskTier = 't0' | 't1' | 't2';
+export type AgentCli = 'codex' | 'claude';
+export type GitHost = 'github' | 'gitlab';
+export type BuildClass = 'light' | 'heavy-rust';
+export type RunStatus =
+  | 'queued' | 'running' | 'pass' | 'block' | 'fail_verify' | 'fail_repro'
+  | 'fail_tree_mutated' | 'fail_branch_drift' | 'no_changes' | 'infra_error'
+  | 'interrupted' | 'error' | 'budget_exceeded';
+export type RunPhase =
+  | 'queued' | 'worktree_ready' | 'hydrating' | 'reproducing' | 'building'
+  | 'verifying' | 'repairing' | 'holdout' | 'reviewing' | 'review_fixing'
+  | 'sealing' | 'committed' | 'pr_opened' | 'done' | 'failed';
+export type ReviewRole = 'change' | 'security' | 'qa' | 'design';
+export type ReviewVerdict = 'PASS' | 'BLOCK';
+export type FindingSeverity = 'BLOCK' | 'NIT';
+export type WorkerStatus = 'online' | 'stale' | 'offline';
+
+export interface Health {
+  ok: boolean;
+  version: string;
+  mode: string;
+  uptime_sec: number;
+  db_backend: string;
+  build_id: string;
+  drain_supported: boolean;
+  draining: boolean;
+  drained: boolean;
+}
+
+export interface ConfigCatalog {
+  toml: string;
+  etag: string | null;
+}
+
+export interface Status {
+  repos: RepoStatus[];
+  active_runs: number;
+  queued_runs: number;
+  workers_online: number;
+}
+
+export interface RepoStatus {
+  name: string;
+  checkout: {
+    branch: string | null;
+    dirty: boolean | null;
+    checks: 'verify.sh' | 'auto' | null;
+    holdout_ready: boolean;
+    worktrees: number | null;
+  } | null;
+  host: GitHost;
+  public: boolean;
+  default_branch: string;
+  build_class: BuildClass;
+  risk_tier: RiskTier;
+  required_tags: string[];
+  latest_run_id: string | null;
+  latest_status: RunStatus | null;
+  latest_phase: RunPhase | null;
+  latest_updated_at: number | null;
+}
+
+export interface Worker {
+  worker_id: string;
+  label: string;
+  os: string;
+  arch: string;
+  tags: string[];
+  max_concurrency: number;
+  t3_environment_id: string | null;
+  status: WorkerStatus;
+  active_run_id: string | null;
+  last_heartbeat_at: number | null;
+  device_id: string | null;
+  role: string | null;
+  configured: boolean;
+  registered: boolean;
+}
+
+export interface RecurringFinding {
+  file: string;
+  title: string;
+  occurrences: number;
+}
+
+export interface RecurringFindingView extends RecurringFinding {
+  repo: string | null;
+  message: string;
+  count: number;
+  locations: string[];
+  sample_file: string;
+  role?: ReviewRole;
+  rule?: string;
+}
+
+export interface ExecutionOptions {
+  base?: string | null;
+  branch?: string | null;
+  reviewer_cli?: AgentCli | null;
+  model?: string | null;
+  effort?: string | null;
+  max_repairs?: number | null;
+  max_review_fixes?: number | null;
+  timeout_sec?: number | null;
+  skip_holdout?: boolean;
+  no_gate?: boolean;
+  no_commit?: boolean;
+  no_hydrate?: boolean;
+  no_proxy?: boolean;
+  full?: boolean;
+  ui?: boolean;
+  no_ui?: boolean;
+  compact_findings?: RecurringFinding[];
+}
+
+export interface EnqueuePayload {
+  repo: string;
+  task?: string;
+  issue?: string | number | null;
+  blueprint?: BlueprintKind;
+  risk_tier?: RiskTier;
+  builder?: AgentCli;
+  draft_pr?: boolean;
+  required_tags?: string[];
+  max_attempts?: number;
+  max_budget_usd?: number | null;
+  execution?: ExecutionOptions;
+}
+
+export interface PlanResponse {
+  run_id: string;
+  repo: string;
+  task: string;
+  blueprint: BlueprintKind;
+  risk_tier: RiskTier;
+  builder: AgentCli;
+  required_tags: string[];
+  worktree_key: string;
+  max_attempts: number;
+  options: {
+    draft_pr: boolean;
+    allow_config_edit: boolean;
+    unsafe_no_sandbox: boolean;
+    budget: { max_budget_usd: number | null };
+    execution: ExecutionOptions;
+  };
+  issue: string | number | null;
+}
+
+export interface Usage {
+  cost_usd: number;
+  input_tokens: number;
+  output_tokens: number;
+}
+
+export interface RunSummary extends PlanResponse, Usage {
+  status: RunStatus;
+  phase: RunPhase;
+  attempts: number;
+  repairs: number;
+  assigned_worker_id: string | null;
+  created_at: number;
+  updated_at: number;
+  verified_tree_sha: string | null;
+  proof_packet: ProofPacketBody | null;
+  usage: Usage;
+  worker_id: string | null;
+  draft_pr: boolean;
+  branch: string | null;
+}
+
+export interface RunDetail extends RunSummary {
+  events: Event[];
+  turns: Turn[];
+  findings: Finding[];
+}
+
+export interface Event {
+  sequence: number;
+  run_id: string;
+  phase: RunPhase;
+  message: string;
+  created_at: number;
+  kind?: string;
+}
+
+export interface StreamEvent {
+  type: string;
+  data: Record<string, unknown>;
+}
+
+export interface Turn extends Usage {
+  turn_id: string;
+  role: string;
+  cli: AgentCli;
+  model: string;
+  effort: string | null;
+  verdict: ReviewVerdict | null;
+  usage: Usage;
+  duration_ms?: number;
+  status?: string;
+}
+
+export interface StructuredFinding {
+  severity: FindingSeverity;
+  file: string;
+  line: number;
+  title: string;
+  detail: string;
+}
+
+export interface Finding extends StructuredFinding {
+  run_id: string;
+  turn_id: string;
+  repo: string | null;
+  role: string | null;
+  message: string;
+  description: string;
+  rule?: string;
+  suggestion?: string;
+}
+
+export interface StructuredReview {
+  verdict: ReviewVerdict;
+  summary: string;
+  findings: StructuredFinding[];
+}
+
+export interface ReviewerSummary extends Partial<StructuredReview> {
+  role: ReviewRole;
+  cli: AgentCli;
+  review: StructuredReview | null;
+  error: string | null;
+  label?: string;
+  model?: string;
+  duration_ms?: number;
+}
+
+export interface EvidenceItem {
+  filename: string;
+  media_type: string;
+  sha256: string;
+  mime_type?: string;
+  size_bytes?: number;
+  caption?: string;
+  demo_data_url?: string;
+  demo_text?: string;
+}
+
+export interface ProofPacketBody {
+  run_id: string;
+  repo: string;
+  blueprint: BlueprintKind;
+  risk_tier: RiskTier;
+  status: RunStatus;
+  branch: string | null;
+  base_sha: string | null;
+  verified_tree_sha: string | null;
+  commit_sha: string | null;
+  pr_url: string | null;
+  repro: {
+    required: boolean;
+    base_failed: boolean | null;
+    patched_passed: boolean | null;
+    test_command: string | null;
+    excerpt: string | null;
+  };
+  verify: {
+    ok: boolean;
+    mode: string;
+    tamper_ok: boolean;
+    secrets_ok: boolean;
+    steps: { name: string; ok: boolean; duration_ms: number; exit_code: number | null }[];
+  };
+  holdout: {
+    ok: boolean;
+    skipped: boolean;
+    infra_error: boolean;
+    status: string;
+    duration_ms: number;
+    symptom_summary: string | null;
+    evidence: EvidenceItem[];
+  };
+  review: { ok: boolean; results: ReviewerSummary[] };
+  cost: { total_usd: number; input_tokens: number; output_tokens: number; budget_usd: number | null };
+  diff_stat: string;
+}
+
+export interface ProofPacket extends ProofPacketBody {
+  finalized: boolean;
+}
+
+export interface Stats {
+  repo: string | null;
+  days: number;
+  completed: number;
+  passed: number;
+  total_runs: number;
+  pass_rate: number;
+  pass_at_one: number;
+  pass_at_1: number;
+  avg_repairs: number;
+  avg_review_fixes: number;
+  total_usage: Usage;
+  total_usd: number;
+  total_cost_usd: number;
+  builder_cost_usd: number;
+  reviewer_cost_usd: number;
+  cost_breakdown: Omit<Usage, 'cost_usd'> & { total_usd: number; builder_usd: number; reviewer_usd: number };
+  reviewers: Partial<Record<ReviewRole, { turns: number; blocks: number; block_rate: number }>>;
+  reviewer_block_rates: Partial<Record<ReviewRole, number>>;
+  top_recurring_findings: RecurringFindingView[];
+}
+
+export interface FindingsResponse {
+  findings: Finding[];
+  recurring: RecurringFindingView[];
+}
+
+export interface CancelResponse {
+  ok: true;
+  run_id: string;
+  cancelled: true;
+}
+
+export interface RunsQuery {
+  repo?: string;
+  status?: RunStatus;
+  limit?: number;
+  offset?: number;
+}
+
+export interface StatsQuery {
+  repo?: string;
+  days?: number;
+}
+
+export interface FindingsQuery extends StatsQuery {
+  severity?: FindingSeverity;
+  run_id?: string;
+  limit?: number;
+}
