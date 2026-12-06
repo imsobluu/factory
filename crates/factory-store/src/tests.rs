@@ -1,0 +1,625 @@
+use super::*;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Barrier},
+    thread,
+};
+use tempfile::{TempDir, tempdir};
+
+struct Fixture {
+    _dir: TempDir,
+    path: PathBuf,
+    store: SqliteStore,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let store = SqliteStore::open(&path).unwrap();
+        Self {
+            _dir: dir,
+            path,
+            store,
+        }
+    }
+    fn claimed(&self) -> (NewRun, Lease) {
+        let run = new_run("factory");
+        self.store.enqueue(&run).unwrap();
+        self.store.register_worker(&worker("w", 2)).unwrap();
+        let lease = self
+            .store
+            .acquire_lease(run.run_id, "w", 90)
+            .unwrap()
+            .unwrap();
+        (run, lease)
+    }
+    fn expire(&self, lease: &Lease) {
+        self.store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE leases
+                SET acquired_at=unixepoch()-100, expires_at=unixepoch()
+                WHERE token=?",
+                [lease.token.to_string()],
+            )
+            .unwrap();
+    }
+}
+
+fn new_run(repo: &str) -> NewRun {
+    NewRun::new(
+        repo,
+        "fix build",
+        BlueprintKind::Bugfix,
+        RiskTier::T1,
+        AgentCli::Codex,
+    )
+}
+fn worker(id: &str, capacity: u32) -> WorkerRegistration {
+    WorkerRegistration {
+        worker_id: id.into(),
+        label: id.into(),
+        os: "linux".into(),
+        arch: "arm64".into(),
+        tags: vec!["rust".into(), "os:linux".into()],
+        t3_environment_id: None,
+        max_concurrency: capacity,
+    }
+}
+fn turn(role: TurnRole) -> Turn {
+    Turn {
+        turn_id: Uuid::new_v4(),
+        role,
+        cli: AgentCli::Claude,
+        model: "test".into(),
+        effort: Some("high".into()),
+        verdict: None,
+        usage: UsageMetrics {
+            cost_usd: 0.25,
+            input_tokens: 40,
+            output_tokens: 5,
+        },
+    }
+}
+fn finding() -> StructuredFinding {
+    StructuredFinding {
+        severity: FindingSeverity::Block,
+        file: "src/lib.rs".into(),
+        line: 10,
+        title: "missing validation".into(),
+        detail: "check input".into(),
+    }
+}
+fn proof(run: &NewRun, status: RunStatus) -> ProofPacket {
+    serde_json::from_value(serde_json::json!({
+        "run_id":run.run_id,"repo":run.repo,"blueprint":run.blueprint,"risk_tier":run.risk_tier,"status":status,
+        "branch":"fix","base_sha":"base","verified_tree_sha":"tree","commit_sha":"commit","pr_url":null,
+        "repro":{"required":true,"base_failed":true,"patched_passed":true,"test_command":"cargo test","excerpt":null},
+        "verify":{"ok":true,"mode":"strict","tamper_ok":true,"secrets_ok":true,"steps":[{"name":"unit","ok":true,"duration_ms":2,"exit_code":0}]},
+        "holdout":{"ok":true,"skipped":false,"infra_error":false,"status":"PASS","duration_ms":10,"symptom_summary":null,"evidence":[]},
+        "review":{"ok":true,"results":[]},"cost":{"total_usd":0.0,"input_tokens":0,"output_tokens":0,"budget_usd":null},"diff_stat":"+3"
+    })).unwrap()
+}
+
+#[test]
+fn pragmas_persistence_and_rejection_of_unrecognized_databases() {
+    let f = Fixture::new();
+    let db = f.store.connection().unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+    for (pragma, expected) in [("PRAGMA foreign_keys", 1), ("PRAGMA busy_timeout", 5000)] {
+        assert_eq!(
+            db.query_row(pragma, [], |r| r.get::<_, u64>(0)).unwrap(),
+            expected
+        );
+    }
+    drop(db);
+    let mut run = new_run("factory");
+    run.issue = Some(serde_json::json!({"number":7}));
+    run.options.budget.max_budget_usd = Some(2.0);
+    f.store.enqueue(&run).unwrap();
+    let reopened = SqliteStore::open(&f.path).unwrap();
+    assert_eq!(reopened.get_run(run.run_id).unwrap().unwrap().request, run);
+    let other = f.path.with_extension("foreign");
+    let db = Connection::open(&other).unwrap();
+    db.execute("CREATE TABLE foreign_data(value TEXT)", [])
+        .unwrap();
+    assert!(SqliteStore::open(&other).is_err());
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table'",
+            [],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn claims_use_all_registered_and_reported_tags_capacity_and_worktree_exclusivity() {
+    let f = Fixture::new();
+    let store = &f.store;
+    store.register_worker(&worker("w", 2)).unwrap();
+    let mut gpu = new_run("gpu");
+    gpu.required_tags = vec!["gpu".into()];
+    let mut rust = new_run("rust");
+    rust.required_tags = vec!["os:linux".into(), "rust".into()];
+    let mut sibling = new_run("other");
+    sibling.worktree_key = rust.worktree_key.clone();
+    let last = new_run("last");
+    for r in [&gpu, &rust, &sibling, &last] {
+        store.enqueue(r).unwrap();
+    }
+    assert!(store.acquire_lease(gpu.run_id, "w", 90).unwrap().is_none());
+    assert!(matches!(
+        store.claim_next_run("missing", &[], 90),
+        Err(StoreError::UnknownWorker)
+    ));
+    assert!(store.claim_next_run("w", &[], 0).is_err());
+    let tags = vec!["gpu".into(), "rust".into(), "os:linux".into()];
+    let first = store.claim_next_run("w", &tags, 90).unwrap().unwrap();
+    assert_eq!(first.run.request, rust);
+    assert!(
+        store
+            .acquire_lease(sibling.run_id, "w", 90)
+            .unwrap()
+            .is_none()
+    );
+    let second = store.claim_next_run("w", &tags, 90).unwrap().unwrap();
+    assert_eq!(second.run.request, last);
+    assert!(store.claim_next_run("w", &tags, 90).unwrap().is_none());
+    assert_eq!(
+        store.workers(30, 90).unwrap()[0].active_run_id,
+        Some(rust.run_id)
+    );
+    store
+        .complete_run(&first.lease, RunStatus::NoChanges, None)
+        .unwrap();
+    assert_eq!(
+        store.workers(30, 90).unwrap()[0].active_run_id,
+        Some(last.run_id)
+    );
+    let third = store.claim_next_run("w", &[], 90).unwrap().unwrap();
+    assert_eq!(third.run.request, sibling);
+    store.cancel_run(third.run.request.run_id).unwrap();
+    assert!(store.claim_next_run("w", &tags, 90).unwrap().is_none());
+}
+
+#[test]
+fn concurrent_connections_cannot_claim_the_same_job() {
+    let f = Fixture::new();
+    let run = new_run("demo");
+    f.store.enqueue(&run).unwrap();
+    let gate = Arc::new(Barrier::new(5));
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let id = format!("w{i}");
+        f.store.register_worker(&worker(&id, 1)).unwrap();
+        let db = SqliteStore::open(&f.path).unwrap();
+        let gate = gate.clone();
+        handles.push(thread::spawn(move || {
+            gate.wait();
+            db.claim_next_run(&id, &[], 60).unwrap()
+        }));
+    }
+    gate.wait();
+    let winners: Vec<_> = handles
+        .into_iter()
+        .filter_map(|h| h.join().unwrap())
+        .collect();
+    assert_eq!(winners.len(), 1);
+    assert_eq!(winners[0].run.request.run_id, run.run_id);
+    assert_eq!(winners[0].run.attempts, 1);
+}
+
+#[test]
+fn expired_attempts_are_fenced_even_after_reassignment_to_same_worker() {
+    let f = Fixture::new();
+    let store = &f.store;
+    let mut run = new_run("factory");
+    run.max_attempts = 2;
+    store.enqueue(&run).unwrap();
+    store.register_worker(&worker("w", 1)).unwrap();
+    let a = store.acquire_lease(run.run_id, "w", 3).unwrap().unwrap();
+    let renewed = store.renew_lease(&a, 60).unwrap();
+    assert!(renewed.expires_at > a.expires_at);
+    assert_eq!(store.reap_expired_leases().unwrap(), 0);
+    f.expire(&a);
+    assert!(matches!(
+        store.renew_lease(&a, 60),
+        Err(StoreError::LostLease)
+    ));
+    assert_eq!(store.reap_expired_leases().unwrap(), 1);
+    let queued = store.get_run(run.run_id).unwrap().unwrap();
+    assert_eq!(
+        (queued.status, queued.phase, queued.assigned_worker_id),
+        (RunStatus::Queued, RunPhase::Queued, None)
+    );
+    let b = store.acquire_lease(run.run_id, "w", 90).unwrap().unwrap();
+    assert_ne!(a.token, b.token);
+    assert!(matches!(
+        store.release_lease(&a),
+        Err(StoreError::LostLease)
+    ));
+    assert!(matches!(
+        store.complete_run(&a, RunStatus::Error, None),
+        Err(StoreError::LostLease)
+    ));
+    assert!(matches!(
+        store.append_event(&a, RunPhase::Building, "old"),
+        Err(StoreError::LostLease)
+    ));
+    assert!(matches!(
+        store.record_turn(&a, &turn(TurnRole::Builder), &[]),
+        Err(StoreError::LostLease)
+    ));
+    f.expire(&b);
+    assert_eq!(store.reap_expired_leases().unwrap(), 1);
+    assert_eq!(store.reap_expired_leases().unwrap(), 0);
+    let failed = store.get_run(run.run_id).unwrap().unwrap();
+    assert_eq!(
+        (failed.status, failed.attempts),
+        (RunStatus::Interrupted, 2)
+    );
+    assert!(store.workers(30, 90).unwrap()[0].active_run_id.is_none());
+}
+
+#[test]
+fn cancellation_release_and_presence() {
+    let f = Fixture::new();
+    let store = &f.store;
+    let (run, lease) = f.claimed();
+    store.register_worker(&worker("w", 1)).unwrap();
+    assert_eq!(
+        store.workers(5, 10).unwrap()[0].active_run_id,
+        Some(run.run_id)
+    );
+    for (age, expected) in [(5, WorkerStatus::Stale), (10, WorkerStatus::Offline)] {
+        store
+            .connection()
+            .unwrap()
+            .execute("UPDATE workers SET last_heartbeat_at=unixepoch()-?", [age])
+            .unwrap();
+        assert_eq!(store.workers(5, 10).unwrap()[0].status, expected);
+    }
+    store.heartbeat("w").unwrap();
+    assert_eq!(
+        store.workers(5, 10).unwrap()[0].status,
+        WorkerStatus::Online
+    );
+    assert!(matches!(
+        store.heartbeat("absent"),
+        Err(StoreError::UnknownWorker)
+    ));
+    store.release_lease(&lease).unwrap();
+    assert!(!store.cancel_run(run.run_id).unwrap());
+    let (run, lease) = f.claimed();
+    assert!(store.cancel_run(run.run_id).unwrap());
+    assert!(!store.cancel_run(run.run_id).unwrap());
+    assert!(matches!(
+        store.renew_lease(&lease, 30),
+        Err(StoreError::LostLease)
+    ));
+    assert_eq!(
+        store.events(run.run_id).unwrap().last().unwrap().message,
+        "cancelled"
+    );
+}
+
+#[test]
+fn turn_replay_cost_updates_and_failure_rollback() {
+    let f = Fixture::new();
+    let store = &f.store;
+    let (run, lease) = f.claimed();
+    let mut t = turn(TurnRole::Reviewer(ReviewRole::Security));
+    t.verdict = Some(ReviewVerdict::Block);
+    let finding = finding();
+    for _ in 0..2 {
+        store
+            .record_turn(&lease, &t, std::slice::from_ref(&finding))
+            .unwrap();
+    }
+    assert_eq!(store.turns(run.run_id).unwrap(), [t.clone()]);
+    let found = store
+        .findings(
+            Some("factory"),
+            Some(run.run_id),
+            Some(FindingSeverity::Block),
+            1,
+        )
+        .unwrap();
+    assert_eq!(found[0].finding, finding);
+    assert!(store.record_turn(&lease, &t, &[]).is_err());
+    let mut conflict = t.clone();
+    conflict.model = "different".into();
+    assert!(
+        store
+            .record_turn(&lease, &conflict, std::slice::from_ref(&finding))
+            .is_err()
+    );
+    let mut bad = finding.clone();
+    bad.line = u64::MAX;
+    t.turn_id = Uuid::new_v4();
+    assert!(
+        store
+            .record_turn(&lease, &t, &[finding.clone(), bad])
+            .is_err()
+    );
+    assert_eq!(store.turns(run.run_id).unwrap().len(), 1);
+    assert_eq!(store.get_run(run.run_id).unwrap().unwrap().usage, t.usage);
+    assert_eq!(store.findings(None, None, None, 99).unwrap().len(), 1);
+    t.verdict = Some(ReviewVerdict::Pass);
+    assert!(store.record_turn(&lease, &t, &[finding]).is_err());
+    t.usage.cost_usd = f64::NAN;
+    assert!(store.record_turn(&lease, &t, &[]).is_err());
+}
+
+#[test]
+fn proof_completion_and_stats_use_durable_accounting() {
+    let f = Fixture::new();
+    let store = &f.store;
+    let (run, lease) = f.claimed();
+    store
+        .record_turn(&lease, &turn(TurnRole::Builder), &[])
+        .unwrap();
+    let packet = proof(&run, RunStatus::Pass);
+    let mut wrong = packet.clone();
+    wrong.repo = "other".into();
+    assert!(
+        store
+            .complete_run(&lease, RunStatus::Pass, Some(&wrong))
+            .is_err()
+    );
+    assert!(store.complete_run(&lease, RunStatus::Pass, None).is_err());
+    store
+        .complete_run(&lease, RunStatus::Pass, Some(&packet))
+        .unwrap();
+    let done = store.get_run(run.run_id).unwrap().unwrap();
+    assert_eq!(done.phase, RunPhase::Done);
+    assert_eq!(done.verified_tree_sha.as_deref(), Some("tree"));
+    assert_eq!(done.proof_packet.unwrap().cost.total_usd, 0.25);
+    let (blocked, b) = f.claimed();
+    store.append_event(&b, RunPhase::Repairing, "fix").unwrap();
+    store
+        .append_event(&b, RunPhase::Repairing, "ongoing")
+        .unwrap();
+    for _ in 0..2 {
+        let mut t = turn(TurnRole::Reviewer(ReviewRole::Qa));
+        t.verdict = Some(ReviewVerdict::Block);
+        store.record_turn(&b, &t, &[finding()]).unwrap();
+    }
+    store
+        .append_event(&b, RunPhase::ReviewFixing, "fix review")
+        .unwrap();
+    store
+        .append_event(&b, RunPhase::ReviewFixing, "progress")
+        .unwrap();
+    store.complete_run(&b, RunStatus::Block, None).unwrap();
+    let s = store.get_stats(Some("factory"), 30).unwrap();
+    assert_eq!(
+        (
+            s.completed,
+            s.passed,
+            s.pass_rate,
+            s.pass_at_one,
+            s.avg_repairs,
+            s.avg_review_fixes
+        ),
+        (2, 1, 0.5, 0.5, 1.0, 0.5)
+    );
+    assert_eq!(
+        (
+            s.total_usage.cost_usd,
+            s.total_usage.input_tokens,
+            s.builder_cost_usd,
+            s.reviewer_cost_usd
+        ),
+        (0.75, 120, 0.25, 0.5)
+    );
+    assert_eq!(s.reviewers[&ReviewRole::Qa].block_rate, 1.0);
+    assert_eq!(
+        store
+            .top_recurring_block_findings(Some("factory"), 1, 1)
+            .unwrap()[0]
+            .occurrences,
+        2
+    );
+    assert!(
+        store
+            .top_recurring_block_findings(Some("other"), 1, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.get_stats(Some("other"), 30).unwrap().pass_rate, 0.0);
+    let events = store.events(blocked.run_id).unwrap();
+    assert!(
+        events
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence)
+    );
+    store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "UPDATE runs
+        SET updated_at=0;UPDATE turns
+        SET created_at=0;UPDATE findings
+        SET created_at=0;",
+        )
+        .unwrap();
+    assert_eq!(store.get_stats(None, 1).unwrap().completed, 0);
+    assert!(
+        store
+            .top_recurring_block_findings(None, 1, 10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn latest_by_repo_and_paginated_filters() {
+    let f = Fixture::new();
+    let store = &f.store;
+    let a = new_run("a");
+    let b = new_run("b");
+    let later = new_run("a");
+    for r in [&a, &b, &later] {
+        store.enqueue(r).unwrap();
+    }
+    store.cancel_run(a.run_id).unwrap();
+    let latest = store.get_latest_by_repo().unwrap();
+    assert_eq!(
+        latest.iter().map(|r| r.request.run_id).collect::<Vec<_>>(),
+        [later.run_id, b.run_id]
+    );
+    assert_eq!(
+        store
+            .list_runs(Some("a"), Some(RunStatus::Queued), 5, 0)
+            .unwrap()[0]
+            .request,
+        later
+    );
+    assert_eq!(store.list_runs(None, None, 1, 1).unwrap()[0].request, b);
+    assert!(store.get_run(Uuid::new_v4()).unwrap().is_none());
+}
+
+#[test]
+fn content_addressed_artifacts_and_cache_survive_reopen() {
+    let f = Fixture::new();
+    let store = &f.store;
+    let hash = store.put_artifact("text/plain", b"proof").unwrap();
+    assert_eq!(hash, sha256(b"proof"));
+    assert_eq!(store.put_artifact("text/plain", b"proof").unwrap(), hash);
+    assert_ne!(store.put_artifact("text/plain", b"other").unwrap(), hash);
+    assert!(!store.has_clean_check("repo/sha/policy/version").unwrap());
+    store.cache_clean_check("repo/sha/policy/version").unwrap();
+    let db = SqliteStore::open(&f.path).unwrap();
+    assert!(db.has_clean_check("repo/sha/policy/version").unwrap());
+    assert!(!db.has_clean_check("repo/sha/new-policy/version").unwrap());
+    assert_eq!(db.get_artifact(&hash).unwrap().unwrap().bytes, b"proof");
+    assert!(db.get_artifact("missing").unwrap().is_none());
+}
+
+#[test]
+fn intake_dedupe_and_candidate_enqueue_are_atomic_across_connections() {
+    let f = Fixture::new();
+    let event = IntakeEvent {
+        source: IntakeSourceKind::Sentry,
+        repo: "factory".into(),
+        external_id: Some("issue-42".into()),
+        title: "failure".into(),
+        detail: "error".into(),
+        affected_path: None,
+    };
+    let observed = f.store.record_intake(&event, None).unwrap();
+    assert!(!observed.queued);
+    let candidate = new_run("factory");
+    f.store.enqueue(&candidate).unwrap();
+    assert!(f.store.record_intake(&event, Some(&candidate)).is_err());
+    let gate = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let store = SqliteStore::open(&f.path).unwrap();
+        let gate = gate.clone();
+        let event = event.clone();
+        handles.push(thread::spawn(move || {
+            let run = new_run("factory");
+            gate.wait();
+            store.record_intake(&event, Some(&run)).unwrap()
+        }));
+    }
+    gate.wait();
+    let mut decisions: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    decisions.sort_by_key(|d| d.occurrences);
+    assert_eq!((decisions[0].occurrences, decisions[1].occurrences), (2, 3));
+    assert!(decisions[0].queued);
+    assert!(!decisions[1].queued);
+    assert_eq!(decisions[0].last_run_id, decisions[1].last_run_id);
+    assert_eq!(f.store.list_runs(None, None, 10, 0).unwrap().len(), 2);
+}
+
+#[test]
+fn rejected_completion_never_partially_records_turns() {
+    let f = Fixture::new();
+    let store = &f.store;
+    let (run, lease) = f.claimed();
+    let turns = vec![
+        (turn(TurnRole::Builder), vec![]),
+        (turn(TurnRole::Reviewer(ReviewRole::Qa)), vec![finding()]),
+    ];
+    let untouched = |store: &SqliteStore| {
+        assert!(store.turns(run.run_id).unwrap().is_empty());
+        assert!(
+            store
+                .findings(None, Some(run.run_id), None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        let r = store.get_run(run.run_id).unwrap().unwrap();
+        assert_eq!(r.usage.cost_usd, 0.0);
+        assert_eq!(r.status, RunStatus::Running);
+    };
+    // Mismatched proof, missing pass proof and non-terminal status are all rejected atomically.
+    let mut wrong = proof(&run, RunStatus::Pass);
+    wrong.repo = "other".into();
+    for (status, p) in [
+        (RunStatus::Pass, Some(&wrong)),
+        (RunStatus::Pass, None),
+        (RunStatus::Running, None),
+    ] {
+        assert!(
+            store
+                .complete_run_with_turns(&lease, status, p, &turns)
+                .is_err()
+        );
+        untouched(store);
+    }
+    // A late invalid turn rolls back the valid turns recorded before it.
+    let mut bad = turns.clone();
+    let mut conflict = turn(TurnRole::Reviewer(ReviewRole::Qa));
+    conflict.verdict = Some(ReviewVerdict::Pass);
+    bad.push((conflict, vec![finding()]));
+    let packet = proof(&run, RunStatus::Pass);
+    assert!(
+        store
+            .complete_run_with_turns(&lease, RunStatus::Pass, Some(&packet), &bad)
+            .is_err()
+    );
+    untouched(store);
+    // A failure inside the transaction (turn ID reused with another payload) rolls back too.
+    let mut reused = turns.clone();
+    let mut dup = turns[0].0.clone();
+    dup.model = "different".into();
+    reused.push((dup, vec![]));
+    assert!(
+        store
+            .complete_run_with_turns(&lease, RunStatus::Pass, Some(&packet), &reused)
+            .is_err()
+    );
+    untouched(store);
+    // A lost lease rejects too.
+    f.expire(&lease);
+    store.reap_expired_leases().unwrap();
+    assert!(
+        store
+            .complete_run_with_turns(&lease, RunStatus::Pass, Some(&packet), &turns)
+            .is_err()
+    );
+    assert!(store.turns(run.run_id).unwrap().is_empty());
+
+    let (run, lease) = f.claimed();
+    let packet = proof(&run, RunStatus::Pass);
+    store
+        .complete_run_with_turns(&lease, RunStatus::Pass, Some(&packet), &turns)
+        .unwrap();
+    let done = store.get_run(run.run_id).unwrap().unwrap();
+    assert_eq!(done.status, RunStatus::Pass);
+    assert_eq!(store.turns(run.run_id).unwrap().len(), 2);
+    assert_eq!(done.proof_packet.unwrap().cost.total_usd, 0.5);
+}

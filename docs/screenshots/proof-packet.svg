@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720" role="img" aria-label="Proof Packet Inspector Placeholder">
+  <rect width="1280" height="720" rx="16" fill="#0d1016"/>
+  <rect x="24" y="24" width="1232" height="672" rx="12" fill="#131720" stroke="#252c3b" stroke-width="2" stroke-dasharray="10 8"/>
+  <text x="640" y="344" text-anchor="middle" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="28" font-weight="600">1-Page Proof Packet Inspector Placeholder</text>
+  <text x="640" y="384" text-anchor="middle" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="16">Repro gate (base FAIL → patch PASS), anti-tamper, external holdout evidence, reviewer verdicts &amp; sealed tree SHA</text>
+</svg>

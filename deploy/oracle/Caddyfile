@@ -1,0 +1,13 @@
+{$FACTORY_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Referrer-Policy "no-referrer"
+	}
+
+	reverse_proxy coordinator:8787 {
+		# Disable buffering so SSE (/api/v1/events/stream) delivers run updates immediately.
+		flush_interval -1
+	}
+}

@@ -1,0 +1,19 @@
+title = "Global Factory Gitleaks Config (Private Repos)"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore build outputs, dependencies, virtualenvs, and local runtime state"
+paths = [
+  '''(^|/)target/''',
+  '''(^|/)node_modules/''',
+  '''(^|/)dist/''',
+  '''(^|/)\.next/''',
+  '''(^|/)\.venv/''',
+  '''(^|/)\.tools/''',
+  '''(^|/)\.git/''',
+  '''(^|/)Cargo\.lock$''',
+  '''(^|/)pnpm-lock\.yaml$''',
+  '''(^|/)package-lock\.json$''',
+]

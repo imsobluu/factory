@@ -1,0 +1,66 @@
+services:
+  coordinator:
+    image: ${FACTORY_COORDINATOR_IMAGE:-ghcr.io/imsobluu/factory-coordinator:main}
+    restart: unless-stopped
+    environment:
+      FACTORY_SERVER_TOKEN: ${FACTORY_SERVER_TOKEN:?Set FACTORY_SERVER_TOKEN in .env}
+      RUST_LOG: ${RUST_LOG:-info}
+      FACTORY_DRAIN_FILE: /rollout/drain
+    volumes:
+      - ./data:/data
+      - ./rollout:/rollout:ro
+    ports:
+      # Bound to loopback only; expose externally only via Caddy (HTTPS) or Cloudflare Tunnel.
+      - "127.0.0.1:8787:8787"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["caddy"]
+    restart: unless-stopped
+    depends_on:
+      coordinator:
+        condition: service_healthy
+    environment:
+      FACTORY_DOMAIN: ${FACTORY_DOMAIN:-}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    security_opt:
+      - no-new-privileges:true
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    depends_on:
+      coordinator:
+        condition: service_healthy
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  caddy_data:
+  caddy_config:

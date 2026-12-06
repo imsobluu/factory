@@ -1,0 +1,11 @@
+[Unit]
+Description=Update the Factory Coordinator
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/factory/deploy/oracle/update-coordinator.sh
+TimeoutStartSec=infinity
+TimeoutStopSec=3min

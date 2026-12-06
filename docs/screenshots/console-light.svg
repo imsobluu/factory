@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720" role="img" aria-label="Factory — Operator &amp; Proof-Packet Console (Light Mode) Placeholder">
+  <rect width="1280" height="720" rx="16" fill="#f1f5f9"/>
+  <rect x="24" y="24" width="1232" height="672" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="2" stroke-dasharray="10 8"/>
+  <rect x="48" y="48" width="1184" height="52" rx="8" fill="#e2e8f0"/>
+  <circle cx="74" cy="74" r="6" fill="#ff5f56"/>
+  <circle cx="94" cy="74" r="6" fill="#ffbd2e"/>
+  <circle cx="114" cy="74" r="6" fill="#27c93f"/>
+  <text x="640" y="79" text-anchor="middle" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14">Factory — Operator &amp; Proof-Packet Telemetry Console (Light)</text>
+  <rect x="48" y="116" width="1184" height="64" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+  <rect x="48" y="196" width="280" height="476" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+  <rect x="344" y="196" width="888" height="476" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="788" y="422" text-anchor="middle" fill="#0f172a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="28" font-weight="600">Hero Screenshot Placeholder (Light Mode)</text>
+  <text x="788" y="460" text-anchor="middle" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="16">Replace docs/screenshots/console-light.svg with a 1280×720 light capture of the Operator Console</text>
+</svg>

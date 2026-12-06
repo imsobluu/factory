@@ -1,0 +1,68 @@
+use crate::{FindingSeverity, ReviewVerdict};
+use serde::{Deserialize, Serialize};
+
+pub const REVIEW_OUTPUT_SCHEMA_JSON: &str = include_str!("review.schema.json");
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StructuredReview {
+    pub verdict: ReviewVerdict,
+    pub summary: String,
+    pub findings: Vec<StructuredFinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StructuredFinding {
+    pub severity: FindingSeverity,
+    pub file: String,
+    pub line: u64,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReviewError {
+    #[error("invalid structured review: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("review CLI reported an error")]
+    CliError,
+    #[error("ambiguous mixture of CLI envelope and review fields")]
+    MixedEnvelope,
+}
+
+pub fn parse_structured_review(raw: &str) -> Result<StructuredReview, ReviewError> {
+    #[derive(Deserialize)]
+    struct Envelope<'a> {
+        is_error: Option<bool>,
+        verdict: Option<serde::de::IgnoredAny>,
+        summary: Option<serde::de::IgnoredAny>,
+        findings: Option<serde::de::IgnoredAny>,
+        #[serde(borrow)]
+        structured_output: Option<&'a serde_json::value::RawValue>,
+        result: Option<String>,
+    }
+    let envelope: Envelope = serde_json::from_str(raw)?;
+    if envelope.is_error == Some(true) {
+        return Err(ReviewError::CliError);
+    }
+    if (envelope.structured_output.is_some() || envelope.result.is_some())
+        && (envelope.verdict.is_some() || envelope.summary.is_some() || envelope.findings.is_some())
+    {
+        return Err(ReviewError::MixedEnvelope);
+    }
+    let payload = envelope
+        .structured_output
+        .map(|v| v.get())
+        .or(envelope.result.as_deref())
+        .unwrap_or(raw);
+    let mut review: StructuredReview = serde_json::from_str(payload)?;
+    if review
+        .findings
+        .iter()
+        .any(|f| f.severity == FindingSeverity::Block)
+    {
+        review.verdict = ReviewVerdict::Block;
+    }
+    Ok(review)
+}

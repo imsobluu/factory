@@ -1,0 +1,1270 @@
+use super::*;
+use factory_core::*;
+use reqwest::{Client, StatusCode as Status};
+use serde_json::{Value, json};
+use std::{fs, path::Path, time::Duration};
+use tempfile::TempDir;
+
+struct Fx {
+    dir: TempDir,
+    base: String,
+    http: Client,
+    token: Option<String>,
+    configured_devices: usize,
+    configured_repos: usize,
+    handle: Option<ServerHandle>,
+}
+
+impl Fx {
+    async fn start(token: Option<&str>, tweak: impl FnOnce(&mut FactoryConfig)) -> Self {
+        Self::start_with_release(token, tweak, false).await
+    }
+
+    async fn start_with_release(
+        token: Option<&str>,
+        tweak: impl FnOnce(&mut FactoryConfig),
+        with_release: bool,
+    ) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("state.db")).expect("store");
+        let runs_dir = dir.path().join("runs");
+        fs::create_dir_all(&runs_dir).expect("runs dir");
+        let mut config =
+            FactoryConfig::parse(include_str!("../../../factory.toml"), None).expect("config");
+        tweak(&mut config);
+        let configured_devices = config.fleet.devices.len();
+        let configured_repos = config.repos.len();
+        let release_dir = with_release.then(|| {
+            let mut sums = String::new();
+            for name in RELEASE_ASSETS {
+                fs::write(dir.path().join(name), name).unwrap();
+                sums.push_str(&format!("{}  {name}\n", sha256(name.as_bytes())));
+            }
+            fs::write(dir.path().join("SHA256SUMS"), sums).unwrap();
+            dir.path().to_owned()
+        });
+        let handle = start_server(ServerOptions {
+            config_root: None,
+            bind: "127.0.0.1:0".parse().expect("addr"),
+            config,
+            store: Arc::new(store),
+            runs_dir,
+            server_token: token.map(Into::into),
+            mode: "coordinator".into(),
+            reaper_interval: Duration::from_millis(100),
+            release_dir,
+            drain_file: with_release.then(|| dir.path().join("drain")),
+        })
+        .await
+        .expect("start server");
+        Self {
+            base: format!("http://{}", handle.addr),
+            dir,
+            http: Client::new(),
+            token: token.map(Into::into),
+            configured_devices,
+            configured_repos,
+            handle: Some(handle),
+        }
+    }
+
+    fn req(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let r = self.http.request(method, format!("{}{path}", self.base));
+        match &self.token {
+            Some(t) => r.bearer_auth(t),
+            None => r,
+        }
+    }
+
+    async fn get(&self, path: &str) -> (Status, Value) {
+        let resp = self
+            .req(reqwest::Method::GET, path)
+            .send()
+            .await
+            .expect("send");
+        (resp.status(), resp.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (Status, Value) {
+        let resp = self
+            .req(reqwest::Method::POST, path)
+            .json(&body)
+            .send()
+            .await
+            .expect("send");
+        (resp.status(), resp.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn enqueue(&self, body: Value) -> Value {
+        let (status, run) = self.post("/api/v1/runs", body).await;
+        assert_eq!(status, Status::CREATED, "{run}");
+        run
+    }
+
+    async fn register(&self, id: &str, tags: &[&str]) {
+        let (status, body) = self
+            .post(
+                "/api/v1/workers/register",
+                json!({
+                    "worker_id": id, "label": id, "t3_environment_id": null, "os": "macos",
+                    "arch": "arm64", "tags": tags, "max_concurrency": 2,
+                }),
+            )
+            .await;
+        assert_eq!(status, Status::OK, "{body}");
+    }
+
+    async fn stop(mut self) {
+        if let Some(h) = self.handle.take() {
+            h.shutdown().await.expect("clean shutdown");
+        }
+    }
+}
+
+#[tokio::test]
+async fn embedded_ui_assets_have_exact_types_and_security_headers() {
+    let fx = Fx::start(Some("tok"), |_| {}).await;
+    for (path, ctype, body) in [
+        ("/", "text/html; charset=utf-8", assets_len("index.html")),
+        (
+            "/assets/styles.css",
+            "text/css; charset=utf-8",
+            assets_len("styles.css"),
+        ),
+        (
+            "/assets/app.js",
+            "application/javascript; charset=utf-8",
+            assets_len("app.js"),
+        ),
+    ] {
+        // No bearer token: the browser must be able to load the token prompt.
+        let resp = fx
+            .http
+            .get(format!("{}{path}", fx.base))
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(resp.status(), Status::OK, "{path}");
+        let h = resp.headers().clone();
+        assert_eq!(h["content-type"], ctype);
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(h["referrer-policy"], "no-referrer");
+        let csp = h["content-security-policy"].to_str().expect("csp");
+        assert!(csp.contains("script-src 'self'") && !csp.contains("unsafe-inline"));
+        assert_eq!(resp.bytes().await.expect("body").len(), body);
+    }
+    fx.stop().await;
+}
+
+fn assets_len(name: &str) -> usize {
+    fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../ui")
+            .join(name),
+    )
+    .expect("ui asset")
+    .len()
+}
+
+#[tokio::test]
+async fn bearer_token_guards_api_but_not_health() {
+    let fx = Fx::start(Some("s3cret-token"), |_| {}).await;
+    let url = |p: &str| format!("{}{p}", fx.base);
+
+    let resp = fx
+        .http
+        .get(url("/api/v1/status"))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), Status::UNAUTHORIZED);
+    assert_eq!(resp.headers()["www-authenticate"], "Bearer");
+    let body: Value = resp.json().await.expect("json");
+    assert!(body["error"].is_string());
+
+    for bad in ["wrong-token", "s3cret-toke", ""] {
+        let resp = fx
+            .http
+            .post(url("/api/v1/runs"))
+            .bearer_auth(bad)
+            .json(&json!({"repo": "factory", "task": "x"}))
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(resp.status(), Status::UNAUTHORIZED, "{bad}");
+    }
+    // Unknown paths fail closed too.
+    let resp = fx.http.get(url("/api/v1/nope")).send().await.expect("send");
+    assert_eq!(resp.status(), Status::UNAUTHORIZED);
+
+    let (status, health) = fx.get("/api/v1/health").await;
+    assert_eq!(status, Status::OK);
+    let resp = fx
+        .http
+        .get(url("/api/v1/health"))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), Status::OK);
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["mode"], "coordinator");
+    assert_eq!(health["db_backend"], "sqlite-wal");
+    assert!(health["uptime_sec"].is_u64() && health["version"].is_string());
+
+    let (status, _) = fx.get("/api/v1/status").await;
+    assert_eq!(status, Status::OK);
+    fx.stop().await;
+}
+
+#[test]
+fn blank_token_is_treated_as_unset_and_exposure_warns() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(SqliteStore::open(dir.path().join("s.db")).expect("store"));
+    let cfg = FactoryConfig::parse(include_str!("../../../factory.toml"), None).expect("config");
+    let state = AppState::new(store, cfg, dir.path().into(), Some("  ".into()), "x");
+    assert!(state.server_token.is_none());
+    assert!(warn_if_exposed(
+        "0.0.0.0:8787".parse().expect("addr"),
+        false
+    ));
+    assert!(!warn_if_exposed(
+        "0.0.0.0:8787".parse().expect("addr"),
+        true
+    ));
+    assert!(!warn_if_exposed(
+        "127.0.0.1:8787".parse().expect("addr"),
+        false
+    ));
+}
+
+#[tokio::test]
+async fn fleet_worker_lifecycle_end_to_end() {
+    let fx = Fx::start(Some("tok"), |c| {
+        let web = c.repos["factory"].clone();
+        c.repos.insert("example-web".into(), web);
+    })
+    .await;
+
+    // Configured fleet devices appear offline until they register.
+    let (_, workers) = fx.get("/api/v1/workers").await;
+    let labels: Vec<_> = workers
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|w| {
+            (
+                w["label"].as_str().unwrap_or(""),
+                w["status"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    for label in ["Workstation-macOS", "Workstation-Linux", "Laptop-Windows"] {
+        assert!(labels.contains(&(label, "offline")), "{labels:?}");
+    }
+
+    fx.register("macbook-pro", &["os:macos", "arch:arm64", "rust", "node"])
+        .await;
+    fx.register("windows-laptop", &["os:windows"]).await;
+    let (status, hb) = fx
+        .post("/api/v1/workers/macbook-pro/heartbeat", Value::Null)
+        .await;
+    assert_eq!(status, Status::OK, "{hb}");
+    let (status, _) = fx.post("/api/v1/workers/ghost/heartbeat", json!({})).await;
+    assert_eq!(status, Status::NOT_FOUND);
+
+    let (_, workers) = fx.get("/api/v1/workers").await;
+    let mac = workers
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|w| w["worker_id"] == "macbook-pro")
+        .expect("macbook");
+    assert_eq!(mac["status"], "online");
+    assert_eq!(mac["label"], "macbook-pro");
+    assert_eq!(mac["configured"], true);
+    assert_eq!(
+        workers.as_array().map(Vec::len),
+        Some(fx.configured_devices)
+    );
+
+    // Validation: unknown repo and unsafe fields are rejected.
+    let (status, _) = fx
+        .post("/api/v1/runs", json!({"repo": "nope", "task": "x"}))
+        .await;
+    assert_eq!(status, Status::UNPROCESSABLE_ENTITY);
+    let (status, _) = fx
+        .post(
+            "/api/v1/runs",
+            json!({"repo": "factory", "task": "x", "unsafe_no_sandbox": true}),
+        )
+        .await;
+    assert!(status.is_client_error());
+
+    let run = fx
+        .enqueue(json!({
+            "repo": "Factory", "task": "Fix the flaky lease test", "blueprint": "bugfix",
+            "risk_tier": "t0", "draft_pr": false, "required_tags": ["os:macos"]
+        }))
+        .await;
+    let run_id = run["run_id"].as_str().expect("run id").to_owned();
+    assert_eq!(run["repo"], "factory");
+    assert_eq!(run["status"], "queued");
+    assert_eq!(run["risk_tier"], "t2", "risk tier is never lowered");
+    assert_eq!(run["required_tags"], json!(["os:macos", "rust"]));
+    assert_eq!(run["draft_pr"], false);
+
+    // The Windows laptop lacks the required tags.
+    let resp = fx
+        .req(
+            reqwest::Method::POST,
+            "/api/v1/workers/windows-laptop/claim",
+        )
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), Status::NO_CONTENT);
+
+    let (status, claimed) = fx
+        .post("/api/v1/workers/macbook-pro/claim", json!({}))
+        .await;
+    assert_eq!(status, Status::OK, "{claimed}");
+    let claimed: ClaimedRun = serde_json::from_value(claimed).expect("claimed run");
+    assert_eq!(claimed.run.request.run_id.to_string(), run_id);
+    assert_eq!(claimed.run.status, RunStatus::Running);
+    let lease = claimed.lease;
+
+    let (_, hb) = fx
+        .post(
+            "/api/v1/workers/macbook-pro/heartbeat",
+            json!({ "leases": [lease] }),
+        )
+        .await;
+    assert_eq!(hb["leases"].as_array().map(Vec::len), Some(1));
+    assert_eq!(hb["lost_run_ids"], json!([]));
+    let (status, _) = fx
+        .post(
+            "/api/v1/workers/windows-laptop/heartbeat",
+            json!({ "leases": [lease] }),
+        )
+        .await;
+    assert_eq!(status, Status::FORBIDDEN);
+
+    let (status, body) = fx
+        .post(
+            &format!("/api/v1/runs/{run_id}/events"),
+            json!({ "lease": lease, "phase": "building", "message": "compiling" }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{body}");
+
+    // Live snapshot before completion.
+    let (status, live) = fx.get(&format!("/api/v1/runs/{run_id}/proof")).await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(live["finalized"], false);
+    assert_eq!(live["verify"]["mode"], "pending");
+    assert_eq!(live["repro"]["required"], true);
+
+    let builder = Turn {
+        turn_id: Uuid::new_v4(),
+        role: TurnRole::Builder,
+        cli: AgentCli::Codex,
+        model: "gpt".into(),
+        effort: None,
+        verdict: None,
+        usage: UsageMetrics {
+            cost_usd: 0.5,
+            input_tokens: 1000,
+            output_tokens: 200,
+        },
+    };
+    let finding = StructuredFinding {
+        severity: FindingSeverity::Block,
+        file: "crates/x/src/lib.rs".into(),
+        line: 7,
+        title: "unwrap in production path".into(),
+        detail: "use ?".into(),
+    };
+    let reviewer = Turn {
+        turn_id: Uuid::new_v4(),
+        role: TurnRole::Reviewer(ReviewRole::Security),
+        cli: AgentCli::Claude,
+        model: "claude".into(),
+        effort: Some("high".into()),
+        verdict: Some(ReviewVerdict::Block),
+        usage: UsageMetrics {
+            cost_usd: 0.25,
+            input_tokens: 500,
+            output_tokens: 50,
+        },
+    };
+    let rec = &claimed.run.request;
+    let proof = ProofPacket {
+        run_id: rec.run_id,
+        repo: rec.repo.clone(),
+        blueprint: rec.blueprint,
+        risk_tier: rec.risk_tier,
+        status: RunStatus::Block,
+        branch: Some("factory/bugfix/x".into()),
+        base_sha: Some("abc".into()),
+        verified_tree_sha: Some("tree".into()),
+        commit_sha: None,
+        pr_url: None,
+        repro: ReproProof {
+            required: true,
+            base_failed: Some(true),
+            patched_passed: Some(true),
+            test_command: Some("cargo test".into()),
+            excerpt: None,
+        },
+        verify: VerifySummary {
+            ok: true,
+            mode: "full".into(),
+            tamper_ok: true,
+            secrets_ok: true,
+            steps: vec![],
+        },
+        holdout: HoldoutSummary {
+            ok: true,
+            skipped: false,
+            infra_error: false,
+            status: "pass".into(),
+            duration_ms: 10,
+            symptom_summary: None,
+            evidence: vec![EvidenceItem {
+                filename: "shot.png".into(),
+                media_type: "image/png".into(),
+                sha256: "00".into(),
+            }],
+        },
+        review: ReviewSummary {
+            ok: false,
+            results: vec![ReviewerSummary {
+                role: ReviewRole::Security,
+                cli: AgentCli::Claude,
+                review: Some(StructuredReview {
+                    verdict: ReviewVerdict::Block,
+                    summary: "blocked".into(),
+                    findings: vec![finding.clone()],
+                }),
+                error: None,
+            }],
+        },
+        cost: CostSummary {
+            total_usd: 0.0,
+            input_tokens: 0,
+            output_tokens: 0,
+            budget_usd: None,
+        },
+        diff_stat: "1 file changed".into(),
+    };
+    let complete = json!({
+        "lease": lease,
+        "status": "block",
+        "proof": proof,
+        "turns": [
+            { "turn": builder, "findings": [] },
+            { "turn": reviewer, "findings": [finding] },
+        ],
+    });
+    // A rejected completion (proof says block, request says pass) must not record any turns.
+    let mut mismatched = complete.clone();
+    mismatched["status"] = json!("pass");
+    let (status, _) = fx
+        .post(&format!("/api/v1/runs/{run_id}/complete"), mismatched)
+        .await;
+    assert!(status.is_client_error(), "{status}");
+    let (_, detail) = fx.get(&format!("/api/v1/runs/{run_id}")).await;
+    assert_eq!(detail["cost_usd"], 0.0, "{detail}");
+    assert_eq!(
+        detail["turns"].as_array().map(Vec::len),
+        Some(0),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["findings"].as_array().map(Vec::len),
+        Some(0),
+        "{detail}"
+    );
+    let (status, done) = fx
+        .post(&format!("/api/v1/runs/{run_id}/complete"), complete.clone())
+        .await;
+    assert_eq!(status, Status::OK, "{done}");
+    assert_eq!(done["status"], "block");
+    assert_eq!(done["cost_usd"], 0.75);
+    // A retry after completion loses the lease instead of double-counting.
+    let (status, _) = fx
+        .post(&format!("/api/v1/runs/{run_id}/complete"), complete)
+        .await;
+    assert_eq!(status, Status::CONFLICT);
+
+    let (_, detail) = fx.get(&format!("/api/v1/runs/{run_id}")).await;
+    assert_eq!(detail["run_id"], run_id.as_str());
+    assert!(detail["events"].as_array().map(Vec::len) >= Some(4));
+    assert_eq!(detail["turns"][1]["role"], "security");
+    assert_eq!(detail["findings"][0]["role"], "security");
+    assert_eq!(detail["findings"][0]["repo"], "factory");
+
+    let (_, p) = fx.get(&format!("/api/v1/runs/{run_id}/proof")).await;
+    assert_eq!(p["finalized"], true);
+    assert_eq!(p["status"], "block");
+    assert_eq!(
+        p["cost"]["total_usd"], 0.75,
+        "cost comes from metered turns"
+    );
+    assert_eq!(p["review"]["results"][0]["verdict"], "BLOCK");
+    assert_eq!(p["holdout"]["evidence"][0]["mime_type"], "image/png");
+    let (status, _) = fx
+        .get(&format!("/api/v1/runs/{}/proof", Uuid::new_v4()))
+        .await;
+    assert_eq!(status, Status::NOT_FOUND);
+
+    let (_, runs) = fx
+        .get("/api/v1/runs?repo=factory&status=block&limit=5")
+        .await;
+    assert_eq!(runs.as_array().map(Vec::len), Some(1));
+    let (status, _) = fx.get("/api/v1/runs?status=bogus").await;
+    assert_eq!(status, Status::BAD_REQUEST);
+
+    let (_, stats) = fx.get("/api/v1/stats?repo=factory&days=30").await;
+    assert_eq!(stats["total_runs"], 1);
+    assert_eq!(stats["pass_rate"], 0.0);
+    assert_eq!(stats["reviewer_block_rates"]["security"], 1.0);
+    assert_eq!(stats["cost_breakdown"]["builder_usd"], 0.5);
+    assert_eq!(stats["top_recurring_findings"][0]["count"], 1);
+
+    let (_, findings) = fx.get("/api/v1/findings?severity=BLOCK&limit=50").await;
+    assert_eq!(findings["findings"][0]["repo"], "factory");
+    assert_eq!(findings["findings"][0]["severity"], "BLOCK");
+    assert_eq!(
+        findings["recurring"][0]["title"],
+        "unwrap in production path"
+    );
+
+    let (status, _) = fx
+        .post(&format!("/api/v1/runs/{run_id}/cancel"), Value::Null)
+        .await;
+    assert_eq!(status, Status::CONFLICT);
+    let queued = fx
+        .enqueue(json!({"repo": "example-web", "issue": 42}))
+        .await;
+    assert_eq!(queued["task"], "Resolve issue #42");
+    let (status, c) = fx
+        .post(
+            &format!(
+                "/api/v1/runs/{}/cancel",
+                queued["run_id"].as_str().expect("id")
+            ),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(c["cancelled"], true);
+
+    let (_, st) = fx.get("/api/v1/status").await;
+    assert_eq!(
+        st["repos"].as_array().map(Vec::len),
+        Some(fx.configured_repos)
+    );
+    assert_eq!(st["workers_online"], 2);
+    assert_eq!(st["active_runs"], 0);
+    let factory = st["repos"]
+        .as_array()
+        .expect("repos")
+        .iter()
+        .find(|r| r["name"] == "factory")
+        .expect("factory repo");
+    assert_eq!(factory["latest_status"], "block");
+    assert_eq!(factory["build_class"], "heavy-rust");
+    fx.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn evidence_endpoint_serves_files_and_blocks_traversal() {
+    let fx = Fx::start(None, |_| {}).await;
+    let run = fx.enqueue(json!({"repo": "factory", "task": "t"})).await;
+    let id = run["run_id"].as_str().expect("id").to_owned();
+    let evidence = fx.dir.path().join(format!("runs/factory-{id}/evidence"));
+    fs::create_dir_all(evidence.join("sub")).expect("evidence dir");
+    let png = b"\x89PNG\r\n\x1a\nfake";
+    fs::write(evidence.join("shot.png"), png).expect("png");
+    fs::write(evidence.join("holdout.log"), "PASS").expect("log");
+    fs::write(evidence.join("page.svg"), "<svg onload=alert(1)>").expect("svg");
+    fs::write(evidence.join(".env"), "SECRET=1").expect("hidden");
+    let secret = fx.dir.path().join("secret.txt");
+    fs::write(&secret, "top secret").expect("secret");
+    std::os::unix::fs::symlink(&secret, evidence.join("link.png")).expect("symlink");
+
+    let get = |name: &str| {
+        fx.http
+            .get(format!("{}/api/v1/runs/{id}/evidence/{name}", fx.base))
+            .send()
+    };
+    let resp = get("shot.png").await.expect("send");
+    assert_eq!(resp.status(), Status::OK);
+    assert_eq!(resp.headers()["content-type"], "image/png");
+    assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(resp.bytes().await.expect("bytes").as_ref(), png);
+    let resp = get("holdout.log").await.expect("send");
+    assert_eq!(resp.headers()["content-type"], "text/plain; charset=utf-8");
+    let resp = get("page.svg").await.expect("send");
+    assert_eq!(resp.headers()["content-type"], "application/octet-stream");
+
+    for (name, want) in [
+        (".env", Status::BAD_REQUEST),
+        ("..x", Status::BAD_REQUEST),
+        ("..%2F..%2Fsecret.txt", Status::BAD_REQUEST),
+        ("..%5Csecret.txt", Status::BAD_REQUEST),
+        ("a%00b", Status::BAD_REQUEST),
+        ("link.png", Status::FORBIDDEN),
+        ("sub", Status::FORBIDDEN),
+        ("missing.png", Status::NOT_FOUND),
+    ] {
+        let resp = get(name).await.expect("send");
+        assert_eq!(resp.status(), want, "{name}");
+    }
+    let resp = fx
+        .http
+        .get(format!(
+            "{}/api/v1/runs/{}/evidence/shot.png",
+            fx.base,
+            Uuid::new_v4()
+        ))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), Status::NOT_FOUND);
+
+    // A run directory whose evidence dir is a symlink out of runs_dir is rejected.
+    let other = fx.enqueue(json!({"repo": "factory", "task": "t2"})).await;
+    let other_id = other["run_id"].as_str().expect("id");
+    let outside = fx.dir.path().join("outside");
+    fs::create_dir_all(&outside).expect("outside");
+    fs::write(outside.join("shot.png"), png).expect("png");
+    let run_dir = fx.dir.path().join(format!("runs/factory-{other_id}"));
+    fs::create_dir_all(&run_dir).expect("run dir");
+    std::os::unix::fs::symlink(&outside, run_dir.join("evidence")).expect("dir symlink");
+    let resp = fx
+        .http
+        .get(format!(
+            "{}/api/v1/runs/{other_id}/evidence/shot.png",
+            fx.base
+        ))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), Status::FORBIDDEN);
+
+    // A run directory symlinked to ANOTHER run inside runs_dir is rejected too (it would
+    // otherwise pass a canonical starts_with(runs_dir) check and leak that run's evidence).
+    let third = fx.enqueue(json!({"repo": "factory", "task": "t3"})).await;
+    let third_id = third["run_id"].as_str().expect("id");
+    std::os::unix::fs::symlink(
+        fx.dir.path().join(format!("runs/factory-{id}")),
+        fx.dir.path().join(format!("runs/factory-{third_id}")),
+    )
+    .expect("run dir symlink");
+    let resp = fx
+        .http
+        .get(format!(
+            "{}/api/v1/runs/{third_id}/evidence/shot.png",
+            fx.base
+        ))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), Status::FORBIDDEN);
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn evidence_upload_enforces_lease_digest_and_symlink_guards() {
+    let fx = Fx::start(Some("tok"), |_| {}).await;
+    fx.register("worker-a", &["rust"]).await;
+    let run = fx.enqueue(json!({"repo": "factory", "task": "t"})).await;
+    let id = run["run_id"].as_str().expect("id").to_owned();
+    let (_, claimed) = fx.post("/api/v1/workers/worker-a/claim", json!({})).await;
+    let claimed: ClaimedRun = serde_json::from_value(claimed).expect("claimed");
+    let lease_json = serde_json::to_string(&claimed.lease).expect("lease json");
+    let png = b"\x89PNG\r\n\x1a\nremote-evidence";
+    let digest = factory_core::sha256(png);
+
+    let url = |name: &str| format!("/api/v1/runs/{id}/evidence/{name}");
+
+    // Missing lease header -> 400.
+    let resp = fx
+        .req(reqwest::Method::PUT, &url("shot.png"))
+        .body(png.to_vec())
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), Status::BAD_REQUEST);
+
+    // Forged lease token -> 409 Conflict.
+    let mut forged = claimed.lease.clone();
+    forged.token = Uuid::new_v4();
+    let resp = fx
+        .req(reqwest::Method::PUT, &url("shot.png"))
+        .header(
+            "x-factory-lease",
+            serde_json::to_string(&forged).expect("forged"),
+        )
+        .body(png.to_vec())
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), Status::CONFLICT);
+
+    // Bad digest -> 400.
+    let resp = fx
+        .req(reqwest::Method::PUT, &url("shot.png"))
+        .header("x-factory-lease", &lease_json)
+        .header("x-factory-sha256", "0".repeat(64))
+        .body(png.to_vec())
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), Status::BAD_REQUEST);
+
+    // Unsafe filenames -> 400.
+    for bad in [".hidden", "..%2Fescape.png"] {
+        let resp = fx
+            .req(reqwest::Method::PUT, &url(bad))
+            .header("x-factory-lease", &lease_json)
+            .body(png.to_vec())
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(resp.status(), Status::BAD_REQUEST, "{bad}");
+    }
+
+    // Valid upload persists and is served back via GET.
+    let resp = fx
+        .req(reqwest::Method::PUT, &url("shot.png"))
+        .header("x-factory-lease", &lease_json)
+        .header("x-factory-sha256", &digest)
+        .body(png.to_vec())
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), Status::OK);
+    let body: Value = resp.json().await.expect("json");
+    assert_eq!(body["sha256"], digest);
+    assert_eq!(body["bytes"], png.len());
+
+    let fetched = fx
+        .req(reqwest::Method::GET, &url("shot.png"))
+        .send()
+        .await
+        .expect("get");
+    assert_eq!(fetched.status(), Status::OK);
+    assert_eq!(fetched.headers()["content-type"], "image/png");
+    assert_eq!(fetched.bytes().await.expect("bytes").as_ref(), png);
+
+    #[cfg(unix)]
+    {
+        // Symlinked target file inside evidence dir is refused -> 403.
+        let outside = fx.dir.path().join("outside-target");
+        fs::write(&outside, "untouched").expect("outside");
+        let link = fx
+            .dir
+            .path()
+            .join(format!("runs/factory-{id}/evidence/link.png"));
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+        let resp = fx
+            .req(reqwest::Method::PUT, &url("link.png"))
+            .header("x-factory-lease", &lease_json)
+            .body(png.to_vec())
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(resp.status(), Status::FORBIDDEN);
+        assert_eq!(fs::read_to_string(&outside).expect("read"), "untouched");
+    }
+
+    // Once completed, stale lease cannot upload anymore -> 409 Conflict.
+    let (st, done) = fx
+        .post(
+            &format!("/api/v1/runs/{id}/complete"),
+            json!({"lease": claimed.lease, "status": "interrupted"}),
+        )
+        .await;
+    assert_eq!(st, Status::OK, "{done}");
+    let resp = fx
+        .req(reqwest::Method::PUT, &url("late.png"))
+        .header("x-factory-lease", &lease_json)
+        .body(png.to_vec())
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), Status::CONFLICT);
+    fx.stop().await;
+}
+
+fn sentry_payload(event_id: &str) -> Value {
+    json!({
+        "action": "created",
+        "data": {
+            "issue": { "id": "4711", "title": "TypeError: x is undefined", "project": { "slug": "factory" } },
+            "event": {
+                "event_id": event_id,
+                "title": "TypeError: x is undefined",
+                "culprit": "factory::control in handle",
+                "exception": { "values": [{
+                    "type": "TypeError", "value": "x is undefined",
+                    "stacktrace": { "frames": [
+                        { "filename": "vendor/lib.rs", "in_app": false },
+                        { "filename": "src/control.rs", "in_app": true }
+                    ]}
+                }]}
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn intake_deduplicates_and_never_duplicates_runs() {
+    let fx = Fx::start(None, |c| {
+        let mut gl = c.repos["factory"].clone();
+        gl.host = GitHost::Gitlab;
+        gl.remote_pattern = Some("example/gitlab-workflow".into());
+        c.repos.insert("example-gitlab".into(), gl);
+    })
+    .await;
+    let (status, first) = fx
+        .post(
+            "/api/v1/intake/sentry?auto_enqueue=true",
+            sentry_payload("e1"),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{first}");
+    assert_eq!(first["repo"], "factory");
+    assert_eq!(first["queued"], true);
+    assert_eq!(first["occurrences"], 1);
+    assert_eq!(first["actionability_score"], 100);
+    let run_id = first["run_id"].as_str().expect("run").to_owned();
+
+    // Same Sentry issue, different event id.
+    let (_, second) = fx
+        .post(
+            "/api/v1/intake/sentry?auto_enqueue=true",
+            sentry_payload("e2"),
+        )
+        .await;
+    assert_eq!(second["queued"], false);
+    assert_eq!(second["deduplicated"], true);
+    assert_eq!(second["occurrences"], 2);
+    assert_eq!(second["fingerprint"], first["fingerprint"]);
+    assert_eq!(second["run_id"], run_id.as_str());
+
+    let (_, runs) = fx.get("/api/v1/runs?repo=factory").await;
+    let runs = runs.as_array().expect("runs");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["blueprint"], "bugfix");
+    assert_eq!(runs[0]["draft_pr"], false);
+    assert_eq!(runs[0]["required_tags"], json!(["rust"]));
+
+    // Transient infra noise is recorded but never enqueued.
+    let (_, blip) = fx
+        .post(
+            "/api/v1/intake/generic",
+            json!({"repo": "factory", "title": "upstream failed", "detail": "504 Gateway Timeout",
+                   "auto_enqueue": true}),
+        )
+        .await;
+    assert_eq!(blip["transient"], true);
+    assert_eq!(blip["queued"], false);
+
+    // Without opt-in nothing is queued.
+    let (_, quiet) = fx
+        .post(
+            "/api/v1/intake/generic",
+            json!({"repo": "factory", "title": "panic in parser", "detail": "index out of bounds"}),
+        )
+        .await;
+    assert_eq!(quiet["queued"], false);
+    assert_eq!(quiet["actionable"], true);
+
+    // GitLab mapping by remote_pattern; GitHub green checks are ignored.
+    let (_, gl) = fx
+        .post(
+            "/api/v1/intake/gitlab",
+            json!({"object_kind": "issue", "project": {"path_with_namespace": "example/gitlab-workflow"},
+                   "object_attributes": {"iid": 3, "title": "Sheet append drops rows", "description": "rows lost", "action": "open"}}),
+        )
+        .await;
+    assert_eq!(gl["repo"], "example-gitlab");
+    let (_, gh) = fx
+        .post(
+            "/api/v1/intake/github",
+            json!({"check_run": {"name": "ci", "conclusion": "success"}, "repository": {"full_name": "imsobluu/factory"}}),
+        )
+        .await;
+    assert_eq!(gh["ignored"], true);
+    // CI failures fingerprint on branch, head SHA and failure detail, so distinct failures of the
+    // same check never collapse into one dedupe entry.
+    let ci = |key: &str, branch: &str, sha: &str, summary: &str| {
+        let mut run = json!({"name": "ci", "conclusion": "failure", "head_sha": sha,
+            "output": {"title": "tests failed", "summary": summary}});
+        if key == "check_run" {
+            run["check_suite"] = json!({"head_branch": branch});
+        } else {
+            run["head_branch"] = json!(branch);
+        }
+        json!({key: run, "repository": {"full_name": "imsobluu/factory"}})
+    };
+    let mut prints = Vec::new();
+    for key in ["check_run", "workflow_run"] {
+        for (branch, sha, summary) in [
+            ("main", "aaa", "parser::test failed"),
+            ("main", "aaa", "parser::test failed"),
+            ("feature", "aaa", "parser::test failed"),
+            ("main", "bbb", "parser::test failed"),
+            ("main", "aaa", "lexer::test failed"),
+        ] {
+            let (status, r) = fx
+                .post("/api/v1/intake/github", ci(key, branch, sha, summary))
+                .await;
+            assert_eq!(status, Status::OK, "{r}");
+            prints.push(r["fingerprint"].as_str().expect("fingerprint").to_owned());
+        }
+    }
+    assert_eq!(prints[0], prints[1], "exact redelivery dedupes");
+    let mut unique = prints.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), 8, "{prints:?}");
+    let (status, _) = fx
+        .post(
+            "/api/v1/intake/generic",
+            json!({"repo": "unknown", "title": "x", "detail": "y"}),
+        )
+        .await;
+    assert_eq!(status, Status::UNPROCESSABLE_ENTITY);
+    let (status, _) = fx.post("/api/v1/intake/pagerduty", json!({})).await;
+    assert_eq!(status, Status::NOT_FOUND);
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn reaper_requeues_runs_from_sleeping_workers() {
+    let fx = Fx::start(None, |c| c.factory.lease_ttl_sec = 1).await;
+    fx.register("linux-workstation", &["rust", "intermittent"])
+        .await;
+    let run = fx.enqueue(json!({"repo": "factory", "task": "t"})).await;
+    let id = run["run_id"].as_str().expect("id").to_owned();
+    let (status, claimed) = fx
+        .post("/api/v1/workers/linux-workstation/claim", Value::Null)
+        .await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(claimed["run"]["status"], "running");
+
+    // The worker "sleeps": no heartbeats. The background reaper must re-queue the run.
+    let mut requeued = Value::Null;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (_, r) = fx.get(&format!("/api/v1/runs/{id}")).await;
+        if r["status"] == "queued" {
+            requeued = r;
+            break;
+        }
+    }
+    assert_eq!(requeued["status"], "queued", "lease was never reaped");
+    assert_eq!(requeued["attempts"], 1);
+    assert!(
+        requeued["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .any(|e| e["message"] == "lease expired")
+    );
+    // The stale lease can no longer write.
+    let (status, _) = fx
+        .post(
+            &format!("/api/v1/runs/{id}/events"),
+            json!({"lease": claimed["lease"], "phase": "building", "message": "late"}),
+        )
+        .await;
+    assert_eq!(status, Status::CONFLICT);
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn sse_stream_emits_run_updates() {
+    let fx = Fx::start(Some("tok"), |_| {}).await;
+    let mut stream = fx
+        .req(reqwest::Method::GET, "/api/v1/events/stream")
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .expect("connect");
+    assert_eq!(stream.status(), Status::OK);
+    assert_eq!(stream.headers()["content-type"], "text/event-stream");
+
+    let run = fx.enqueue(json!({"repo": "factory", "task": "sse"})).await;
+    let id = run["run_id"].as_str().expect("id").to_owned();
+    let mut seen = String::new();
+    let found = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(Some(chunk)) = stream.chunk().await {
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+            if seen.contains("event: run_updated") && seen.contains(&id) {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert_eq!(found, Ok(true), "{seen}");
+    // Shutdown must end open SSE streams instead of hanging.
+    tokio::time::timeout(Duration::from_secs(5), fx.stop())
+        .await
+        .expect("shutdown with open SSE stream");
+}
+
+#[test]
+fn merge_matches_configured_devices_by_label() {
+    let cfg = FactoryConfig::parse(include_str!("../../../factory.toml"), None).expect("config");
+    let live = vec![WorkerInfo {
+        registration: WorkerRegistration {
+            worker_id: "win-box".into(),
+            label: "Laptop-Windows".into(),
+            t3_environment_id: None,
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            tags: vec!["os:windows".into()],
+            max_concurrency: 1,
+        },
+        active_run_id: None,
+        last_heartbeat_at: 1,
+        status: WorkerStatus::Stale,
+    }];
+    let merged = routes::merge_workers(&cfg, live);
+    assert_eq!(merged.len(), cfg.fleet.devices.len());
+    let laptop = merged
+        .iter()
+        .find(|w| w["device_id"] == "windows-laptop")
+        .expect("laptop");
+    assert_eq!(laptop["worker_id"], "win-box");
+    assert_eq!(laptop["status"], "stale");
+    assert_eq!(
+        routes::parse_name::<RunStatus>("FailVerify"),
+        Some(RunStatus::FailVerify)
+    );
+}
+
+#[tokio::test]
+async fn upgrade_advertisement_and_drain_respect_live_leases() {
+    let fx = Fx::start_with_release(Some("fixture"), |_| {}, true).await;
+    let release = "/api/v1/release";
+    let heartbeat = "/api/v1/workers/worker-a/heartbeat";
+    let claim = "/api/v1/workers/worker-a/claim";
+    let asset = format!("{release}/{BUILD_ID}/{}", RELEASE_ASSETS[0]);
+    assert_eq!(
+        fx.http
+            .get(format!("{}{asset}", fx.base))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        Status::UNAUTHORIZED
+    );
+    let (status, manifest) = fx.get(release).await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(manifest["target_version"], BUILD_ID);
+    assert_eq!(manifest["sha256"].as_object().unwrap().len(), 4);
+    let response = fx.req(reqwest::Method::GET, &asset).send().await.unwrap();
+    assert_eq!(response.status(), Status::OK);
+    assert_eq!(response.text().await.unwrap(), RELEASE_ASSETS[0]);
+    assert_eq!(
+        fx.get(&format!("{release}/different/{}", RELEASE_ASSETS[0]))
+            .await
+            .0,
+        Status::NOT_FOUND
+    );
+    assert_eq!(
+        fx.get(&format!("{release}/{BUILD_ID}/SHA256SUMS")).await.0,
+        Status::NOT_FOUND
+    );
+
+    fx.register("worker-a", &["rust"]).await;
+    assert_eq!(fx.post(heartbeat, json!({})).await.1["update"], manifest);
+    fx.enqueue(json!({"repo":"factory","task":"fixture A"}))
+        .await;
+    fx.enqueue(json!({"repo":"factory","task":"fixture B"}))
+        .await;
+    let (status, claimed) = fx.post(claim, json!({})).await;
+    assert_eq!(status, Status::OK, "{claimed}");
+    let lease = claimed["lease"].clone();
+    // An empty heartbeat cannot hide a lease recorded by the Coordinator.
+    assert!(fx.post(heartbeat, json!({})).await.1["update"].is_null());
+
+    let drain = fx.dir.path().join("drain");
+    fs::write(&drain, "").unwrap();
+    let health = "/api/v1/health";
+    let (_, state) = fx.get(health).await;
+    assert_eq!(state["draining"], true);
+    assert_eq!(state["drained"], false);
+    assert_eq!(fx.post(claim, json!({})).await.0, Status::NO_CONTENT);
+    assert!(fx.get(release).await.1.is_null());
+    assert_eq!(fx.get(&asset).await.0, Status::NOT_FOUND);
+    let (_, beat) = fx.post(heartbeat, json!({"leases":[lease]})).await;
+    assert_eq!(beat["leases"][0]["token"], lease["token"]);
+    assert!(beat["update"].is_null());
+    let (status, _) = fx
+        .post(
+            &format!(
+                "/api/v1/runs/{}/complete",
+                lease["run_id"].as_str().unwrap()
+            ),
+            json!({"lease":lease,"status":"infra_error"}),
+        )
+        .await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(fx.get(health).await.1["drained"], true);
+
+    fs::remove_file(drain).unwrap();
+    assert_eq!(fx.post(heartbeat, json!({})).await.1["update"], manifest);
+    assert_eq!(fx.post(claim, json!({})).await.0, Status::OK);
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn catalog_reload_keeps_leases_and_rejects_invalid_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SqliteStore::open(dir.path().join("state.db")).unwrap());
+    let base = include_str!("../../../factory.toml");
+    fs::write(dir.path().join("factory.toml"), base).unwrap();
+    fs::write(
+        dir.path().join("factory.local.toml"),
+        "[repos.factory]\npath = 'coordinator-checkout'",
+    )
+    .unwrap();
+    let mut options = ServerOptions::new(
+        FactoryConfig::load(dir.path()).unwrap(),
+        store.clone(),
+        dir.path().join("runs"),
+    );
+    options.bind = "127.0.0.1:0".parse().unwrap();
+    options.config_root = Some(dir.path().into());
+    options.server_token = Some("catalog-fixture".into());
+    let server = start_server(options).await.unwrap();
+    let base_url = format!("http://{}/api/v1", server.addr);
+    let http = Client::new();
+    assert_eq!(
+        http.get(format!("{base_url}/config"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        Status::UNAUTHORIZED
+    );
+    let catalog = || {
+        http.get(format!("{base_url}/config"))
+            .bearer_auth("catalog-fixture")
+    };
+    let reply = catalog().send().await.unwrap().error_for_status().unwrap();
+    let etag = reply.headers()["etag"].to_str().unwrap().to_owned();
+    let body = reply.text().await.unwrap();
+    let digest = sha256(body.as_bytes());
+    assert_eq!(etag, format!("\"{digest}\""));
+    assert!(!body.contains("coordinator-checkout"));
+    assert_eq!(
+        catalog()
+            .header("if-none-match", &etag)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        Status::NOT_MODIFIED
+    );
+
+    let registration = WorkerRegistration {
+        worker_id: "catalog-worker".into(),
+        label: "Catalog worker".into(),
+        t3_environment_id: None,
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        tags: vec![],
+        max_concurrency: 2,
+    };
+    store.register_worker(&registration).unwrap();
+    let run = NewRun::new(
+        "factory",
+        "catalog test",
+        BlueprintKind::Feature,
+        RiskTier::T1,
+        AgentCli::Codex,
+    );
+    store.enqueue(&run).unwrap();
+    let request = |path: &str| {
+        http.post(format!("{base_url}/workers/catalog-worker/{path}"))
+            .bearer_auth("catalog-fixture")
+    };
+    let claim = request("claim")
+        .json(&json!({"config_sha256":digest}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(claim.headers()["x-factory-config-sha256"], digest);
+    let claim: ClaimedRun = claim.json().await.unwrap();
+
+    fs::write(
+        dir.path().join("factory.toml"),
+        base.replace("Coordinator-Linux-ARM64", "Reloaded fixture"),
+    )
+    .unwrap();
+    let new_digest = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let reply = request("heartbeat")
+                .json(&json!({"leases":[claim.lease]}))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            assert_eq!(reply["lost_run_ids"], json!([]));
+            assert_eq!(reply["leases"][0]["token"], json!(claim.lease.token));
+            let latest = reply["config_sha256"].as_str().unwrap();
+            if latest != digest {
+                break latest.to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        server.state.config().fleet.devices["oracle-arm64"].label,
+        "Reloaded fixture"
+    );
+    assert_eq!(
+        server.state.config().repos["factory"].path,
+        dir.path().join("coordinator-checkout")
+    );
+    let queued = NewRun::new(
+        "factory",
+        "another catalog test",
+        BlueprintKind::Feature,
+        RiskTier::T1,
+        AgentCli::Codex,
+    );
+    store.enqueue(&queued).unwrap();
+    let stale_claim = request("claim")
+        .json(&json!({"config_sha256":digest}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_claim.status(), Status::NO_CONTENT);
+    assert_eq!(stale_claim.headers()["x-factory-config-sha256"], new_digest);
+    assert_eq!(
+        store.get_run(queued.run_id).unwrap().unwrap().status,
+        RunStatus::Queued
+    );
+    fs::write(dir.path().join("factory.toml"), "version = 999").unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let last_good = catalog().send().await.unwrap();
+    assert_eq!(last_good.headers()["etag"], format!("\"{new_digest}\""));
+    assert!(last_good.text().await.unwrap().contains("Reloaded fixture"));
+    server.shutdown().await.unwrap();
+}

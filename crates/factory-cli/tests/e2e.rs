@@ -1,0 +1,737 @@
+#![cfg(unix)]
+#[path = "../../test_support/seatbelt.rs"]
+mod seatbelt;
+
+use factory_core::{FactoryConfig, RunPhase, RunStatus, StateStore, Uuid};
+use factory_server::{ServerOptions, start_server};
+use factory_store::SqliteStore;
+use reqwest::{Client, StatusCode};
+use seatbelt::{SEATBELT_REJECTION, seatbelt_blocked};
+use serde_json::{Value, json};
+use std::{
+    ffi::OsString,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::Arc,
+    time::Duration,
+};
+use tempfile::TempDir;
+
+fn script(path: &Path, body: &str) {
+    fs::write(path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+fn checked(out: Output) -> String {
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+fn git(repo: &Path, args: &[&str]) -> String {
+    checked(
+        Command::new("git")
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()
+            .unwrap(),
+    )
+    .trim()
+    .into()
+}
+struct Fixture {
+    _temp: TempDir,
+    root: PathBuf,
+    executable: PathBuf,
+    repo: PathBuf,
+    path: OsString,
+    config: FactoryConfig,
+}
+impl Fixture {
+    fn new() -> Self {
+        // Linux workers have a private /tmp, so fixture executables must live outside it.
+        let temp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("factory-root");
+        let repo = base.join("checkout");
+        let bin = base.join("bin");
+        let holdouts = base.join("holdouts");
+        for p in [
+            &root,
+            &repo.join("scripts"),
+            &bin,
+            &holdouts.join("factory"),
+        ] {
+            fs::create_dir_all(p).unwrap();
+        }
+        let executable = bin.join("factory");
+        fs::copy(env!("CARGO_BIN_EXE_factory"), &executable).unwrap();
+        git(&repo, &["init", "-qb", "main"]);
+        git(&repo, &["config", "user.email", "factory@example.invalid"]);
+        git(&repo, &["config", "user.name", "Factory"]);
+        fs::write(repo.join("value"), "base\n").unwrap();
+        script(&repo.join("scripts/verify.sh"), "grep -qx feature value");
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "base"]);
+        git(&repo, &["remote", "add", "origin", repo.to_str().unwrap()]);
+        script(
+            &bin.join("codex"),
+            "cat >/dev/null\nsleep 2\nprintf 'feature\\n' > value",
+        );
+        script(
+            &bin.join("claude"),
+            r#"cat >/dev/null
+printf '%s\n' '{"verdict":"PASS","summary":"Fixture change verified","findings":[]}'"#,
+        );
+        script(
+            &holdouts.join("factory/run.sh"),
+            r#"grep -qx feature "$FACTORY_REPO_DIR/value"
+printf '%s\n' verified > "$FACTORY_EVIDENCE_DIR/result.txt""#,
+        );
+        let mut config = FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap();
+        config.repos.retain(|n, _| n == "factory");
+        let r = config.repos.get_mut("factory").unwrap();
+        r.path = repo.clone();
+        r.required_tags = vec!["rust".into()];
+        r.remote = None;
+        config.factory.holdouts_dir = holdouts;
+        config.factory.heartbeat_interval_sec = 1;
+        config.factory.lease_ttl_sec = 9;
+        config.proxy.enabled = false;
+        config.factory.hydrate_worktrees = false;
+        fs::write(root.join("factory.toml"), toml::to_string(&config).unwrap()).unwrap();
+        let mut paths = vec![bin];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        Self {
+            _temp: temp,
+            root,
+            executable,
+            repo,
+            path: std::env::join_paths(paths).unwrap(),
+            config,
+        }
+    }
+    fn cli(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(&self.executable);
+        c.args(args)
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("CODEX_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("FACTORY_SERVER")
+            .env_remove("FACTORY_SERVER_TOKEN")
+            .env("FACTORY_ROOT", &self.root)
+            .env("PATH", &self.path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("HOME", self._temp.path())
+            .current_dir(&self.repo);
+        c
+    }
+    fn run(&self, args: &[&str]) -> String {
+        checked(self.cli(args).output().unwrap())
+    }
+}
+#[test]
+fn local_commands_and_dry_run() {
+    let f = Fixture::new();
+    let before = git(&f.repo, &["show-ref"]);
+    let plan = f.run(&[
+        "run",
+        "factory",
+        "add a feature",
+        "--dry-run",
+        "--branch",
+        "test/change",
+        "--timeout",
+        "5m",
+    ]);
+    let plan: Value = serde_json::from_str(plan.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(plan["blueprint"], "feature");
+    assert_eq!(plan["options"]["execution"]["timeout_sec"], 300);
+    assert_eq!(plan["options"]["execution"]["branch"], "test/change");
+    assert!(!f.root.join("state").exists());
+    for (args, expected) in [
+        (&["--help"][..], "compact"),
+        (&["status"], "verify.sh"),
+        (&["doctor"], "State DB"),
+        (&["runs"], "RUN ID"),
+        (&["stats"], "Top Recurring BLOCK Findings"),
+        (&["worktrees"], "BRANCH"),
+    ] {
+        assert!(f.run(args).contains(expected));
+    }
+    assert_eq!(git(&f.repo, &["show-ref"]), before);
+    assert!(git(&f.repo, &["status", "--porcelain"]).is_empty());
+    assert!(!f.root.join("worktrees").exists());
+    fs::write(
+        f.root.join("factory.local.toml"),
+        "[repos.factory]\npath = 'missing'\n",
+    )
+    .unwrap();
+    assert!(!f.cli(&["doctor"]).output().unwrap().status.success());
+}
+#[test]
+fn local_intake_deduplicates_and_proof_reports_pending() {
+    let f = Fixture::new();
+    let path = f.root.join("event.json");
+    fs::write(&path,r#"{"repo":"factory","title":"Incorrect result","detail":"The output count was zero","path":"value"}"#).unwrap();
+    let args = [
+        "watch",
+        "--source",
+        "generic",
+        "--payload",
+        path.to_str().unwrap(),
+        "--auto-enqueue",
+    ];
+    let first: Value = serde_json::from_str(&f.run(&args)).unwrap();
+    let second: Value = serde_json::from_str(&f.run(&args)).unwrap();
+    assert_eq!(first["queued"], true);
+    assert_eq!(second["deduplicated"], true);
+    assert_eq!(second["queued"], false);
+    let id = first["run_id"].as_str().unwrap();
+    let p: Value = serde_json::from_str(&f.run(&["proof", id, "--json"])).unwrap();
+    assert_eq!(p["finalized"], false);
+    assert_eq!(p["status"], "queued");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn real_coordinator_worker_feature() {
+    let f = Fixture::new();
+    let db = Arc::new(SqliteStore::open(f.root.join("coordinator.db")).unwrap());
+    let token = Uuid::new_v4().to_string();
+    let mut opts = ServerOptions::new(
+        f.config.clone(),
+        db.clone(),
+        f.root.join("coordinator-runs"),
+    );
+    opts.bind = "127.0.0.1:0".parse().unwrap();
+    opts.server_token = Some(token.clone());
+    let catalog_root = f.root.join("coordinator-config");
+    fs::create_dir(&catalog_root).unwrap();
+    let mut shared = f.config.clone();
+    shared.repos.get_mut("factory").unwrap().path = "coordinator-checkout".into();
+    let mut device = shared.fleet.devices["oracle-arm64"].clone();
+    device.tags = vec!["catalog-fixture".into()];
+    shared.fleet.devices.insert("test-worker".into(), device);
+    fs::write(
+        catalog_root.join("factory.toml"),
+        shared.catalog_toml().unwrap(),
+    )
+    .unwrap();
+    let override_path = serde_json::to_string(&f.repo).unwrap();
+    fs::write(
+        f.root.join("factory.local.toml"),
+        format!("[repos.factory]\npath = {override_path}\n"),
+    )
+    .unwrap();
+    opts.config_root = Some(catalog_root);
+    let handle = start_server(opts).await.unwrap();
+    let mut updates = handle.state.events.subscribe();
+    let url = format!("http://{}", handle.addr);
+    let client = Client::new();
+    let html = client.get(&url).send().await.unwrap().text().await.unwrap();
+    assert!(html.contains("Proof Packet Inspector"));
+    let endpoint = format!("{url}/api/v1/runs");
+    assert_eq!(
+        client
+            .post(&endpoint)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let dry = checked(
+        f.cli(&["run", "factory", "test", "--dry-run", "--server", &url])
+            .env("FACTORY_SERVER_TOKEN", &token)
+            .env("FACTORY_ROOT", f.root.join("absent"))
+            .output()
+            .unwrap(),
+    );
+    assert!(dry.contains("Dry run"));
+    assert!(db.list_runs(None, None, 10, 0).unwrap().is_empty());
+    let r=client.post(&endpoint).bearer_auth(&token).json(&json!({"repo":"factory","blueprint":"feature","task":"add a feature","required_tags":["fixture","catalog-fixture"]})).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let record: Value = r.json().await.unwrap();
+    let id: Uuid = serde_json::from_value(record["run_id"].clone()).unwrap();
+    let worker_id = "test-worker";
+    let cmd = f.cli(&[
+        "worker",
+        "--server",
+        &url,
+        "--worker-id",
+        worker_id,
+        "--tags",
+        "fixture",
+        "--poll-ms",
+        "50",
+    ]);
+    let mut worker = tokio::process::Command::from(cmd)
+        .env("FACTORY_SERVER_TOKEN", &token)
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let p = tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            assert!(
+                worker.try_wait().unwrap().is_none(),
+                "worker exited before completion"
+            );
+            let p: Value = client
+                .get(format!("{endpoint}/{id}/proof"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if p["finalized"] == true {
+                break p;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    })
+    .await
+    .expect("worker completion deadline");
+    if seatbelt_blocked() {
+        assert_eq!(p["status"], "error", "{p}");
+        assert_eq!(p["commit_sha"], Value::Null);
+        assert_eq!(p["verify"]["mode"], "pending");
+        assert_eq!(p["holdout"]["status"], "PENDING");
+        let turns = db.turns(id).unwrap();
+        assert_eq!(turns.len(), 1);
+        let log = f
+            .root
+            .join(format!("runs/factory-{id}/turn-{}.log", turns[0].turn_id));
+        assert!(
+            fs::read_to_string(log)
+                .unwrap()
+                .contains(SEATBELT_REJECTION)
+        );
+        let worktree = f.root.join("worktrees/factory").join(id.to_string());
+        assert_eq!(
+            fs::read_to_string(worktree.join("value")).unwrap(),
+            "base\n"
+        );
+        worker.kill().await.unwrap();
+        handle.shutdown().await.unwrap();
+        return;
+    }
+    assert_eq!(
+        p["status"],
+        "pass",
+        "{p}\n{:?}",
+        fs::read_to_string(f.root.join(format!("runs/factory-{id}/report.md")))
+    );
+    assert_eq!(p["verify"]["ok"], true);
+    assert_eq!(p["verify"]["tamper_ok"], true);
+    assert_eq!(p["verify"]["secrets_ok"], true);
+    assert!(!p["verify"]["steps"].as_array().unwrap().is_empty());
+    let commit = p["commit_sha"].as_str().unwrap();
+    let tree = p["verified_tree_sha"].as_str().unwrap();
+    assert_eq!(git(&f.repo, &["cat-file", "-t", commit]), "commit");
+    assert_eq!(
+        git(&f.repo, &["rev-parse", &format!("{commit}^{{tree}}")]),
+        tree
+    );
+    assert_eq!(p["holdout"]["status"], "PASS");
+    assert_eq!(p["holdout"]["evidence"][0]["filename"], "result.txt");
+    let uploaded = client
+        .get(format!("{endpoint}/{id}/evidence/result.txt"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(uploaded, "verified\n");
+    assert_eq!(p["review"]["ok"], true);
+    let events = db.events(id).unwrap();
+    for phase in [
+        RunPhase::WorktreeReady,
+        RunPhase::Building,
+        RunPhase::Verifying,
+        RunPhase::Holdout,
+        RunPhase::Reviewing,
+        RunPhase::Committed,
+    ] {
+        assert!(events.iter().any(|e| e.phase == phase), "{phase:?} missing");
+    }
+    assert!(
+        db.workers(9, 27)
+            .unwrap()
+            .iter()
+            .any(|w| w.registration.worker_id == worker_id
+                && w.registration.tags.contains(&"fixture".to_owned()))
+    );
+    let beats = std::iter::from_fn(|| updates.try_recv().ok())
+        .filter(|e| e.kind == "worker_heartbeat" && e.data["worker_id"] == worker_id)
+        .count();
+    assert!(
+        beats >= 2,
+        "expected registration heartbeat and an active lease renewal"
+    );
+    assert!(db.turns(id).unwrap().len() >= 2);
+    assert_eq!(db.get_run(id).unwrap().unwrap().status, RunStatus::Pass);
+    let human = checked(
+        f.cli(&["proof", &id.to_string(), "--server", &url])
+            .env("FACTORY_SERVER_TOKEN", &token)
+            .output()
+            .unwrap(),
+    );
+    assert!(human.contains(tree));
+    assert_eq!(git(&f.repo, &["show", "HEAD:value"]), "base");
+    checked(
+        Command::new("kill")
+            .args(["-TERM", &worker.id().unwrap().to_string()])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), worker.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    let queued = checked(
+        f.cli(&["run", "factory", "queued from CLI", "--server", &url])
+            .env("FACTORY_SERVER_TOKEN", &token)
+            .output()
+            .unwrap(),
+    );
+    let pending = db.list_runs(None, Some(RunStatus::Queued), 5, 0).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(queued.contains(&format!("{url}/#run={}", pending[0].request.run_id)));
+    handle.shutdown().await.unwrap();
+}
+
+#[test]
+fn failed_run_resumes_on_same_branch_and_clean_preserves_dirty_work() {
+    let f = Fixture::new();
+    let holdout = f.config.factory.holdouts_dir.join("factory/run.sh");
+    script(
+        &holdout,
+        "echo fixture-failure > \"$FACTORY_SYMPTOM_FILE\"; exit 1",
+    );
+    let mut args = vec![
+        "run",
+        "factory",
+        "write the feature",
+        "--base",
+        "HEAD",
+        "--branch",
+        "fixture/selected",
+        "--no-commit",
+        "--no-gate",
+        "--max-repairs",
+        "0",
+    ];
+    if seatbelt_blocked() {
+        args.push("--unsafe-no-sandbox");
+    }
+    assert!(!f.cli(&args).output().unwrap().status.success());
+    let db = SqliteStore::open(f.root.join("state/factory.db")).unwrap();
+    let runs = db.list_runs(None, None, 10, 0).unwrap();
+    assert_eq!(runs.len(), 1);
+    let id = runs[0].request.run_id;
+    assert_eq!(runs[0].status, RunStatus::FailVerify);
+    let wt = f.root.join("worktrees/factory").join(id.to_string());
+    script(&holdout, "grep -qx feature value");
+    f.run(&["resume", &id.to_string()]);
+    let record = db.get_run(id).unwrap().unwrap();
+    let p = record.proof_packet.unwrap();
+    assert_eq!(record.attempts, 2);
+    assert_eq!(p.status, RunStatus::Pass);
+    assert_eq!(p.branch.as_deref(), Some("fixture/selected"));
+    assert!(p.commit_sha.is_none());
+    assert!(p.review.results.is_empty());
+    assert!(p.verify.ok && p.holdout.ok);
+    assert_eq!(
+        git(&wt, &["rev-parse", "HEAD"]),
+        git(&f.repo, &["rev-parse", "HEAD"])
+    );
+    assert!(f.run(&["worktrees"]).contains("fixture/selected"));
+    f.run(&["clean"]);
+    assert!(wt.is_dir());
+    let mut competing = record.request.clone();
+    competing.run_id = Uuid::new_v4();
+    let worker = record.assigned_worker_id.as_deref().unwrap();
+    let lease = db
+        .start_local_attempt(&competing, worker, 90, false)
+        .unwrap();
+    f.run(&["clean", "--force"]);
+    assert!(wt.is_dir(), "cleanup removed a leased worktree");
+    db.complete_run(&lease, RunStatus::Interrupted, None)
+        .unwrap();
+    f.run(&["clean", "--force", "--delete-branch"]);
+    assert!(!wt.exists());
+    assert!(git(&f.repo, &["branch", "--list", "fixture/selected"]).is_empty());
+}
+
+#[test]
+fn standalone_gate_uses_checkout_root_and_can_skip_holdout() {
+    let f = Fixture::new();
+    fs::write(f.repo.join("value"), "feature\n").unwrap();
+    script(
+        &f.config.factory.holdouts_dir.join("factory/run.sh"),
+        "exit 1",
+    );
+    let scripts = f.repo.join("scripts");
+    let mut args = vec![
+        "gate",
+        "--cwd",
+        scripts.to_str().unwrap(),
+        "--base",
+        "HEAD",
+        "--skip-holdout",
+    ];
+    let strict = f.cli(&args).output().unwrap();
+    let text = if seatbelt_blocked() {
+        assert!(!strict.status.success());
+        assert!(String::from_utf8_lossy(&strict.stderr).contains(SEATBELT_REJECTION));
+        args.push("--unsafe-no-sandbox");
+        f.run(&args)
+    } else {
+        checked(strict)
+    };
+    assert!(text.contains("Verified tree"));
+    assert!(text.contains("Fixture change verified"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_holdout_confines_candidate_and_allows_evidence() {
+    let mut f = Fixture::new();
+    let home = f._temp.path();
+    let mut sibling = f.config.repos["factory"].clone();
+    sibling.path = home.join("sibling");
+    f.config.repos.insert("sibling".into(), sibling);
+    fs::write(
+        f.root.join("factory.toml"),
+        toml::to_string(&f.config).unwrap(),
+    )
+    .unwrap();
+    for path in [
+        "sibling/nested/.env.test",
+        "sibling/nested/.secrets/archive",
+        "sibling/nested/credentials/sentinel",
+        ".ssh/sentinel",
+        ".cargo/credentials.backup",
+        "holdouts/other/private",
+        "factory-root/state/db",
+    ] {
+        let path = home.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "private fixture").unwrap();
+    }
+    let fixtures = f.config.factory.holdouts_dir.join("factory");
+    fs::write(fixtures.join("expected"), "fixture").unwrap();
+    script(
+        &fixtures.join("run.sh"),
+        r#"mkdir -p "$FACTORY_EVIDENCE_DIR"
+cat "$(dirname "$0")/expected" > "$FACTORY_EVIDENCE_DIR/result"
+sh "$FACTORY_REPO_DIR/probe.sh"
+printf checked > "$FACTORY_SYMPTOM_FILE"
+test "$(cat "$FACTORY_SYMPTOM_FILE")" = checked"#,
+    );
+    script(
+        &f.repo.join("probe.sh"),
+        r#"for file in "$HOME/.ssh/sentinel" "$HOME/.cargo/credentials.backup" "$HOME/holdouts/other/private" "$FACTORY_ROOT/state/db" "$HOME/sibling/nested/.env.test" "$HOME/sibling/nested/.secrets/archive" "$HOME/sibling/nested/credentials/sentinel"; do
+    if cat "$file" >/dev/null 2>&1; then exit 21; fi
+done
+for file in "$HOME/outside" "$FACTORY_ROOT/outside" "$HOME/holdouts/factory/outside" "$FACTORY_REPO_DIR/.git/outside"; do
+    if touch "$file" 2>/dev/null; then exit 22; fi
+done
+touch inside"#,
+    );
+    let evidence = f.root.join("runs/fixture/evidence");
+    let out = f
+        .cli(&[
+            "holdout",
+            "factory",
+            "--evidence",
+            evidence.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let unsafe_dir = home.join(".ssh/output");
+    assert!(
+        !f.cli(&[
+            "holdout",
+            "factory",
+            "--evidence",
+            unsafe_dir.to_str().unwrap()
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success()
+    );
+    assert!(!unsafe_dir.exists());
+    if seatbelt_blocked() {
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Holdout FAIL"));
+        assert!(!f.repo.join("inside").exists());
+        assert!(!evidence.join("result").exists());
+        return;
+    }
+    assert!(checked(out).contains("Holdout PASS"));
+    assert!(f.repo.join("inside").exists());
+    assert!(!home.join("outside").exists());
+    assert_eq!(
+        fs::read_to_string(evidence.join("result")).unwrap(),
+        "fixture"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn reassigned_worker_inherits_acknowledged_turn_spend() {
+    use factory_core::{
+        AgentCli, BlueprintKind, NewRun, RiskTier, Turn, TurnRole, UsageMetrics, WorkerRegistration,
+    };
+    let f = Fixture::new();
+    let db = Arc::new(SqliteStore::open(f.root.join("coordinator.db")).unwrap());
+    let mut options = ServerOptions::new(f.config.clone(), db.clone(), f.root.join("runs"));
+    options.bind = ([127, 0, 0, 1], 0).into();
+    let handle = start_server(options).await.unwrap();
+    let url = format!("http://{}", handle.addr);
+    let client = Client::new();
+    db.register_worker(&WorkerRegistration {
+        worker_id: "first".into(),
+        label: "first".into(),
+        os: "fixture".into(),
+        arch: "fixture".into(),
+        tags: vec![],
+        t3_environment_id: None,
+        max_concurrency: 2,
+    })
+    .unwrap();
+    let mut runs = vec![];
+    for spent in [0.75, 1.] {
+        let mut run = NewRun::new(
+            "factory",
+            "budget fixture",
+            BlueprintKind::Feature,
+            RiskTier::T1,
+            AgentCli::Claude,
+        );
+        run.max_attempts = 2;
+        run.options.budget.max_budget_usd = Some(1.);
+        run.options.execution.no_gate = true;
+        db.enqueue(&run).unwrap();
+        let lease = db.acquire_lease(run.run_id, "first", 30).unwrap().unwrap();
+        let turn = Turn {
+            turn_id: Uuid::new_v4(),
+            role: TurnRole::Reviewer(factory_core::ReviewRole::Change),
+            cli: AgentCli::Claude,
+            model: "fixture".into(),
+            effort: None,
+            verdict: Some(factory_core::ReviewVerdict::Block),
+            usage: UsageMetrics {
+                cost_usd: spent,
+                ..Default::default()
+            },
+        };
+        let endpoint = format!("{url}/api/v1/runs/{}/turns", run.run_id);
+        let finding = json!({"severity":"BLOCK","file":"value","line":1,"title":"fixture","detail":"fixture"});
+        let body = json!({"lease":lease,"turn":turn,"findings":[finding]});
+        for _ in 0..2 {
+            let response = client.post(&endpoint).json(&body).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.json::<UsageMetrics>().await.unwrap().cost_usd,
+                spent
+            );
+        }
+        assert_eq!(
+            db.findings(None, Some(run.run_id), None, 10).unwrap().len(),
+            1
+        );
+        db.renew_lease(&lease, 1).unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while db.get_run(run.run_id).unwrap().unwrap().status != RunStatus::Queued {
+                db.reap_expired_leases().unwrap();
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            client
+                .post(&endpoint)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        runs.push(run.run_id);
+    }
+    // The second worker has a fresh local database. Its real CLI must see exactly the remainder.
+    script(
+        &f._temp.path().join("bin/claude"),
+        r#"case " $* " in *' --max-budget-usd 0.25 '*) ;; *) exit 22 ;; esac
+cat >/dev/null
+echo '{"usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.25}' >&2
+exit 1"#,
+    );
+    let mut worker = tokio::process::Command::from(f.cli(&[
+        "worker",
+        "--server",
+        &url,
+        "--worker-id",
+        "second",
+        "--poll-ms",
+        "30",
+    ]))
+    .kill_on_drop(true)
+    .spawn()
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for (&id, count) in runs.iter().zip([2, 1]) {
+            loop {
+                let record = db.get_run(id).unwrap().unwrap();
+                if record.status.is_terminal() {
+                    assert_eq!(record.status, RunStatus::BudgetExceeded);
+                    assert_eq!(record.attempts, 2);
+                    let turns = db.turns(id).unwrap();
+                    assert_eq!(turns.len(), count);
+                    if count == 2 && seatbelt_blocked() {
+                        let builder = turns.iter().find(|t| t.role == TurnRole::Builder).unwrap();
+                        let log = f
+                            .root
+                            .join(format!("runs/factory-{id}/turn-{}.log", builder.turn_id));
+                        let log = fs::read_to_string(log).unwrap();
+                        assert!(log.contains("\"--max-budget-usd\", \"0.25\""), "{log}");
+                        assert!(log.contains(SEATBELT_REJECTION), "{log}");
+                        assert_eq!(record.usage.cost_usd, 0.75);
+                    } else {
+                        assert_eq!(record.usage.cost_usd, 1.);
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    worker.kill().await.unwrap();
+    handle.shutdown().await.unwrap();
+}

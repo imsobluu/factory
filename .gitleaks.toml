@@ -1,0 +1,16 @@
+title = "Factory Gitleaks Policy (Private)"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore build outputs and ephemeral runtime directories"
+paths = [
+  '''^target/''',
+  '''^runs/''',
+  '''^worktrees/''',
+  '''^state/''',
+  '''(^|/)node_modules/''',
+  '''(^|/)\.git/''',
+  '''(^|/)Cargo\.lock$''',
+]

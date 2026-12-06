@@ -1,0 +1,20 @@
+# Build & runtime artifacts
+target/
+runs/
+worktrees/
+state/
+node_modules/
+
+# Local secrets & overrides
+factory.local.toml
+registry.local.json
+.env
+.env.*
+
+# Non-build files
+.git/
+.github/
+docs/
+deploy/
+*.log
+.DS_Store

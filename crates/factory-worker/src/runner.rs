@@ -1,0 +1,1361 @@
+use crate::{remote::RemoteAttempt, repro::assertion, *};
+use factory_core::*;
+use factory_proxy::{FeatureMapTool, ProxyConfigRuntime, ProxyServer, RepoInfoTool, ToolScope};
+use factory_sandbox::{
+    BuildSemaphore, build_default_policy, build_tool_env, default_backend, hydrate_worktree,
+};
+use factory_verify::*;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::task::JoinSet;
+
+#[derive(Clone)]
+pub struct RunTaskOptions {
+    pub factory_root: PathBuf,
+    pub config: Arc<FactoryConfig>,
+    pub request: NewRun,
+    pub worker_id: String,
+    pub port_base: u16,
+    pub skip_holdout: bool,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub timeout: Duration,
+}
+impl RunTaskOptions {
+    pub fn new(factory_root: PathBuf, config: Arc<FactoryConfig>, request: NewRun) -> Self {
+        Self {
+            factory_root,
+            config,
+            request,
+            worker_id: format!("local-{}", std::process::id()),
+            port_base: 22000,
+            skip_holdout: false,
+            model: None,
+            effort: None,
+            timeout: Duration::from_secs(900),
+        }
+    }
+}
+pub struct ResumeTaskOptions {
+    pub options: RunTaskOptions,
+}
+#[derive(Debug)]
+pub struct RunTaskOutcome {
+    pub proof: ProofPacket,
+    pub run_dir: PathBuf,
+    pub artifact_sha: String,
+}
+pub struct FleetTaskSpec {
+    pub request: NewRun,
+}
+pub async fn run_factory_fleet(
+    template: RunTaskOptions,
+    tasks: Vec<FleetTaskSpec>,
+    store: Arc<WorkerStore>,
+) -> Result<Vec<Result<RunTaskOutcome>>> {
+    let slots = BuildSemaphore::from_defaults(&template.config.factory);
+    let defaults = &template.config.factory;
+    let capacity = defaults
+        .default_concurrency
+        .min(
+            template
+                .config
+                .fleet
+                .devices
+                .get(&template.worker_id)
+                .map_or(defaults.default_concurrency, |d| d.max_concurrency),
+        )
+        .max(1) as usize;
+    let count = tasks.len().min(capacity);
+    let ports = (0..count)
+        .map(|i| {
+            u16::try_from(i)
+                .ok()
+                .and_then(|i| i.checked_mul(32))
+                .and_then(|offset| template.port_base.checked_add(offset))
+                .ok_or_else(|| WorkerError::Invalid("fleet port overflow".into()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let ports = Arc::new(tokio::sync::Mutex::new(ports));
+    let capacity = Arc::new(tokio::sync::Semaphore::new(capacity));
+    let mut jobs = JoinSet::new();
+    let mut results = BTreeMap::new();
+    for (i, task) in tasks.into_iter().enumerate() {
+        let mut opts = template.clone();
+        let ports = ports.clone();
+        opts.request = task.request;
+        let store = store.clone();
+        let slots = slots.clone();
+        let capacity = capacity.clone();
+        jobs.spawn(async move {
+            let result = async {
+                let repo = lookup(&opts)?;
+                let _slot = slots
+                    .acquire(repo.build_class)
+                    .await
+                    .map_err(|e| WorkerError::Invalid(e.to_string()))?;
+                let _capacity = capacity
+                    .acquire()
+                    .await
+                    .map_err(|e| WorkerError::Invalid(e.to_string()))?;
+                let port = ports
+                    .lock()
+                    .await
+                    .pop()
+                    .ok_or_else(|| WorkerError::Invalid("fleet slot lacks port".into()))?;
+                opts.port_base = port;
+                let result = run_factory_task(opts, store.as_ref()).await;
+                ports.lock().await.push(port);
+                result
+            }
+            .await;
+            (i, result)
+        });
+    }
+    while let Some(job) = jobs.join_next().await {
+        let (i, result) = job?;
+        results.insert(i, result);
+    }
+    Ok(results.into_values().collect())
+}
+
+fn lookup(opts: &RunTaskOptions) -> Result<&RepoConfig> {
+    let key = &opts.request.repo;
+    if key.is_empty() || key == "." || key == ".." || key.contains(['/', '\\', '\0']) {
+        return Err(WorkerError::Invalid("invalid repository name".into()));
+    }
+    opts.config
+        .repos
+        .get(key)
+        .ok_or_else(|| WorkerError::Invalid(format!("unknown repository {key}")))
+}
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new("git");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "--literal-pathspecs",
+        ])
+        .args(args);
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(WorkerError::Invalid(format!(
+            "git {} failed ({})",
+            args.first().unwrap_or(&""),
+            out.status
+        )));
+    }
+    Ok(String::from_utf8(out.stdout)
+        .map_err(|_| WorkerError::Invalid("git returned non UTF-8".into()))?
+        .trim_end_matches(['\r', '\n'])
+        .into())
+}
+
+fn initial_proof(run: &NewRun) -> ProofPacket {
+    ProofPacket {
+        run_id: run.run_id,
+        repo: run.repo.clone(),
+        blueprint: run.blueprint,
+        risk_tier: run.risk_tier,
+        status: RunStatus::Running,
+        branch: None,
+        base_sha: None,
+        verified_tree_sha: None,
+        commit_sha: None,
+        pr_url: None,
+        repro: ReproProof {
+            required: matches!(
+                run.blueprint,
+                BlueprintKind::Bugfix | BlueprintKind::Security
+            ),
+            base_failed: None,
+            patched_passed: None,
+            test_command: None,
+            excerpt: None,
+        },
+        verify: VerifySummary {
+            ok: false,
+            tamper_ok: false,
+            secrets_ok: false,
+            mode: "pending".into(),
+            steps: vec![],
+        },
+        holdout: pending_holdout(),
+        review: ReviewSummary {
+            ok: false,
+            results: vec![],
+        },
+        cost: CostSummary {
+            total_usd: 0.,
+            input_tokens: 0,
+            output_tokens: 0,
+            budget_usd: run.options.budget.max_budget_usd,
+        },
+        diff_stat: String::new(),
+    }
+}
+
+pub async fn shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {r=tokio::signal::ctrl_c()=>r?,_=term.recv()=>{}}
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await?;
+    Ok(())
+}
+
+/// Enqueue a new run and execute it under a fenced local lease.
+pub async fn run_factory_task(opts: RunTaskOptions, store: &WorkerStore) -> Result<RunTaskOutcome> {
+    execute(opts, store, false, None).await
+}
+/// Reclaim a queued attempt, restore its host-side checkpoint and verify the candidate again.
+pub async fn resume_factory_task(
+    opts: ResumeTaskOptions,
+    store: &WorkerStore,
+) -> Result<RunTaskOutcome> {
+    execute(opts.options, store, true, None).await
+}
+
+pub(crate) async fn execute(
+    mut opts: RunTaskOptions,
+    store: &WorkerStore,
+    resume: bool,
+    remote: Option<RemoteAttempt>,
+) -> Result<RunTaskOutcome> {
+    lookup(&opts)?;
+    opts.factory_root = opts.factory_root.canonicalize()?;
+    let exec = &opts.request.options.execution;
+    exec.validate(
+        opts.request.options.draft_pr,
+        opts.request.builder,
+        opts.config.review.cross_model_diversity,
+    )
+    .map_err(|s| WorkerError::Invalid(s.into()))?;
+    let cfg = Arc::make_mut(&mut opts.config);
+    cfg.proxy.enabled &= !exec.no_proxy;
+    if opts.request.options.budget.max_budget_usd.is_some() && !exec.no_gate && !cfg.proxy.enabled {
+        return Err(WorkerError::Invalid(
+            "capped reviewer turns require proxy accounting".into(),
+        ));
+    }
+    cfg.factory.hydrate_worktrees &= !exec.no_hydrate;
+    if let Some(n) = exec.max_repairs {
+        cfg.factory.max_repairs = n;
+    }
+    if let Some(n) = exec.max_review_fixes {
+        cfg.factory.max_review_fixes = n;
+    }
+    if let Some(n) = exec.timeout_sec {
+        opts.timeout = Duration::from_secs(n.into());
+        cfg.review.default_timeout_sec = n;
+    }
+    opts.skip_holdout |= exec.skip_holdout;
+    if exec.model.is_some() {
+        opts.model.clone_from(&exec.model);
+    }
+    if exec.effort.is_some() {
+        opts.effort.clone_from(&exec.effort);
+    }
+    let run = &opts.request;
+    let id = run.run_id;
+    let defaults = &opts.config.factory;
+    let interval = Duration::from_secs(defaults.heartbeat_interval_sec.into());
+    if interval.is_zero() || defaults.lease_ttl_sec <= defaults.heartbeat_interval_sec {
+        return Err(WorkerError::Invalid("invalid lease interval".into()));
+    }
+    let lease = if let Some(remote) = &remote {
+        remote.start_local(store, run, defaults.lease_ttl_sec, resume)?
+    } else {
+        let registration = crate::remote::registration(&opts.worker_id, &opts.config);
+        store.register_worker(&registration)?;
+        store.start_local_attempt(run, &opts.worker_id, defaults.lease_ttl_sec, resume)?
+    };
+    // Dropping a run future (including remote lease loss) abandons only our fenced attempt.
+    struct Guard<'a>(&'a WorkerStore, &'a Lease, bool);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            if self.2 {
+                let _ = self.0.release_lease(self.1);
+            }
+        }
+    }
+    let mut guard = Guard(store, &lease, true);
+    let run_dir = opts
+        .factory_root
+        .join("runs")
+        .join(format!("{}-{id}", run.repo));
+    fs::create_dir_all(&run_dir)?;
+    let mut proof = initial_proof(run);
+    let (status, detail) = {
+        let work = pipeline(
+            &opts,
+            store,
+            &lease,
+            &run_dir,
+            &mut proof,
+            resume,
+            remote.as_ref(),
+        );
+        tokio::pin!(work);
+        let cancel = remote.as_ref().map(|r| r.cancel.clone());
+        let cancel = async move {
+            if let Some(mut rx) = cancel {
+                let _ = rx.wait_for(|v| *v).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(cancel);
+        let mut beat = tokio::time::interval(interval);
+        let signal = shutdown_signal();
+        tokio::pin!(signal);
+        let result = loop {
+            tokio::select! {
+                biased;
+                _ = &mut cancel => break Err(WorkerError::Stopped(RunStatus::Interrupted)),
+                result = &mut signal => {
+                    result?;
+                    break Err(WorkerError::Stopped(RunStatus::Interrupted));
+                }
+                _ = beat.tick() => { store.renew_lease(&lease, defaults.lease_ttl_sec)?; }
+                result = &mut work => break result,
+            }
+        };
+        match result {
+            Ok(status) => (status, None),
+            Err(WorkerError::Stopped(status)) => (status, None),
+            Err(e) => (RunStatus::InfraError, Some(e.to_string())),
+        }
+    };
+    proof.status = status;
+    let record = store
+        .get_run(id)?
+        .ok_or_else(|| WorkerError::Invalid("run missing".into()))?;
+    proof.cost = CostSummary {
+        total_usd: record.usage.cost_usd,
+        input_tokens: record.usage.input_tokens,
+        output_tokens: record.usage.output_tokens,
+        budget_usd: run.options.budget.max_budget_usd,
+    };
+    store.renew_lease(&lease, defaults.lease_ttl_sec)?;
+    let bytes = serde_json::to_vec_pretty(&proof)?;
+    atomic_write(&run_dir.join("proof-packet.json"), &bytes)?;
+    atomic_write(&run_dir.join("report.json"), &bytes)?;
+    let report = format!(
+        "# Factory run {id}\n\nRepository: {}\n\nBlueprint: {:?}\n\nStatus: {:?}\n\n{}\n\n{}\n",
+        run.repo,
+        run.blueprint,
+        status,
+        detail.unwrap_or_default(),
+        proof.diff_stat
+    );
+    atomic_write(&run_dir.join("report.md"), report.as_bytes())?;
+    let artifact_sha = store.put_artifact("application/json", &bytes)?;
+    store.complete_run(&lease, status, Some(&proof))?;
+    guard.2 = false;
+    Ok(RunTaskOutcome {
+        proof,
+        run_dir,
+        artifact_sha,
+    })
+}
+
+// The stack-check API builds its own command environment. Apply the same slot settings
+// to checks, regression assertions and builders at the common sandbox boundary.
+struct BuildBackend {
+    inner: Box<dyn SandboxBackend>,
+    env: BTreeMap<String, String>,
+}
+impl SandboxBackend for BuildBackend {
+    fn platform(&self) -> SandboxPlatform {
+        self.inner.platform()
+    }
+    fn run<'a>(
+        &'a self,
+        spec: &'a SandboxSpec,
+        mut command: SandboxedCommand,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<std::process::Output, SandboxError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        command.env.extend(self.env.clone());
+        self.inner.run(spec, command)
+    }
+}
+struct Task<'a> {
+    opts: &'a RunTaskOptions,
+    store: &'a WorkerStore,
+    lease: &'a Lease,
+    dir: &'a Path,
+    repo: &'a RepoConfig,
+    meta: WorktreeMeta,
+    remote: Option<&'a RemoteAttempt>,
+    backend: BuildBackend,
+    spec: SandboxSpec,
+    proxy: Option<ProxyServer>,
+}
+fn spent_usd(store: &WorkerStore, id: Uuid, remote: Option<&RemoteAttempt>) -> Result<f64> {
+    let run = store
+        .get_run(id)?
+        .ok_or_else(|| WorkerError::Invalid("run missing".into()))?;
+    Ok(run.usage.cost_usd + remote.map_or(0., |r| r.spent_elsewhere))
+}
+
+impl Task<'_> {
+    fn event(&self, phase: RunPhase, message: &str) -> Result<()> {
+        Ok(self.store.append_event(self.lease, phase, message)?)
+    }
+    fn repro_options(&self) -> ReproCheckOptions<'_> {
+        ReproCheckOptions {
+            meta: &self.meta,
+            repo: self.repo,
+            spec: &self.spec,
+            hydrate: self.opts.config.factory.hydrate_worktrees,
+            timeout: self.opts.timeout,
+        }
+    }
+    fn fence(&self) -> Result<()> {
+        if self
+            .remote
+            .is_some_and(|r| *r.cancel.borrow() || r.cancel.has_changed().is_err())
+        {
+            return Err(WorkerError::Stopped(RunStatus::Interrupted));
+        }
+        self.store
+            .renew_lease(self.lease, self.opts.config.factory.lease_ttl_sec)?;
+        Ok(())
+    }
+    fn check_branch(&self) -> Result<()> {
+        self.fence()?;
+        let m = &self.meta;
+        if git(&m.worktree_dir, &["rev-parse", "--abbrev-ref", "HEAD"])? != m.branch
+            || git(&m.worktree_dir, &["rev-parse", "HEAD"])? != m.base_sha
+        {
+            return Err(WorkerError::Stopped(RunStatus::FailBranchDrift));
+        }
+        Ok(())
+    }
+    fn spent(&self) -> Result<f64> {
+        spent_usd(self.store, self.lease.run_id, self.remote)
+    }
+    async fn record_turn(&self, turn: &Turn, findings: &[StructuredFinding]) -> Result<()> {
+        self.store.record_turn(self.lease, turn, findings)?;
+        if let Some(remote) = self.remote {
+            remote.submit(turn, findings).await?;
+        }
+        Ok(())
+    }
+    async fn turn(&self, phase: RunPhase, prompt: String) -> Result<String> {
+        let run = &self.opts.request;
+        let spent = self.spent()?;
+        if !run.options.budget.allows_turn(spent) {
+            return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
+        }
+        self.event(phase, "builder turn")?;
+        let id = Uuid::new_v4();
+        let result = run_builder_turn(
+            &BuilderTurnOptions {
+                cli: run.builder,
+                prompt: &prompt,
+                model: self.opts.model.as_deref(),
+                effort: self.opts.effort.as_deref(),
+                budget: run.options.budget,
+                spent_usd: spent,
+                spec: &self.spec,
+                proxy_server: self.proxy.as_ref(),
+                tool_env: &self.backend.env,
+                log_path: &self.dir.join(format!("turn-{id}.log")),
+                timeout: self.opts.timeout,
+            },
+            self.backend.inner.as_ref(),
+        )
+        .await?;
+        if result.launched {
+            self.record_turn(
+                &Turn {
+                    turn_id: id,
+                    role: TurnRole::Builder,
+                    cli: run.builder,
+                    model: self.opts.model.clone().unwrap_or_default(),
+                    effort: self.opts.effort.clone(),
+                    verdict: None,
+                    usage: result.usage,
+                },
+                &[],
+            )
+            .await?;
+        }
+        if result.status != RunStatus::Pass {
+            return Err(WorkerError::Stopped(result.status));
+        }
+        self.check_branch()?;
+        Ok(result.last_message)
+    }
+    fn blocking<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let interval = Duration::from_secs(self.opts.config.factory.heartbeat_interval_sec.into());
+        self.store
+            .renew_lease(self.lease, self.opts.config.factory.lease_ttl_sec)?;
+        std::thread::scope(|scope| {
+            let (stop, wait) = std::sync::mpsc::channel::<()>();
+            let pulse = scope.spawn(move || {
+                while wait.recv_timeout(interval) == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    self.store
+                        .renew_lease(self.lease, self.opts.config.factory.lease_ttl_sec)?;
+                }
+                Ok::<_, WorkerError>(())
+            });
+            let result = work();
+            drop(stop);
+            pulse
+                .join()
+                .map_err(|_| WorkerError::Invalid("lease heartbeat terminated".into()))??;
+            result
+        })
+    }
+    fn tree(&self) -> Result<String> {
+        self.blocking(|| Ok(compute_worktree_tree_sha(&self.meta.worktree_dir)?))
+    }
+    fn scan(&self, staged_only: bool, history_only: bool) -> Result<bool> {
+        Ok(scan_repo_secrets(
+            &self.meta.worktree_dir,
+            &SecretScanOptions {
+                staged_only,
+                history_only,
+                base_ref: self.meta.base_sha.clone(),
+                public: self.repo.public,
+                ..Default::default()
+            },
+            Some(self.store),
+        )?
+        .ok)
+    }
+}
+async fn pipeline(
+    opts: &RunTaskOptions,
+    store: &WorkerStore,
+    lease: &Lease,
+    dir: &Path,
+    proof: &mut ProofPacket,
+    resume: bool,
+    remote: Option<&RemoteAttempt>,
+) -> Result<RunStatus> {
+    let repo = lookup(opts)?;
+    let run = &opts.request;
+    let defaults = &opts.config.factory;
+    let root = opts.factory_root.join("worktrees");
+    let existing = if resume {
+        list_worktrees(&root, Some(&run.repo))?
+            .into_iter()
+            .find(|w| w.run_id == run.run_id)
+    } else {
+        None
+    };
+    let meta = match existing {
+        Some(w) if w.repo_dir == repo.path.canonicalize()? => w.meta,
+        Some(_) => return Err(WorkerError::Invalid("resume repository mismatch".into())),
+        None => {
+            let repo = repo.clone();
+            let run = run.clone();
+            tokio::task::spawn_blocking(move || {
+                create_worktree_at(
+                    &root,
+                    &run.repo,
+                    &repo,
+                    run.run_id,
+                    &run.task,
+                    "factory",
+                    &run.options.execution,
+                )
+            })
+            .await??
+        }
+    };
+    proof.branch = Some(meta.branch.clone());
+    proof.base_sha = Some(meta.base_sha.clone());
+    store.append_event(lease, RunPhase::WorktreeReady, "worktree ready")?;
+    let wt = meta.worktree_dir.canonicalize()?;
+    let mode = defaults
+        .sandbox_mode
+        .for_run(run.options.unsafe_no_sandbox)?;
+    let backend = default_backend(mode)?;
+    let common = git(
+        &wt,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let holdouts = std::path::absolute(&defaults.holdouts_dir)?;
+    let siblings = opts
+        .config
+        .repos
+        .values()
+        .filter_map(|r| r.path.canonicalize().ok())
+        .collect::<Vec<_>>();
+    let mut policy = build_default_policy(
+        &wt,
+        &[holdouts],
+        Some(&opts.factory_root),
+        Some(Path::new(&common)),
+        &siblings,
+        mode,
+        SandboxNetwork::loopback_only(),
+    );
+    policy
+        .deny_read
+        .push(opts.factory_root.join("factory.local.toml"));
+    let mut env = build_tool_env(defaults, repo);
+    if mode == SandboxMode::Strict {
+        env.remove("RUSTC_WRAPPER");
+    }
+    env.insert("FACTORY_PORT_BASE".into(), opts.port_base.to_string());
+    let map = ["feature-map.json", "feature-map.toml"]
+        .into_iter()
+        .map(|f| wt.join(f))
+        .find(|p| p.symlink_metadata().is_ok_and(|m| m.is_file()))
+        .map(|p| FeatureMap::load(&p))
+        .transpose()
+        .map_err(|e| WorkerError::Invalid(e.to_string()))?;
+    if opts.config.proxy.enabled {
+        for root in std::env::home_dir()
+            .into_iter()
+            .flat_map(|p| [p.join(".codex"), p.join(".claude")])
+            .chain(
+                ["CODEX_HOME", "CLAUDE_CONFIG_DIR"]
+                    .into_iter()
+                    .filter_map(std::env::var_os)
+                    .map(PathBuf::from),
+            )
+        {
+            policy
+                .deny_read
+                .extend(["auth.json", ".credentials.json"].map(|f| root.join(f)));
+        }
+    }
+    let mut frozen = None;
+    let proxy = if opts.config.proxy.enabled {
+        if !opts.config.proxy.bind.ip().is_loopback() {
+            return Err(WorkerError::Invalid("run proxy must bind loopback".into()));
+        }
+        let budget = run
+            .options
+            .budget
+            .remaining(spent_usd(store, run.run_id, remote)?);
+        let mut cfg = ProxyConfigRuntime::from_config(&opts.config.proxy, budget);
+        cfg.tool_scope = ToolScope::for_blueprint(run.blueprint, &opts.config.proxy)?;
+        cfg.tools.push(Arc::new(RepoInfoTool::new(&run.repo, repo)));
+        if let Some(map) = &map {
+            let mut f = tempfile::Builder::new().suffix(".json").tempfile_in(dir)?;
+            serde_json::to_writer(f.as_file_mut(), map)?;
+            cfg.tools.push(Arc::new(FeatureMapTool::new(f.path())));
+            frozen = Some(f);
+        }
+        Some(ProxyServer::start(cfg).await?)
+    } else {
+        None
+    };
+    let task = Task {
+        opts,
+        store,
+        lease,
+        dir,
+        repo,
+        meta,
+        remote,
+        backend: BuildBackend {
+            inner: backend,
+            env,
+        },
+        spec: SandboxSpec {
+            worktree: wt,
+            policy,
+        },
+        proxy,
+    };
+    let result = phases(&task, proof, map.as_ref(), resume).await;
+    if let Some(proxy) = task.proxy {
+        proxy.shutdown().await;
+    }
+    drop(frozen);
+    result
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Checkpoint {
+    base_sha: String,
+    repro: Option<ReproGateResult>,
+    implemented: bool,
+}
+
+async fn phases(
+    t: &Task<'_>,
+    p: &mut ProofPacket,
+    map: Option<&FeatureMap>,
+    resume: bool,
+) -> Result<RunStatus> {
+    t.check_branch()?;
+    let mut request = t.opts.request.clone();
+    if let Some(number) = request.issue.as_ref().and_then(serde_json::Value::as_u64) {
+        let repo = t.repo.clone();
+        let detail = tokio::task::spawn_blocking(move || fetch_issue(&repo, number)).await??;
+        request.issue = Some(serde_json::to_value(detail)?);
+    }
+    let run = &request;
+    let plan = BlueprintPlan::new(run.blueprint);
+    let wt = &t.meta.worktree_dir;
+    let path = t.dir.join("checkpoint.json");
+    let mut checkpoint: Checkpoint = if resume && path.try_exists()? {
+        serde_json::from_reader(fs::File::open(&path)?)?
+    } else {
+        Checkpoint {
+            base_sha: t.meta.base_sha.clone(),
+            repro: None,
+            implemented: false,
+        }
+    };
+    if checkpoint.base_sha != t.meta.base_sha {
+        return Ok(RunStatus::FailBranchDrift);
+    }
+    let prior = t.store.events(run.run_id)?;
+    let mut recurring = vec![];
+    for step in plan.steps {
+        match step {
+            BlueprintStep::Hydrate => {
+                if resume
+                    || t.tree()?
+                        != git(wt, &["rev-parse", &format!("{}^{{tree}}", t.meta.base_sha)])?
+                {
+                    t.event(
+                        RunPhase::Hydrating,
+                        "hydration skipped on resumed or modified worktree",
+                    )?;
+                    continue;
+                }
+                t.event(RunPhase::Hydrating, "hydrate build dependencies")?;
+                // Installers execute repo code: run them in the worktree sandbox, offline.
+                let mut spec = t.spec.clone();
+                spec.policy.network = SandboxNetwork::Denied;
+                let r = hydrate_worktree(
+                    &t.meta.repo_dir,
+                    wt,
+                    t.repo,
+                    t.opts.config.factory.hydrate_worktrees,
+                    Some((&t.backend, &spec)),
+                )
+                .await;
+                for warning in r.warnings {
+                    t.event(RunPhase::Hydrating, &warning)?;
+                }
+            }
+            BlueprintStep::Repro | BlueprintStep::SecurityRegression => {
+                if let Some(gate) = &checkpoint.repro {
+                    p.repro = gate.proof.clone();
+                    continue;
+                }
+                let base_tree = git(wt, &["rev-parse", "HEAD^{tree}"])?;
+                // Never mistake a preexisting red gate for a new regression.
+                if t.tree()? != base_tree {
+                    p.repro.excerpt =
+                        Some("worktree was modified before base regression pre-check".into());
+                    t.event(
+                        RunPhase::Reproducing,
+                        "worktree modified before base pre-check",
+                    )?;
+                    return Ok(RunStatus::FailRepro);
+                }
+                let (clean, _, detail) =
+                    assertion(None, &t.backend, &t.spec, t.opts.timeout).await?;
+                if !clean {
+                    p.repro.excerpt = Some(format!("base check failed before repro: {detail}"));
+                    t.event(
+                        RunPhase::Reproducing,
+                        &format!("base check failed before repro: {detail}"),
+                    )?;
+                    return Ok(RunStatus::FailRepro);
+                }
+                if t.tree()? != base_tree {
+                    return Ok(RunStatus::FailTreeMutated);
+                }
+                let mut prompt = build_repro_prompt(run);
+                for _ in prior
+                    .iter()
+                    .filter(|e| e.phase == RunPhase::Reproducing)
+                    .count()..2
+                {
+                    let message = t.turn(RunPhase::Reproducing, prompt.clone()).await?;
+                    let gate = verify_repro_fails_on_base(&t.repro_options(), &message, &t.backend)
+                        .await?;
+                    p.repro = gate.proof.clone();
+                    if p.repro.base_failed == Some(true) {
+                        checkpoint.repro = Some(gate);
+                        atomic_write(&path, &serde_json::to_vec(&checkpoint)?)?;
+                        break;
+                    }
+                    prompt = format!(
+                        "{}\nPrevious attempt: {}",
+                        build_repro_prompt(run),
+                        p.repro.excerpt.as_deref().unwrap_or("")
+                    );
+                }
+                if checkpoint.repro.is_none() {
+                    return Ok(RunStatus::FailRepro);
+                }
+            }
+            BlueprintStep::AnalyzeRecurringFindings => {
+                recurring = if run.options.execution.compact_findings.is_empty() {
+                    t.store
+                        .top_recurring_block_findings(Some(&run.repo), 90, 20)?
+                } else {
+                    run.options.execution.compact_findings.clone()
+                };
+            }
+            BlueprintStep::DriftScan => {
+                t.event(RunPhase::Building, "inspect drift in the minimal fix turn")?;
+            }
+            BlueprintStep::Implement
+            | BlueprintStep::Patch
+            | BlueprintStep::MinimalFix
+            | BlueprintStep::GenerateLinterRule => {
+                if checkpoint.implemented {
+                    continue;
+                }
+                t.turn(
+                    RunPhase::Building,
+                    build_implementation_prompt(run, t.repo, map, &recurring),
+                )
+                .await?;
+                checkpoint.implemented = true;
+                atomic_write(&path, &serde_json::to_vec(&checkpoint)?)?;
+            }
+            BlueprintStep::Verify => {
+                return gates(
+                    t,
+                    p,
+                    checkpoint.repro.as_ref(),
+                    plan.steps.contains(&BlueprintStep::Holdout),
+                )
+                .await;
+            }
+            BlueprintStep::Holdout
+            | BlueprintStep::Seal
+            | BlueprintStep::Review
+            | BlueprintStep::CommitDraftPr => {
+                return Err(WorkerError::Invalid("unexpected plan order".into()));
+            }
+        }
+    }
+    Err(WorkerError::Invalid("plan lacks verification".into()))
+}
+
+async fn gates(
+    t: &Task<'_>,
+    p: &mut ProofPacket,
+    repro: Option<&ReproGateResult>,
+    holdout: bool,
+) -> Result<RunStatus> {
+    let events = t.store.events(t.lease.run_id)?;
+    let mut repairs = events
+        .iter()
+        .filter(|e| e.phase == RunPhase::Repairing)
+        .count();
+    let mut fixes = events
+        .iter()
+        .filter(|e| e.phase == RunPhase::ReviewFixing)
+        .count();
+    let wt = &t.meta.worktree_dir;
+    loop {
+        t.check_branch()?;
+        t.event(RunPhase::Verifying, "verify candidate tree")?;
+        let tree = t.tree()?;
+        p.repro.patched_passed = None;
+        p.holdout = pending_holdout();
+        p.diff_stat = git(
+            wt,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--stat",
+                &t.meta.base_sha,
+                &tree,
+                "--",
+            ],
+        )?;
+        p.verified_tree_sha = None;
+        p.review = ReviewSummary {
+            ok: false,
+            results: vec![],
+        };
+        if tree == git(wt, &["rev-parse", "HEAD^{tree}"])? {
+            p.verify = initial_proof(&t.opts.request).verify;
+            return Ok(RunStatus::NoChanges);
+        }
+        let mut feedback = None;
+        let tamper = check_config_tamper(
+            wt,
+            &t.meta.base_sha,
+            t.opts.request.options.allow_config_edit,
+        )?;
+        p.verify = VerifySummary {
+            mode: "preflight".into(),
+            steps: vec![],
+            ok: false,
+            tamper_ok: tamper.ok,
+            secrets_ok: false,
+        };
+        p.verify.secrets_ok = t.blocking(|| t.scan(false, false))?;
+        if !p.verify.secrets_ok {
+            feedback =
+                Some("Remove files or credentials rejected by the trusted secret scanner.".into());
+        } else if !tamper.ok {
+            feedback = Some(format!(
+                "Restore protected verification configuration: {:?}",
+                tamper.violations
+            ));
+        } else {
+            let checks = run_stack_checks(
+                wt,
+                &StackCheckOptions {
+                    secrets_already_verified: true,
+                    timeout: t.opts.timeout,
+                    ..Default::default()
+                },
+                Some((&t.backend, &t.spec)),
+            )
+            .await?;
+            p.verify.mode = checks.mode;
+            p.verify.steps = checks.steps.iter().map(|s| s.summary.clone()).collect();
+            if !checks.ok {
+                feedback = Some(
+                    checks
+                        .steps
+                        .last()
+                        .map(|s| {
+                            format!(
+                                "{} exited {:?}\n{}\n{}",
+                                s.summary.name, s.summary.exit_code, s.stdout, s.stderr
+                            )
+                            .chars()
+                            .take(8192)
+                            .collect()
+                        })
+                        .unwrap_or_else(|| "No deterministic checks found".into()),
+                );
+            }
+            if let Some(gate) = repro {
+                let mut args = vec!["diff", "--name-only", "-z", &gate.test_tree, &tree, "--"];
+                args.extend(gate.test_files.iter().map(String::as_str));
+                let intact = git(wt, &args)?.is_empty();
+                let pass = if checks.ok && intact {
+                    let command = gate
+                        .proof
+                        .test_command
+                        .as_deref()
+                        .filter(|c| *c != "repository stack checks");
+                    t.repro_options()
+                        .check_tree(&tree, command, &t.backend)
+                        .await?
+                        .0
+                } else {
+                    false
+                };
+                p.repro.patched_passed = Some(pass);
+                if !pass && feedback.is_none() {
+                    feedback =
+                        Some("Restore and pass the original pinned regression assertion.".into());
+                }
+            }
+            p.verify.ok = feedback.is_none();
+        }
+        if p.verify.ok {
+            if holdout && !t.opts.skip_holdout {
+                t.event(RunPhase::Holdout, "run external holdout")?;
+                p.holdout = holdout_check(t).await?;
+                if !p.holdout.ok {
+                    feedback = Some(
+                        p.holdout
+                            .symptom_summary
+                            .clone()
+                            .unwrap_or_else(|| "External holdout failed.".into()),
+                    );
+                }
+            } else {
+                p.holdout = skipped_holdout();
+            }
+        }
+        t.check_branch()?;
+        if t.tree()? != tree {
+            return Ok(RunStatus::FailTreeMutated);
+        }
+        if p.holdout.infra_error {
+            return Ok(RunStatus::InfraError);
+        }
+        if let Some(feedback) = feedback {
+            if repairs >= t.opts.config.factory.max_repairs as usize {
+                return Ok(RunStatus::FailVerify);
+            }
+            repairs += 1;
+            t.turn(RunPhase::Repairing, build_repair_prompt(&feedback))
+                .await?;
+            continue;
+        }
+        t.event(RunPhase::Sealing, "record verified tree")?;
+        p.verified_tree_sha = Some(tree.clone());
+        let diff = collect_diff_context(
+            wt,
+            Some(&t.meta.base_sha),
+            &t.repo.default_branch,
+            t.repo.remote.as_deref().unwrap_or("origin"),
+        )?;
+        p.diff_stat = diff.diff_stat.clone();
+        if t.opts.request.options.execution.no_gate {
+            t.event(RunPhase::Sealing, "review skipped by operator")?;
+            return t.blocking(|| seal(t, p, &tree));
+        }
+        t.event(RunPhase::Reviewing, "stateless cross-model review")?;
+        p.review = reviewers(t, &diff).await?;
+        t.check_branch()?;
+        if t.tree()? != tree {
+            return Ok(RunStatus::FailTreeMutated);
+        }
+        if !p.review.ok {
+            if !t.opts.request.options.budget.allows_turn(t.spent()?) {
+                return Ok(RunStatus::BudgetExceeded);
+            }
+            let blocks = p
+                .review
+                .results
+                .iter()
+                .filter_map(|r| r.review.as_ref())
+                .flat_map(|r| r.findings.iter())
+                .filter(|f| f.severity == FindingSeverity::Block)
+                .cloned()
+                .collect::<Vec<_>>();
+            if fixes >= t.opts.config.factory.max_review_fixes as usize || blocks.is_empty() {
+                return Ok(RunStatus::Block);
+            }
+            fixes += 1;
+            t.turn(RunPhase::ReviewFixing, build_review_fix_prompt(&blocks))
+                .await?;
+            continue;
+        }
+        return t.blocking(|| seal(t, p, &tree));
+    }
+}
+fn pending_holdout() -> HoldoutSummary {
+    HoldoutSummary {
+        ok: false,
+        skipped: false,
+        infra_error: false,
+        status: "PENDING".into(),
+        duration_ms: 0,
+        symptom_summary: None,
+        evidence: vec![],
+    }
+}
+fn skipped_holdout() -> HoldoutSummary {
+    HoldoutSummary {
+        ok: true,
+        skipped: true,
+        infra_error: false,
+        status: "SKIPPED".into(),
+        duration_ms: 0,
+        symptom_summary: None,
+        evidence: vec![],
+    }
+}
+async fn holdout_check(t: &Task<'_>) -> Result<HoldoutSummary> {
+    let roots = [t.opts.config.factory.holdouts_dir.clone()];
+    let Some(script) = resolve_holdout_script(&roots, &t.opts.request.repo, &t.meta.repo_dir)
+    else {
+        return Err(WorkerError::Invalid(
+            "configured holdout unavailable; use skip_holdout to skip".into(),
+        ));
+    };
+    let evidence = t.dir.join("evidence");
+    if evidence.try_exists()? {
+        fs::rename(
+            &evidence,
+            t.dir.join(format!("evidence-{}", Uuid::new_v4())),
+        )?;
+    }
+    let spec = holdout_sandbox_spec(t.spec.clone(), &t.opts.config, &t.opts.request.repo)?;
+    Ok(run_holdout(&HoldoutRunOptions {
+        sandbox: Some((t.backend.inner.as_ref(), &spec)),
+        sandbox_mode: t.spec.policy.mode,
+        script: &script,
+        repo_name: &t.opts.request.repo,
+        repo_dir: &t.meta.worktree_dir,
+        factory_root: &t.opts.factory_root,
+        evidence_dir: &evidence,
+        port_base: t.opts.port_base,
+        timeout: t.opts.timeout,
+    })
+    .await?
+    .into())
+}
+
+async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
+    let run = &t.opts.request;
+    let spent = t.spent()?;
+    if !run.options.budget.allows_turn(spent) {
+        return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
+    }
+    let execution = &run.options.execution;
+    let full = execution.full || run.blueprint == BlueprintKind::Security;
+    let (ui, no_ui) = (execution.ui, execution.no_ui);
+    let plan = select_reviewers(t.repo, &diff.changed_files, full, ui, no_ui);
+    let mut jobs = JoinSet::new();
+    let evidence = t.dir.join("evidence");
+    let images = if evidence.is_dir() {
+        fs::read_dir(&evidence)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|e| e.path())
+            .collect()
+    } else {
+        vec![]
+    };
+    for item in plan {
+        let role = item.role;
+        let mut config = t.opts.config.review.clone();
+        config.roles.retain(|r, _| *r == role);
+        let opposite = match run.builder {
+            AgentCli::Claude => AgentCli::Codex,
+            AgentCli::Codex => AgentCli::Claude,
+        };
+        let cli = if config.cross_model_diversity {
+            opposite
+        } else {
+            execution
+                .reviewer_cli
+                .or_else(|| config.roles.get(&role).and_then(|r| r.cli))
+                .unwrap_or(config.default_cli)
+        };
+        let repo = t.repo.clone();
+        let dir = t.meta.worktree_dir.clone();
+        let diff = diff.clone();
+        let images = images.clone();
+        let evidence = evidence.clone();
+        let builder = run.builder;
+        let upstream = t.proxy.as_ref().map(ProxyServer::handle);
+        jobs.spawn(async move {
+            // Per-role meters forward to the run-wide proxy so concurrent requests share its cap.
+            let meter = if let Some(parent) = upstream {
+                let mut config = ProxyConfigRuntime::new((std::net::Ipv4Addr::LOCALHOST, 0).into());
+                config.openai_upstream = format!("http://{}/openai", parent.listen_addr);
+                config.anthropic_upstream = format!("http://{}/anthropic", parent.listen_addr);
+                config.openai_api_key = Some(parent.nonce.clone());
+                config.anthropic_api_key = Some(parent.nonce);
+                Some(ProxyServer::start(config).await?)
+            } else {
+                None
+            };
+            let scratch = tempfile::tempdir()?;
+            let review = run_review_gate(&ReviewGateOptions {
+                worktree_dir: &dir,
+                repo_config: &repo,
+                review_config: &config,
+                diff: &diff,
+                builder_cli: Some(builder),
+                override_cli: Some(cli),
+                full,
+                ui,
+                no_ui,
+                evidence_root: evidence.is_dir().then_some(evidence.as_path()),
+                evidence_images: &images,
+                env: crate::builder::cli_env(cli, meter.as_ref(), scratch.path()),
+            })
+            .await?;
+            let result = review
+                .results
+                .into_iter()
+                .find(|r| r.role == role)
+                .ok_or_else(|| WorkerError::Invalid("missing review role".into()))?;
+            let usage = meter.as_ref().map(ProxyServer::usage).unwrap_or_default();
+            if let Some(meter) = meter {
+                meter.shutdown().await;
+            }
+            let rc = config.roles.get(&role);
+            let turn = Turn {
+                turn_id: Uuid::new_v4(),
+                role: TurnRole::Reviewer(role),
+                cli,
+                model: rc.and_then(|c| c.model.clone()).unwrap_or_default(),
+                effort: rc.and_then(|c| c.effort.clone()),
+                verdict: result.review.as_ref().map(|r| r.verdict),
+                usage,
+            };
+            Ok::<_, WorkerError>((result, turn))
+        });
+    }
+    let mut results = vec![];
+    while let Some(job) = jobs.join_next().await {
+        let (r, turn) = job??;
+        t.record_turn(
+            &turn,
+            r.review
+                .as_ref()
+                .map(|s| s.findings.as_slice())
+                .unwrap_or_default(),
+        )
+        .await?;
+        results.push(r);
+    }
+    results.sort_by_key(|r| r.role);
+    Ok(ReviewSummary {
+        ok: !results.is_empty()
+            && results.iter().all(|r| {
+                r.review
+                    .as_ref()
+                    .is_some_and(|s| s.verdict == ReviewVerdict::Pass)
+            }),
+        results,
+    })
+}
+fn seal(t: &Task<'_>, p: &mut ProofPacket, tree: &str) -> Result<RunStatus> {
+    let m = &t.meta;
+    let wt = &m.worktree_dir;
+    let run = &t.opts.request;
+    t.fence()?;
+    t.check_branch()?;
+    if run.options.execution.no_commit {
+        return Ok(if t.tree()? == tree {
+            RunStatus::Pass
+        } else {
+            RunStatus::FailTreeMutated
+        });
+    }
+    git(wt, &["add", "-A", "--", "."])?;
+    if git(wt, &["write-tree"])? != tree || t.tree()? != tree {
+        return Ok(RunStatus::FailTreeMutated);
+    }
+    if !t.scan(true, false)? {
+        return Ok(RunStatus::FailVerify);
+    }
+    t.check_branch()?;
+    let title = run
+        .task
+        .lines()
+        .next()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Factory change")
+        .chars()
+        .take(180)
+        .collect::<String>();
+    let commit = git(wt, &["commit-tree", tree, "-p", &m.base_sha, "-m", &title])?;
+    t.fence()?;
+    git(
+        wt,
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", m.branch),
+            &commit,
+            &m.base_sha,
+        ],
+    )?;
+    p.commit_sha = Some(commit.clone());
+    if git(wt, &["rev-parse", "--abbrev-ref", "HEAD"])? != m.branch
+        || git(wt, &["rev-parse", "HEAD"])? != commit
+    {
+        return Ok(RunStatus::FailBranchDrift);
+    }
+    if git(wt, &["rev-parse", "HEAD^{tree}"])? != tree || t.tree()? != tree {
+        return Ok(RunStatus::FailTreeMutated);
+    }
+    t.event(RunPhase::Committed, "committed verified tree")?;
+    if run.options.draft_pr {
+        if !t.scan(false, true)? {
+            return Ok(RunStatus::FailVerify);
+        }
+        t.fence()?;
+        git(
+            wt,
+            &[
+                "push",
+                "--",
+                t.repo.remote.as_deref().unwrap_or("origin"),
+                &format!("{commit}:refs/heads/{}", m.branch),
+            ],
+        )?;
+        t.fence()?;
+        let mut cmd = match t.repo.host {
+            GitHost::Github => {
+                let mut c = Command::new("gh");
+                c.args([
+                    "pr",
+                    "create",
+                    "--draft",
+                    "--head",
+                    &m.branch,
+                    "--base",
+                    &t.repo.default_branch,
+                    "--title",
+                    &title,
+                    "--body",
+                    "Verified by Factory.",
+                ]);
+                c
+            }
+            GitHost::Gitlab => {
+                let mut c = Command::new("glab");
+                c.args([
+                    "mr",
+                    "create",
+                    "--draft",
+                    "--source-branch",
+                    &m.branch,
+                    "--target-branch",
+                    &t.repo.default_branch,
+                    "--title",
+                    &title,
+                    "--description",
+                    "Verified by Factory.",
+                    "--yes",
+                ]);
+                c
+            }
+        };
+        if let Some(project) = &t.repo.remote_pattern {
+            cmd.args(["-R", project]);
+        }
+        let out = cmd.current_dir(wt).output()?;
+        if !out.status.success() {
+            return Err(WorkerError::Invalid("draft request creation failed".into()));
+        }
+        p.pr_url = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .find(|s| s.starts_with("https://") || s.starts_with("http://"))
+            .map(str::to_owned);
+        if p.pr_url.is_none() {
+            return Err(WorkerError::Invalid("draft request URL missing".into()));
+        }
+        t.event(RunPhase::PrOpened, "opened draft request")?;
+    }
+    Ok(RunStatus::Pass)
+}

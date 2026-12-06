@@ -1,0 +1,109 @@
+name: Fleet release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fleet-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  binaries:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    env:
+      FACTORY_BUILD_ID: ${{ github.sha }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.99.1 --profile minimal --target "${{ matrix.target }}"
+      - name: Test updater
+        run: cargo +1.99.1 test --locked -p factory-cli -p factory-worker -p factory-server --target "${{ matrix.target }}" upgrade
+      - name: Build binary
+        shell: bash
+        run: |
+          cargo +1.99.1 build --release --locked -p factory-cli --target "$TARGET"
+          suffix=
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          mkdir -p release
+          cp "target/$TARGET/release/factory$suffix" "release/factory-$TARGET$suffix"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: factory-${{ matrix.target }}
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    needs: binaries
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+      packages: write
+    env:
+      IMAGE: ghcr.io/imsobluu/factory-coordinator
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash deploy/oracle/tests/update-coordinator.sh
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          pattern: factory-*
+          merge-multiple: true
+      - name: Generate checksums
+        working-directory: release
+        run: |
+          sha256sum factory-aarch64-apple-darwin factory-x86_64-unknown-linux-gnu \
+            factory-aarch64-unknown-linux-gnu factory-x86_64-pc-windows-msvc.exe > SHA256SUMS
+      - name: Publish GitHub release
+        run: |
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            tag="main-$GITHUB_SHA"
+            options=(--target "$GITHUB_SHA" --prerelease --latest=false)
+          else
+            tag="$GITHUB_REF_NAME"
+            options=(--verify-tag)
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" release/* --clobber
+          else
+            gh release create "$tag" release/* --title "Factory $tag" "${options[@]}"
+          fi
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish Coordinator image
+        run: |
+          docker buildx build --platform linux/arm64 --target fleet --load \
+            --build-arg "RELEASE_BUILD_ID=$GITHUB_SHA" --build-context release_assets=./release \
+            --tag "$IMAGE:$GITHUB_SHA" .
+          test "$(docker run --rm "$IMAGE:$GITHUB_SHA" --version)" = "factory $GITHUB_SHA"
+          docker push "$IMAGE:$GITHUB_SHA"
+          if [[ "$GITHUB_REF" == refs/heads/main ]] &&
+            [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]]; then
+            docker buildx imagetools create --tag "$IMAGE:main" "$IMAGE:$GITHUB_SHA"
+          fi

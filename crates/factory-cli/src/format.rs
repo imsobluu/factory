@@ -1,0 +1,197 @@
+use crate::Result;
+use factory_core::*;
+use serde_json::Value;
+
+fn cell(v: &Value) -> String {
+    match v {
+        Value::Null => "-".into(),
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().map(cell).collect::<Vec<_>>().join(","),
+        v => v.to_string(),
+    }
+}
+fn rows(v: &Value) -> Result<&[Value]> {
+    v.as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| "expected a list from coordinator".into())
+}
+fn time(v: &Value) -> String {
+    v.as_i64()
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        .map(|t| t.format("%Y-%m-%d %H:%MZ").to_string())
+        .unwrap_or_else(|| "-".into())
+}
+pub fn status(repos: &Value, workers: &Value) -> Result<()> {
+    println!(
+        "REPO\tHOST\tVISIBILITY\tBRANCH\tCHECKS\tHOLDOUT\tWORKTREES\tTIER\tREQUIRED TAGS\tLAST VERDICT\tUPDATED"
+    );
+    for r in rows(&repos["repos"])? {
+        let c = &r["checkout"];
+        println!(
+            "{}\t{}\t{}\t{}{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            cell(&r["name"]),
+            cell(&r["host"]),
+            if r["public"] == true {
+                "public"
+            } else {
+                "private"
+            },
+            cell(&c["branch"]),
+            if c["dirty"] == true { "*" } else { "" },
+            cell(&c["checks"]),
+            if c["holdout_ready"] == true {
+                "ready"
+            } else {
+                "missing"
+            },
+            cell(&c["worktrees"]),
+            cell(&r["risk_tier"]),
+            cell(&r["required_tags"]),
+            cell(&r["latest_status"]),
+            time(&r["latest_updated_at"])
+        );
+    }
+    println!("\nWORKER\tLABEL\tOS/ARCH\tSTATUS\tTAGS\tACTIVE RUN");
+    for w in rows(workers)? {
+        println!(
+            "{}\t{}\t{}/{}\t{}\t{}\t{}",
+            cell(&w["worker_id"]),
+            cell(&w["label"]),
+            cell(&w["os"]),
+            cell(&w["arch"]),
+            cell(&w["status"]),
+            cell(&w["tags"]),
+            cell(&w["active_run_id"])
+        );
+    }
+    Ok(())
+}
+pub fn runs(v: &Value) -> Result<()> {
+    println!("RUN ID\tREPO\tBLUEPRINT\tTIER\tSTATUS\tPHASE\tCOST\tUPDATED");
+    for r in rows(v)? {
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t${:.4}\t{}",
+            cell(&r["run_id"]),
+            cell(&r["repo"]),
+            cell(&r["blueprint"]),
+            cell(&r["risk_tier"]),
+            cell(&r["status"]),
+            cell(&r["phase"]),
+            r["cost_usd"].as_f64().unwrap_or_default(),
+            time(&r["updated_at"])
+        );
+    }
+    Ok(())
+}
+pub fn stats(v: &Value) -> Result<()> {
+    let s: StoreStats = serde_json::from_value(v.clone())?;
+    println!(
+        "{} completed, {} passed | pass rate {:.1}% | pass@1 {:.1}%\nAverage repairs {:.2} (including {:.2} review fixes)\nCost ${:.4} | tokens {} input / {} output",
+        s.completed,
+        s.passed,
+        s.pass_rate * 100.,
+        s.pass_at_one * 100.,
+        s.avg_repairs,
+        s.avg_review_fixes,
+        s.total_usage.cost_usd,
+        s.total_usage.input_tokens,
+        s.total_usage.output_tokens
+    );
+    for (role, r) in s.reviewers {
+        println!(
+            "{role:?} blocked {}/{} ({:.1}%)",
+            r.blocks,
+            r.turns,
+            r.block_rate * 100.
+        );
+    }
+    println!("Top Recurring BLOCK Findings (candidates for factory compact)");
+    let findings = rows(&v["top_recurring_findings"])?;
+    if findings.is_empty() {
+        println!("None in this period.");
+    }
+    for r in findings {
+        println!(
+            "{} × {}  {}",
+            cell(&r["occurrences"]),
+            cell(&r["file"]),
+            cell(&r["title"])
+        );
+    }
+    Ok(())
+}
+pub fn proof(p: &ProofPacket, finalized: bool) {
+    println!(
+        "Proof Packet  {}  {}  {:?}  {:?}\nVerdict {:?} ({})",
+        p.run_id,
+        p.repo,
+        p.blueprint,
+        p.risk_tier,
+        p.status,
+        if finalized { "final" } else { "in progress" }
+    );
+    println!(
+        "Branch {} | base {}\nSealed tree {} | commit {}",
+        p.branch.as_deref().unwrap_or("-"),
+        p.base_sha.as_deref().unwrap_or("-"),
+        p.verified_tree_sha.as_deref().unwrap_or("-"),
+        p.commit_sha.as_deref().unwrap_or("-")
+    );
+    if p.repro.required {
+        println!(
+            "Repro  base failed {:?}, patched passed {:?}  {}",
+            p.repro.base_failed,
+            p.repro.patched_passed,
+            p.repro.test_command.as_deref().unwrap_or("")
+        );
+    } else {
+        println!("Repro  not required");
+    }
+    if p.verify.mode == "pending" {
+        println!("Verify  pending");
+    } else {
+        println!(
+            "Verify  {} | tamper {} | secrets {}",
+            p.verify.mode, p.verify.tamper_ok, p.verify.secrets_ok
+        );
+    }
+    for step in &p.verify.steps {
+        println!(
+            "  {}  {}  {} ms",
+            step.name,
+            if step.ok { "PASS" } else { "FAIL" },
+            step.duration_ms
+        );
+    }
+    println!(
+        "Holdout  {}  {} ms",
+        p.holdout.status, p.holdout.duration_ms
+    );
+    if let Some(symptom) = &p.holdout.symptom_summary {
+        println!("{symptom}");
+    }
+    for e in &p.holdout.evidence {
+        println!("  {}  {}", e.filename, e.sha256);
+    }
+    if p.review.results.is_empty() {
+        println!("Review  no verdicts recorded");
+    }
+    for r in &p.review.results {
+        println!(
+            "Review  {:?} ({:?}) {}",
+            r.role,
+            r.cli,
+            r.review
+                .as_ref()
+                .map(|s| format!("{:?}  {}", s.verdict, s.summary))
+                .unwrap_or_else(|| "no verdict".into())
+        );
+    }
+    println!(
+        "Cost  ${:.4} | tokens {} input / {} output\n{}",
+        p.cost.total_usd, p.cost.input_tokens, p.cost.output_tokens, p.diff_stat
+    );
+    if let Some(url) = &p.pr_url {
+        println!("{url}");
+    }
+}

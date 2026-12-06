@@ -1,0 +1,20 @@
+[package]
+name = "factory-verify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+factory-core.workspace = true
+factory-store.workspace = true
+factory-sandbox.workspace = true
+chrono.workspace = true
+globset.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

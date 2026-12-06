@@ -1,0 +1,47 @@
+# syntax=docker/dockerfile:1.7
+
+ARG RUST_IMAGE=rust:1.99-bookworm
+FROM ${RUST_IMAGE} AS builder
+
+WORKDIR /app
+
+COPY Cargo.toml Cargo.lock factory.toml ./
+COPY config ./config
+COPY ui ./ui
+COPY crates ./crates
+
+RUN cargo build --release --locked -p factory-cli \
+    && strip /app/target/release/factory
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 factory \
+    && useradd --uid 10001 --gid 10001 --home-dir /data --shell /usr/sbin/nologin factory \
+    && mkdir -p /data/state /data/runs \
+    && chown -R 10001:10001 /data
+
+USER factory
+WORKDIR /data
+
+VOLUME ["/data"]
+EXPOSE 8787
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD ["curl", "-fsS", "http://127.0.0.1:8787/api/v1/health"]
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/factory"]
+CMD ["server", "--root", "/data", "--bind", "0.0.0.0:8787"]
+
+FROM runtime AS fleet
+ARG RELEASE_BUILD_ID
+LABEL org.opencontainers.image.source="https://github.com/imsobluu/factory" \
+      org.opencontainers.image.revision="${RELEASE_BUILD_ID}"
+COPY --from=release_assets / /opt/factory-release/
+COPY --from=release_assets --chmod=0755 /factory-aarch64-unknown-linux-gnu /usr/local/bin/factory
+CMD ["server", "--root", "/data", "--bind", "0.0.0.0:8787", "--release-dir", "/opt/factory-release"]
+
+FROM runtime AS local
+COPY --from=builder /app/target/release/factory /usr/local/bin/factory

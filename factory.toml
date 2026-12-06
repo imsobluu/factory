@@ -1,0 +1,108 @@
+version = 2
+
+[factory]
+default_builder = "codex"
+default_blueprint = "feature"
+max_repairs = 2
+max_review_fixes = 1
+default_concurrency = 3
+heavy_build_slots = 1
+light_build_slots = 2
+cargo_build_jobs = 4
+holdouts_dir = "~/.local/share/factory/holdouts"
+hydrate_worktrees = true
+sandbox_mode = "strict" # strict (fail-closed) | disabled (only via explicit CLI flag)
+lease_ttl_sec = 90
+heartbeat_interval_sec = 20
+
+[proxy]
+enabled = true
+bind = "127.0.0.1:0"
+max_mcp_tools = 15
+
+[server]
+bind = "127.0.0.1:8787"
+
+[review]
+default_cli = "codex"
+cross_model_diversity = true
+structured_output = true
+default_timeout_sec = 300
+
+[review.roles.change]
+label = "Change Reviewer"
+cli = "codex"
+effort = "high"
+
+[review.roles.security]
+label = "Security Reviewer"
+cli = "codex"
+effort = "high"
+
+[review.roles.qa]
+label = "QA Reviewer"
+cli = "codex"
+effort = "medium"
+
+[review.roles.design]
+label = "Design Reviewer"
+cli = "codex"
+effort = "medium"
+
+# Fleet devices. Machine-specific local paths, private repos, and tokens belong in gitignored
+# factory.local.toml (or your private Coordinator factory.toml).
+[fleet.devices.oracle-arm64]
+label = "Coordinator-Linux-ARM64"
+os = "linux"
+arch = "arm64"
+role = "coordinator+worker"
+tags = ["os:linux", "arch:arm64", "rust", "node", "python"]
+max_concurrency = 2
+
+[fleet.devices.macbook-pro]
+label = "Workstation-macOS"
+os = "macos"
+arch = "arm64"
+role = "worker"
+tags = ["os:macos", "arch:arm64", "rust", "node", "python", "playwright", "intermittent"]
+max_concurrency = 2
+
+[fleet.devices.linux-workstation]
+label = "Workstation-Linux"
+os = "linux"
+arch = "x86_64"
+role = "worker"
+tags = ["os:linux", "arch:x86_64", "rust", "node", "python", "intermittent"]
+max_concurrency = 2
+
+[fleet.devices.windows-laptop]
+label = "Laptop-Windows"
+os = "windows"
+arch = "x86_64"
+role = "worker"
+tags = ["os:windows", "arch:x86_64", "rust", "node", "python", "intermittent"]
+max_concurrency = 2
+
+[repos.factory]
+path = "."
+host = "github"
+remote_pattern = "imsobluu/factory"
+public = true
+default_branch = "main"
+build_class = "heavy-rust"
+required_tags = ["rust"]
+risk_tier = "t2"
+ui_globs = ["ui/**"]
+security_globs = [
+  "Cargo.toml",
+  "factory.toml",
+  "crates/factory-sandbox/**",
+  "crates/factory-proxy/**",
+  "crates/factory-verify/**",
+  "crates/factory-server/**",
+  "config/**",
+  "scripts/**",
+  ".github/**",
+  ".gitleaks.toml",
+]
+notes = "Rust workspace Software Factory (Coordinator, Worker, Sandbox, Proxy, Verify, Proof UI). Enforce zero ambient credentials in sandboxes, fail-closed isolation, tree-SHA sealing, and no auto-merge without explicit policy."

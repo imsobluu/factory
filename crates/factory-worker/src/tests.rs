@@ -1,0 +1,868 @@
+use super::*;
+#[path = "../../test_support/seatbelt.rs"]
+mod seatbelt;
+
+use factory_core::*;
+use factory_store::SqliteStore;
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    time::Duration,
+};
+
+fn script(path: &Path, contents: &str) {
+    fs::write(path, format!("#!/bin/sh\nset -eu\n{contents}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn isolated(case: &str) {
+    let dir = if case == "remote" {
+        // Strict bwrap gives the fixture a private /tmp.
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        fs::create_dir_all(&target).unwrap();
+        tempfile::tempdir_in(target).unwrap()
+    } else {
+        tempfile::tempdir().unwrap()
+    };
+    let bin = dir.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let mut paths = vec![bin.clone()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::fixture_process", "--nocapture"])
+        .env("WORKER_FIXTURE_CASE", case)
+        .env("WORKER_FIXTURE_ROOT", dir.path())
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", dir.path())
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{case}\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+macro_rules! cases {
+    ($($case:ident),*)=>{$(#[test] fn $case(){isolated(stringify!($case));})*};
+}
+cases!(
+    feature,
+    bugfix,
+    green_repro,
+    budget,
+    infra,
+    symptom,
+    absent_symptom,
+    tree_mutation,
+    branch_drift,
+    remote,
+    review_fix,
+    altered_test,
+    resume,
+    fleet,
+    gitlab_draft,
+    zero_budget,
+    invalid_budget,
+    security,
+    slow_scanner,
+    claude,
+    tamper,
+    compact,
+    ignored_repro
+);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn fixture_process() {
+    let Ok(case) = std::env::var("WORKER_FIXTURE_CASE") else {
+        return;
+    };
+    let root = PathBuf::from(std::env::var_os("WORKER_FIXTURE_ROOT").unwrap())
+        .canonicalize()
+        .unwrap();
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("scripts")).unwrap();
+    let g = |args: &[&str]| runner::git(&repo, args).unwrap();
+    g(&["init", "-qb", "main"]);
+    g(&["config", "user.name", "fixture"]);
+    g(&["config", "user.email", "fixture@example.com"]);
+    fs::write(repo.join("value"), "base\n").unwrap();
+    fs::write(repo.join(".gitignore"), ".local-state\n").unwrap();
+    script(
+        &repo.join("scripts/verify.sh"),
+        "test -n \"$FACTORY_PORT_BASE\"; if [ -f assigned-port ]; then grep -qx \"$FACTORY_PORT_BASE\" assigned-port || exit 1; fi; if [ -f tests/value.sh ]; then sh tests/value.sh; fi",
+    );
+    g(&["add", "-A"]);
+    g(&["commit", "-qm", "base"]);
+    g(&["remote", "add", "origin", repo.to_str().unwrap()]);
+    let mut cfg = FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap();
+    let rc = cfg.repos.get_mut("factory").unwrap();
+    rc.path = repo.clone();
+    rc.required_tags.clear();
+    rc.remote_pattern = None;
+    if case == "gitlab_draft" {
+        rc.host = GitHost::Gitlab;
+    }
+    let holdouts = root.join("holdouts");
+    fs::create_dir_all(holdouts.join("factory")).unwrap();
+    cfg.factory.holdouts_dir = holdouts.clone();
+    cfg.factory.hydrate_worktrees = case == "resume";
+    cfg.factory.heartbeat_interval_sec = 1;
+    cfg.proxy.enabled = matches!(case.as_str(), "feature" | "zero_budget" | "invalid_budget");
+    let holdout = match case.as_str() {
+        "budget" => "exit 1",
+        "infra" => "echo private-diagnostic; exit 3",
+        "symptom" => {
+            "if [ ! -f repaired ]; then echo private-diagnostic; echo user-visible-symptom > \"$FACTORY_SYMPTOM_FILE\"; exit 1; fi"
+        }
+        "absent_symptom" => {
+            "if [ ! -f repaired ]; then echo private-diagnostic; rm -f \"$FACTORY_SYMPTOM_FILE\"; exit 1; fi"
+        }
+        "tree_mutation" => "echo changed-by-check > mutation",
+        "feature" => "echo artifact > \"$FACTORY_EVIDENCE_DIR/evidence.txt\"",
+        _ => "exit 77",
+    };
+    script(&holdouts.join("factory/run.sh"), holdout);
+    let bin = root.join("bin");
+    if case == "gitlab_draft" {
+        script(
+            &bin.join("glab"),
+            "case \"$*\" in 'mr create --draft '*) echo 'https://fixture.invalid/merge_requests/1';; *) exit 1;; esac",
+        );
+        script(&bin.join("gh"), "exit 78");
+    }
+    if case == "slow_scanner" {
+        cfg.factory.lease_ttl_sec = 3;
+        let real = factory_sandbox::find_on_path("gitleaks").unwrap();
+        script(
+            &bin.join("gitleaks"),
+            &format!(
+                "if [ \"$1\" = version ]; then sleep 4; fi\nexec '{}' \"$@\"",
+                real.display()
+            ),
+        );
+    }
+    let normal = "echo patched > value";
+    let mut builder=match case.as_str(){
+        "fleet"=>r#"echo "$FACTORY_PORT_BASE" > assigned-port"#,
+        "tamper"=>"echo exit 0 > scripts/verify.sh",
+        "compact"=>r#"case "$prompt" in *fixture-repeated-block*) echo lint-rule > lint.rb;; *) exit 1;; esac"#,
+        "branch_drift"=>"git switch -qc wrong",
+        "remote"=>"sleep 2; echo patched > value",
+        "budget"=>"echo invoked >> value",
+        "ignored_repro"=>r#"mkdir -p tests; echo 'test ! -f .local-state' > tests/value.sh; touch .local-state"#,
+        "green_repro"=>r#"mkdir -p tests; echo 'exit 0' > tests/value.sh"#,
+        "bugfix"|"altered_test"|"security"=>r#"case "$prompt" in
+            *'Write a minimal failing'*) mkdir -p tests; echo 'grep -qx patched value' > tests/value.sh ;;
+            *) echo patched > value ;;
+            esac"#,
+        "review_fix"=>r#"case "$prompt" in *'Address these concrete BLOCK'*) echo done > reviewed ;; *) echo patched > value ;; esac"#,
+        "symptom"=>r#"case "$prompt" in
+            *private-diagnostic*) exit 41 ;;
+            *'Repair the following'*) case "$prompt" in *user-visible-symptom*) touch repaired ;; *) exit 42 ;; esac ;;
+            *) echo patched > value ;;
+            esac"#,
+        "absent_symptom"=>r#"case "$prompt" in *private-diagnostic*) exit 41 ;; *'Repair the following'*) touch repaired ;; *) echo patched > value ;; esac"#,
+        _=>normal,
+    }.to_owned();
+    if case == "altered_test" {
+        builder.push_str("\ncase \"$prompt\" in *'Write a minimal failing'*) ;; *) echo 'exit 0' > tests/value.sh ;; esac");
+    }
+    if case == "feature" {
+        builder.push_str("\n[ \"$OPENAI_API_KEY\" = \"$FACTORY_PROXY_NONCE\" ] && [ \"$ANTHROPIC_API_KEY\" = \"$FACTORY_PROXY_NONCE\" ] || exit 70");
+    }
+    if case == "budget" {
+        builder.push_str("\necho '{\"usage\":{\"input_tokens\":1,\"output_tokens\":1},\"total_cost_usd\":1}' >&2");
+    }
+    script(&bin.join("codex"), &format!("prompt=$(cat)\n{builder}"));
+    let pass = r#"echo '{"verdict":"PASS","summary":"ok","findings":[]}'"#;
+    let review = if case == "remote" {
+        format!("touch '{}'\n{pass}", bin.join("review-started").display())
+    } else if case == "review_fix" {
+        format!(
+            "if [ ! -f reviewed ]; then echo '{{\"verdict\":\"BLOCK\",\"summary\":\"issue\",\"findings\":[{{\"severity\":\"BLOCK\",\"file\":\"value\",\"line\":1,\"title\":\"missing\",\"detail\":\"add assertion\"}}]}}'; else {pass}; fi"
+        )
+    } else {
+        pass.into()
+    };
+    script(&bin.join("claude"), &format!("cat >/dev/null\n{review}"));
+    if case == "claude" {
+        script(
+            &bin.join("claude"),
+            r#"case "$*" in *'--permission-mode acceptEdits'*'--output-format text'*) ;; *) exit 1;; esac
+cat >/dev/null; echo patched > value"#,
+        );
+        script(
+            &bin.join("codex"),
+            r#"cat >/dev/null
+while [ "$1" != -o ]; do shift; done
+echo '{"verdict":"PASS","summary":"ok","findings":[]}' > "$2" "#,
+        );
+    }
+    let kind = if matches!(
+        case.as_str(),
+        "bugfix" | "green_repro" | "altered_test" | "ignored_repro"
+    ) {
+        BlueprintKind::Bugfix
+    } else if case == "compact" {
+        BlueprintKind::Compact
+    } else if case == "security" {
+        BlueprintKind::Security
+    } else {
+        BlueprintKind::Feature
+    };
+    let mut run = NewRun::new(
+        "factory",
+        "fixture change",
+        kind,
+        RiskTier::T1,
+        AgentCli::Codex,
+    );
+    if case == "claude" {
+        run.builder = AgentCli::Claude;
+    }
+    run.options.unsafe_no_sandbox = case != "remote"
+        && (case != "feature" || !cfg!(target_os = "macos") || seatbelt::seatbelt_blocked());
+    if case == "budget" {
+        run.options.budget.max_budget_usd = Some(0.5);
+        run.options.execution.no_gate = true;
+    }
+    if case == "zero_budget" {
+        run.options.budget.max_budget_usd = Some(0.0);
+    }
+    if case == "invalid_budget" {
+        run.options.execution.no_proxy = true;
+        run.options.budget.max_budget_usd = Some(1.);
+    }
+    run.options.draft_pr = case == "gitlab_draft";
+    let store = Arc::new(SqliteStore::open(root.join("db")).unwrap());
+    if case == "compact" {
+        let seed = NewRun::new(
+            "factory",
+            "prior review",
+            BlueprintKind::Feature,
+            RiskTier::T1,
+            AgentCli::Claude,
+        );
+        store.enqueue(&seed).unwrap();
+        let reg = crate::remote::registration("fixture-seed", &cfg);
+        store.register_worker(&reg).unwrap();
+        let lease = store
+            .acquire_lease(seed.run_id, "fixture-seed", 30)
+            .unwrap()
+            .unwrap();
+        let turn = Turn {
+            turn_id: Uuid::new_v4(),
+            role: TurnRole::Reviewer(ReviewRole::Change),
+            cli: AgentCli::Codex,
+            model: String::new(),
+            effort: None,
+            verdict: Some(ReviewVerdict::Block),
+            usage: UsageMetrics::default(),
+        };
+        store
+            .record_turn(
+                &lease,
+                &turn,
+                &[StructuredFinding {
+                    severity: FindingSeverity::Block,
+                    file: "value".into(),
+                    line: 1,
+                    title: "fixture-repeated-block".into(),
+                    detail: "missing rule".into(),
+                }],
+            )
+            .unwrap();
+        store.complete_run(&lease, RunStatus::Block, None).unwrap();
+    }
+    let cfg = Arc::new(cfg);
+    if case == "remote" {
+        return remote_fixture(&root, cfg, run, store).await;
+    }
+    let opts = RunTaskOptions::new(root.clone(), cfg, run.clone());
+    if case == "invalid_budget" {
+        let err = run_factory_task(opts, store.as_ref()).await.unwrap_err();
+        assert!(matches!(err, WorkerError::Invalid(s) if s.contains("proxy accounting")));
+        assert!(store.turns(run.run_id).unwrap().is_empty());
+        assert!(store.get_run(run.run_id).unwrap().is_none());
+        return;
+    }
+    if case == "fleet" {
+        let jobs = (0..2)
+            .map(|_| {
+                let mut r = run.clone();
+                r.run_id = Uuid::new_v4();
+                r.worktree_key = r.run_id.to_string();
+                FleetTaskSpec { request: r }
+            })
+            .collect();
+        let mut opts = opts;
+        Arc::make_mut(&mut opts.config).factory.heavy_build_slots = 2;
+        let outcomes = run_factory_fleet(opts, jobs, store.clone()).await.unwrap();
+        let ports = outcomes
+            .into_iter()
+            .map(|r| {
+                let r = r.unwrap();
+                assert_eq!(r.proof.status, RunStatus::Pass);
+                fs::read_to_string(
+                    root.join("worktrees/factory")
+                        .join(r.proof.run_id.to_string())
+                        .join("assigned-port"),
+                )
+                .unwrap()
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ports.len(), 2);
+        return;
+    }
+    let result = if case == "resume" {
+        store.enqueue(&run).unwrap();
+        let meta = factory_verify::create_worktree(
+            &root.join("worktrees"),
+            "factory",
+            opts.config.repos.get("factory").unwrap(),
+            run.run_id,
+            "prior attempt",
+            "factory",
+        )
+        .unwrap();
+        fs::write(meta.worktree_dir.join("prior"), "existing changes").unwrap();
+        for file in ["pyproject.toml", "uv.lock"] {
+            fs::write(meta.worktree_dir.join(file), "").unwrap();
+        }
+        script(&bin.join("uv"), "touch hydration-ran");
+        let result = resume_factory_task(ResumeTaskOptions { options: opts }, store.as_ref())
+            .await
+            .unwrap();
+        assert!(!meta.worktree_dir.join("hydration-ran").exists());
+        assert!(
+            store
+                .events(run.run_id)
+                .unwrap()
+                .iter()
+                .any(|e| e.phase == RunPhase::Hydrating && e.message.contains("hydration skipped"))
+        );
+        result
+    } else {
+        run_factory_task(opts, store.as_ref()).await.unwrap()
+    };
+    let p = &result.proof;
+    let turns = store.turns(run.run_id).unwrap();
+    let builders = turns.iter().filter(|t| t.role == TurnRole::Builder).count();
+    if case == "gitlab_draft" {
+        assert!(p.pr_url.as_ref().unwrap().contains("merge_requests"));
+        assert_eq!(
+            Some(g(&["rev-parse", p.branch.as_ref().unwrap()])),
+            p.commit_sha
+        );
+    }
+    let expected = match case.as_str() {
+        "zero_budget" => {
+            assert!(turns.is_empty());
+            RunStatus::BudgetExceeded
+        }
+        "green_repro" | "ignored_repro" => {
+            assert_eq!(builders, 2);
+            assert_eq!(p.repro.base_failed, Some(false));
+            RunStatus::FailRepro
+        }
+        "budget" => {
+            assert_eq!(builders, 1);
+            assert_eq!(turns.len(), 1);
+            assert_eq!(p.cost.total_usd, 1.);
+            RunStatus::BudgetExceeded
+        }
+        "infra" => {
+            assert_eq!(builders, 1);
+            assert!(p.holdout.infra_error);
+            RunStatus::InfraError
+        }
+        "tree_mutation" => RunStatus::FailTreeMutated,
+        "tamper" => {
+            assert!(!p.verify.tamper_ok);
+            RunStatus::FailVerify
+        }
+        "branch_drift" => RunStatus::FailBranchDrift,
+        "altered_test" => {
+            assert_eq!(p.repro.patched_passed, Some(false));
+            RunStatus::FailVerify
+        }
+        "symptom" | "absent_symptom" | "review_fix" => {
+            assert_eq!(builders, 2);
+            RunStatus::Pass
+        }
+        _ => RunStatus::Pass,
+    };
+    assert_eq!(
+        p.status,
+        expected,
+        "{}",
+        fs::read_to_string(result.run_dir.join("report.md")).unwrap()
+    );
+    if p.status == RunStatus::Pass {
+        let wt = root.join("worktrees/factory").join(run.run_id.to_string());
+        assert_eq!(
+            Some(runner::git(&wt, &["rev-parse", "HEAD^{tree}"]).unwrap()),
+            p.verified_tree_sha
+        );
+        assert_eq!(
+            Some(runner::git(&wt, &["rev-parse", "HEAD"]).unwrap()),
+            p.commit_sha
+        );
+        assert!(p.review.ok && p.verify.ok && p.holdout.ok);
+        assert!(p.review.results.iter().all(|r| r.cli != run.builder));
+    } else {
+        assert!(p.commit_sha.is_none());
+    }
+    if matches!(case.as_str(), "bugfix" | "security") {
+        assert_eq!(
+            (p.repro.base_failed, p.repro.patched_passed),
+            (Some(true), Some(true))
+        );
+    }
+    if case == "review_fix" {
+        assert_eq!(
+            store
+                .findings(None, Some(run.run_id), Some(FindingSeverity::Block), 100)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    if case == "feature" {
+        assert_eq!(p.holdout.evidence.len(), 1);
+    }
+    let file = fs::read(result.run_dir.join("proof-packet.json")).unwrap();
+    assert_eq!(
+        store
+            .get_artifact(&result.artifact_sha)
+            .unwrap()
+            .unwrap()
+            .bytes,
+        file
+    );
+    assert_eq!(serde_json::from_slice::<ProofPacket>(&file).unwrap(), *p);
+    assert_eq!(
+        store
+            .get_run(run.run_id)
+            .unwrap()
+            .unwrap()
+            .proof_packet
+            .as_ref(),
+        Some(p)
+    );
+    assert!(
+        store
+            .workers(5, 10)
+            .unwrap()
+            .iter()
+            .all(|w| w.active_run_id.is_none())
+    );
+}
+
+async fn remote_fixture(
+    root: &Path,
+    cfg: Arc<FactoryConfig>,
+    run: NewRun,
+    store: Arc<SqliteStore>,
+) {
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let executable = root.join("fixture-factory");
+    fs::write(&executable, "old fixture image").unwrap();
+    let asset = upgrade::release_asset().ok();
+    let next = b"new fixture image";
+    let blocked = seatbelt::seatbelt_blocked();
+    let (expected_status, expected_turns, min_beats, min_events) = if blocked {
+        (RunStatus::Error, 1, 1, 2)
+    } else {
+        (RunStatus::Pass, 2, 2, 4)
+    };
+    let id = run.run_id;
+    let update = asset.map(|name| ReleaseManifest {
+        target_version: "next-fixture-build".into(),
+        sha256: [(name.into(), sha256(next))].into(),
+    });
+    let remote = RemoteWorkerConfig {
+        server: format!("http://{}", listener.local_addr().unwrap()),
+        token: Some("fixture-bearer".into()),
+        worker_id: "fixture-worker".into(),
+        config: cfg,
+        factory_root: root.into(),
+        poll_interval: Duration::from_millis(20),
+        upgrade_executable: asset.map(|_| executable.clone()),
+        extra_tags: vec![],
+    };
+    let done = Arc::new(tokio::sync::Notify::new());
+    let wait = done.clone();
+    let server = tokio::spawn(async move {
+        let coordinator = SqliteStore::open(root_db_for_mock()).unwrap();
+        coordinator.enqueue(&run).unwrap();
+        let mut beats = 0;
+        let mut events = 0;
+        let mut claimed = None::<Lease>;
+        let mut retry_turn = true;
+        let mut retry_completion = true;
+        let mut completed = false;
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut io = BufReader::new(stream);
+            let mut request = String::new();
+            if io.read_line(&mut request).await.unwrap() == 0 {
+                continue;
+            }
+            let mut headers = String::new();
+            loop {
+                let mut l = String::new();
+                io.read_line(&mut l).await.unwrap();
+                if l == "\r\n" {
+                    break;
+                }
+                headers.push_str(&l.to_ascii_lowercase());
+            }
+            if request.starts_with("GET / ") {
+                io.get_mut()
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                continue;
+            }
+            assert!(
+                headers.contains("authorization: bearer fixture-bearer"),
+                "fixture request {request:?}, header names {:?}",
+                headers
+                    .lines()
+                    .map(|s| s.split(':').next())
+                    .collect::<Vec<_>>()
+            );
+            if let Some(asset) = asset
+                && request.starts_with(&format!("GET /api/v1/release/next-fixture-build/{asset} "))
+            {
+                assert!(completed, "upgraded before completion was acknowledged");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    next.len()
+                );
+                io.get_mut().write_all(response.as_bytes()).await.unwrap();
+                io.get_mut().write_all(next).await.unwrap();
+                break;
+            }
+            let size: usize = headers
+                .lines()
+                .find_map(|s| s.strip_prefix("content-length: "))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut bytes = vec![0; size];
+            io.read_exact(&mut bytes).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let value = match request
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .rsplit('/')
+                .next()
+                .unwrap()
+            {
+                "register" => {
+                    coordinator
+                        .register_worker(&serde_json::from_value(body).unwrap())
+                        .unwrap();
+                    json!({})
+                }
+                "claim" => {
+                    let Some(c) = coordinator
+                        .claim_next_run("fixture-worker", &[], 90)
+                        .unwrap()
+                    else {
+                        io.get_mut()
+                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                            .await
+                            .unwrap();
+                        continue;
+                    };
+                    claimed = Some(c.lease.clone());
+                    json!(c)
+                }
+                "heartbeat" => {
+                    let leases = body["leases"].as_array().unwrap();
+                    for lease in leases {
+                        let l: Lease = serde_json::from_value(lease.clone()).unwrap();
+                        assert_eq!(l.token, claimed.as_ref().unwrap().token);
+                        coordinator.renew_lease(&l, 90).unwrap();
+                        beats += 1;
+                    }
+                    // Advertise during active beats too to verify the worker's own idle guard.
+                    let advertised = update.as_ref().filter(|_| claimed.is_some());
+                    json!({"leases":leases,"lost_run_ids":[],"lease_ttl_sec":90,"update":advertised})
+                }
+                "turns" => {
+                    let lease = serde_json::from_value(body["lease"].clone()).unwrap();
+                    coordinator
+                        .record_turn(
+                            &lease,
+                            &serde_json::from_value(body["turn"].clone()).unwrap(),
+                            &serde_json::from_value::<Vec<_>>(body["findings"].clone()).unwrap(),
+                        )
+                        .unwrap();
+                    if retry_turn {
+                        assert!(
+                            !root_db_for_mock()
+                                .with_file_name("bin/review-started")
+                                .exists()
+                        );
+                        retry_turn = false;
+                        io.get_mut().write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                        continue;
+                    }
+                    json!(coordinator.get_run(run.run_id).unwrap().unwrap().usage)
+                }
+                "events" => {
+                    assert_eq!(
+                        body["lease"]["token"],
+                        json!(claimed.as_ref().unwrap().token)
+                    );
+                    events += 1;
+                    json!({})
+                }
+                "complete" => {
+                    assert_eq!(coordinator.turns(run.run_id).unwrap().len(), expected_turns);
+                    if retry_completion {
+                        retry_completion = false;
+                        io.get_mut().write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                        continue;
+                    }
+                    assert_eq!(body["status"], json!(expected_status));
+                    assert_eq!(body["proof"]["run_id"], json!(run.run_id));
+                    assert_eq!(body["turns"].as_array().unwrap().len(), expected_turns);
+                    let lease = claimed.as_ref().unwrap();
+                    for t in body["turns"].as_array().unwrap() {
+                        coordinator
+                            .record_turn(
+                                lease,
+                                &serde_json::from_value(t["turn"].clone()).unwrap(),
+                                &serde_json::from_value::<Vec<StructuredFinding>>(
+                                    t["findings"].clone(),
+                                )
+                                .unwrap(),
+                            )
+                            .unwrap();
+                    }
+                    coordinator
+                        .complete_run(
+                            lease,
+                            expected_status,
+                            Some(&serde_json::from_value(body["proof"].clone()).unwrap()),
+                        )
+                        .unwrap();
+                    assert!(beats >= min_beats && events >= min_events);
+                    completed = true;
+                    json!({})
+                }
+                _ => panic!("unexpected {request}"),
+            };
+            let json = value.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            );
+            io.get_mut().write_all(response.as_bytes()).await.unwrap();
+            if completed && asset.is_none() {
+                done.notify_one();
+                break;
+            }
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(35),
+        run_remote_worker(remote, store.clone(), wait.notified()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.await.unwrap();
+    if blocked {
+        let turns = store.turns(id).unwrap();
+        let log = root.join(format!("runs/factory-{id}/turn-{}.log", turns[0].turn_id));
+        assert!(
+            fs::read_to_string(log)
+                .unwrap()
+                .contains(seatbelt::SEATBELT_REJECTION)
+        );
+        let wt = root.join("worktrees/factory").join(id.to_string());
+        assert_eq!(fs::read_to_string(wt.join("value")).unwrap(), "base\n");
+    }
+    if asset.is_some() {
+        assert_eq!(fs::read(executable).unwrap(), next);
+    }
+}
+fn root_db_for_mock() -> PathBuf {
+    PathBuf::from(std::env::var_os("WORKER_FIXTURE_ROOT").unwrap()).join("coordinator.sqlite")
+}
+
+#[tokio::test]
+async fn builder_records_incremental_proxy_usage() {
+    use factory_proxy::{ProxyConfigRuntime, ProxyServer};
+    use std::{collections::BTreeMap, os::unix::process::ExitStatusExt, process::Output};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut calls = 0;
+        while calls < 2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut io = BufReader::new(stream);
+            let mut line = String::new();
+            io.read_line(&mut line).await.unwrap();
+            if !line.starts_with("POST /v1/responses ") {
+                continue;
+            }
+            let mut size = 0;
+            loop {
+                line.clear();
+                if io.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    size = n.trim().parse().unwrap();
+                }
+            }
+            io.read_exact(&mut vec![0u8; size]).await.unwrap();
+            let body = r#"{"model":"gpt-5","usage":{"input_tokens":12,"output_tokens":3}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            io.get_mut().write_all(response.as_bytes()).await.unwrap();
+            calls += 1;
+        }
+    });
+    struct MeteredBackend;
+    impl SandboxBackend for MeteredBackend {
+        fn platform(&self) -> SandboxPlatform {
+            SandboxPlatform::MacOsSeatbelt
+        }
+        fn run<'a>(
+            &'a self,
+            spec: &'a SandboxSpec,
+            cmd: SandboxedCommand,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = std::result::Result<Output, SandboxError>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                let SandboxNetwork::ProxyOnly(addr) = spec.policy.network else {
+                    panic!("missing proxy fence")
+                };
+                assert_eq!(cmd.env["FACTORY_PROXY_NONCE"], cmd.env["OPENAI_API_KEY"]);
+                assert!(
+                    cmd.args
+                        .iter()
+                        .any(|a| a == "--dangerously-bypass-approvals-and-sandbox")
+                );
+                assert_eq!(cmd.stdin.as_deref(), Some(b"fixture".as_slice()));
+                let response = reqwest::Client::new()
+                    .post(format!("http://{addr}/openai/v1/responses"))
+                    .bearer_auth(&cmd.env["OPENAI_API_KEY"])
+                    .json(&serde_json::json!({"model":"gpt-5"}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                response.bytes().await.unwrap();
+                Ok(Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: cmd.env["FACTORY_PROXY_NONCE"].as_bytes().to_vec(),
+                    stderr: vec![],
+                })
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = ProxyConfigRuntime::new(([127, 0, 0, 1], 0).into());
+    let total = BudgetPolicy {
+        max_budget_usd: Some(1.),
+    };
+    runtime.budget = total.remaining(0.75);
+    runtime.pricing.set(
+        "gpt-5",
+        factory_proxy::ModelPrice {
+            input_per_mtok: 0.,
+            output_per_mtok: 125000. / 3.,
+        },
+    );
+    runtime.openai_upstream = upstream;
+    runtime.openai_api_key = Some("fixture-upstream".into());
+    let proxy = ProxyServer::start(runtime).await.unwrap();
+    let spec = SandboxSpec {
+        worktree: dir.path().into(),
+        policy: SandboxPolicy {
+            mode: SandboxMode::Strict,
+            readable: vec![],
+            writable: vec![],
+            deny_read: vec![],
+            deny_write: vec![],
+            network: SandboxNetwork::Denied,
+        },
+    };
+    let log = dir.path().join("turn.log");
+    let env = BTreeMap::new();
+    let mut opts = BuilderTurnOptions {
+        cli: AgentCli::Codex,
+        prompt: "fixture",
+        model: None,
+        effort: None,
+        budget: BudgetPolicy::default(),
+        spent_usd: 0.,
+        spec: &spec,
+        proxy_server: Some(&proxy),
+        tool_env: &env,
+        log_path: &log,
+        timeout: Duration::from_secs(5),
+    };
+    for _ in 0..2 {
+        let turn = run_builder_turn(&opts, &MeteredBackend).await.unwrap();
+        assert_eq!(turn.status, RunStatus::Pass);
+        assert_eq!((turn.usage.input_tokens, turn.usage.output_tokens), (12, 3));
+        assert!(turn.usage.cost_usd > 0.);
+        assert_eq!(turn.last_message, "[redacted]");
+        opts.spent_usd += turn.usage.cost_usd;
+    }
+    assert_eq!(0.75 + proxy.usage().cost_usd, 1.);
+    let handle = proxy.handle();
+    let denied = reqwest::Client::new()
+        .post(format!("http://{}/openai/v1/responses", handle.listen_addr))
+        .bearer_auth(handle.nonce)
+        .json(&serde_json::json!({"model":"gpt-5"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::PAYMENT_REQUIRED);
+    opts.budget.max_budget_usd = Some(opts.spent_usd);
+    let stopped = run_builder_turn(&opts, &MeteredBackend).await.unwrap();
+    assert_eq!(stopped.status, RunStatus::BudgetExceeded);
+    assert!(!stopped.launched);
+    assert_eq!(proxy.usage().input_tokens, 24);
+    assert!(
+        !fs::read_to_string(log)
+            .unwrap()
+            .contains(&proxy.handle().nonce)
+    );
+    proxy.shutdown().await;
+    server.await.unwrap();
+}

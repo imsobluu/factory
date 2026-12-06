@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720" role="img" aria-label="Factory — Operator &amp; Proof-Packet Console (Dark Mode) Placeholder">
+  <rect width="1280" height="720" rx="16" fill="#0d1016"/>
+  <rect x="24" y="24" width="1232" height="672" rx="12" fill="#131720" stroke="#252c3b" stroke-width="2" stroke-dasharray="10 8"/>
+  <rect x="48" y="48" width="1184" height="52" rx="8" fill="#1a202d"/>
+  <circle cx="74" cy="74" r="6" fill="#ff5f56"/>
+  <circle cx="94" cy="74" r="6" fill="#ffbd2e"/>
+  <circle cx="114" cy="74" r="6" fill="#27c93f"/>
+  <text x="640" y="79" text-anchor="middle" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14">Factory — Operator &amp; Proof-Packet Telemetry Console (Dark)</text>
+  <rect x="48" y="116" width="1184" height="64" rx="8" fill="#161b26" stroke="#252c3b"/>
+  <rect x="48" y="196" width="280" height="476" rx="8" fill="#161b26" stroke="#252c3b"/>
+  <rect x="344" y="196" width="888" height="476" rx="8" fill="#11151e" stroke="#252c3b"/>
+  <text x="788" y="422" text-anchor="middle" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="28" font-weight="600">Hero Screenshot Placeholder (Dark Mode)</text>
+  <text x="788" y="460" text-anchor="middle" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="16">Replace docs/screenshots/console-dark.svg with a 1280×720 capture of factory server (http://127.0.0.1:8787)</text>
+</svg>

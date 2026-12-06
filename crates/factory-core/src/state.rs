@@ -1,0 +1,377 @@
+use crate::{
+    AgentCli, BlueprintKind, BudgetPolicy, FindingSeverity, IntakeSourceKind, ProofPacket,
+    ReviewRole, ReviewVerdict, RiskTier, RunPhase, RunStatus, StructuredFinding, UsageMetrics,
+    WorkerStatus,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+pub use uuid::Uuid;
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RunOptions {
+    pub draft_pr: bool,
+    pub allow_config_edit: bool,
+    pub unsafe_no_sandbox: bool,
+    pub budget: BudgetPolicy,
+    pub execution: ExecutionOptions,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExecutionOptions {
+    pub base: Option<String>,
+    pub branch: Option<String>,
+    pub reviewer_cli: Option<AgentCli>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub max_repairs: Option<u32>,
+    pub max_review_fixes: Option<u32>,
+    pub timeout_sec: Option<u32>,
+    pub skip_holdout: bool,
+    pub no_gate: bool,
+    pub no_commit: bool,
+    pub no_hydrate: bool,
+    pub no_proxy: bool,
+    pub full: bool,
+    pub ui: bool,
+    pub no_ui: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub compact_findings: Vec<RecurringFinding>,
+}
+impl ExecutionOptions {
+    pub fn validate(
+        &self,
+        draft_pr: bool,
+        builder: AgentCli,
+        diversity: bool,
+    ) -> Result<(), &'static str> {
+        if self.ui && self.no_ui {
+            return Err("choose either --ui or --no-ui");
+        }
+        if draft_pr && (self.no_commit || self.no_gate) {
+            return Err("a draft request requires a reviewed commit");
+        }
+        if self.timeout_sec == Some(0) {
+            return Err("timeout must be positive");
+        }
+        if diversity && self.reviewer_cli == Some(builder) {
+            return Err("cross-model review requires the opposite CLI");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewRun {
+    pub run_id: Uuid,
+    pub repo: String,
+    pub task: String,
+    pub blueprint: BlueprintKind,
+    pub risk_tier: RiskTier,
+    pub builder: AgentCli,
+    pub required_tags: Vec<String>,
+    pub worktree_key: String,
+    pub max_attempts: u32,
+    pub options: RunOptions,
+    pub issue: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunRecord {
+    #[serde(flatten)]
+    pub request: NewRun,
+    pub status: RunStatus,
+    pub phase: RunPhase,
+    pub attempts: u32,
+    pub repairs: u32,
+    pub assigned_worker_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub verified_tree_sha: Option<String>,
+    pub proof_packet: Option<ProofPacket>,
+    pub usage: UsageMetrics,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunEvent {
+    pub sequence: i64,
+    pub run_id: Uuid,
+    pub phase: RunPhase,
+    pub message: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Turn {
+    pub turn_id: Uuid,
+    pub role: TurnRole,
+    pub cli: AgentCli,
+    pub model: String,
+    pub effort: Option<String>,
+    pub verdict: Option<ReviewVerdict>,
+    pub usage: UsageMetrics,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredFinding {
+    pub run_id: Uuid,
+    pub turn_id: Uuid,
+    pub finding: StructuredFinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecurringFinding {
+    pub file: String,
+    pub title: String,
+    pub occurrences: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Artifact {
+    pub sha256: String,
+    pub media_type: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Lease {
+    pub worktree_key: String,
+    pub run_id: Uuid,
+    pub worker_id: String,
+    pub token: Uuid,
+    pub acquired_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClaimedRun {
+    pub run: RunRecord,
+    pub lease: Lease,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerRegistration {
+    pub worker_id: String,
+    pub label: String,
+    pub t3_environment_id: Option<String>,
+    pub os: String,
+    pub arch: String,
+    pub tags: Vec<String>,
+    pub max_concurrency: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerInfo {
+    #[serde(flatten)]
+    pub registration: WorkerRegistration,
+    pub active_run_id: Option<Uuid>,
+    pub last_heartbeat_at: i64,
+    pub status: WorkerStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IntakeEvent {
+    pub source: IntakeSourceKind,
+    pub repo: String,
+    pub external_id: Option<String>,
+    pub title: String,
+    pub detail: String,
+    pub affected_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IntakeDecision {
+    pub fingerprint: String,
+    pub occurrences: u64,
+    pub actionability_score: u8,
+    pub last_run_id: Option<Uuid>,
+    pub queued: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewStats {
+    pub turns: u64,
+    pub blocks: u64,
+    pub block_rate: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoreStats {
+    pub completed: u64,
+    pub passed: u64,
+    pub pass_rate: f64,
+    pub pass_at_one: f64,
+    pub avg_repairs: f64,
+    pub avg_review_fixes: f64,
+    pub total_usage: UsageMetrics,
+    pub builder_cost_usd: f64,
+    pub reviewer_cost_usd: f64,
+    pub reviewers: BTreeMap<ReviewRole, ReviewStats>,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnRole {
+    Builder,
+    Reviewer(ReviewRole),
+}
+
+impl NewRun {
+    pub fn new(
+        repo: impl Into<String>,
+        task: impl Into<String>,
+        blueprint: BlueprintKind,
+        risk_tier: RiskTier,
+        builder: AgentCli,
+    ) -> Self {
+        let run_id = Uuid::new_v4();
+        Self {
+            run_id,
+            repo: repo.into(),
+            task: task.into(),
+            blueprint,
+            risk_tier,
+            builder,
+            required_tags: Vec::new(),
+            worktree_key: run_id.to_string(),
+            max_attempts: 1,
+            options: RunOptions::default(),
+            issue: None,
+        }
+    }
+}
+
+impl IntakeEvent {
+    pub fn fingerprint(&self) -> String {
+        let id = self
+            .external_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let identity = match id {
+            Some(id) => ("id", id, ""),
+            None => (
+                "title",
+                self.title.trim(),
+                self.affected_path.as_deref().unwrap_or("").trim(),
+            ),
+        };
+        // JSON tuple boundaries prevent collisions between concatenated field values.
+        let key = serde_json::json!([self.source, self.repo, identity]);
+        crate::sha256(key.to_string().as_bytes())
+    }
+
+    pub fn actionability_score(&self) -> u8 {
+        let present = |s: &str| u8::from(!s.trim().is_empty());
+        30 * present(&self.title)
+            + 30 * present(&self.detail)
+            + 25 * present(self.affected_path.as_deref().unwrap_or(""))
+            + 15 * present(self.external_id.as_deref().unwrap_or(""))
+    }
+}
+
+/// Blocking coordinator persistence. Use a blocking executor from async request handlers.
+/// Timestamps are UTC Unix seconds. A lease token fences every attempt's worker writes.
+pub trait StateStore: Send + Sync {
+    type Error: std::error::Error + Send + Sync + 'static;
+    fn enqueue(&self, run: &NewRun) -> Result<(), Self::Error>;
+    fn get_run(&self, run_id: Uuid) -> Result<Option<RunRecord>, Self::Error>;
+    fn list_runs(
+        &self,
+        repo: Option<&str>,
+        status: Option<RunStatus>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<RunRecord>, Self::Error>;
+    fn get_latest_by_repo(&self) -> Result<Vec<RunRecord>, Self::Error>;
+    fn cancel_run(&self, run_id: Uuid) -> Result<bool, Self::Error>;
+    fn append_event(
+        &self,
+        lease: &Lease,
+        phase: RunPhase,
+        message: &str,
+    ) -> Result<(), Self::Error>;
+    fn events(&self, run_id: Uuid) -> Result<Vec<RunEvent>, Self::Error>;
+    fn record_turn(
+        &self,
+        lease: &Lease,
+        turn: &Turn,
+        findings: &[StructuredFinding],
+    ) -> Result<(), Self::Error>;
+    fn turns(&self, run_id: Uuid) -> Result<Vec<Turn>, Self::Error>;
+    fn findings(
+        &self,
+        repo: Option<&str>,
+        run_id: Option<Uuid>,
+        severity: Option<FindingSeverity>,
+        limit: u32,
+    ) -> Result<Vec<StoredFinding>, Self::Error>;
+    fn complete_run(
+        &self,
+        lease: &Lease,
+        status: RunStatus,
+        proof: Option<&ProofPacket>,
+    ) -> Result<(), Self::Error>;
+    /// Validate the lease and proof, record every turn and its findings, then complete the run,
+    /// all in one transaction: a rejected completion leaves turns, findings and totals untouched.
+    fn complete_run_with_turns(
+        &self,
+        lease: &Lease,
+        status: RunStatus,
+        proof: Option<&ProofPacket>,
+        turns: &[(Turn, Vec<StructuredFinding>)],
+    ) -> Result<(), Self::Error>;
+
+    fn put_artifact(&self, media_type: &str, bytes: &[u8]) -> Result<String, Self::Error>;
+    fn get_artifact(&self, sha256: &str) -> Result<Option<Artifact>, Self::Error>;
+    /// Keys must include repository, commit, scanner version and policy digest.
+    fn cache_clean_check(&self, key: &str) -> Result<(), Self::Error>;
+    fn has_clean_check(&self, key: &str) -> Result<bool, Self::Error>;
+    fn register_worker(&self, worker: &WorkerRegistration) -> Result<(), Self::Error>;
+    fn heartbeat(&self, worker_id: &str) -> Result<(), Self::Error>;
+    fn workers(
+        &self,
+        stale_after_sec: u32,
+        offline_after_sec: u32,
+    ) -> Result<Vec<WorkerInfo>, Self::Error>;
+    fn claim_next_run(
+        &self,
+        worker_id: &str,
+        worker_tags: &[String],
+        lease_ttl_sec: u32,
+    ) -> Result<Option<ClaimedRun>, Self::Error>;
+    /// Claim a specific queued run under the same capacity, tag and worktree checks.
+    fn acquire_lease(
+        &self,
+        run_id: Uuid,
+        worker_id: &str,
+        lease_ttl_sec: u32,
+    ) -> Result<Option<Lease>, Self::Error>;
+    /// Record or resume a local request and claim it without exposing it to competing pull workers.
+    fn start_local_attempt(
+        &self,
+        run: &NewRun,
+        worker: &str,
+        ttl: u32,
+        resume: bool,
+    ) -> Result<Lease, Self::Error>;
+    fn renew_lease(&self, lease: &Lease, ttl_sec: u32) -> Result<Lease, Self::Error>;
+    /// Abandon an owned attempt and apply the same retry policy as expiration.
+    fn release_lease(&self, lease: &Lease) -> Result<(), Self::Error>;
+    fn reap_expired_leases(&self) -> Result<u64, Self::Error>;
+
+    /// Deduplicate and optionally enqueue in a single transaction.
+    fn record_intake(
+        &self,
+        event: &IntakeEvent,
+        candidate: Option<&NewRun>,
+    ) -> Result<IntakeDecision, Self::Error>;
+    fn get_stats(&self, repo: Option<&str>, days: u32) -> Result<StoreStats, Self::Error>;
+    fn top_recurring_block_findings(
+        &self,
+        repo: Option<&str>,
+        days: u32,
+        limit: u32,
+    ) -> Result<Vec<RecurringFinding>, Self::Error>;
+}

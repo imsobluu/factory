@@ -1,0 +1,256 @@
+use crate::{Result, SqliteStore, StoreError};
+use factory_core::*;
+use rusqlite::{
+    Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
+    types::Type,
+};
+use serde::{Serialize, de::DeserializeOwned};
+use std::{path::Path, sync::MutexGuard};
+
+impl SqliteStore {
+    pub fn has_active_leases(&self, worker_id: Option<&str>) -> Result<bool> {
+        Ok(self.connection()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM leases
+                WHERE expires_at > unixepoch() AND (?1 IS NULL OR worker_id = ?1))",
+            [worker_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let mut db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        const FACTORY_APP_ID: u32 = u32::from_be_bytes(*b"FAC2");
+        let app_id: u32 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+        match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? {
+            0 if app_id == 0 => {
+                // Refuse to adopt an unrecognized SQLite file.
+                if tx.query_row(
+                    "SELECT EXISTS(SELECT 1
+                    FROM sqlite_master
+                    WHERE type='table' AND name NOT LIKE 'sqlite_%')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    return Err(StoreError::Invalid("unrecognized database schema"));
+                }
+                tx.execute_batch(include_str!("schema.sql"))?;
+                tx.pragma_update(None, "application_id", FACTORY_APP_ID)?;
+                tx.pragma_update(None, "user_version", 1)?;
+            }
+            1 if app_id == FACTORY_APP_ID => (),
+            _ => return Err(StoreError::Invalid("unsupported database version")),
+        }
+        tx.commit()?;
+        let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+        if mode != "wal" {
+            return Err(StoreError::Invalid("database requires WAL journal mode"));
+        }
+        Ok(Self {
+            db: std::sync::Mutex::new(db),
+        })
+    }
+
+    /// Fence local cleanup against a concurrent lease acquisition or explicit resume.
+    pub fn with_idle_worktree<T, E>(
+        &self,
+        id: Uuid,
+        f: impl FnOnce(Option<RunRecord>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<Option<T>, E>
+    where
+        E: From<StoreError>,
+    {
+        let mut db = self.connection()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::from)?;
+        let record = get_run(&tx, id)?;
+        if record.as_ref().is_some_and(|r| !r.status.is_terminal()) {
+            return Ok(None);
+        }
+        if let Some(run) = &record {
+            let leased:bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM leases WHERE worktree_key=? AND expires_at>unixepoch())",
+                [&run.request.worktree_key],|r|r.get(0)).map_err(StoreError::from)?;
+            if leased {
+                return Ok(None);
+            }
+        }
+        let result = f(record)?;
+        tx.commit().map_err(StoreError::from)?;
+        Ok(Some(result))
+    }
+
+    pub(crate) fn connection(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.db.lock().map_err(|_| StoreError::Poisoned)
+    }
+
+    pub(crate) fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+}
+
+pub(crate) fn name(value: impl Serialize) -> Result<String> {
+    match serde_json::to_value(value)? {
+        serde_json::Value::String(name) => Ok(name),
+        _ => Err(StoreError::Invalid("expected a string enum")),
+    }
+}
+pub(crate) fn from_name<T: DeserializeOwned>(s: String, i: usize) -> rusqlite::Result<T> {
+    serde_json::from_value(serde_json::Value::String(s)).map_err(|e| bad_column(i, e))
+}
+fn bad_column(i: usize, e: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(i, Type::Text, Box::new(e))
+}
+pub(crate) fn named<T: DeserializeOwned>(r: &Row, i: usize) -> rusqlite::Result<T> {
+    from_name(r.get(i)?, i)
+}
+pub(crate) fn optional_name<T: DeserializeOwned>(r: &Row, i: usize) -> rusqlite::Result<Option<T>> {
+    r.get::<_, Option<String>>(i)?
+        .map(|s| from_name(s, i))
+        .transpose()
+}
+pub(crate) fn json<T: DeserializeOwned>(r: &Row, i: usize) -> rusqlite::Result<T> {
+    serde_json::from_str(&r.get::<_, String>(i)?).map_err(|e| bad_column(i, e))
+}
+fn optional_json<T: DeserializeOwned>(r: &Row, i: usize) -> rusqlite::Result<Option<T>> {
+    r.get::<_, Option<String>>(i)?
+        .map(|s| serde_json::from_str(&s).map_err(|e| bad_column(i, e)))
+        .transpose()
+}
+pub(crate) fn list<T>(
+    db: &Connection,
+    sql: &str,
+    params: impl Params,
+    map: impl FnMut(&Row) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    Ok(db
+        .prepare(sql)?
+        .query_map(params, map)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn enqueue(db: &Connection, run: &NewRun) -> Result<()> {
+    if run.repo.trim().is_empty()
+        || run.task.trim().is_empty()
+        || run.worktree_key.trim().is_empty()
+        || run.max_attempts == 0
+        || run
+            .options
+            .budget
+            .max_budget_usd
+            .is_some_and(|n| !n.is_finite() || n < 0.0)
+    {
+        return Err(StoreError::Invalid("invalid run request"));
+    }
+    db.execute(
+        "INSERT INTO runs(run_id, repo, task, blueprint, risk_tier, builder, required_tags_json,
+            worktree_key, max_attempts, options_json, issue_json)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        params![
+            run.run_id.to_string(),
+            run.repo,
+            run.task,
+            name(run.blueprint)?,
+            name(run.risk_tier)?,
+            name(run.builder)?,
+            serde_json::to_string(&run.required_tags)?,
+            run.worktree_key,
+            run.max_attempts,
+            serde_json::to_string(&run.options)?,
+            run.issue.as_ref().map(serde_json::to_string).transpose()?
+        ],
+    )?;
+    event(db, run.run_id, RunPhase::Queued, "queued")
+}
+
+pub(crate) fn event(db: &Connection, id: Uuid, phase: RunPhase, message: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO run_events(run_id, phase, message) VALUES(?,?,?)",
+        params![id.to_string(), name(phase)?, message],
+    )?;
+    Ok(())
+}
+
+pub(crate) const RUN_COLUMNS: &str =
+    "run_id, repo, task, blueprint, risk_tier, builder, required_tags_json, worktree_key,
+    max_attempts, options_json, issue_json, status, phase, attempts, repairs,
+    assigned_worker_id, created_at, updated_at, verified_tree_sha, proof_packet_json,
+    total_cost_usd, input_tokens, output_tokens";
+pub(crate) fn read_run(r: &Row) -> rusqlite::Result<RunRecord> {
+    Ok(RunRecord {
+        request: NewRun {
+            run_id: named(r, 0)?,
+            repo: r.get(1)?,
+            task: r.get(2)?,
+            blueprint: named(r, 3)?,
+            risk_tier: named(r, 4)?,
+            builder: named(r, 5)?,
+            required_tags: json(r, 6)?,
+            worktree_key: r.get(7)?,
+            max_attempts: r.get(8)?,
+            options: json(r, 9)?,
+            issue: optional_json(r, 10)?,
+        },
+        status: named(r, 11)?,
+        phase: named(r, 12)?,
+        attempts: r.get(13)?,
+        repairs: r.get(14)?,
+        assigned_worker_id: r.get(15)?,
+        created_at: r.get(16)?,
+        updated_at: r.get(17)?,
+        verified_tree_sha: r.get(18)?,
+        proof_packet: optional_json(r, 19)?,
+        usage: usage(r, 20)?,
+    })
+}
+pub(crate) fn usage(r: &Row, i: usize) -> rusqlite::Result<UsageMetrics> {
+    Ok(UsageMetrics {
+        cost_usd: r.get(i)?,
+        input_tokens: r.get(i + 1)?,
+        output_tokens: r.get(i + 2)?,
+    })
+}
+pub(crate) fn get_run(db: &Connection, id: Uuid) -> Result<Option<RunRecord>> {
+    Ok(db
+        .query_row(
+            &format!("SELECT {RUN_COLUMNS} FROM runs WHERE run_id=?"),
+            [id.to_string()],
+            read_run,
+        )
+        .optional()?)
+}
+pub(crate) const TURN_COLUMNS: &str =
+    "turn_id, role, cli, model, effort, verdict, cost_usd, input_tokens, output_tokens";
+pub(crate) fn read_turn(r: &Row) -> rusqlite::Result<Turn> {
+    let role: String = r.get(1)?;
+    let role = if role == "builder" {
+        TurnRole::Builder
+    } else {
+        TurnRole::Reviewer(from_name(role, 1)?)
+    };
+    Ok(Turn {
+        turn_id: named(r, 0)?,
+        role,
+        cli: named(r, 2)?,
+        model: r.get(3)?,
+        effort: r.get(4)?,
+        verdict: optional_name(r, 5)?,
+        usage: usage(r, 6)?,
+    })
+}
+pub(crate) const FINDING_COLUMNS: &str = "severity,file,line,title,detail";
+pub(crate) fn read_finding(r: &Row) -> rusqlite::Result<StructuredFinding> {
+    Ok(StructuredFinding {
+        severity: named(r, 0)?,
+        file: r.get(1)?,
+        line: r.get(2)?,
+        title: r.get(3)?,
+        detail: r.get(4)?,
+    })
+}
