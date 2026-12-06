@@ -10,11 +10,17 @@ import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import {
+  clearSavedToken,
   DEFAULT_COORDINATOR_URL,
   getCoordinatorUrl,
+  getSavedToken,
+  isMacPlatform,
   isTauriDesktop,
   normalizeCoordinatorUrl,
+  notifyRunComplete,
   setCoordinatorUrl as saveDesktopCoordinatorUrl,
+  setSavedToken,
+  updateTrayStatus,
 } from './lib/desktop';
 import { FactoryProvider, useFactory } from './store/FactoryContext';
 import type { BlueprintKind, RiskTier } from './types/factory';
@@ -73,6 +79,7 @@ function WorkspaceShell({
     connectionError,
     demoMode,
     setDemoMode,
+    status,
     filteredRuns,
     selectedRunId,
     selectRun,
@@ -89,6 +96,13 @@ function WorkspaceShell({
   const [composerOpen, setComposerOpen] = useState(false);
   const [composerDraft, setComposerDraft] = useState<ComposerDraft | null>(null);
   const [compactionRepo, setCompactionRepo] = useState<string | undefined>(undefined);
+
+  const active = demoMode ? 0 : status?.active_runs ?? 0;
+  const queued = demoMode ? 0 : status?.queued_runs ?? 0;
+  const onlineWorkers = demoMode ? 0 : status?.workers_online ?? 0;
+  useEffect(() => {
+    if (isDesktop) void updateTrayStatus(active, queued, onlineWorkers).catch(() => {});
+  }, [isDesktop, active, queued, onlineWorkers]);
 
   const openNewRun = useCallback((draft: ComposerDraft | null = null) => {
     setComposerDraft(draft);
@@ -325,24 +339,40 @@ function WorkspaceShell({
   );
 }
 
+async function persistDesktopToken(token: string): Promise<void> {
+  const saved = token ? await setSavedToken(token) : await clearSavedToken();
+  if (!saved) throw new Error('Keychain storage is unavailable.');
+}
+
 export default function App() {
   const [isDesktop] = useState<boolean>(() => isTauriDesktop());
+  const usesKeychain = isDesktop && isMacPlatform();
   const [coordinatorUrl, setCoordinatorUrl] = useState<string>(() =>
-    isTauriDesktop() ? DEFAULT_COORDINATOR_URL : loadBrowserCoordinatorUrl(),
+    isDesktop ? DEFAULT_COORDINATOR_URL : loadBrowserCoordinatorUrl(),
   );
+  const [desktopReady, setDesktopReady] = useState(!isDesktop);
+  const [initialAuthToken, setInitialAuthToken] = useState<string>();
 
   useEffect(() => {
     if (!isDesktop) return;
     let cancelled = false;
-    void getCoordinatorUrl().then((saved) => {
-      if (!cancelled && saved) {
-        setCoordinatorUrl(saved);
+    async function loadDesktopSettings() {
+      try {
+        const url = await getCoordinatorUrl().catch(() => null);
+        if (cancelled) return;
+        const token = usesKeychain ? await getSavedToken().catch(() => null) : null;
+        if (cancelled) return;
+        if (url) setCoordinatorUrl(url);
+        if (usesKeychain) setInitialAuthToken(token ?? '');
+      } finally {
+        if (!cancelled) setDesktopReady(true);
       }
-    });
+    }
+    void loadDesktopSettings();
     return () => {
       cancelled = true;
     };
-  }, [isDesktop]);
+  }, [isDesktop, usesKeychain]);
 
   const handleSaveCoordinatorUrl = useCallback(
     async (raw: string) => {
@@ -371,8 +401,15 @@ export default function App() {
     [isDesktop],
   );
 
+  if (!desktopReady) return null;
+
   return (
-    <FactoryProvider baseUrl={coordinatorUrl}>
+    <FactoryProvider
+      baseUrl={coordinatorUrl}
+      initialAuthToken={initialAuthToken}
+      persistAuthToken={usesKeychain ? persistDesktopToken : undefined}
+      onRunComplete={isDesktop ? notifyRunComplete : undefined}
+    >
       <WorkspaceShell
         isDesktop={isDesktop}
         coordinatorUrl={coordinatorUrl}

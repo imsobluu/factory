@@ -3,12 +3,13 @@
  *
  * Talks to the desktop shell through `window.__TAURI_INTERNALS__.invoke` so the
  * web bundle never needs `@tauri-apps/api` as a hard dependency. Every helper
- * degrades gracefully in a plain browser: reads resolve to `null`, writes are
- * no-ops that report `false`.
+ * degrades gracefully in a plain browser, with `null` reads and no-op writes.
  *
- * Commands mirror `apps/desktop/src-tauri/src/lib.rs`:
- *   get_desktop_env, get_coordinator_url, set_coordinator_url { url }
+ * Commands mirror `apps/desktop/src-tauri/src/lib.rs`.
  */
+
+import type { RunSummary, StreamEvent } from '../types/factory';
+import { statusMeta } from './format';
 
 export const DEFAULT_COORDINATOR_URL = 'http://127.0.0.1:8787';
 
@@ -125,4 +126,65 @@ export async function setCoordinatorUrl(url: string): Promise<boolean> {
   }
   await invokeDesktop('set_coordinator_url', { url: normalized });
   return true;
+}
+
+export async function updateTrayStatus(active: number, queued: number, onlineWorkers: number): Promise<void> {
+  await invokeDesktop('update_tray_status', { active, queued, onlineWorkers });
+}
+
+export interface RunNotification {
+  runId: string;
+  repo: string;
+  status: string;
+  summary: string;
+}
+
+export async function notifyRunComplete(run: RunNotification): Promise<void> {
+  await invokeDesktop('notify_run_complete', { ...run });
+}
+
+export async function getSavedToken(): Promise<string | null> {
+  const token = await invokeDesktop('get_saved_token');
+  return typeof token === 'string' ? token : null;
+}
+
+export async function setSavedToken(token: string): Promise<boolean> {
+  return await invokeDesktop('set_saved_token', { token }) === true;
+}
+
+export async function clearSavedToken(): Promise<boolean> {
+  return await invokeDesktop('clear_saved_token') === true;
+}
+
+export function createRunCompletionTracker(notify: (run: RunNotification) => Promise<void>) {
+  let previous = new Map<string, RunSummary>();
+  const reported = new Set<string>();
+
+  function complete(runId: string, repo: string, status: string, summary: string) {
+    if (reported.has(runId) || statusMeta(status).isActive) return;
+    const oldest = reported.values().next().value;
+    if (reported.size >= 500 && oldest !== undefined) reported.delete(oldest);
+    reported.add(runId);
+    void notify({ runId, repo, status, summary }).catch(() => {});
+  }
+
+  return {
+    observe(runs: RunSummary[]) {
+      for (const run of runs) {
+        const before = previous.get(run.run_id);
+        if (before && statusMeta(before.status).isActive) {
+          complete(run.run_id, run.repo, run.status, run.task);
+        }
+      }
+      previous = new Map(runs.map((run) => [run.run_id, run]));
+    },
+    event({ type, data }: StreamEvent) {
+      if (type !== 'run_completed' && !(type === 'run_updated' && data.type === 'run_cancelled')) return;
+      const { run_id: id, repo, status } = data;
+      if (typeof id !== 'string' || typeof status !== 'string') return;
+      const before = previous.get(id);
+      const name = typeof repo === 'string' ? repo : before?.repo;
+      if (name) complete(id, name, status, before?.task ?? '');
+    },
+  };
 }

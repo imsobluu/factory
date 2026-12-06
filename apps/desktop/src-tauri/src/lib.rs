@@ -5,6 +5,7 @@ use tauri::{AppHandle, Manager, Url, menu::Menu};
 
 const CONFIG_FILE: &str = "desktop-config.json";
 const DEFAULT_COORDINATOR_URL: &str = "http://127.0.0.1:8787";
+const TRAY_ID: &str = "factory";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,15 +96,133 @@ fn set_coordinator_url(app: AppHandle, url: String) -> Result<(), String> {
         .map_err(|error| format!("Could not save desktop settings: {error}"))
 }
 
+#[tauri::command]
+fn update_tray_status(
+    app: AppHandle,
+    active: u32,
+    queued: u32,
+    online_workers: u32,
+) -> Result<(), String> {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        tray.set_title(Some(format!("{active} active · {queued} queued")))
+            .and_then(|()| {
+                tray.set_tooltip(Some(format!(
+                    "Factory · {active} active · {queued} queued · {online_workers} online workers"
+                )))
+            })
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn notify_run_complete(
+    run_id: String,
+    repo: String,
+    status: String,
+    summary: String,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return tauri::async_runtime::spawn_blocking(move || {
+        macos::notify(&run_id, &repo, &status, &summary)
+    })
+    .await
+    .map_err(|_| "Notification task failed".to_string())?;
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (run_id, repo, status, summary);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn get_saved_token() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    return tauri::async_runtime::spawn_blocking(macos::get_token)
+        .await
+        .map_err(|_| "Keychain read task failed".to_string())?;
+
+    #[cfg(not(target_os = "macos"))]
+    Ok(None)
+}
+
+#[tauri::command]
+async fn set_saved_token(token: String) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    return tauri::async_runtime::spawn_blocking(move || macos::set_token(&token))
+        .await
+        .map_err(|_| "Keychain write task failed".to_string())?;
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = token;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+async fn clear_saved_token() -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    return tauri::async_runtime::spawn_blocking(macos::clear_token)
+        .await
+        .map_err(|_| "Keychain clear task failed".to_string())?;
+
+    #[cfg(not(target_os = "macos"))]
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+mod macos;
+
 pub fn run() -> tauri::Result<()> {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .menu(Menu::default)
         .invoke_handler(tauri::generate_handler![
             get_desktop_env,
             get_coordinator_url,
             set_coordinator_url,
-        ])
-        .run(tauri::generate_context!())
+            update_tray_status,
+            notify_run_complete,
+            get_saved_token,
+            set_saved_token,
+            clear_saved_token,
+        ]);
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .setup(|app| {
+            use tauri::{image::Image, menu::MenuItem, tray::TrayIconBuilder};
+
+            let show = MenuItem::with_id(app, "tray-show", "Show", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "tray-quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &quit])?;
+            TrayIconBuilder::with_id(TRAY_ID)
+                .icon(Image::from_bytes(include_bytes!("../icons/32x32.png"))?)
+                .tooltip("Factory")
+                .menu(&menu)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "tray-show" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.unminimize();
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "tray-quit" => app.exit(0),
+                    _ => {}
+                })
+                .build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main"
+                && let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && window.hide().is_ok()
+            {
+                api.prevent_close();
+            }
+        });
+    builder.run(tauri::generate_context!())
 }
 
 #[cfg(test)]

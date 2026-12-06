@@ -56,6 +56,81 @@ test('URL sanitizer restricts active and network-path schemes', async () => {
   assert.equal(safeUrl('data:image/png;base64,AA==', true), 'data:image/png;base64,AA==');
 });
 
+test('native desktop bridge uses scoped IPC and degrades in the browser', async () => {
+  const {
+    clearSavedToken, getSavedToken, notifyRunComplete, setSavedToken, updateTrayStatus,
+  } = await vite.ssrLoadModule('/src/lib/desktop.ts');
+  const token = 'fixture-token';
+  const run = { runId: 'run-1', repo: 'fixture', status: 'pass', summary: 'Finished "sample"' };
+  assert.equal(await getSavedToken(), null);
+  assert.equal(await setSavedToken(token), false);
+  assert.equal(await clearSavedToken(), false);
+  await updateTrayStatus(1, 2, 3);
+  await notifyRunComplete(run);
+
+  const calls = [];
+  let saved = null;
+  let available = true;
+  globalThis.__TAURI_INTERNALS__ = {
+    async invoke(command, args) {
+      calls.push([command, args]);
+      if (!available) throw 'Keychain is locked';
+      if (command === 'get_saved_token') return saved;
+      if (command === 'set_saved_token') saved = args.token;
+      if (command === 'clear_saved_token') saved = null;
+      return true;
+    },
+  };
+  try {
+    await updateTrayStatus(1, 2, 3);
+    await notifyRunComplete(run);
+    assert.equal(await setSavedToken(token), true);
+    assert.equal(await getSavedToken(), token);
+    assert.equal(await clearSavedToken(), true);
+    assert.equal(await getSavedToken(), null);
+    assert.deepEqual(calls, [
+      ['update_tray_status', { active: 1, queued: 2, onlineWorkers: 3 }],
+      ['notify_run_complete', run],
+      ['set_saved_token', { token }],
+      ['get_saved_token', {}],
+      ['clear_saved_token', {}],
+      ['get_saved_token', {}],
+    ]);
+    available = false;
+    await assert.rejects(setSavedToken(token), { message: 'Keychain is locked' });
+  } finally {
+    delete globalThis.__TAURI_INTERNALS__;
+  }
+});
+
+test('run completion tracker skips history and deduplicates stream and snapshot transitions', async () => {
+  const { createRunCompletionTracker } = await vite.ssrLoadModule('/src/lib/desktop.ts');
+  const notified = [];
+  const tracker = createRunCompletionTracker(async (run) => notified.push(run));
+  const run = (id, status) => ({ run_id: id, repo: 'fixture', task: `Task ${id}`, status });
+  const stream = (id, status) => tracker.event({
+    type: 'run_completed', data: { run_id: id, repo: 'fixture', status },
+  });
+  tracker.observe([run('old', 'pass'), run('regular', 'queued'), run('reaped', 'running'), run('cancel', 'queued')]);
+  tracker.observe([run('regular', 'running'), run('reaped', 'running'), run('cancel', 'queued')]);
+  assert.equal(notified.length, 0);
+
+  stream('regular', 'pass');
+  stream('regular', 'pass');
+  stream('quick', 'no_changes');
+  tracker.event({ type: 'run_updated', data: { type: 'run_cancelled', run_id: 'cancel', status: 'interrupted' } });
+  const after = [run('regular', 'pass'), run('quick', 'no_changes'), run('reaped', 'infra_error'), run('cancel', 'interrupted')];
+  tracker.observe(after);
+  tracker.observe(after);
+  stream('reaped', 'infra_error');
+  assert.deepEqual(notified, [
+    { runId: 'regular', repo: 'fixture', status: 'pass', summary: 'Task regular' },
+    { runId: 'quick', repo: 'fixture', status: 'no_changes', summary: '' },
+    { runId: 'cancel', repo: 'fixture', status: 'interrupted', summary: 'Task cancel' },
+    { runId: 'reaped', repo: 'fixture', status: 'infra_error', summary: 'Task reaped' },
+  ]);
+});
+
 test('authenticated SSE handles split CRLF and UTF-8 and aborts cleanly', { timeout: 5000 }, async (t) => {
   const { createFactoryClient } = await vite.ssrLoadModule('/src/api/client.ts');
   const { connectEvents } = await vite.ssrLoadModule('/src/api/sse.ts');

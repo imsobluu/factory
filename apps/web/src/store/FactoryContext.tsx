@@ -7,6 +7,8 @@ import type { FactoryClient, FactoryClientOptions } from '../api/client';
 import { connectEvents } from '../api/sse';
 import type { SseStatus } from '../api/sse';
 import { createDemoStore } from '../demo/demoStore';
+import { createRunCompletionTracker } from '../lib/desktop';
+import type { RunNotification } from '../lib/desktop';
 import { normalizeKey, statusMeta } from '../lib/format';
 import type {
   ConfigCatalog, EnqueuePayload, Finding, Health, PlanResponse, ProofPacket,
@@ -51,7 +53,7 @@ interface FactoryState extends Dashboard {
   sseStatus: SseStatus;
   authToken: string;
   runtimeToken: boolean;
-  setAuthToken: (token: string) => void;
+  setAuthToken: (token: string) => Promise<void>;
   filters: Filters;
   setFilters: (filters: Filters) => void;
   compactFilters: CompactFilters;
@@ -81,11 +83,22 @@ function isUnauthorized(reason: unknown) {
   return reason instanceof ApiError && reason.status === 401;
 }
 
-export function FactoryProvider({ children, baseUrl, token }: FactoryClientOptions & { children: ReactNode }) {
-  const [authToken, setStoredToken] = useState(loadSessionToken);
+interface FactoryProviderProps extends FactoryClientOptions {
+  children: ReactNode;
+  initialAuthToken?: string;
+  persistAuthToken?: (token: string) => Promise<void>;
+  onRunComplete?: (run: RunNotification) => Promise<void>;
+}
+
+export function FactoryProvider({ children, baseUrl, token, initialAuthToken, persistAuthToken, onRunComplete }: FactoryProviderProps) {
+  const [authToken, setStoredToken] = useState(() => initialAuthToken ?? loadSessionToken());
   const [demoMode, setDemo] = useState(false);
   const demoRef = useRef<ReturnType<typeof createDemoStore> | null>(null);
   const client = useMemo(() => createFactoryClient({ baseUrl, token: token ?? authToken }), [baseUrl, token, authToken]);
+  const completions = useMemo(
+    () => !demoMode && onRunComplete ? createRunCompletionTracker(onRunComplete) : null,
+    [client, demoMode, onRunComplete],
+  );
   const demo = demoMode ? demoRef.current : null;
   const [filters, setFilters] = useState<Filters>({ repo: '', status: '', search: '' });
   const [compactFilters, setCompactFilters] = useState<CompactFilters>({ repo: '', days: 30 });
@@ -131,7 +144,9 @@ export function FactoryProvider({ children, baseUrl, token }: FactoryClientOptio
       }, 350);
     }
 
-    const disconnect = connectEvents(client, ({ type, data }) => {
+    const disconnect = connectEvents(client, (event) => {
+      completions?.event(event);
+      const { type, data } = event;
       const kind = normalizeKey(type === 'message' ? data.type : type);
       schedule(!kind.includes('worker') && !kind.includes('heartbeat'));
     }, (status) => {
@@ -148,7 +163,7 @@ export function FactoryProvider({ children, baseUrl, token }: FactoryClientOptio
       clearInterval(poll);
       clearTimeout(timer);
     };
-  }, [client, demoMode, refresh]);
+  }, [client, completions, demoMode, refresh]);
 
   const { repo } = filters;
   const { repo: compactRepo, days } = compactFilters;
@@ -157,9 +172,16 @@ export function FactoryProvider({ children, baseUrl, token }: FactoryClientOptio
     const controller = new AbortController();
     const { signal } = controller;
     const scopedStats = Boolean(compactRepo) || days !== 30;
+    const runsRequest = client.runs({ limit: 100, repo }, signal);
+    if (completions) {
+      const allRuns = repo ? client.runs({ limit: 100 }, signal) : runsRequest;
+      void allRuns.then((runs) => {
+        if (!signal.aborted) completions.observe(runs);
+      }).catch(() => {});
+    }
 
     void Promise.allSettled([
-      client.health(signal), client.config(signal), client.runs({ limit: 100, repo }, signal),
+      client.health(signal), client.config(signal), runsRequest,
       client.stats({ days: 30 }, signal),
       scopedStats ? client.stats({ repo: compactRepo, days }, signal) : Promise.resolve(null),
       client.findings({ repo: compactRepo, days, severity: 'BLOCK', limit: 50 }, signal),
@@ -186,7 +208,7 @@ export function FactoryProvider({ children, baseUrl, token }: FactoryClientOptio
       });
     });
     return () => controller.abort();
-  }, [client, demoMode, repo, compactRepo, days, revision]);
+  }, [client, completions, demoMode, repo, compactRepo, days, revision]);
 
   useEffect(() => {
     if (demoMode) return;
@@ -275,9 +297,10 @@ export function FactoryProvider({ children, baseUrl, token }: FactoryClientOptio
       sseStatus: demoMode ? 'demo' : connection.client === client ? connection.status : 'connecting',
       authToken: token ?? authToken,
       runtimeToken: token !== undefined,
-      setAuthToken(value) {
+      async setAuthToken(value) {
         const clean = value.trim();
-        saveSessionToken(clean);
+        if (persistAuthToken) await persistAuthToken(clean);
+        else saveSessionToken(clean);
         setStoredToken(clean);
       },
       filters, setFilters, compactFilters, setCompactFilters, filteredRuns,

@@ -1,7 +1,7 @@
 import { Check, Eye, EyeOff, KeyRound, Monitor, Server, X } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react';
-import { DEFAULT_COORDINATOR_URL, getDesktopEnv, normalizeCoordinatorUrl } from '../lib/desktop';
+import { DEFAULT_COORDINATOR_URL, getDesktopEnv, isMacPlatform, normalizeCoordinatorUrl } from '../lib/desktop';
 import type { DesktopEnv } from '../lib/desktop';
 import { useFactory } from '../store/FactoryContext';
 
@@ -30,7 +30,7 @@ function SettingsDialog({ onClose, isDesktop, coordinatorUrl, onSaveCoordinatorU
   // Token
   const [tokenDraft, setTokenDraft] = useState('');
   const [showToken, setShowToken] = useState(false);
-  const [tokenSaved, setTokenSaved] = useState<'saved' | 'cleared' | null>(null);
+  const [tokenState, setTokenState] = useState<SaveState | { kind: 'cleared' }>({ kind: 'idle' });
 
   // Coordinator URL
   const [urlDraft, setUrlDraft] = useState(coordinatorUrl);
@@ -55,31 +55,30 @@ function SettingsDialog({ onClose, isDesktop, coordinatorUrl, onSaveCoordinatorU
   }, [isDesktop]);
 
   useEffect(() => {
-    if (!tokenSaved) return;
-    const timer = setTimeout(() => setTokenSaved(null), 2200);
+    if (tokenState.kind !== 'saved' && tokenState.kind !== 'cleared') return;
+    const timer = setTimeout(() => setTokenState({ kind: 'idle' }), 2200);
     return () => clearTimeout(timer);
-  }, [tokenSaved]);
+  }, [tokenState.kind]);
 
   const hasToken = Boolean(authToken);
+  const savingToken = tokenState.kind === 'saving';
+  const usesKeychain = isDesktop && isMacPlatform();
   const trimmedUrl = urlDraft.trim();
   const normalizedUrl = normalizeCoordinatorUrl(trimmedUrl);
   const urlInvalid = trimmedUrl !== '' && normalizedUrl === null;
   const urlDirty = (normalizedUrl ?? trimmedUrl) !== (normalizeCoordinatorUrl(coordinatorUrl) ?? coordinatorUrl.trim());
 
-  function saveToken(event: FormEvent) {
-    event.preventDefault();
-    const clean = tokenDraft.trim();
-    if (!clean) return;
-    setAuthToken(clean);
-    setTokenDraft('');
-    setShowToken(false);
-    setTokenSaved('saved');
-  }
-
-  function clearToken() {
-    setAuthToken('');
-    setTokenDraft('');
-    setTokenSaved('cleared');
+  async function saveToken(value: string) {
+    if (savingToken) return;
+    setTokenState({ kind: 'saving' });
+    try {
+      await setAuthToken(value);
+      setTokenDraft('');
+      setShowToken(false);
+      setTokenState({ kind: value ? 'saved' : 'cleared' });
+    } catch (reason) {
+      setTokenState({ kind: 'error', message: reason instanceof Error ? reason.message : String(reason) });
+    }
   }
 
   async function saveUrl(event: FormEvent) {
@@ -104,7 +103,7 @@ function SettingsDialog({ onClose, isDesktop, coordinatorUrl, onSaveCoordinatorU
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      onClose();
+      if (!savingToken) onClose();
       return;
     }
     if (event.key !== 'Tab' || !dialogRef.current) return;
@@ -182,7 +181,7 @@ function SettingsDialog({ onClose, isDesktop, coordinatorUrl, onSaveCoordinatorU
     <div
       className="animate-fade-in fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-[var(--bg-overlay)] px-4 py-[10vh] backdrop-blur-[3px]"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (!savingToken && event.target === event.currentTarget) onClose();
       }}
     >
       <div
@@ -199,6 +198,7 @@ function SettingsDialog({ onClose, isDesktop, coordinatorUrl, onSaveCoordinatorU
           <button
             type="button"
             onClick={onClose}
+            disabled={savingToken}
             aria-label="Close settings"
             className="grid size-7 place-items-center rounded-md text-fg-muted transition-colors hover:bg-hover hover:text-fg"
           >
@@ -214,7 +214,11 @@ function SettingsDialog({ onClose, isDesktop, coordinatorUrl, onSaveCoordinatorU
                 A token was provided at launch and can't be changed here.
               </p>
             ) : (
-              <form onSubmit={saveToken} className="space-y-2">
+              <form onSubmit={(event) => {
+                event.preventDefault();
+                const value = tokenDraft.trim();
+                if (value) void saveToken(value);
+              }} className="space-y-2">
                 <FieldLabel
                   htmlFor={`${titleId}-token`}
                   hint={
@@ -233,6 +237,7 @@ function SettingsDialog({ onClose, isDesktop, coordinatorUrl, onSaveCoordinatorU
                       id={`${titleId}-token`}
                       type={showToken ? 'text' : 'password'}
                       value={tokenDraft}
+                      disabled={savingToken}
                       onChange={(event) => setTokenDraft(event.target.value)}
                       placeholder={hasToken ? '•••••••••••• (replace token)' : 'Paste coordinator token'}
                       autoComplete="off"
@@ -249,16 +254,22 @@ function SettingsDialog({ onClose, isDesktop, coordinatorUrl, onSaveCoordinatorU
                       {showToken ? <EyeOff size={13} /> : <Eye size={13} />}
                     </button>
                   </div>
-                  <PrimaryButton type="submit" disabled={!tokenDraft.trim()}>Save</PrimaryButton>
-                  {hasToken && <SecondaryButton onClick={clearToken}>Clear</SecondaryButton>}
+                  <PrimaryButton type="submit" disabled={savingToken || !tokenDraft.trim()}>Save</PrimaryButton>
+                  {hasToken && <SecondaryButton disabled={savingToken} onClick={() => void saveToken('')}>Clear</SecondaryButton>}
                 </div>
                 <p className="min-h-4 text-[11.5px]">
-                  {tokenSaved === 'saved' ? (
+                  {tokenState.kind === 'error' ? (
+                    <span role="alert" className="text-block">{tokenState.message}</span>
+                  ) : savingToken ? (
+                    <span role="status" className="text-fg-secondary">Updating token…</span>
+                  ) : tokenState.kind === 'saved' ? (
                     <span role="status" className="flex items-center gap-1 text-pass"><Check size={12} /> Token saved</span>
-                  ) : tokenSaved === 'cleared' ? (
+                  ) : tokenState.kind === 'cleared' ? (
                     <span role="status" className="text-fg-secondary">Token cleared</span>
                   ) : (
-                    <span className="text-fg-muted">Stored in session storage only — cleared when this window closes.</span>
+                    <span className="text-fg-muted">
+                      {usesKeychain ? 'Saved in macOS Keychain. macOS may ask to allow access.' : 'Stored for this browser session.'}
+                    </span>
                   )}
                 </p>
               </form>
@@ -349,12 +360,13 @@ function PrimaryButton({ children, type = 'button', disabled }: { children: Reac
   );
 }
 
-function SecondaryButton({ children, onClick }: { children: ReactNode; onClick: () => void }) {
+function SecondaryButton({ children, onClick, disabled }: { children: ReactNode; onClick: () => void; disabled?: boolean }) {
   return (
     <button
       type="button"
       onClick={onClick}
-      className="h-8 shrink-0 rounded-md border border-line-subtle px-3 text-[12.5px] font-medium text-fg-secondary transition-colors hover:border-line hover:bg-hover hover:text-fg"
+      disabled={disabled}
+      className="h-8 shrink-0 rounded-md border border-line-subtle px-3 text-[12.5px] font-medium text-fg-secondary transition-colors hover:border-line hover:bg-hover hover:text-fg disabled:opacity-35"
     >
       {children}
     </button>
