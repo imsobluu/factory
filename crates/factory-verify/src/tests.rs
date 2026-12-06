@@ -398,7 +398,7 @@ fn reviewer_selection_and_cli_routing() {
     use ReviewRole::*;
     assert_eq!(roles(&["readme"], false, false, false), [Change]);
     assert_eq!(
-        roles(&["ui/x", "scripts/v"], false, false, false),
+        roles(&["apps/web/x", "scripts/v"], false, false, false),
         [Change, Security, Qa, Design]
     );
     assert_eq!(roles(&[], true, true, true), [Change, Security]);

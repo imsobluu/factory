@@ -92,7 +92,7 @@ default_branch = "main"
 build_class = "heavy-rust"
 required_tags = ["rust"]
 risk_tier = "t2"
-ui_globs = ["ui/**", "apps/web/**"]
+ui_globs = ["apps/web/**"]
 security_globs = [
   "Cargo.toml",
   "factory.toml",

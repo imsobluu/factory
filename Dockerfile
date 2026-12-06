@@ -1,13 +1,24 @@
 # syntax=docker/dockerfile:1.7
 
+ARG NODE_IMAGE=node:24-bookworm-slim
 ARG RUST_IMAGE=rust:1.99-bookworm
+
+FROM ${NODE_IMAGE} AS web-builder
+
+WORKDIR /web
+RUN corepack enable
+COPY apps/web/package.json apps/web/pnpm-lock.yaml apps/web/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY apps/web ./
+RUN pnpm run build
+
 FROM ${RUST_IMAGE} AS builder
 
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock factory.toml ./
 COPY config ./config
-COPY ui ./ui
+COPY --from=web-builder /web/dist ./apps/web/dist
 COPY crates ./crates
 
 RUN cargo build --release --locked -p factory-cli \
