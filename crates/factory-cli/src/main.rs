@@ -15,14 +15,38 @@ use std::{path::Path, process::ExitCode, sync::Arc, time::Duration};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+const STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
         .init();
-    match execute(Cli::parse()).await {
-        Ok(()) => ExitCode::SUCCESS,
+    let handle = std::thread::Builder::new()
+        .name("factory-main".into())
+        .stack_size(STACK_SIZE_BYTES)
+        .spawn(|| {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(STACK_SIZE_BYTES)
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("factory: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match rt.block_on(Box::pin(execute(Cli::parse()))) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("factory: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        });
+    match handle {
+        Ok(join) => join.join().unwrap_or(ExitCode::FAILURE),
         Err(e) => {
             eprintln!("factory: {e}");
             ExitCode::FAILURE
