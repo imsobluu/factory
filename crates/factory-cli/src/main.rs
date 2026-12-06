@@ -222,6 +222,7 @@ async fn execute(cli: Cli) -> Result<()> {
             strategy,
             skip_checks,
             dry_run,
+            keep_branch,
         } => {
             use factory_verify::{LandOptions, MergeStrategy, land_pull_request};
             let l = local_ref()?;
@@ -241,6 +242,7 @@ async fn execute(cli: Cli) -> Result<()> {
                 strategy,
                 skip_checks,
                 dry_run,
+                keep_branch,
             })?;
             println!("{}", serde_json::to_string_pretty(&result)?);
             if !result.ok {

@@ -200,6 +200,8 @@ pub enum Command {
         skip_checks: bool,
         #[arg(long)]
         dry_run: bool,
+        #[arg(long)]
+        keep_branch: bool,
     },
     /// Scan secrets and run deterministic stack checks.
     Verify {

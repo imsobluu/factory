@@ -27,6 +27,7 @@ pub struct LandOptions<'a> {
     pub ready: bool,
     pub skip_checks: bool,
     pub dry_run: bool,
+    pub keep_branch: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LandResult {
@@ -163,6 +164,7 @@ pub fn land_pull_request(opts: &LandOptions<'_>) -> Result<LandResult> {
         };
         checked(&mut cmd)?;
     }
+    let delete_remote = !opts.keep_branch && h.same_repo && h.branch != repo.default_branch;
     let mut merge = host_command(repo);
     match repo.host {
         GitHost::Github => {
@@ -178,6 +180,9 @@ pub fn land_pull_request(opts: &LandOptions<'_>) -> Result<LandResult> {
                     MergeStrategy::Rebase => "--rebase",
                 },
             ]);
+            if delete_remote {
+                merge.arg("--delete-branch");
+            }
         }
         GitHost::Gitlab => {
             merge.args([
@@ -189,6 +194,9 @@ pub fn land_pull_request(opts: &LandOptions<'_>) -> Result<LandResult> {
                 "--sha",
                 h.sha,
             ]);
+            if delete_remote {
+                merge.arg("--remove-source-branch");
+            }
             match opts.strategy {
                 MergeStrategy::Squash => {
                     merge.arg("--squash");
@@ -229,7 +237,8 @@ pub fn land_pull_request(opts: &LandOptions<'_>) -> Result<LandResult> {
             remove_worktree(&wt, false, false)?;
             result.removed.push(wt.worktree_dir.clone());
         }
-        if !result.removed.is_empty() && checked_out(&dir, h.branch)?.is_none() {
+        if !opts.keep_branch && !result.removed.is_empty() && checked_out(&dir, h.branch)?.is_none()
+        {
             // Compare-and-delete refuses a branch that advanced during cleanup.
             git(
                 &dir,

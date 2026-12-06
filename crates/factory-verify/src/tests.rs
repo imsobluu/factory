@@ -646,6 +646,7 @@ esac"#,
             ready: false,
             skip_checks: false,
             dry_run: true,
+            keep_branch: false,
         };
         assert!(land_pull_request(&opts).unwrap().ok);
         assert!(!bin.join("merged").exists());
@@ -679,12 +680,32 @@ esac"#,
         fs::remove_file(bin.join("merged")).unwrap();
         let r = land_pull_request(&opts).unwrap();
         assert_eq!(r.removed, [m.worktree_dir]);
+        let delete_flag = match host {
+            GitHost::Github => "--delete-branch",
+            GitHost::Gitlab => "--remove-source-branch",
+        };
+        let calls = fs::read_to_string(bin.join("calls")).unwrap();
+        assert!(
+            calls
+                .lines()
+                .any(|line| line.contains(" merge ") && line.contains(delete_flag)),
+            "expected {delete_flag} in merge calls: {calls}"
+        );
         assert!(
             git(
                 p,
                 &["show-ref", "--verify", &format!("refs/heads/{}", m.branch)]
             )
             .is_err()
+        );
+        fs::remove_file(bin.join("merged")).unwrap();
+        fs::remove_file(bin.join("calls")).unwrap();
+        opts.keep_branch = true;
+        assert!(land_pull_request(&opts).unwrap().merged);
+        let kept_calls = fs::read_to_string(bin.join("calls")).unwrap();
+        assert!(
+            !kept_calls.contains(delete_flag),
+            "keep_branch must omit {delete_flag}: {kept_calls}"
         );
         fs::remove_file(bin.join("merged")).unwrap();
     }
