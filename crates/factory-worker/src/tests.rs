@@ -502,6 +502,7 @@ async fn remote_fixture(
         poll_interval: Duration::from_millis(20),
         upgrade_executable: asset.map(|_| executable.clone()),
         extra_tags: vec![],
+        health_bind: None,
     };
     let done = Arc::new(tokio::sync::Notify::new());
     let wait = done.clone();

@@ -255,6 +255,9 @@ pub enum Command {
         tags: Vec<String>,
         #[arg(long,default_value="2000",value_parser=clap::value_parser!(u64).range(1..))]
         poll_ms: u64,
+        /// Serve unauthenticated GET /health on this loopback socket.
+        #[arg(long, env = "FACTORY_WORKER_HEALTH_BIND")]
+        health_bind: Option<SocketAddr>,
     },
     /// Ingest a JSON webhook payload (use - for stdin).
     Watch {
