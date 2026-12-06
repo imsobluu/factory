@@ -34,9 +34,9 @@ regex = '''(?i)\b[a-z0-9-]+\.ts\.net\b'''
 [[rules]]
 id = "local-mdns-host"
 description = "Local mDNS or cluster .local hostname"
-regex = '''(?i)(?:^|[^A-Za-z0-9_.-])(?:[a-z0-9][a-z0-9-]*\.)+local\b'''
+regex = '''(?i)(?:^|[^A-Za-z0-9_.-])(?:[a-z0-9][a-z0-9-]*\.)+local(?:$|[^A-Za-z0-9_.-])'''
   [[rules.allowlists]]
   regexTarget = "match"
   regexes = [
-    '''(?i)(?:^|[^A-Za-z0-9_.-])env\.local$''',
+    '''(?i)(?:^|[^A-Za-z0-9_.-])env\.local(?:$|[^A-Za-z0-9_.-])''',
   ]
