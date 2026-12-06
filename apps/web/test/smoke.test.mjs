@@ -11,6 +11,40 @@ const vite = await createServer({
 });
 after(() => vite.close());
 
+test('pane widths use independent defaults, limits and saved values', async () => {
+  const { clampPaneWidth, loadPaneWidth, savePaneWidth } = await vite.ssrLoadModule('/src/lib/paneWidth.ts');
+  const values = new Map();
+  globalThis.window = {
+    localStorage: {
+      getItem: (key) => values.get(key) ?? null,
+      setItem: (key, value) => values.set(key, value),
+    },
+  };
+  try {
+    assert.equal(loadPaneWidth('sidebar'), 260);
+    assert.equal(loadPaneWidth('inspector'), 360);
+
+    assert.equal(clampPaneWidth('sidebar', 100), 200);
+    assert.equal(clampPaneWidth('sidebar', 500), 420);
+    assert.equal(clampPaneWidth('inspector', 100), 280);
+    assert.equal(clampPaneWidth('inspector', 600), 560);
+
+    savePaneWidth('sidebar', 315);
+    savePaneWidth('inspector', 475);
+    assert.equal(loadPaneWidth('sidebar'), 315);
+    assert.equal(loadPaneWidth('inspector'), 475);
+
+    values.set('factory_sidebar_width', '999');
+    values.set('factory_inspector_width', 'invalid');
+    assert.equal(loadPaneWidth('sidebar'), 420);
+    assert.equal(loadPaneWidth('inspector'), 360);
+  } finally {
+    delete globalThis.window;
+  }
+  assert.equal(loadPaneWidth('sidebar'), 260);
+  assert.doesNotThrow(() => savePaneWidth('inspector', 400));
+});
+
 test('URL sanitizer restricts active and network-path schemes', async () => {
   const { safeUrl } = await vite.ssrLoadModule('/src/lib/safeUrl.ts');
   assert.equal(safeUrl('/assets/image.png'), '/assets/image.png');

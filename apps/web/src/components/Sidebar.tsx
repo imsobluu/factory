@@ -7,6 +7,7 @@ import type { SseStatus } from '../api/sse';
 import { formatRelativeTime, normalizeKey, parseTimestampMs, statusMeta } from '../lib/format';
 import { useFactory } from '../store/FactoryContext';
 import type { RunSummary } from '../types/factory';
+import { ResizablePane } from './ResizablePane';
 
 type View = 'runs' | 'fleet' | 'compaction';
 
@@ -130,15 +131,13 @@ export function Sidebar({
   }
 
   return (
-    <aside
-      aria-label="Factory navigation"
-      aria-hidden={collapsed || undefined}
-      inert={collapsed}
-      className={`relative flex h-full shrink-0 flex-col overflow-hidden border-r bg-sidebar transition-[width,border-color] duration-200 ease-out ${
-        collapsed ? 'w-0 border-transparent' : 'w-[var(--sidebar-width)] border-line-subtle'
-      }`}
+    <ResizablePane
+      pane="sidebar"
+      label="Factory navigation"
+      collapsed={collapsed}
+      className="flex h-full shrink-0 flex-col overflow-hidden bg-sidebar transition-[width] duration-200 ease-out"
     >
-      <div className="flex h-full w-[var(--sidebar-width)] flex-col">
+      <div className="flex h-full w-[var(--pane-width)] flex-col">
         {/* Header / drag region */}
         <div
           data-tauri-drag-region
@@ -243,7 +242,7 @@ export function Sidebar({
         <div className="mx-2.5 h-px shrink-0 bg-line-subtle" />
 
         {/* Repos → Runs tree */}
-        <nav aria-label="Runs by repository" className="min-h-0 flex-1 overflow-y-auto px-1.5 py-2">
+        <nav aria-label="Runs by repository" className="mr-2 min-h-0 flex-1 overflow-y-auto py-2 pl-1.5">
           {groups.length === 0 ? (
             <EmptyTree filtering={filtering} onOpenNewRun={onOpenNewRun} />
           ) : (
@@ -384,7 +383,7 @@ export function Sidebar({
           </div>
         </div>
       </div>
-    </aside>
+    </ResizablePane>
   );
 }
 

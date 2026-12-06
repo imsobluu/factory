@@ -4,6 +4,7 @@ import { formatBytes, formatTokens, formatUsd, parseTimestampMs } from '../lib/f
 import { safeUrl } from '../lib/safeUrl';
 import { useFactory } from '../store/FactoryContext';
 import type { EvidenceItem, ProofPacketBody, RunDetail, RunSummary } from '../types/factory';
+import { ResizablePane } from './ResizablePane';
 
 export interface RunInspectorProps {
   open: boolean;
@@ -336,7 +337,7 @@ export function RunInspector({ open, onClose }: RunInspectorProps) {
   }
 
   return (
-    <aside aria-label="Run inspector" className="flex min-h-0 w-[360px] max-w-full shrink-0 flex-col border-l border-white/[0.07] bg-[#0f1012] text-zinc-100">
+    <ResizablePane pane="inspector" label="Run inspector" className="flex min-h-0 max-w-full shrink-0 flex-col bg-sidebar text-zinc-100">
       <div className="flex items-center justify-between gap-3 px-4 py-3">
         <h2 className="flex items-center gap-2 text-sm font-medium">
           <GitCompare size={16} className="text-zinc-400" aria-hidden /> Run inspector
@@ -369,6 +370,6 @@ export function RunInspector({ open, onClose }: RunInspectorProps) {
           </>
         )}
       </div>
-    </aside>
+    </ResizablePane>
   );
 }
