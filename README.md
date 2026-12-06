@@ -97,6 +97,13 @@ factory run <repo> "Tighten rate limiter" --server http://127.0.0.1:8787
 factory status --server http://127.0.0.1:8787
 ```
 
+For local monitoring, start the worker with `--health-bind 127.0.0.1:8788` or
+set `FACTORY_WORKER_HEALTH_BIND=127.0.0.1:8788`. The optional listener accepts
+only loopback addresses. `GET /health` requires no token and returns 200 after
+registration and a successful heartbeat within the coordinator's lease TTL.
+It returns 503 before the first successful heartbeat, after a heartbeat fails,
+or when the last successful heartbeat expires.
+
 | Worker Host | Strict Isolation Support |
 | :--- | :--- |
 | **macOS** | Native Seatbelt (`sandbox-exec`), including loopback proxy-only egress and APFS CoW (`cp -cR`) hydration |

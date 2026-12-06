@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+axum.workspace = true
 factory-core.workspace = true
 factory-store.workspace = true
 factory-sandbox.workspace = true

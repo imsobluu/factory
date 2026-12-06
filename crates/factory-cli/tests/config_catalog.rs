@@ -102,6 +102,7 @@ async fn worker_updates_registration_and_rejects_malformed_remote_catalog() {
             poll_interval: Duration::from_millis(40),
             upgrade_executable: None,
             extra_tags: vec!["cli-tag".into()],
+            health_bind: None,
         },
         store,
         async move {

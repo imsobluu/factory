@@ -310,6 +310,7 @@ async fn execute(cli: Cli) -> Result<()> {
             worker_id,
             tags,
             poll_ms,
+            health_bind,
         } => {
             let server = cli
                 .server
@@ -336,6 +337,7 @@ async fn execute(cli: Cli) -> Result<()> {
                     config: Arc::new(l.config.clone()),
                     extra_tags: tags,
                     poll_interval: Duration::from_millis(poll_ms),
+                    health_bind,
                     upgrade_executable: Some(std::env::current_exe()?.canonicalize()?),
                 },
                 l.store(true)?,

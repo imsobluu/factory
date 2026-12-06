@@ -1,5 +1,6 @@
 use crate::{
     Result, RunTaskOptions, WorkerError, WorkerStore,
+    health::{self, Health},
     runner::{execute, shutdown_signal},
     upgrade::{
         coordinator_url, endpoint, install_release, lock_installation, release_asset,
@@ -14,6 +15,7 @@ use serde_json::json;
 use std::{
     future::Future,
     io::Read,
+    net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -32,6 +34,7 @@ pub struct RemoteWorkerConfig {
     pub poll_interval: Duration,
     pub upgrade_executable: Option<PathBuf>,
     pub extra_tags: Vec<String>,
+    pub health_bind: Option<SocketAddr>,
 }
 pub fn detect_host_capabilities() -> (String, String, Vec<String>) {
     let os = std::env::consts::OS.to_owned();
@@ -597,6 +600,45 @@ pub async fn run_remote_worker(
     store: Arc<WorkerStore>,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<()> {
+    let listener = match cfg.health_bind {
+        Some(addr) => Some(health::bind(addr).await?),
+        None => None,
+    };
+    run_worker(cfg, store, shutdown, listener).await
+}
+
+async fn run_worker(
+    cfg: RemoteWorkerConfig,
+    store: Arc<WorkerStore>,
+    shutdown: impl Future<Output = ()> + Send,
+    listener: Option<tokio::net::TcpListener>,
+) -> Result<()> {
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (health_tx, health_rx) = watch::channel(Health::default());
+    let worker = async {
+        let result = run_daemon(&cfg, store, shutdown, &shutdown_tx, &health_tx).await;
+        shutdown_tx.send_replace(true);
+        result
+    };
+    if let Some(listener) = listener {
+        tracing::info!(addr = %listener.local_addr()?, "worker health listener started");
+        let (result, health_result) = tokio::join!(
+            worker,
+            health::serve(listener, cfg.worker_id.clone(), health_rx, shutdown_rx),
+        );
+        result.and(health_result)
+    } else {
+        worker.await
+    }
+}
+
+async fn run_daemon(
+    cfg: &RemoteWorkerConfig,
+    store: Arc<WorkerStore>,
+    shutdown: impl Future<Output = ()> + Send,
+    shutdown_tx: &watch::Sender<bool>,
+    health_tx: &watch::Sender<Health>,
+) -> Result<()> {
     let base = coordinator_url(&cfg.server)?;
     let updater = if let Some(executable) = &cfg.upgrade_executable
         && trusted_transport(&base)
@@ -628,8 +670,8 @@ pub async fn run_remote_worker(
         local_start: Arc::new(Mutex::new(())),
     };
     let mut config = cfg.config.clone();
-    let mut reg = worker_registration(&cfg, &config);
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut reg = worker_registration(cfg, &config);
+    let shutdown_rx = shutdown_tx.subscribe();
     let mut jobs = tokio::task::JoinSet::new();
     let daemon = async {
         let mut registered = false;
@@ -648,7 +690,14 @@ pub async fn run_remote_worker(
                     c.post(&["workers", "register"], &reg).await?;
                     registered = true;
                 }
-                let beat = c.beat(None).await?;
+                // Use the daemon heartbeat to track worker registration and connectivity.
+                // Per-run renewals can fail independently when the coordinator revokes a lease.
+                let beat = c.beat(None).await;
+                health_tx.send_modify(|health| match &beat {
+                    Ok(reply) => health.record_heartbeat(reply.lease_ttl_sec),
+                    Err(_) => health.disconnect(),
+                });
+                let beat = beat?;
                 if jobs.is_empty()
                     && let (Some((executable, _lock, client)), Some(update)) =
                         (&updater, beat.update)
@@ -728,6 +777,7 @@ pub async fn run_remote_worker(
                         jobs.spawn(
                             async move { handle_claim(&attempt, claim, store, shutdown).await },
                         );
+                        health_tx.send_modify(|health| health.active_runs = jobs.len());
                     }
                 }
                 Ok::<_, WorkerError>(false)
@@ -742,10 +792,12 @@ pub async fn run_remote_worker(
                     ) =>
                 {
                     registered = false;
+                    health_tx.send_modify(Health::disconnect);
                     delay = next_delay(delay);
                 }
                 Err(e) if retryable(&e) => {
                     registered = false;
+                    health_tx.send_modify(Health::disconnect);
                     delay = next_delay(delay);
                 }
                 Err(e) => return Err(e),
@@ -756,6 +808,7 @@ pub async fn run_remote_worker(
                 tokio::select! {
                     _ = &mut next_poll => continue 'poll,
                     Some(result) = jobs.join_next() => {
+                        health_tx.send_modify(|health| health.active_runs = jobs.len());
                         check_attempt(result?)?;
                     }
                 }
@@ -794,6 +847,134 @@ fn check_attempt(result: Result<()>) -> Result<()> {
             Ok(())
         }
         result => result,
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+    use axum::{Json, Router, extract::State, routing::post};
+    use serde_json::Value;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::{net::TcpListener, sync::oneshot};
+
+    #[tokio::test]
+    async fn health_follows_worker_heartbeats_and_closes_on_shutdown() {
+        let coordinator = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", coordinator.local_addr().unwrap());
+        let available = Arc::new(AtomicBool::new(false));
+        let routes = Router::new()
+            .route(
+                "/api/v1/workers/register",
+                post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/api/v1/workers/fixture-worker/heartbeat",
+                post(|State(available): State<Arc<AtomicBool>>| async move {
+                    let status = if available.load(Ordering::Relaxed) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    };
+                    (
+                        status,
+                        Json(json!({"leases": [], "lost_run_ids": [], "lease_ttl_sec": 5})),
+                    )
+                }),
+            )
+            .route(
+                "/api/v1/workers/fixture-worker/claim",
+                post(|| async { StatusCode::NO_CONTENT }),
+            )
+            .with_state(available.clone());
+        let coordinator =
+            tokio::spawn(async move { axum::serve(coordinator, routes).await.unwrap() });
+
+        let listener = health::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let config =
+            FactoryConfig::parse_at(root.path(), include_str!("../../../factory.toml"), None)
+                .unwrap();
+        let store =
+            Arc::new(factory_store::SqliteStore::open(root.path().join("worker.db")).unwrap());
+        let (stop, stopped) = oneshot::channel();
+        let worker = tokio::spawn(run_worker(
+            RemoteWorkerConfig {
+                server,
+                token: Some("fixture-bearer".into()),
+                worker_id: "fixture-worker".into(),
+                factory_root: root.path().into(),
+                config: Arc::new(config),
+                poll_interval: Duration::from_millis(20),
+                upgrade_executable: None,
+                extra_tags: vec![],
+                health_bind: Some(addr),
+            },
+            store,
+            async {
+                let _ = stopped.await;
+            },
+            Some(listener),
+        ));
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/health");
+        let wait_for_status = |expected| {
+            let req = client.get(&url);
+            async move {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let response = req.try_clone().unwrap().send().await.unwrap();
+                        if response.status() == expected {
+                            return response.json::<Value>().await.unwrap();
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let initial = wait_for_status(StatusCode::SERVICE_UNAVAILABLE).await;
+        assert_eq!(
+            initial,
+            json!({
+                "ok": false, "connected": false, "active_runs": 0,
+                "worker_id": "fixture-worker", "last_heartbeat_at": null,
+                "build_id": BUILD_ID,
+            })
+        );
+
+        available.store(true, Ordering::Relaxed);
+        let healthy = wait_for_status(StatusCode::OK).await;
+        chrono::DateTime::parse_from_rfc3339(healthy["last_heartbeat_at"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            healthy,
+            json!({
+                "ok": true, "connected": true, "active_runs": 0,
+                "worker_id": "fixture-worker", "last_heartbeat_at": healthy["last_heartbeat_at"],
+                "build_id": BUILD_ID,
+            })
+        );
+
+        available.store(false, Ordering::Relaxed);
+        let degraded = wait_for_status(StatusCode::SERVICE_UNAVAILABLE).await;
+        assert_eq!(degraded["ok"], false);
+        assert_eq!(degraded["connected"], false);
+        assert!(degraded["last_heartbeat_at"].is_string());
+
+        available.store(true, Ordering::Relaxed);
+        wait_for_status(StatusCode::OK).await;
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        coordinator.abort();
     }
 }
 
