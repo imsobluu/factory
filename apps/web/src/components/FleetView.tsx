@@ -102,11 +102,13 @@ export function WorkerResourceUsage({ status, resources }: Pick<Worker, 'status'
   const gib = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
   const cpu = resources.cpu_usage_pct;
   const ram = 100 * resources.mem_used_bytes / resources.mem_total_bytes;
-  const disk = 100 * resources.disk_free_bytes / resources.disk_total_bytes;
+  const diskUsedBytes = Math.max(0, resources.disk_total_bytes - resources.disk_free_bytes);
+  const diskUsedPct = 100 * diskUsedBytes / resources.disk_total_bytes;
+  const diskFreePct = 100 * resources.disk_free_bytes / resources.disk_total_bytes;
   const metrics = [
     { label: 'CPU', percent: cpu, detail: `${resources.cpu_cores} cores` },
     { label: 'RAM', percent: ram, detail: `${gib(resources.mem_used_bytes)} / ${gib(resources.mem_total_bytes)} GiB`, warning: ram > 85 ? 'High usage' : null },
-    { label: 'Disk free', percent: disk, detail: `${gib(resources.disk_free_bytes)} / ${gib(resources.disk_total_bytes)} GiB`, warning: disk < 10 ? 'Low space' : null },
+    { label: 'Disk used', percent: diskUsedPct, detail: `${gib(diskUsedBytes)} / ${gib(resources.disk_total_bytes)} GiB`, warning: diskFreePct < 10 ? 'Low space' : null },
   ];
   return (
     <ul aria-label="Host resources" className="space-y-2.5">

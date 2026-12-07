@@ -685,7 +685,7 @@ async fn status_displays_worker_rollout_resources_and_host_pressure() {
     for (id, suffix) in [
         (
             "current\t",
-            "\t1234567abc\tup-to-date\tCPU 12.5% / 8c · RAM 4.0/16.0 GiB · Disk 5.0/100.0 GiB free",
+            "\t1234567abc\tup-to-date\tCPU 12.5% / 8c · RAM 4.0/16.0 GiB · Disk 95.0/100.0 GiB used",
         ),
         ("older\t", "\t1234567def\toutdated\t-"),
         ("legacy\t", "\t-\tbuild unknown\t-"),
