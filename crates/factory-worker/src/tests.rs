@@ -397,7 +397,7 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
     if case == "remote" {
         return remote_fixture(&root, cfg, run, store).await;
     }
-    let opts = RunTaskOptions::new(factory_root, cfg, run.clone());
+    let opts = RunTaskOptions::new(factory_root.clone(), cfg, run.clone());
     if case == "account_failover_mock" {
         let events = runner::exercise_account_failover(opts, store.as_ref())
             .await
@@ -558,7 +558,9 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
         fs::read_to_string(result.run_dir.join("report.md")).unwrap()
     );
     if p.status == RunStatus::Pass {
-        let wt = root.join("worktrees/factory").join(run.run_id.to_string());
+        let wt = factory_root
+            .join("worktrees/factory")
+            .join(run.run_id.to_string());
         assert_eq!(
             Some(runner::git(&wt, &["rev-parse", "HEAD^{tree}"]).unwrap()),
             p.verified_tree_sha
