@@ -216,3 +216,26 @@ test('worker rollout compares full build IDs and handles missing versions', asyn
   assert.equal(workerRollout(target, null).label, 'No rollout target');
   assert.equal(workerRollout(target, undefined).label, 'No rollout target');
 });
+
+test('worker resource meters show pressure and handle absent samples or CPU usage', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { WorkerResourceUsage } = await vite.ssrLoadModule('/src/components/FleetView.tsx');
+  const render = (resources, status = 'online') => renderToStaticMarkup(createElement(WorkerResourceUsage, { resources, status }));
+  const resources = {
+    cpu_cores: 8, cpu_usage_pct: 0.5,
+    mem_used_bytes: 90 * 1024 ** 3, mem_total_bytes: 100 * 1024 ** 3,
+    disk_free_bytes: 5 * 1024 ** 3, disk_total_bytes: 100 * 1024 ** 3,
+  };
+  const pressure = render(resources);
+  assert.match(pressure, /0\.5% · 8 cores/);
+  assert.match(pressure, /90\.0% · 90\.0 \/ 100\.0 GiB · High usage/);
+  assert.match(pressure, /5\.0% · 5\.0 \/ 100\.0 GiB · Low space/);
+  assert.equal(pressure.match(/<meter/g)?.length, 3);
+  const normal = render({ ...resources, cpu_usage_pct: null, mem_used_bytes: 85 * 1024 ** 3, disk_free_bytes: 10 * 1024 ** 3 });
+  assert.match(normal, /8 cores/);
+  assert.doesNotMatch(normal, /aria-label="CPU"|High usage|Low space/);
+  assert.equal(render(undefined), '');
+  assert.equal(render(resources, 'stale'), '');
+  assert.equal(render(resources, 'offline'), '');
+});

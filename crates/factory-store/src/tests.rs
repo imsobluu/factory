@@ -171,6 +171,55 @@ fn worker_build_id_migrates_existing_rows_and_persists_registration_updates() {
 }
 
 #[test]
+fn worker_resources_migrate_and_retain_the_latest_sample() {
+    let f = Fixture::new();
+    f.store.register_worker(&worker("w", 1)).unwrap();
+    f.store
+        .connection()
+        .unwrap()
+        .execute("ALTER TABLE workers DROP COLUMN resources_json", [])
+        .unwrap();
+    let migrated = SqliteStore::open(&f.path).unwrap();
+    assert_eq!(migrated.workers(90, 270).unwrap()[0].resources, None);
+
+    let sample = WorkerResources {
+        cpu_cores: 8,
+        cpu_usage_pct: None,
+        mem_used_bytes: 1024,
+        mem_total_bytes: 8192,
+        disk_free_bytes: 4096,
+        disk_total_bytes: 32768,
+    };
+    migrated.heartbeat("w", Some(&sample)).unwrap();
+    let reopened = SqliteStore::open(&f.path).unwrap();
+    assert_eq!(
+        reopened.workers(90, 270).unwrap()[0].resources,
+        Some(sample.clone())
+    );
+
+    let latest = WorkerResources {
+        cpu_usage_pct: Some(2.5),
+        disk_free_bytes: 0,
+        ..sample
+    };
+    reopened.heartbeat("w", Some(&latest)).unwrap();
+    reopened.heartbeat("w", None).unwrap();
+    reopened
+        .connection()
+        .unwrap()
+        .execute("UPDATE workers SET last_heartbeat_at=0", [])
+        .unwrap();
+    let invalid = WorkerResources {
+        cpu_cores: 0,
+        ..latest.clone()
+    };
+    reopened.heartbeat("w", Some(&invalid)).unwrap();
+    let workers = reopened.workers(90, 270).unwrap();
+    assert_eq!(workers[0].status, WorkerStatus::Online);
+    assert_eq!(workers[0].resources, Some(latest));
+}
+
+#[test]
 fn claims_use_all_registered_and_reported_tags_capacity_and_worktree_exclusivity() {
     let f = Fixture::new();
     let store = &f.store;
@@ -317,13 +366,13 @@ fn cancellation_release_and_presence() {
             .unwrap();
         assert_eq!(store.workers(5, 10).unwrap()[0].status, expected);
     }
-    store.heartbeat("w").unwrap();
+    store.heartbeat("w", None).unwrap();
     assert_eq!(
         store.workers(5, 10).unwrap()[0].status,
         WorkerStatus::Online
     );
     assert!(matches!(
-        store.heartbeat("absent"),
+        store.heartbeat("absent", None),
         Err(StoreError::UnknownWorker)
     ));
     store.release_lease(&lease).unwrap();

@@ -315,6 +315,14 @@ async fn real_coordinator_worker_feature() {
     })
     .await
     .expect("worker completion deadline");
+    let sample = db
+        .workers(9, 27)
+        .unwrap()
+        .into_iter()
+        .find(|w| w.registration.worker_id == worker_id)
+        .and_then(|w| w.resources)
+        .expect("worker sent resource telemetry before claiming");
+    assert!(sample.is_valid());
     if seatbelt_blocked() {
         assert_eq!(p["status"], "error", "{p}");
         assert_eq!(p["commit_sha"], Value::Null);
@@ -615,7 +623,7 @@ touch inside"#,
 }
 
 #[tokio::test]
-async fn status_displays_worker_build_ids_and_rollout_matches() {
+async fn status_displays_worker_build_ids_rollout_and_online_resources() {
     use axum::{Json, Router, routing::get};
 
     let target = "1234567abc";
@@ -629,10 +637,15 @@ async fn status_displays_worker_build_ids_and_rollout_matches() {
         .route(
             "/api/v1/workers",
             get(move || async move {
+                let resources = json!({
+                    "cpu_cores": 8, "cpu_usage_pct": 12.5,
+                    "mem_used_bytes": 4u64 << 30, "mem_total_bytes": 16u64 << 30,
+                    "disk_free_bytes": 5u64 << 30, "disk_total_bytes": 100u64 << 30,
+                });
                 Json(json!([
-                    {"worker_id": "current", "build_id": target},
-                    {"worker_id": "older", "build_id": "1234567def"},
-                    {"worker_id": "legacy"}
+                    {"worker_id": "current", "build_id": target, "status": "online", "resources": resources},
+                    {"worker_id": "older", "build_id": "1234567def", "status": "offline", "resources": resources},
+                    {"worker_id": "legacy", "status": "online"}
                 ]))
             }),
         );
@@ -649,9 +662,12 @@ async fn status_displays_worker_build_ids_and_rollout_matches() {
     let stdout = checked(output);
     assert!(stdout.contains("Coordinator build abcdef0\tRollout target 1234567abc"));
     for (id, suffix) in [
-        ("current\t", "\t1234567abc\tup-to-date"),
-        ("older\t", "\t1234567def\toutdated"),
-        ("legacy\t", "\t-\tbuild unknown"),
+        (
+            "current\t",
+            "\t1234567abc\tup-to-date\tCPU 12.5% / 8c · RAM 4.0/16.0 GiB · Disk 5.0/100.0 GiB free",
+        ),
+        ("older\t", "\t1234567def\toutdated\t-"),
+        ("legacy\t", "\t-\tbuild unknown\t-"),
     ] {
         assert!(
             stdout

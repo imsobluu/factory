@@ -42,13 +42,15 @@ impl SqliteStore {
             }
             1 if app_id == FACTORY_APP_ID => {
                 // Keep the schema version readable by older binaries during a rollback.
-                let has_build_id: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workers') WHERE name='build_id')",
-                    [],
-                    |r| r.get(0),
-                )?;
-                if !has_build_id {
-                    tx.execute("ALTER TABLE workers ADD COLUMN build_id TEXT", [])?;
+                for column in ["build_id", "resources_json"] {
+                    let exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workers') WHERE name=?)",
+                        [column],
+                        |r| r.get(0),
+                    )?;
+                    if !exists {
+                        tx.execute(&format!("ALTER TABLE workers ADD COLUMN {column} TEXT"), [])?;
+                    }
                 }
             }
             _ => return Err(StoreError::Invalid("unsupported database version")),
@@ -128,7 +130,7 @@ pub(crate) fn optional_name<T: DeserializeOwned>(r: &Row, i: usize) -> rusqlite:
 pub(crate) fn json<T: DeserializeOwned>(r: &Row, i: usize) -> rusqlite::Result<T> {
     serde_json::from_str(&r.get::<_, String>(i)?).map_err(|e| bad_column(i, e))
 }
-fn optional_json<T: DeserializeOwned>(r: &Row, i: usize) -> rusqlite::Result<Option<T>> {
+pub(crate) fn optional_json<T: DeserializeOwned>(r: &Row, i: usize) -> rusqlite::Result<Option<T>> {
     r.get::<_, Option<String>>(i)?
         .map(|s| serde_json::from_str(&s).map_err(|e| bad_column(i, e)))
         .transpose()

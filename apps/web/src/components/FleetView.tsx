@@ -1,6 +1,7 @@
 import { Activity, CircleDollarSign, Gauge, Layers3, Monitor, Plus, Server, Target } from 'lucide-react';
 import { formatPercent, formatRelativeTime, formatUsd, workerRollout } from '../lib/format';
 import { useFactory } from '../store/FactoryContext';
+import type { Worker } from '../types/factory';
 
 export interface FleetViewProps {
   onOpenNewRun: () => void;
@@ -75,6 +76,7 @@ export function FleetView({ onOpenNewRun }: FleetViewProps) {
               <div><dt className="text-zinc-400">Max concurrency</dt><dd className="mt-1 tabular-nums">{worker.max_concurrency}</dd></div>
               <div className="col-span-2"><dt className="text-zinc-400">Active lease</dt><dd className="mt-1 break-all font-mono">{worker.active_run_id ?? 'None'}</dd></div>
             </dl>
+            <WorkerResourceUsage status={worker.status} resources={worker.resources} />
             {worker.tags.length > 0 && <ul aria-label="Capabilities" className="flex flex-wrap gap-1.5">
               {worker.tags.map(tag => <li key={tag} className="break-all rounded border border-white/[0.07] bg-[#141518] px-1.5 py-0.5 font-mono text-[11px] text-zinc-400">{tag}</li>)}
             </ul>}
@@ -85,6 +87,37 @@ export function FleetView({ onOpenNewRun }: FleetViewProps) {
         </div>
       </section>
     </div>
+  );
+}
+
+export function WorkerResourceUsage({ status, resources }: Pick<Worker, 'status' | 'resources'>) {
+  if (status !== 'online' || !resources) return null;
+  const gib = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
+  const cpu = resources.cpu_usage_pct;
+  const ram = 100 * resources.mem_used_bytes / resources.mem_total_bytes;
+  const disk = 100 * resources.disk_free_bytes / resources.disk_total_bytes;
+  const metrics = [
+    { label: 'CPU', percent: cpu, detail: `${resources.cpu_cores} cores` },
+    { label: 'RAM', percent: ram, detail: `${gib(resources.mem_used_bytes)} / ${gib(resources.mem_total_bytes)} GiB`, warning: ram > 85 ? 'High usage' : null },
+    { label: 'Disk free', percent: disk, detail: `${gib(resources.disk_free_bytes)} / ${gib(resources.disk_total_bytes)} GiB`, warning: disk < 10 ? 'Low space' : null },
+  ];
+  return (
+    <ul aria-label="Host resources" className="space-y-2.5">
+      {metrics.map(({ label, percent, detail, warning }) => (
+        <li key={label}>
+          <div className="flex flex-wrap items-baseline justify-between gap-x-2 text-xs">
+            <span className="text-zinc-400">{label}</span>
+            <span className={`tabular-nums ${warning ? 'text-amber-300' : 'text-zinc-300'}`}>
+              {percent != null && `${percent.toFixed(1)}% · `}{detail}{warning && ` · ${warning}`}
+            </span>
+          </div>
+          {percent != null && (
+            <meter aria-label={label} min={0} max={100} value={percent}
+              className={`mt-1 block h-1.5 w-full appearance-none overflow-hidden rounded-full bg-white/10 [&::-webkit-meter-bar]:border-0 [&::-webkit-meter-bar]:bg-transparent [&::-webkit-meter-optimum-value]:bg-current [&::-moz-meter-bar]:bg-current ${warning ? 'text-amber-400' : 'text-sky-400'}`} />
+          )}
+        </li>
+      ))}
+    </ul>
   );
 }
 

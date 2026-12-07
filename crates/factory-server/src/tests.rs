@@ -239,6 +239,84 @@ fn blank_token_is_treated_as_unset_and_exposure_warns() {
 }
 
 #[tokio::test]
+async fn worker_heartbeat_reports_latest_resources_and_accepts_legacy_bodies() {
+    let fx = Fx::start(None, |_| {}).await;
+    let id = "resource-fixture";
+    fx.register(id, &["rust"]).await;
+    let path = format!("/api/v1/workers/{id}/heartbeat");
+    let mut events = fx.handle.as_ref().unwrap().state.events.subscribe();
+
+    let response = fx.req(reqwest::Method::POST, &path).send().await.unwrap();
+    assert_eq!(response.status(), Status::OK);
+    assert!(events.try_recv().unwrap().data.get("resources").is_none());
+    let (_, workers) = fx.get("/api/v1/workers").await;
+    assert!(
+        workers
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w.get("resources") == Some(&Value::Null))
+    );
+
+    let sample = json!({
+        "cpu_cores": 4, "cpu_usage_pct": 12.5,
+        "mem_used_bytes": 900, "mem_total_bytes": 1000,
+        "disk_free_bytes": 50, "disk_total_bytes": 1000,
+    });
+    assert_eq!(
+        fx.post(&path, json!({"resources": sample})).await.0,
+        Status::OK
+    );
+    let event = events.try_recv().unwrap();
+    assert_eq!(event.kind, "worker_heartbeat");
+    assert_eq!(event.data, json!({"worker_id": id, "resources": sample}));
+
+    fx.enqueue(json!({"repo": "factory", "task": "Telemetry fixture"}))
+        .await;
+    let (status, claimed) = fx
+        .post(&format!("/api/v1/workers/{id}/claim"), json!({}))
+        .await;
+    assert_eq!(status, Status::OK, "{claimed}");
+    events = events.resubscribe();
+
+    let mut invalid = sample.clone();
+    invalid["disk_free_bytes"] = json!(1001);
+    for resources in [invalid, json!({"cpu_cores": 4})] {
+        let (status, hb) = fx
+            .post(
+                &path,
+                json!({"resources": resources, "leases": [claimed["lease"]]}),
+            )
+            .await;
+        assert_eq!(status, Status::OK, "{hb}");
+        assert_eq!(hb["leases"][0]["run_id"], claimed["lease"]["run_id"]);
+        assert_eq!(hb["lost_run_ids"], json!([]));
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.kind, "worker_heartbeat");
+        assert_eq!(event.data, json!({"worker_id": id}));
+    }
+    let response = fx
+        .req(reqwest::Method::POST, &path)
+        .body("{")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), Status::BAD_REQUEST);
+    assert!(events.try_recv().is_err());
+    assert_eq!(fx.post(&path, json!({"leases": []})).await.0, Status::OK);
+    let (status, workers) = fx.get("/api/v1/workers").await;
+    assert_eq!(status, Status::OK);
+    let worker = workers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker_id"] == id)
+        .unwrap();
+    assert_eq!(worker["resources"], sample);
+    fx.stop().await;
+}
+
+#[tokio::test]
 async fn fleet_worker_lifecycle_end_to_end() {
     let fx = Fx::start(Some("tok"), |c| {
         let web = c.repos["factory"].clone();
@@ -1033,9 +1111,9 @@ async fn sse_stream_emits_run_updates() {
 }
 
 #[test]
-fn merge_matches_configured_devices_by_label() {
+fn merge_matches_configured_devices_by_label_and_hides_inactive_resources() {
     let cfg = FactoryConfig::parse(include_str!("../../../factory.toml"), None).expect("config");
-    let live = vec![WorkerInfo {
+    let mut live = WorkerInfo {
         registration: WorkerRegistration {
             worker_id: "win-box".into(),
             build_id: Some(BUILD_ID.into()),
@@ -1049,16 +1127,31 @@ fn merge_matches_configured_devices_by_label() {
         active_run_id: None,
         last_heartbeat_at: 1,
         status: WorkerStatus::Stale,
-    }];
-    let merged = routes::merge_workers(&cfg, live);
-    assert_eq!(merged.len(), cfg.fleet.devices.len());
-    let laptop = merged
-        .iter()
-        .find(|w| w["device_id"] == "windows-laptop")
-        .expect("laptop");
-    assert_eq!(laptop["worker_id"], "win-box");
-    assert_eq!(laptop["build_id"], BUILD_ID);
-    assert_eq!(laptop["status"], "stale");
+        resources: Some(WorkerResources {
+            cpu_cores: 4,
+            cpu_usage_pct: None,
+            mem_used_bytes: 900,
+            mem_total_bytes: 1000,
+            disk_free_bytes: 50,
+            disk_total_bytes: 1000,
+        }),
+    };
+    for (status, label) in [
+        (WorkerStatus::Stale, "stale"),
+        (WorkerStatus::Offline, "offline"),
+    ] {
+        live.status = status;
+        let merged = routes::merge_workers(&cfg, vec![live.clone()]);
+        assert_eq!(merged.len(), cfg.fleet.devices.len());
+        let laptop = merged
+            .iter()
+            .find(|w| w["device_id"] == "windows-laptop")
+            .expect("laptop");
+        assert_eq!(laptop["worker_id"], "win-box");
+        assert_eq!(laptop["build_id"], BUILD_ID);
+        assert_eq!(laptop["status"], label);
+        assert_eq!(laptop.get("resources"), Some(&Value::Null));
+    }
     assert_eq!(
         routes::parse_name::<RunStatus>("FailVerify"),
         Some(RunStatus::FailVerify)

@@ -265,10 +265,12 @@ impl StateStore for SqliteStore {
         )?;
         Ok(())
     }
-    fn heartbeat(&self, worker_id: &str) -> Result<()> {
+    fn heartbeat(&self, worker_id: &str, resources: Option<&WorkerResources>) -> Result<()> {
+        let resources = resources.filter(|sample| sample.is_valid());
         if self.connection()?.execute(
-            "UPDATE workers SET last_heartbeat_at=unixepoch() WHERE worker_id=?",
-            [worker_id],
+            "UPDATE workers SET last_heartbeat_at=unixepoch(),
+                resources_json=coalesce(?, resources_json) WHERE worker_id=?",
+            params![resources.map(serde_json::to_string).transpose()?, worker_id],
         )? == 0
         {
             return Err(StoreError::UnknownWorker);
@@ -284,7 +286,7 @@ impl StateStore for SqliteStore {
         list(
             &*self.connection()?,
             "SELECT worker_id, label, t3_environment_id, os, arch, tags_json, max_concurrency,
-            active_run_id, last_heartbeat_at, unixepoch()-last_heartbeat_at, build_id
+            active_run_id, last_heartbeat_at, unixepoch()-last_heartbeat_at, build_id, resources_json
             FROM workers
             ORDER BY worker_id",
             [],
@@ -311,6 +313,7 @@ impl StateStore for SqliteStore {
                     active_run_id: optional_name(r, 7)?,
                     last_heartbeat_at: r.get(8)?,
                     status,
+                    resources: optional_json(r, 11)?,
                 })
             },
         )

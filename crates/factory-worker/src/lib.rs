@@ -5,6 +5,7 @@ mod health;
 mod holdouts;
 pub mod remote;
 pub mod repro;
+mod resources;
 pub mod runner;
 mod upgrade;
 

@@ -303,6 +303,7 @@ fn live_worker_json(w: &WorkerInfo, device: Option<(&String, &FleetDeviceConfig)
         "status": w.status,
         "active_run_id": w.active_run_id,
         "last_heartbeat_at": w.last_heartbeat_at,
+        "resources": w.resources.as_ref().filter(|_| w.status == WorkerStatus::Online),
         "device_id": device.map(|d| d.0),
         "role": device.map(|d| &d.1.role),
         "configured": device.is_some(),
@@ -341,6 +342,7 @@ pub(crate) fn merge_workers(config: &FactoryConfig, live: Vec<WorkerInfo>) -> Ve
                 "status": WorkerStatus::Offline,
                 "active_run_id": null,
                 "last_heartbeat_at": null,
+                "resources": null,
                 "device_id": id,
                 "role": d.role,
                 "configured": true,
@@ -433,6 +435,8 @@ pub(crate) async fn config_catalog(
 struct HeartbeatBody {
     /// Leases for runs this worker is executing; each is renewed for another `lease_ttl_sec`.
     leases: Vec<Lease>,
+    /// Decode telemetry separately so incompatible samples cannot block lease renewal.
+    resources: Option<Value>,
 }
 
 pub(crate) async fn heartbeat(
@@ -441,7 +445,7 @@ pub(crate) async fn heartbeat(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     valid_id(&worker_id)?;
-    let HeartbeatBody { leases } = optional_body(&body)?;
+    let HeartbeatBody { leases, resources } = optional_body(&body)?;
     if leases.len() > 64 {
         return Err(ApiError::bad_request("too many leases"));
     }
@@ -456,9 +460,15 @@ pub(crate) async fn heartbeat(
     let id = worker_id.clone();
     let release = s.advertised_release();
     let check_idle = release.is_some() && leases.is_empty();
+    let resources =
+        resources.and_then(|sample| serde_json::from_value::<WorkerResources>(sample).ok());
+    let mut event = json!({ "worker_id": worker_id });
+    if let Some(sample) = resources.as_ref().filter(|sample| sample.is_valid()) {
+        event["resources"] = json!(sample);
+    }
     let (renewed, lost, idle) = s
         .db(move |st| {
-            st.heartbeat(&id)?;
+            st.heartbeat(&id, resources.as_ref())?;
             let (mut renewed, mut lost) = (Vec::new(), Vec::new());
             for lease in &leases {
                 match st.renew_lease(lease, ttl) {
@@ -472,7 +482,7 @@ pub(crate) async fn heartbeat(
             Ok((renewed, lost, idle))
         })
         .await?;
-    s.emit("worker_heartbeat", json!({ "worker_id": worker_id }));
+    s.emit("worker_heartbeat", event);
     Ok(Json(json!({
         "ok": true,
         "worker_id": worker_id,
