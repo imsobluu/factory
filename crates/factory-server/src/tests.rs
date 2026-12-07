@@ -123,6 +123,132 @@ impl Fx {
 }
 
 #[tokio::test]
+async fn limits_reports_online_accounts_active_budgets_and_recent_recorded_spend() {
+    let fx = Fx::start(Some("fixture-token"), |_| {}).await;
+    let path = "/api/v1/limits";
+    assert_eq!(
+        fx.http
+            .get(format!("{}{path}", fx.base))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        Status::UNAUTHORIZED
+    );
+    let (status, empty) = fx.get(path).await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(empty["workers"], json!([]));
+    assert_eq!(empty["active_runs"], json!([]));
+    assert_eq!(empty["burn"]["cost_24h_usd"], 0.0);
+    assert_eq!(empty["providers"]["antigravity"]["active"], 0);
+
+    fx.register("macbook-pro", &["rust", "os:macos"]).await;
+    fx.register("fixture-peer", &[]).await;
+    let beat = "/api/v1/workers/macbook-pro/heartbeat";
+    let cooling = json!({
+        "provider": "codex", "account_id": "primary", "kind": "api_key",
+        "priority": 1, "strategy": "priority", "status": "cooldown",
+        "cooldown_remaining_sec": 60, "last_quota_limit_at": empty["sampled_at"],
+        "rate_limits": {"observed_at": empty["sampled_at"], "tokens": null,
+            "requests": {"limit": 100, "remaining": 0, "reset_at": empty["sampled_at"]}}
+    });
+    let standby = json!({
+        "provider": "claude", "account_id": "review", "kind": "oauth",
+        "priority": 2, "strategy": "round_robin", "status": "standby",
+        "cooldown_remaining_sec": 0, "last_quota_limit_at": null, "rate_limits": null
+    });
+    let (status, reply) = fx.post(beat, json!({"accounts": [cooling, standby]})).await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(reply["account_telemetry"], true);
+    assert_eq!(
+        fx.post(
+            "/api/v1/workers/fixture-peer/heartbeat",
+            json!({"accounts":[{
+                "provider":"antigravity", "account_id":"default", "kind":"oauth", "priority":1,
+                "strategy":"priority", "status":"active", "cooldown_remaining_sec":0
+            }]})
+        )
+        .await
+        .0,
+        Status::OK
+    );
+    let run = fx.enqueue(json!({
+        "repo": "factory", "task": "Fixture task", "blueprint": "feature", "max_budget_usd": 5.0,
+    })).await;
+    let (status, claim) = fx
+        .post("/api/v1/workers/macbook-pro/claim", json!({}))
+        .await;
+    assert_eq!(status, Status::OK, "{claim}");
+    let lease = &claim["lease"];
+    let run_id = run["run_id"].as_str().unwrap();
+    for (cli, usd) in [(AgentCli::Codex, 1.25), (AgentCli::Claude, 0.5)] {
+        let turn = Turn {
+            turn_id: Uuid::new_v4(),
+            role: TurnRole::Builder,
+            cli,
+            model: "fixture".into(),
+            effort: None,
+            verdict: None,
+            usage: UsageMetrics {
+                cost_usd: usd,
+                ..Default::default()
+            },
+        };
+        let (status, body) = fx
+            .post(
+                &format!("/api/v1/runs/{run_id}/turns"),
+                json!({
+                    "lease": lease, "turn": turn, "findings": []
+                }),
+            )
+            .await;
+        assert_eq!(status, Status::OK, "{body}");
+    }
+    // An invalid telemetry sample must not replace valid data or disrupt lease renewal.
+    let (status, renewed) = fx
+        .post(
+            beat,
+            json!({
+                "leases":[lease], "accounts":[{"provider":"codex", "account_id":"invalid/account"}]
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(renewed["leases"].as_array().unwrap().len(), 1);
+    let (_, report) = fx.get(path).await;
+    assert_eq!(report["workers"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        report["providers"]["codex"],
+        json!({"active":0,"standby":0,"cooldown":1})
+    );
+    assert_eq!(report["providers"]["claude"]["standby"], 1);
+    assert_eq!(report["providers"]["antigravity"]["active"], 1);
+    assert_eq!(
+        report["workers"][1]["accounts"][0]["rate_limits"]["requests"]["remaining"],
+        0
+    );
+    assert!(
+        report["workers"][1]["accounts"][0]["cooldown_remaining_sec"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(
+        report["active_runs"][0],
+        json!({
+            "run_id":run_id, "repo":"factory", "worker_id":"macbook-pro", "spent_usd":1.75, "cap_usd":5.0
+        })
+    );
+    assert_eq!(
+        report["burn"],
+        json!({"cost_24h_usd":1.75,"cost_7d_usd":1.75})
+    );
+    assert_eq!(fx.post(beat, json!({"accounts":[]})).await.0, Status::OK);
+    assert_eq!(fx.get(path).await.1["providers"]["codex"]["cooldown"], 0);
+    fx.stop().await;
+}
+
+#[tokio::test]
 async fn coordinator_claims_apply_weights_load_and_heartbeat_pressure() {
     let fx = Fx::start(None, |cfg| {
         cfg.factory.scheduling.max_mem_usage_pct = 75;
@@ -802,6 +928,25 @@ async fn fleet_worker_lifecycle_end_to_end() {
         assert_eq!(rows["repo"][0]["name"], "factory");
         assert_eq!(rows["worker"][0]["name"], "macbook-pro");
     }
+    let (_, filtered) = fx.get("/api/v1/usage?window=7d&provider=claude").await;
+    assert_eq!(filtered["totals"]["turn_count"], 1);
+    assert_eq!(filtered["totals"]["run_count"], 1);
+    assert_eq!(
+        filtered["breakdowns"]["provider"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(filtered["breakdowns"]["repo"][0]["total_usd"], 0.25);
+    let bucket = filtered["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|bucket| bucket["turn_count"] == 1)
+        .unwrap();
+    assert_eq!(bucket["cost_by_provider"], json!({"claude": 0.25}));
+    assert_eq!(
+        fx.get("/api/v1/usage?provider=invalid").await.0,
+        Status::BAD_REQUEST
+    );
     assert_eq!(fx.get("/api/v1/usage").await.1["window"], "30d");
     assert_eq!(
         fx.get("/api/v1/usage?window=12h").await.0,

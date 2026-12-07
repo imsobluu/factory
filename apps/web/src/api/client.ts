@@ -1,7 +1,7 @@
 import type {
   CancelResponse, ConfigCatalog, EnqueuePayload, FindingsQuery, FindingsResponse, Health,
   PlanResponse, ProofPacket, RunDetail, RunsQuery, RunSummary, Stats, StatsQuery, Status, Worker,
-  UsageReport, UsageWindow,
+  LimitsReport, UsageProvider, UsageReport, UsageWindow,
 } from '../types/factory';
 
 const tokenKey = 'factory_server_token';
@@ -117,8 +117,9 @@ export function createFactoryClient({ baseUrl = '', token }: FactoryClientOption
       json<CancelResponse>(`${runPath(id)}/cancel`, { method: 'POST', signal }),
     stats: (filters: StatsQuery = {}, signal?: AbortSignal) =>
       json<Stats>(query('/stats', filters), { signal }),
-    usage: (window: UsageWindow | 'all', signal?: AbortSignal) =>
-      json<UsageReport>(query('/usage', { window }), { signal }),
+    usage: (window: UsageWindow | 'all', signal?: AbortSignal, provider: UsageProvider = '') =>
+      json<UsageReport>(query('/usage', { window, provider }), { signal }),
+    limits: (signal?: AbortSignal) => json<LimitsReport>('/limits', { signal }),
     findings: (filters: FindingsQuery = {}, signal?: AbortSignal) =>
       json<FindingsResponse>(query('/findings', filters), { signal }),
     events: (signal: AbortSignal) => request('/events/stream', { signal }, 'text/event-stream'),

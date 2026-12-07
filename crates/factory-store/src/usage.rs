@@ -1,6 +1,11 @@
-use crate::{Result, SqliteStore, db::list};
+use crate::{
+    Result, SqliteStore,
+    db::{list, name},
+};
+use factory_core::AgentCli;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Default, Clone, Copy, Deserialize, Serialize)]
 pub enum UsageWindow {
@@ -31,6 +36,7 @@ pub struct UsageTotals {
 #[derive(Debug, Serialize)]
 pub struct UsageBucket {
     pub start_at: i64,
+    pub cost_by_provider: BTreeMap<String, f64>,
     #[serde(flatten)]
     pub totals: UsageTotals,
 }
@@ -65,6 +71,14 @@ pub struct UsageReport {
 
 impl SqliteStore {
     pub fn get_usage(&self, window: UsageWindow) -> Result<UsageReport> {
+        self.get_filtered_usage(window, None)
+    }
+
+    pub fn get_filtered_usage(
+        &self,
+        window: UsageWindow,
+        provider: Option<AgentCli>,
+    ) -> Result<UsageReport> {
         let db = self.connection()?;
         let end_at: i64 = db.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
         let days = match window {
@@ -84,7 +98,7 @@ impl SqliteStore {
         // where their work happened. Model rows retain the CLI to distinguish shared names.
         let groups = list(
             &db,
-            "WITH dimensions(kind) AS (VALUES (0), (1), (2), (3), (4), (5)),
+            "WITH dimensions(kind) AS (VALUES (0), (1), (2), (3), (4), (5), (6)),
              grouped AS (
                 SELECT kind,
                     CASE kind
@@ -93,17 +107,23 @@ impl SqliteStore {
                         WHEN 3 THEN nullif(trim(t.model), '')
                         WHEN 4 THEN r.repo
                         WHEN 5 THEN t.worker_id
+                        WHEN 6 THEN t.created_at / ?3 * ?3
                     END AS key,
-                    CASE WHEN kind = 3 THEN t.cli END AS provider,
+                    CASE WHEN kind IN (3, 6) THEN t.cli END AS provider,
                     t.*
                 FROM turns t JOIN runs r USING (run_id) CROSS JOIN dimensions
-                WHERE t.created_at BETWEEN ?1 AND ?2
+                WHERE t.created_at BETWEEN ?1 AND ?2 AND (?4 IS NULL OR t.cli = ?4)
              )
              SELECT kind, key, provider, sum(cost_usd), sum(input_tokens),
                 sum(cached_input_tokens), sum(output_tokens), count(DISTINCT run_id), count(*)
              FROM grouped GROUP BY kind, key, provider
              ORDER BY kind, key, provider",
-            params![start_at.unwrap_or(i64::MIN), end_at, bucket_seconds],
+            params![
+                start_at.unwrap_or(i64::MIN),
+                end_at,
+                bucket_seconds,
+                provider.map(name).transpose()?
+            ],
             |row| {
                 let input_tokens: u64 = row.get(4)?;
                 let cached_input_tokens: u64 = row.get(5)?;
@@ -123,9 +143,17 @@ impl SqliteStore {
                 let kind: i64 = row.get(0)?;
                 Ok((
                     kind,
-                    if kind == 1 { row.get(1)? } else { 0 },
+                    if matches!(kind, 1 | 6) {
+                        row.get(1)?
+                    } else {
+                        0
+                    },
                     UsageGroup {
-                        name: if kind == 1 { None } else { row.get(1)? },
+                        name: if matches!(kind, 1 | 6) {
+                            None
+                        } else {
+                            row.get(1)?
+                        },
                         provider: row.get(2)?,
                         totals,
                     },
@@ -141,17 +169,27 @@ impl SqliteStore {
             buckets: Vec::new(),
             breakdowns: UsageBreakdown::default(),
         };
+        let mut provider_costs = BTreeMap::<i64, BTreeMap<String, f64>>::new();
         for (kind, start_at, group) in groups {
             match kind {
                 0 => report.totals = group.totals,
                 1 => report.buckets.push(UsageBucket {
                     start_at,
+                    cost_by_provider: BTreeMap::new(),
                     totals: group.totals,
                 }),
                 2 => report.breakdowns.provider.push(group),
                 3 => report.breakdowns.model.push(group),
                 4 => report.breakdowns.repo.push(group),
                 5 => report.breakdowns.worker.push(group),
+                6 => {
+                    if let Some(provider) = group.provider {
+                        provider_costs
+                            .entry(start_at)
+                            .or_default()
+                            .insert(provider, group.totals.total_usd);
+                    }
+                }
                 _ => return Err(crate::StoreError::Invalid("unknown usage breakdown")),
             }
         }
@@ -167,10 +205,14 @@ impl SqliteStore {
                     }
                     UsageBucket {
                         start_at,
+                        cost_by_provider: BTreeMap::new(),
                         totals: UsageTotals::default(),
                     }
                 })
                 .collect();
+        }
+        for bucket in &mut report.buckets {
+            bucket.cost_by_provider = provider_costs.remove(&bucket.start_at).unwrap_or_default();
         }
         Ok(report)
     }

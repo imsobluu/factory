@@ -1,7 +1,7 @@
 use crate::{
-    AgentCli, BlueprintKind, BudgetPolicy, BuilderRoute, FindingSeverity, IntakeSourceKind,
-    ProofPacket, ReviewRole, ReviewVerdict, RiskTier, RunPhase, RunStatus, SchedulingConfig,
-    StructuredFinding, UsageMetrics, WorkerStatus,
+    AccountStrategy, AgentCli, BlueprintKind, BudgetPolicy, BuilderRoute, FindingSeverity,
+    IntakeSourceKind, ProofPacket, ReviewRole, ReviewVerdict, RiskTier, RunPhase, RunStatus,
+    SchedulingConfig, StructuredFinding, UsageMetrics, WorkerStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -162,6 +162,52 @@ pub struct WorkerRegistration {
     pub arch: String,
     pub tags: Vec<String>,
     pub max_concurrency: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountKind {
+    #[serde(rename = "oauth")]
+    OAuth,
+    ApiKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountStatus {
+    Active,
+    Standby,
+    Cooldown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimit {
+    pub remaining: u64,
+    pub limit: Option<u64>,
+    pub reset_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitSnapshot {
+    pub observed_at: i64,
+    pub requests: Option<RateLimit>,
+    pub tokens: Option<RateLimit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountTelemetry {
+    pub provider: AgentCli,
+    pub account_id: String,
+    pub kind: AccountKind,
+    pub priority: u8,
+    pub strategy: AccountStrategy,
+    pub status: AccountStatus,
+    pub cooldown_remaining_sec: u32,
+    pub last_quota_limit_at: Option<i64>,
+    pub rate_limits: Option<RateLimitSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

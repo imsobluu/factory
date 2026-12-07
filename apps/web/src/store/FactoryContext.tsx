@@ -12,7 +12,7 @@ import type { RunNotification } from '../lib/desktop';
 import { normalizeKey, statusMeta } from '../lib/format';
 import type {
   ConfigCatalog, EnqueuePayload, Finding, Health, PlanResponse, ProofPacket,
-  RunDetail, RunSummary, Stats, Status, UsageReport, UsageWindow, Worker,
+  RunDetail, RunSummary, Stats, Status, LimitsReport, UsageProvider, UsageReport, UsageWindow, Worker,
 } from '../types/factory';
 
 interface Filters {
@@ -68,7 +68,9 @@ interface FactoryState extends Dashboard {
   selectedRunLoading: boolean;
   refresh: () => void;
   usageRevision: number;
-  loadUsage: (window: UsageWindow, signal: AbortSignal) => Promise<UsageReport>;
+  loadUsage: (window: UsageWindow, provider: UsageProvider, signal: AbortSignal) => Promise<UsageReport>;
+  loadLimits: (signal: AbortSignal) => Promise<LimitsReport>;
+  limitsRevision: number;
   plan: (payload: EnqueuePayload) => Promise<PlanResponse>;
   enqueue: (payload: EnqueuePayload) => Promise<RunSummary>;
   cancel: (id: string) => Promise<void>;
@@ -102,8 +104,10 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
     [client, demoMode, onRunComplete],
   );
   const demo = demoMode ? demoRef.current : null;
-  const loadUsage = useCallback(async (window: UsageWindow, signal: AbortSignal) =>
-    demo ? demo.usage(window) : client.usage(window, signal), [client, demo]);
+  const loadUsage = useCallback(async (window: UsageWindow, provider: UsageProvider, signal: AbortSignal) =>
+    demo ? demo.usage(window, provider) : client.usage(window, signal, provider), [client, demo]);
+  const loadLimits = useCallback(async (signal: AbortSignal) =>
+    demo ? demo.limits() : client.limits(signal), [client, demo]);
   const [filters, setFilters] = useState<Filters>({ repo: '', status: '', search: '' });
   const [compactFilters, setCompactFilters] = useState<CompactFilters>({ repo: '', days: 30 });
   const [live, setLive] = useState({ client, data: emptyDashboard });
@@ -316,6 +320,8 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
       refresh,
       usageRevision: revision,
       loadUsage,
+      loadLimits,
+      limitsRevision: revision + fleetRevision,
       async plan(payload) {
         return demo ? demo.plan(payload) : client.plan(payload, scope.current?.signal);
       },

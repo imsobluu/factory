@@ -104,7 +104,7 @@ pub async fn run_builder_turn(
 pub(crate) async fn run_builder_turn_with_auth(
     opts: &BuilderTurnOptions<'_>,
     backend: &dyn SandboxBackend,
-    auth: Option<&TurnAuth>,
+    auth: Option<&TurnAuth<'_>>,
 ) -> Result<BuilderTurnResult> {
     let direct = opts.cli == AgentCli::Antigravity;
     let auth = auth.filter(|_| !direct);

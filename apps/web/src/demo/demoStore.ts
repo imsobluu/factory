@@ -3,7 +3,7 @@ import type {
   CancelResponse, ConfigCatalog, EnqueuePayload, Event, Finding, FindingsQuery, FindingsResponse,
   Health, PlanResponse, ProofPacket, RepoStatus, ReviewRole, ReviewerSummary,
   RunDetail, RunSummary, Stats, StatsQuery, Status, StructuredFinding, Turn, Usage, Worker,
-  UsageGroup, UsageReport, UsageTotals, UsageWindow,
+  LimitsReport, UsageGroup, UsageProvider, UsageReport, UsageTotals, UsageWindow,
 } from '../types/factory';
 
 const repositories = {
@@ -725,13 +725,13 @@ export function createDemoStore() {
     return record;
   }
 
-  function usage(window: UsageWindow): UsageReport {
+  function usage(window: UsageWindow, provider: UsageProvider = ''): UsageReport {
     const end_at = Math.floor(Date.now() / 1000);
     const bucket_seconds = window === '24h' ? 3600 : 86400;
     const start_at = end_at - ({ '24h': 1, '7d': 7, '30d': 30, '90d': 90 })[window] * 86400;
     const bucketStart = (timestamp: number) => Math.floor(timestamp / bucket_seconds) * bucket_seconds;
     const entries = [...records.values()].flatMap(({ run }) => run.turns.map((turn) => ({ run, turn })))
-      .filter(({ run }) => run.updated_at >= start_at && run.updated_at <= end_at);
+      .filter(({ run, turn }) => run.updated_at >= start_at && run.updated_at <= end_at && (!provider || turn.cli === provider));
 
     function summarize(rows: typeof entries): UsageTotals {
       const totals = { total_usd: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0,
@@ -762,7 +762,12 @@ export function createDemoStore() {
 
     const buckets: UsageReport['buckets'] = [];
     for (let start = bucketStart(start_at); start <= end_at; start += bucket_seconds) {
-      buckets.push({ start_at: start, ...summarize(entries.filter(({ run }) => bucketStart(run.updated_at) === start)) });
+      const rows = entries.filter(({ run }) => bucketStart(run.updated_at) === start);
+      const cost_by_provider: NonNullable<UsageReport['buckets'][number]['cost_by_provider']> = {};
+      for (const { turn } of rows) {
+        cost_by_provider[turn.cli] = (cost_by_provider[turn.cli] ?? 0) + turn.usage.cost_usd;
+      }
+      buckets.push({ start_at: start, cost_by_provider, ...summarize(rows) });
     }
     return {
       window, start_at, end_at, bucket_seconds, totals: summarize(entries), buckets,
@@ -775,8 +780,49 @@ export function createDemoStore() {
     };
   }
 
+  const demoStartedAt = Math.floor(Date.now() / 1000);
+  function limits(): LimitsReport {
+    const sampled_at = Math.floor(Date.now() / 1000);
+    const cooldown_remaining_sec = Math.max(0, demoStartedAt + 270 - sampled_at);
+    const active_runs = [...records.values()].map(({ run }) => run)
+      .filter((run) => run.status === 'running' && run.worker_id)
+      .map((run) => ({
+        run_id: run.run_id, repo: run.repo, worker_id: run.worker_id ?? '',
+        spent_usd: run.cost_usd, cap_usd: run.options.budget.max_budget_usd,
+      }));
+    const report: LimitsReport = {
+      sampled_at,
+      providers: {
+        codex: { active: 0, standby: 0, cooldown: 0 },
+        claude: { active: 0, standby: 0, cooldown: 0 },
+        antigravity: { active: 0, standby: 0, cooldown: 0 },
+      },
+      workers: workers.filter((worker) => worker.status === 'online').map((worker) => ({
+        worker_id: worker.worker_id, label: worker.label, accounts: [],
+      })),
+      active_runs,
+      burn: { cost_24h_usd: usage('24h').totals.total_usd, cost_7d_usd: usage('7d').totals.total_usd },
+    };
+    const first = report.workers[0];
+    if (first) {
+      const shared = { priority: 1, strategy: 'priority', last_quota_limit_at: null,
+        cooldown_remaining_sec: 0, rate_limits: null } as const;
+      first.accounts.push(
+        { ...shared, provider: 'codex', account_id: 'primary', kind: 'api_key',
+          status: active_runs.length ? 'active' : 'standby',
+          rate_limits: { observed_at: demoStartedAt, requests: { remaining: 72, limit: 100, reset_at: demoStartedAt + 3600 }, tokens: null } },
+        { ...shared, provider: 'claude', account_id: 'review', kind: 'oauth',
+          status: cooldown_remaining_sec ? 'cooldown' : 'standby', cooldown_remaining_sec,
+          last_quota_limit_at: demoStartedAt - 30 },
+        { ...shared, provider: 'antigravity', account_id: 'default', kind: 'oauth', status: 'standby' },
+      );
+      for (const account of first.accounts) report.providers[account.provider][account.status] += 1;
+    }
+    return report;
+  }
+
   return {
-    health, config, status, runs, stats, findings, usage,
+    health, config, status, runs, stats, findings, usage, limits,
     workers: () => workers,
     run: (id: string) => get(id).run,
     proof: (id: string) => get(id).proof,

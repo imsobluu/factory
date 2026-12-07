@@ -1,6 +1,6 @@
 use crate::{Result, WorkerError, builder::base_env};
 use factory_core::*;
-use factory_proxy::{ProxyServer, ProxySession};
+use factory_proxy::{Provider, ProxyServer, ProxySession};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::ErrorKind,
@@ -20,6 +20,185 @@ pub(crate) struct AccountState(Mutex<BTreeMap<AgentCli, Selection>>);
 struct Selection {
     cursor: usize,
     cooling: BTreeMap<String, Instant>,
+    telemetry: BTreeMap<(AccountKind, String), Activity>,
+}
+
+pub(crate) const DEFAULT_ACCOUNT_ID: &str = "default";
+
+#[derive(Default)]
+struct Activity {
+    active: usize,
+    last_quota_limit_at: Option<i64>,
+    rate_limits: Option<RateLimitSnapshot>,
+}
+
+pub(crate) struct ActiveAccount<'a> {
+    state: &'a AccountState,
+    cli: AgentCli,
+    kind: AccountKind,
+    id: String,
+}
+
+impl Drop for ActiveAccount<'_> {
+    fn drop(&mut self) {
+        self.state
+            .activity(self.cli, self.kind, &self.id, |sample| sample.active -= 1);
+    }
+}
+
+impl AccountState {
+    fn selections(&self) -> std::sync::MutexGuard<'_, BTreeMap<AgentCli, Selection>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn activity(&self, cli: AgentCli, kind: AccountKind, id: &str, f: impl FnOnce(&mut Activity)) {
+        f(self
+            .selections()
+            .entry(cli)
+            .or_default()
+            .telemetry
+            .entry((kind, id.into()))
+            .or_default());
+    }
+
+    fn activate(&self, cli: AgentCli, kind: AccountKind, id: &str) -> ActiveAccount<'_> {
+        self.activity(cli, kind, id, |sample| sample.active += 1);
+        ActiveAccount {
+            state: self,
+            cli,
+            kind,
+            id: id.into(),
+        }
+    }
+
+    pub(crate) fn activate_default(&self, cli: AgentCli, proxy: bool) -> ActiveAccount<'_> {
+        self.activate(cli, default_kind(cli, proxy), DEFAULT_ACCOUNT_ID)
+    }
+
+    pub(crate) fn note_default_quota(&self, cli: AgentCli, proxy: bool) {
+        self.activity(
+            cli,
+            default_kind(cli, proxy),
+            DEFAULT_ACCOUNT_ID,
+            |sample| {
+                sample.last_quota_limit_at = Some(chrono::Utc::now().timestamp());
+            },
+        );
+    }
+
+    pub(crate) fn record_proxy_limits(
+        &self,
+        provider: Provider,
+        id: Option<&str>,
+        limits: Option<RateLimitSnapshot>,
+        quota: bool,
+    ) {
+        let cli = match provider {
+            Provider::OpenAi => AgentCli::Codex,
+            Provider::Anthropic => AgentCli::Claude,
+        };
+        self.activity(
+            cli,
+            AccountKind::ApiKey,
+            id.unwrap_or(DEFAULT_ACCOUNT_ID),
+            |sample| {
+                if let Some(limits) = limits {
+                    sample.rate_limits = Some(limits);
+                }
+                if quota {
+                    sample.last_quota_limit_at = Some(chrono::Utc::now().timestamp());
+                }
+            },
+        );
+    }
+
+    pub(crate) fn snapshot(
+        &self,
+        config: &FactoryConfig,
+        installed: &[AgentCli],
+    ) -> Vec<AccountTelemetry> {
+        let state = self.selections();
+        let now = Instant::now();
+        let mut rows = Vec::new();
+        for cli in AgentCli::ALL {
+            let selection = state.get(&cli);
+            let mut report = |id: &str, kind, priority, strategy, pooled| {
+                let activity = selection.and_then(|s| s.telemetry.get(&(kind, id.into())));
+                let remaining = selection
+                    .filter(|_| pooled)
+                    .and_then(|s| s.cooling.get(id))
+                    .map_or(0, |until| {
+                        let duration = until.saturating_duration_since(now);
+                        duration
+                            .as_secs()
+                            .saturating_add(u64::from(duration.subsec_nanos() != 0))
+                            as u32
+                    });
+                rows.push(AccountTelemetry {
+                    provider: cli,
+                    account_id: id.into(),
+                    kind,
+                    priority,
+                    strategy,
+                    status: if remaining > 0 {
+                        AccountStatus::Cooldown
+                    } else if activity.is_some_and(|sample| sample.active > 0) {
+                        AccountStatus::Active
+                    } else {
+                        AccountStatus::Standby
+                    },
+                    cooldown_remaining_sec: remaining,
+                    last_quota_limit_at: activity.and_then(|sample| sample.last_quota_limit_at),
+                    rate_limits: activity.and_then(|sample| sample.rate_limits),
+                });
+            };
+            if let Some(pool) = config.accounts.get(&cli) {
+                for (index, account) in pool.entries.iter().enumerate() {
+                    report(
+                        account.id(),
+                        account_kind(account),
+                        (index + 1) as u8,
+                        pool.strategy,
+                        true,
+                    );
+                }
+            } else {
+                let proxy = config.proxy.enabled;
+                let pooled = !config.accounts.is_empty() && proxy && cli != AgentCli::Antigravity;
+                let kind = default_kind(cli, proxy);
+                let used = selection
+                    .is_some_and(|s| s.telemetry.contains_key(&(kind, DEFAULT_ACCOUNT_ID.into())));
+                if pooled
+                    || ((config.accounts.is_empty() || cli == AgentCli::Antigravity)
+                        && (used || installed.contains(&cli)))
+                {
+                    report(
+                        DEFAULT_ACCOUNT_ID,
+                        kind,
+                        1,
+                        AccountStrategy::Priority,
+                        pooled,
+                    );
+                }
+            }
+        }
+        rows
+    }
+}
+
+fn account_kind(account: &ProviderAccount) -> AccountKind {
+    match account {
+        ProviderAccount::OAuth { .. } => AccountKind::OAuth,
+        ProviderAccount::ApiKey { .. } => AccountKind::ApiKey,
+    }
+}
+
+fn default_kind(cli: AgentCli, proxy: bool) -> AccountKind {
+    if proxy && cli != AgentCli::Antigravity {
+        AccountKind::ApiKey
+    } else {
+        AccountKind::OAuth
+    }
 }
 
 impl Selection {
@@ -51,7 +230,8 @@ pub(crate) struct AccountAccess {
     pub(crate) allow_mcp: bool,
 }
 
-pub(crate) struct TurnAuth {
+pub(crate) struct TurnAuth<'a> {
+    active: ActiveAccount<'a>,
     pub(crate) id: String,
     pub(crate) env: BTreeMap<String, String>,
     pub(crate) spec: SandboxSpec,
@@ -172,7 +352,7 @@ impl AccountPolicy {
                     strategy: AccountStrategy::Priority,
                     cooldown_sec: 300,
                     entries: vec![ProviderAccount::ApiKey {
-                        id: "default".into(),
+                        id: DEFAULT_ACCOUNT_ID.into(),
                         key_env: None,
                     }],
                 });
@@ -181,23 +361,21 @@ impl AccountPolicy {
         Ok(Some(Self(pools)))
     }
 
-    pub(crate) fn prepare(
+    pub(crate) fn prepare<'a>(
         &self,
-        state: &AccountState,
+        state: &'a AccountState,
         cli: AgentCli,
         tried: &mut BTreeSet<String>,
         base: &SandboxSpec,
         proxy: Option<&ProxyServer>,
         access: AccountAccess,
-    ) -> Result<Option<TurnAuth>> {
+    ) -> Result<Option<TurnAuth<'a>>> {
         let Some(pool) = self.0.get(&cli) else {
             return Ok(None);
         };
         loop {
             let next = state
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .selections()
                 .entry(cli)
                 .or_default()
                 .next(pool, tried, Instant::now());
@@ -261,9 +439,12 @@ impl AccountPolicy {
                 }
                 ProviderAccount::ApiKey { key_env, .. } => {
                     let Some(proxy) = proxy else { continue };
-                    let Some(session) =
-                        proxy.open_session(cli, key_env.as_deref(), access.allow_mcp)
-                    else {
+                    let Some(session) = proxy.open_account_session(
+                        cli,
+                        key_env.as_deref(),
+                        access.allow_mcp,
+                        Some(id.clone()),
+                    ) else {
                         continue;
                     };
                     spec.policy.network = proxy.sandbox_network();
@@ -275,6 +456,7 @@ impl AccountPolicy {
                 }
             };
             return Ok(Some(TurnAuth {
+                active: state.activate(cli, account_kind(account), &id),
                 id,
                 env,
                 spec,
@@ -284,19 +466,25 @@ impl AccountPolicy {
         }
     }
 
-    pub(crate) fn cooldown(&self, state: &AccountState, cli: AgentCli, id: &str) -> u32 {
-        let seconds = self.0[&cli].cooldown_sec;
-        state
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(cli)
+    pub(crate) fn cooldown(&self, auth: &TurnAuth<'_>) -> u32 {
+        let ActiveAccount {
+            state,
+            cli,
+            kind,
+            id,
+        } = &auth.active;
+        let seconds = self.0[cli].cooldown_sec;
+        let mut selections = state.selections();
+        let selection = selections.entry(*cli).or_default();
+        selection.cooling.insert(
+            id.clone(),
+            Instant::now() + Duration::from_secs(seconds.into()),
+        );
+        selection
+            .telemetry
+            .entry((*kind, id.clone()))
             .or_default()
-            .cooling
-            .insert(
-                id.into(),
-                Instant::now() + Duration::from_secs(seconds.into()),
-            );
+            .last_quota_limit_at = Some(chrono::Utc::now().timestamp());
         seconds
     }
 }
@@ -343,4 +531,72 @@ fn selection_rotates_and_cooldown_expires() {
         state.next(&pool, &BTreeSet::new(), after).unwrap().id(),
         "first"
     );
+}
+
+#[test]
+fn heartbeat_snapshot_tracks_concurrent_turns_quota_and_cooldown() {
+    let mut config = FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap();
+    let pool = AccountPoolConfig {
+        strategy: AccountStrategy::RoundRobin,
+        cooldown_sec: 30,
+        entries: vec![
+            ProviderAccount::OAuth {
+                id: "first".into(),
+                profile: "fixture-profile".into(),
+            },
+            ProviderAccount::ApiKey {
+                id: "second".into(),
+                key_env: Some("OPENAI_API_KEY_FIXTURE".into()),
+            },
+        ],
+    };
+    config.accounts = BTreeMap::from([(AgentCli::Codex, pool.clone())]);
+    let state = AccountState::default();
+    let cli = AgentCli::Codex;
+    let read = || state.snapshot(&config, &[AgentCli::Antigravity]);
+    assert_eq!(read()[0].status, AccountStatus::Standby);
+    let first = state.activate(cli, AccountKind::OAuth, "first");
+    let auth = TurnAuth {
+        active: state.activate(cli, AccountKind::OAuth, "first"),
+        id: "first".into(),
+        env: BTreeMap::new(),
+        spec: SandboxSpec {
+            worktree: "fixture".into(),
+            policy: SandboxPolicy {
+                mode: SandboxMode::Strict,
+                readable: vec![],
+                writable: vec![],
+                deny_read: vec![],
+                deny_write: vec![],
+                network: SandboxNetwork::Denied,
+            },
+        },
+        session: None,
+        scratch: tempfile::tempdir().unwrap(),
+    };
+    drop(first);
+    assert_eq!(read()[0].status, AccountStatus::Active);
+    let policy = AccountPolicy(BTreeMap::from([(cli, pool)]));
+    assert_eq!(policy.cooldown(&auth), 30);
+    drop(auth);
+    let rates = RateLimitSnapshot {
+        observed_at: 1,
+        requests: Some(RateLimit {
+            remaining: 2,
+            limit: Some(5),
+            reset_at: None,
+        }),
+        tokens: None,
+    };
+    state.record_proxy_limits(Provider::OpenAi, Some("second"), Some(rates), false);
+    let rows = read();
+    assert_eq!(rows[0].status, AccountStatus::Cooldown);
+    assert!(rows[0].cooldown_remaining_sec > 0);
+    assert!(rows[0].last_quota_limit_at.is_some());
+    assert_eq!(rows[1].rate_limits, Some(rates));
+    assert_eq!(rows[1].priority, 2);
+    assert_eq!(rows[1].strategy, AccountStrategy::RoundRobin);
+    assert_eq!(rows.last().unwrap().provider, AgentCli::Antigravity);
+    let json = serde_json::to_string(&rows).unwrap();
+    assert!(!json.contains("fixture-profile") && !json.contains("OPENAI_API_KEY_FIXTURE"));
 }
