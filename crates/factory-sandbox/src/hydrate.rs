@@ -310,6 +310,9 @@ mod tests {
             sandbox_mode: SandboxMode::Strict,
             lease_ttl_sec: 90,
             heartbeat_interval_sec: 20,
+            worktree_gc_enabled: true,
+            worktree_retention_hours: 24,
+            failed_worktree_retention_hours: 72,
             scheduling: Default::default(),
         }
     }

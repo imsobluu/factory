@@ -610,6 +610,15 @@ fn host_and_reviewer_cli_protocols() {
         write(&bin, "issue", issue.to_string());
         write(&bin, "issues", serde_json::json!([issue]).to_string());
         let mut post = state.clone();
+        let url = match host {
+            GitHost::Github => "https://example.invalid/project/repo/pull/8",
+            GitHost::Gitlab => "https://example.invalid/project/repo/-/merge_requests/8",
+        };
+        post[if host == GitHost::Github {
+            "url"
+        } else {
+            "web_url"
+        }] = url.into();
         post["state"] = if host == GitHost::Github {
             "MERGED".into()
         } else {
@@ -650,6 +659,18 @@ esac"#,
         };
         assert!(land_pull_request(&opts).unwrap().ok);
         assert!(!bin.join("merged").exists());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let is_merged = |sha: &str| {
+            rt.block_on(published_request_merged(&cfg, url, &m.branch, sha))
+                .unwrap()
+        };
+        assert!(!is_merged(&m.base_sha));
+        fs::write(bin.join("merged"), "").unwrap();
+        write(&bin, "after", post.to_string());
+        assert!(is_merged(&m.base_sha));
+        assert!(!is_merged("other head"));
+        fs::remove_file(bin.join("merged")).unwrap();
+        write(&bin, "after", state.to_string());
         let (sha_field, draft_field, conflict_field, ci_field) = match host {
             GitHost::Github => ("headRefOid", "isDraft", "mergeable", "statusCheckRollup"),
             GitHost::Gitlab => ("sha", "draft", "has_conflicts", "head_pipeline"),

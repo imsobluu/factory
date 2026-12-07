@@ -1,6 +1,7 @@
 //! Local and pull-based execution of Factory blueprints.
 mod accounts;
 pub mod builder;
+mod gc;
 mod health;
 #[cfg(unix)]
 mod holdouts;

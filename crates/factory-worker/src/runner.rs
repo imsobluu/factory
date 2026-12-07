@@ -181,7 +181,7 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .into())
 }
 
-fn initial_proof(run: &NewRun) -> ProofPacket {
+pub(crate) fn initial_proof(run: &NewRun) -> ProofPacket {
     ProofPacket {
         run_id: run.run_id,
         repo: run.repo.clone(),

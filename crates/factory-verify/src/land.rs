@@ -54,6 +54,56 @@ fn view(repo: &RepoConfig, number: &str) -> Result<Value> {
     Ok(serde_json::from_slice(&checked(&mut cmd)?)?)
 }
 
+pub async fn published_request_merged(
+    repo: &RepoConfig,
+    url: &str,
+    branch: &str,
+    sha: &str,
+) -> Result<bool> {
+    let marker = match repo.host {
+        GitHost::Github => "/pull/",
+        GitHost::Gitlab => "/-/merge_requests/",
+    };
+    let Some((_, number)) = url.rsplit_once(marker) else {
+        return Ok(false);
+    };
+    let Ok(number) = number.parse::<std::num::NonZeroU64>() else {
+        return Ok(false);
+    };
+    let mut cmd = tokio::process::Command::from(host_command(repo));
+    let number = number.to_string();
+    match repo.host {
+        GitHost::Github => cmd.args([
+            "pr",
+            "view",
+            &number,
+            "--json",
+            "state,url,headRefName,headRefOid",
+        ]),
+        GitHost::Gitlab => cmd.args(["mr", "view", &number, "--output", "json"]),
+    };
+    let output =
+        crate::process::run(&mut cmd, None, std::time::Duration::from_secs(5), 65536).await?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    let pr: Value = serde_json::from_slice(&output.stdout)?;
+    Ok(match repo.host {
+        GitHost::Github => {
+            pr["state"] == "MERGED"
+                && pr["url"] == url
+                && pr["headRefName"] == branch
+                && pr["headRefOid"] == sha
+        }
+        GitHost::Gitlab => {
+            pr["state"] == "merged"
+                && pr["web_url"] == url
+                && pr["source_branch"] == branch
+                && pr["sha"] == sha
+        }
+    })
+}
+
 struct Head<'a> {
     sha: &'a str,
     branch: &'a str,

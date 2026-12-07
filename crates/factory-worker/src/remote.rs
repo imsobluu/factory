@@ -10,6 +10,7 @@ use crate::{
 };
 use factory_core::*;
 use factory_sandbox::find_on_path;
+use factory_store::SqliteStore;
 use reqwest::{Client, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -24,6 +25,7 @@ use std::{
 use tokio::sync::watch;
 
 const MAX_EVIDENCE_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
+const WORKTREE_GC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone)]
 pub struct RemoteWorkerConfig {
@@ -499,6 +501,9 @@ fn worker_catalog(mut shared: FactoryConfig, local: &FactoryConfig) -> Result<St
     shared.factory.heavy_build_slots = local.factory.heavy_build_slots;
     shared.factory.light_build_slots = local.factory.light_build_slots;
     shared.factory.hydrate_worktrees = local.factory.hydrate_worktrees;
+    shared.factory.worktree_gc_enabled = local.factory.worktree_gc_enabled;
+    shared.factory.worktree_retention_hours = local.factory.worktree_retention_hours;
+    shared.factory.failed_worktree_retention_hours = local.factory.failed_worktree_retention_hours;
     shared
         .catalog_toml()
         .map_err(|_| WorkerError::Invalid("could not prepare coordinator catalog".into()))
@@ -698,7 +703,7 @@ fn next_delay(previous: Duration) -> Duration {
 
 pub async fn run_remote_worker(
     cfg: RemoteWorkerConfig,
-    store: Arc<WorkerStore>,
+    store: Arc<SqliteStore>,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<()> {
     let listener = match cfg.health_bind {
@@ -710,7 +715,7 @@ pub async fn run_remote_worker(
 
 async fn run_worker(
     cfg: RemoteWorkerConfig,
-    store: Arc<WorkerStore>,
+    store: Arc<SqliteStore>,
     shutdown: impl Future<Output = ()> + Send,
     listener: Option<tokio::net::TcpListener>,
 ) -> Result<()> {
@@ -735,7 +740,7 @@ async fn run_worker(
 
 async fn run_daemon(
     cfg: &RemoteWorkerConfig,
-    store: Arc<WorkerStore>,
+    store: Arc<SqliteStore>,
     shutdown: impl Future<Output = ()> + Send,
     shutdown_tx: &watch::Sender<bool>,
     health_tx: &watch::Sender<Health>,
@@ -775,6 +780,7 @@ async fn run_daemon(
     let mut reg = worker_registration(cfg, &config);
     let shutdown_rx = shutdown_tx.subscribe();
     let mut jobs = tokio::task::JoinSet::new();
+    let mut sweep: Option<tokio::task::JoinHandle<Result<()>>> = None;
     let daemon = async {
         let mut sampler = ResourceSampler::default();
         let mut next_sample = tokio::time::Instant::now();
@@ -785,6 +791,7 @@ async fn run_daemon(
         let mut warned = false;
         let mut delay = Duration::ZERO;
         let mut retry_upgrade_at = tokio::time::Instant::now();
+        let mut next_sweep = tokio::time::Instant::now();
         'poll: loop {
             if *shutdown_rx.borrow() {
                 return Ok(());
@@ -810,6 +817,16 @@ async fn run_daemon(
                     Err(_) => health.disconnect(),
                 });
                 let beat = beat?;
+                if sweep.as_ref().is_some_and(|job| !job.is_finished()) {
+                    return Ok(false);
+                }
+                if let Some(job) = sweep.take() {
+                    match job.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => tracing::warn!(%e, "worker worktree GC failed"),
+                        Err(e) => tracing::warn!(%e, "worker worktree GC task failed"),
+                    }
+                }
                 if jobs.is_empty()
                     && let (Some((executable, _lock, client)), Some(update)) =
                         (&updater, beat.update)
@@ -899,6 +916,19 @@ async fn run_daemon(
                             handle_claim(&attempt, claim, holdout_digest, store, shutdown).await
                         });
                         health_tx.send_modify(|health| health.active_runs = jobs.len());
+                    } else if jobs.is_empty()
+                        && config.factory.worktree_gc_enabled
+                        && tokio::time::Instant::now() >= next_sweep
+                        && !*shutdown_rx.borrow()
+                    {
+                        next_sweep = tokio::time::Instant::now() + WORKTREE_GC_INTERVAL;
+                        let root = cfg.factory_root.clone();
+                        let config = config.clone();
+                        let store = store.clone();
+                        let shutdown = shutdown_rx.clone();
+                        sweep = Some(tokio::task::spawn_blocking(move || {
+                            crate::gc::sweep(&root, &config, &store, &shutdown)
+                        }));
                     }
                 }
                 Ok::<_, WorkerError>(false)
@@ -945,6 +975,9 @@ async fn run_daemon(
         }
     };
     shutdown_tx.send_replace(true);
+    if let Some(job) = sweep {
+        let _ = job.await;
+    }
     let mut result = result;
     while let Some(attempt) = jobs.join_next().await {
         result = result.and(attempt.map_err(WorkerError::from).and_then(check_attempt));
@@ -1219,6 +1252,8 @@ mod config_tests {
             .unwrap()
             .model = Some("fixture-model".into());
         shared.factory.default_builder = AgentCli::Claude;
+        shared.factory.worktree_gc_enabled = false;
+        shared.factory.worktree_retention_hours = 1;
         let base = worker_catalog(shared, &startup).unwrap();
         let override_file = root.path().join("factory.local.toml");
         let load = || {
@@ -1240,6 +1275,8 @@ mod config_tests {
             root.path().join("local-checkout")
         );
         assert_eq!(config.proxy.max_mcp_tools, 7);
+        assert!(config.factory.worktree_gc_enabled);
+        assert_eq!(config.factory.worktree_retention_hours, 24);
         let repo = &config.repos["factory"];
         let expected = &startup.repos["factory"];
         assert_eq!(repo.remote, expected.remote);
