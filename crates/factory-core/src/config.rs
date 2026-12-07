@@ -365,6 +365,18 @@ pub enum ConfigError {
     Serialize(#[from] toml::ser::Error),
     #[error("invalid configuration: {0}")]
     Invalid(String),
+    #[error("invalid configuration at {field}: {message}")]
+    Field {
+        field: String,
+        message: &'static str,
+    },
+}
+
+fn invalid_field(field: impl Into<String>, message: &'static str) -> ConfigError {
+    ConfigError::Field {
+        field: field.into(),
+        message,
+    }
 }
 
 impl FactoryConfig {
@@ -485,13 +497,15 @@ impl FactoryConfig {
         let cfg: Self = value.try_into()?;
         let mut names = BTreeSet::new();
         for (index, rule) in cfg.builder.routes.iter().enumerate() {
-            let invalid = |field| {
-                ConfigError::Invalid(format!("builder route #{} has invalid {field}", index + 1))
-            };
+            let invalid =
+                |field, message| invalid_field(format!("builder.routes[{index}].{field}"), message);
             if let Some(name) = &rule.name
                 && (!valid_host_group(name) || !names.insert(name))
             {
-                return Err(invalid("or duplicate name"));
+                return Err(invalid(
+                    "name",
+                    "Use a unique route name with letters, digits, periods, underscores or hyphens.",
+                ));
             }
             for (field, value) in [
                 ("repo", &rule.repo),
@@ -499,16 +513,20 @@ impl FactoryConfig {
                 ("effort", &rule.effort),
                 ("repair_effort", &rule.repair_effort),
             ] {
-                if value.as_ref().is_some_and(|value| {
-                    value.is_empty()
-                        || value.len() > 256
-                        || value.trim() != value
-                        || value.starts_with('-')
-                        || value.chars().any(char::is_control)
-                }) {
-                    return Err(invalid(field));
+                if value.as_deref().is_some_and(invalid_cli_value) {
+                    return Err(invalid(
+                        field,
+                        "Use a nonempty value without leading hyphens, surrounding whitespace or control characters.",
+                    ));
                 }
             }
+        }
+        if cfg.builder.defaults.values().any(|settings| {
+            [&settings.model, &settings.effort]
+                .into_iter()
+                .any(|value| value.as_deref().is_some_and(invalid_cli_value))
+        }) {
+            return Err(invalid_field("builder", "Invalid builder model or effort."));
         }
         for (&cli, pool) in &cfg.accounts {
             let prefix = cli.api_key_env().ok_or_else(|| {
@@ -584,51 +602,70 @@ impl FactoryConfig {
         }
         let f = &cfg.factory;
         if f.worktree_retention_hours == 0 || f.failed_worktree_retention_hours == 0 {
-            return Err(ConfigError::Invalid(
-                "worktree retention hours must be positive".into(),
+            return Err(invalid_field(
+                "factory",
+                "Worktree retention hours must be positive.",
             ));
         }
         if f.heartbeat_interval_sec == 0 || f.heartbeat_interval_sec >= f.lease_ttl_sec {
-            return Err(ConfigError::Invalid(
-                "heartbeat must be positive and shorter than the lease".into(),
+            return Err(invalid_field(
+                "factory.heartbeat_interval_sec",
+                "Heartbeat must be positive and shorter than the lease.",
+            ));
+        }
+        if cfg.review.default_timeout_sec == 0 {
+            return Err(invalid_field(
+                "review.default_timeout_sec",
+                "Reviewer timeout must be positive.",
             ));
         }
         if !(1..=100).contains(&f.scheduling.max_mem_usage_pct)
             || f.scheduling.min_free_disk_pct > 100
         {
-            return Err(ConfigError::Invalid(
-                "max_mem_usage_pct must be 1–100 and min_free_disk_pct must be 0–100".into(),
+            return Err(invalid_field(
+                "factory.scheduling",
+                "Memory limit must be 1–100% and free disk minimum must be 0–100%.",
             ));
         }
-        if f.default_concurrency == 0
-            || f.cargo_build_jobs == 0
-            || cfg.fleet.devices.values().any(|d| d.max_concurrency == 0)
-        {
-            return Err(ConfigError::Invalid(
-                "worker concurrency and build jobs must be positive".into(),
+        if f.default_concurrency == 0 || f.cargo_build_jobs == 0 {
+            return Err(invalid_field(
+                "factory",
+                "Worker concurrency and build jobs must be positive.",
             ));
         }
         for group in f.scheduling.host_groups.keys() {
             if !valid_host_group(group) {
-                return Err(ConfigError::Invalid(format!(
-                    "invalid host group {group:?}"
-                )));
+                return Err(invalid_field(
+                    "factory.scheduling.host_groups",
+                    "Invalid host group name.",
+                ));
             }
         }
         for (name, device) in &cfg.fleet.devices {
+            if !valid_worker_id(name) {
+                return Err(invalid_field("fleet.devices", "Invalid fleet device ID."));
+            }
+            if device.max_concurrency == 0 {
+                return Err(invalid_field(
+                    "fleet.devices.*.max_concurrency",
+                    "Worker concurrency must be positive.",
+                ));
+            }
             if device
                 .host_group
                 .as_deref()
                 .is_some_and(|group| !valid_host_group(group))
             {
-                return Err(ConfigError::Invalid(format!(
-                    "invalid host_group for {name}"
-                )));
+                return Err(invalid_field(
+                    "fleet.devices.*.host_group",
+                    "Invalid host group name.",
+                ));
             }
             if !valid_capability_tags(&device.tags) {
-                return Err(ConfigError::Invalid(format!(
-                    "invalid capability tags for {name}"
-                )));
+                return Err(invalid_field(
+                    "fleet.devices.*.tags",
+                    "Invalid capability tags.",
+                ));
             }
         }
         let mut names = BTreeSet::new();
@@ -637,15 +674,37 @@ impl FactoryConfig {
                 return Err(ConfigError::Invalid(format!("ambiguous repo name {name}")));
             }
             if !valid_capability_tags(&repo.required_tags) {
-                return Err(ConfigError::Invalid(format!(
-                    "invalid required tags for {name}"
-                )));
+                return Err(invalid_field(
+                    "repos.*.required_tags",
+                    "Invalid capability tags.",
+                ));
             }
-            crate::compile_globs(repo.ui_globs.iter().chain(&repo.security_globs))
-                .map_err(|e| ConfigError::Invalid(format!("{name}: {e}")))?;
+            crate::compile_globs(repo.ui_globs.iter().chain(&repo.security_globs)).map_err(
+                |_| {
+                    invalid_field(
+                        "repos.*.ui_globs / security_globs",
+                        "Invalid repository glob.",
+                    )
+                },
+            )?;
         }
         Ok(cfg)
     }
+}
+
+fn invalid_cli_value(value: &str) -> bool {
+    value.is_empty()
+        || value.len() > 256
+        || value.trim() != value
+        || value.starts_with('-')
+        || value.chars().any(char::is_control)
+}
+
+pub fn valid_worker_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
 }
 
 fn valid_host_group(group: &str) -> bool {

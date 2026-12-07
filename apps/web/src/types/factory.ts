@@ -33,6 +33,24 @@ export interface ConfigCatalog {
   etag: string | null;
 }
 
+export type ActiveView = 'runs' | 'fleet' | 'compaction' | 'usage' | 'config';
+
+export interface EditableConfig extends ConfigCatalog {
+  writable: boolean;
+}
+
+export interface ConfigDiagnostic {
+  message: string;
+  field?: string;
+  line?: number;
+  column?: number;
+}
+
+export interface ConfigValidation {
+  valid: boolean;
+  errors: ConfigDiagnostic[];
+}
+
 export interface Status {
   coordinator_build_id?: string;
   target_version?: string | null;

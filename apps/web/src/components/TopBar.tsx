@@ -8,10 +8,10 @@ import {
 } from '../lib/format';
 import { useFactory } from '../store/FactoryContext';
 
-type View = 'runs' | 'fleet' | 'compaction' | 'usage';
+import type { ActiveView } from '../types/factory';
 
 export interface TopBarProps {
-  activeView: View;
+  activeView: ActiveView;
   sidebarCollapsed: boolean;
   onToggleSidebar: () => void;
   inspectorOpen: boolean;
@@ -187,6 +187,9 @@ export function TopBar({
         )}
         {activeView === 'usage' && (
           <span data-tauri-drag-region className="text-[13px] font-medium text-fg">Usage</span>
+        )}
+        {activeView === 'config' && (
+          <span data-tauri-drag-region className="text-[13px] font-medium text-fg">Coordinator Config</span>
         )}
         {activeView === 'compaction' && (
           <>

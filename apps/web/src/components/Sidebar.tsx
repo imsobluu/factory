@@ -6,14 +6,12 @@ import type { ReactNode } from 'react';
 import type { SseStatus } from '../api/sse';
 import { formatRelativeTime, normalizeKey, parseTimestampMs, statusMeta } from '../lib/format';
 import { useFactory } from '../store/FactoryContext';
-import type { RunSummary } from '../types/factory';
+import type { ActiveView, RunSummary } from '../types/factory';
 import { ResizablePane } from './ResizablePane';
 
-type View = 'runs' | 'fleet' | 'compaction' | 'usage';
-
 export interface SidebarProps {
-  activeView: View;
-  onChangeView: (v: View) => void;
+  activeView: ActiveView;
+  onChangeView: (v: ActiveView) => void;
   onOpenNewRun: () => void;
   onOpenCommandPalette: () => void;
   onOpenSettings: () => void;
@@ -350,6 +348,12 @@ export function Sidebar({
             active={activeView === 'usage'}
             onClick={() => onChangeView('usage')}
           />
+          <NavItem
+            icon={<Settings size={14} />}
+            label="Coordinator Config"
+            active={activeView === 'config'}
+            onClick={() => onChangeView('config')}
+          />
           <div className="mt-1.5 flex items-center gap-1.5 px-1.5 pt-1">
             <span
               role="status"
@@ -383,7 +387,7 @@ export function Sidebar({
               </span>
               Demo
             </button>
-            <IconButton label="Settings" onClick={onOpenSettings}>
+            <IconButton label="Connection Settings" onClick={onOpenSettings}>
               <Settings size={14} />
             </IconButton>
           </div>

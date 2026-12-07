@@ -66,12 +66,8 @@ pub(crate) fn clip(s: &str, max_chars: usize) -> String {
 }
 
 fn valid_id(id: &str) -> Result<(), ApiError> {
-    let ok = !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b));
-    ok.then_some(())
+    factory_core::valid_worker_id(id)
+        .then_some(())
         .ok_or_else(|| ApiError::bad_request("worker_id must be 1-128 chars of [A-Za-z0-9._:-]"))
 }
 

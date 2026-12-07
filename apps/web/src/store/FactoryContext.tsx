@@ -49,6 +49,7 @@ type Detail = { run: RunDetail | null; proof: ProofPacket | null; error: string 
 
 interface FactoryState extends Dashboard {
   demoMode: boolean;
+  configEditorClient: FactoryClient | null;
   setDemoMode: (value: boolean) => void;
   sseStatus: SseStatus;
   authToken: string;
@@ -298,6 +299,7 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
     <FactoryContext.Provider value={{
       ...dashboard,
       demoMode,
+      configEditorClient: demoMode ? null : client,
       setDemoMode(value) {
         if (value) demoRef.current ??= createDemoStore();
         setDemo(value);
