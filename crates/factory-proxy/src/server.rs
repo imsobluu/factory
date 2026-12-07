@@ -12,14 +12,18 @@ use axum::{
     routing::{any, post},
 };
 use factory_core::{
-    BudgetPolicy, CliTokenUsage, FactoryConfig, ProxyHandle, SandboxNetwork, UsageMetrics, Uuid,
+    AgentCli, BudgetPolicy, CliTokenUsage, FactoryConfig, ProxyHandle, SandboxNetwork,
+    UsageMetrics, Uuid, provider_quota_error,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{sync::oneshot, task::JoinHandle};
@@ -80,7 +84,13 @@ impl ProxyConfigRuntime {
 
     /// From `[proxy]` config plus the host's `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`.
     pub fn from_config(config: &FactoryConfig, budget: BudgetPolicy) -> Self {
-        let key = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let key = |k: &str| {
+            if config.accounts.is_empty() {
+                std::env::var(k).ok().filter(|v| !v.is_empty())
+            } else {
+                None
+            }
+        };
         Self {
             openai_api_key: key("OPENAI_API_KEY"),
             anthropic_api_key: key("ANTHROPIC_API_KEY"),
@@ -105,6 +115,15 @@ struct ProxyState {
     tools: Vec<Arc<dyn McpToolHandler>>,
     usage_hook: Option<UsageHook>,
     ledger: Mutex<Ledger>,
+    sessions: Mutex<BTreeMap<String, Arc<SessionState>>>,
+}
+
+struct SessionState {
+    provider: Provider,
+    allow_mcp: bool,
+    api_key: String,
+    meter: Mutex<Ledger>,
+    quota_limited: AtomicBool,
 }
 
 /// Settled spend plus USD held by in-flight requests, updated under one lock.
@@ -115,6 +134,18 @@ struct Ledger {
     last_model: Option<String>,
 }
 
+impl Ledger {
+    fn record(&mut self, model: &str, usage: UsageMetrics) {
+        self.settled.cost_usd += usage.cost_usd;
+        self.settled.input_tokens += usage.input_tokens;
+        self.settled.cached_input_tokens += usage.cached_input_tokens;
+        self.settled.output_tokens += usage.output_tokens;
+        if !matches!(model, "" | "unmetered" | "unknown") {
+            self.last_model = Some(model.to_owned());
+        }
+    }
+}
+
 /// USD held for one in-flight request. Dropping it without `settle`/`release` keeps the hold as
 /// spend, so an unmetered response (dropped stream, missing usage) cannot bypass the cap.
 struct Reservation {
@@ -122,6 +153,7 @@ struct Reservation {
     provider: Provider,
     amount: f64,
     done: bool,
+    session: Option<Arc<SessionState>>,
 }
 
 impl Reservation {
@@ -132,7 +164,22 @@ impl Reservation {
         if floor {
             usage.cost_usd = usage.cost_usd.max(self.amount);
         }
+        self.apply(model, usage);
+    }
+    fn apply(&self, model: &str, usage: UsageMetrics) {
+        if let Some(session) = &self.session {
+            session
+                .meter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(model, usage);
+        }
         self.state.apply(self.provider, model, usage, self.amount);
+    }
+    fn mark_quota_limit(&self) {
+        if let Some(session) = &self.session {
+            session.quota_limited.store(true, Ordering::Relaxed);
+        }
     }
     /// Nothing billable happened (transport error, non-metered response).
     fn release(mut self) {
@@ -143,8 +190,18 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if !self.done {
-            self.state.forfeit(self.provider, self.amount);
+        if !self.done && self.amount > 0.0 {
+            tracing::warn!(
+                usd = self.amount,
+                "upstream usage missing; charging reservation"
+            );
+            self.apply(
+                "unmetered",
+                UsageMetrics {
+                    cost_usd: self.amount,
+                    ..Default::default()
+                },
+            );
         }
     }
 }
@@ -161,7 +218,12 @@ impl ProxyState {
     /// Atomically check the cap against settled + in-flight spend and hold this request's share.
     /// The last request below the cap may reserve only what remains, so concurrent requests can
     /// never collectively pass the cap.
-    fn reserve(self: &Arc<Self>, provider: Provider, inference: bool) -> Option<Reservation> {
+    fn reserve(
+        self: &Arc<Self>,
+        provider: Provider,
+        inference: bool,
+        session: Option<Arc<SessionState>>,
+    ) -> Option<Reservation> {
         let mut l = self.ledger();
         let committed = l.settled.cost_usd + l.reserved;
         if !self.budget.allows_turn(committed) {
@@ -177,6 +239,7 @@ impl ProxyState {
             provider,
             amount,
             done: false,
+            session,
         })
     }
 
@@ -185,33 +248,11 @@ impl ProxyState {
         l.reserved = (l.reserved - amount).max(0.0);
     }
 
-    /// Keep an unmetered reservation as spend.
-    fn forfeit(&self, provider: Provider, amount: f64) {
-        if amount > 0.0 {
-            tracing::warn!(usd = amount, "upstream usage missing; charging reservation");
-            self.apply(
-                provider,
-                "unmetered",
-                UsageMetrics {
-                    cost_usd: amount,
-                    ..Default::default()
-                },
-                amount,
-            );
-        }
-    }
-
     fn apply(&self, provider: Provider, model: &str, turn: UsageMetrics, held: f64) {
         {
             let mut l = self.ledger();
             l.reserved = (l.reserved - held).max(0.0);
-            l.settled.cost_usd += turn.cost_usd;
-            l.settled.input_tokens += turn.input_tokens;
-            l.settled.cached_input_tokens += turn.cached_input_tokens;
-            l.settled.output_tokens += turn.output_tokens;
-            if !matches!(model, "" | "unmetered" | "unknown") {
-                l.last_model = Some(model.to_owned());
-            }
+            l.record(model, turn);
         }
         if let Some(hook) = &self.usage_hook {
             hook(&TurnUsage {
@@ -222,16 +263,25 @@ impl ProxyState {
         }
     }
 
-    fn authorized(&self, headers: &HeaderMap) -> bool {
+    fn sessions(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Arc<SessionState>>> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn authorize(&self, headers: &HeaderMap) -> Option<Option<Arc<SessionState>>> {
         let bearer = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "));
         let api_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
-        [bearer, api_key]
-            .into_iter()
-            .flatten()
-            .any(|t| constant_time_eq(t.as_bytes(), self.nonce.as_bytes()))
+        let tokens = || [bearer, api_key].into_iter().flatten();
+        if tokens().any(|t| constant_time_eq(t.as_bytes(), self.nonce.as_bytes())) {
+            return Some(None);
+        }
+        self.sessions().iter().find_map(|(nonce, session)| {
+            tokens()
+                .any(|t| constant_time_eq(t.as_bytes(), nonce.as_bytes()))
+                .then(|| Some(session.clone()))
+        })
     }
 }
 
@@ -297,6 +347,12 @@ impl SseMeter {
             let Ok(v) = serde_json::from_slice::<Value>(data) else {
                 continue;
             };
+            if let Some(reservation) = &self.reservation
+                && (provider_quota_error(&v["error"])
+                    || provider_quota_error(&v["response"]["error"]))
+            {
+                reservation.mark_quota_limit();
+            }
             if matches!(
                 v["type"].as_str(),
                 Some(
@@ -394,13 +450,13 @@ async fn forward(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !state.authorized(&headers) {
+    let Some(session) = state.authorize(&headers) else {
         return error(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "invalid proxy nonce",
         );
-    }
+    };
     let (prefix, upstream, key) = match provider {
         Provider::OpenAi => ("/openai/", &state.openai_upstream, &state.openai_api_key),
         Provider::Anthropic => (
@@ -408,6 +464,11 @@ async fn forward(
             &state.anthropic_upstream,
             &state.anthropic_api_key,
         ),
+    };
+    let key = match &session {
+        Some(session) if session.provider == provider => Some(&session.api_key),
+        Some(_) => None,
+        None => key.as_ref(),
     };
     let Some(key) = key else {
         return error(
@@ -432,7 +493,7 @@ async fn forward(
             "endpoint not allowed through the factory proxy",
         );
     }
-    let Some(reservation) = state.reserve(provider, method == Method::POST) else {
+    let Some(reservation) = state.reserve(provider, method == Method::POST, session.clone()) else {
         return error(
             StatusCode::PAYMENT_REQUIRED,
             "budget_exceeded",
@@ -500,6 +561,9 @@ async fn forward(
     };
 
     let status = upstream_resp.status();
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        reservation.mark_quota_limit();
+    }
     let mut resp_headers = HeaderMap::new();
     for (name, value) in upstream_resp.headers() {
         if forwardable(name) {
@@ -538,6 +602,13 @@ async fn forward(
             }
         };
         let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+        if !status.is_success()
+            && parsed
+                .as_ref()
+                .is_some_and(|v| provider_quota_error(&v["error"]))
+        {
+            reservation.mark_quota_limit();
+        }
         match parsed.as_ref().and_then(extract_usage) {
             Some(tokens) => {
                 let model = request_model.or_else(|| parsed.as_ref().and_then(extract_model));
@@ -575,11 +646,18 @@ async fn anthropic(
 }
 
 async fn mcp(State(s): State<Arc<ProxyState>>, headers: HeaderMap, body: Bytes) -> Response {
-    if !s.authorized(&headers) {
+    let Some(session) = s.authorize(&headers) else {
         return error(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "invalid proxy nonce",
+        );
+    };
+    if session.is_some_and(|session| !session.allow_mcp) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "MCP disabled for this turn",
         );
     }
     match handle_rpc(&s.tool_scope, &s.tools, &body).await {
@@ -596,9 +674,67 @@ pub struct ProxyServer {
     task: Option<JoinHandle<()>>,
 }
 
+/// One turn's provider credentials and meter, backed by the run-wide reservation ledger.
+pub struct ProxySession {
+    handle: ProxyHandle,
+    proxy: Arc<ProxyState>,
+    state: Arc<SessionState>,
+}
+
+impl ProxySession {
+    pub fn sandbox_env_overrides(&self) -> BTreeMap<String, String> {
+        let mut env = proxy_env(&self.handle);
+        if !self.state.allow_mcp {
+            env.remove("FACTORY_MCP_URL");
+        }
+        match self.state.provider {
+            Provider::OpenAi => {
+                env.remove("ANTHROPIC_BASE_URL");
+                env.remove("ANTHROPIC_API_KEY");
+            }
+            Provider::Anthropic => {
+                env.remove("OPENAI_BASE_URL");
+                env.remove("OPENAI_API_KEY");
+            }
+        }
+        env
+    }
+
+    pub fn quota_limited(&self) -> bool {
+        self.state.quota_limited.load(Ordering::Relaxed)
+    }
+
+    pub fn usage(&self) -> UsageMetrics {
+        self.state
+            .meter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settled
+    }
+
+    pub fn last_model(&self) -> Option<String> {
+        self.state
+            .meter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_model
+            .clone()
+    }
+}
+
+impl Drop for ProxySession {
+    fn drop(&mut self) {
+        self.proxy.sessions().remove(&self.handle.nonce);
+    }
+}
+
+fn new_nonce() -> String {
+    format!("fpx_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
 impl ProxyServer {
     pub async fn start(config: ProxyConfigRuntime) -> Result<Self, ProxyError> {
-        let nonce = format!("fpx_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let nonce = new_nonce();
         // Never follow redirects: a cross-origin hop would carry the host API key.
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
@@ -622,6 +758,7 @@ impl ProxyServer {
             tools: config.tools,
             usage_hook: config.usage_hook,
             ledger: Mutex::new(Ledger::default()),
+            sessions: Mutex::default(),
         });
         let app = Router::new()
             .route("/openai/{*path}", any(openai))
@@ -660,6 +797,55 @@ impl ProxyServer {
         self.state.ledger().last_model.clone()
     }
 
+    pub fn open_session(
+        &self,
+        cli: AgentCli,
+        key_env: Option<&str>,
+        allow_mcp: bool,
+    ) -> Option<ProxySession> {
+        let prefix = cli.api_key_env();
+        let key = key_env.unwrap_or(prefix);
+        if key != prefix && !key.strip_prefix(prefix).is_some_and(|s| s.starts_with('_')) {
+            return None;
+        }
+        let provider = match cli {
+            AgentCli::Codex => Provider::OpenAi,
+            AgentCli::Claude => Provider::Anthropic,
+        };
+        Some(self.session(
+            provider,
+            std::env::var(key).ok().filter(|s| !s.is_empty())?,
+            allow_mcp,
+        ))
+    }
+
+    pub(crate) fn session(
+        &self,
+        provider: Provider,
+        api_key: String,
+        allow_mcp: bool,
+    ) -> ProxySession {
+        let handle = ProxyHandle {
+            listen_addr: self.handle.listen_addr,
+            nonce: new_nonce(),
+        };
+        let state = Arc::new(SessionState {
+            provider,
+            allow_mcp,
+            api_key,
+            meter: Mutex::default(),
+            quota_limited: AtomicBool::new(false),
+        });
+        self.state
+            .sessions()
+            .insert(handle.nonce.clone(), state.clone());
+        ProxySession {
+            handle,
+            proxy: self.state.clone(),
+            state,
+        }
+    }
+
     /// Network policy restricting a sandbox to this proxy.
     pub fn sandbox_network(&self) -> SandboxNetwork {
         SandboxNetwork::ProxyOnly(self.handle.listen_addr)
@@ -667,16 +853,7 @@ impl ProxyServer {
 
     /// Env for the sandbox: base URLs and the nonce only. Never contains real upstream keys.
     pub fn sandbox_env_overrides(&self) -> BTreeMap<String, String> {
-        let base = format!("http://{}", self.handle.listen_addr);
-        let nonce = &self.handle.nonce;
-        BTreeMap::from([
-            ("OPENAI_BASE_URL".into(), format!("{base}/openai/v1")),
-            ("OPENAI_API_KEY".into(), nonce.clone()),
-            ("ANTHROPIC_BASE_URL".into(), format!("{base}/anthropic")),
-            ("ANTHROPIC_API_KEY".into(), nonce.clone()),
-            ("FACTORY_MCP_URL".into(), format!("{base}/mcp")),
-            ("FACTORY_PROXY_NONCE".into(), nonce.clone()),
-        ])
+        proxy_env(&self.handle)
     }
 
     pub async fn shutdown(mut self) {
@@ -687,6 +864,19 @@ impl ProxyServer {
             let _ = task.await;
         }
     }
+}
+
+fn proxy_env(handle: &ProxyHandle) -> BTreeMap<String, String> {
+    let base = format!("http://{}", handle.listen_addr);
+    let nonce = &handle.nonce;
+    BTreeMap::from([
+        ("OPENAI_BASE_URL".into(), format!("{base}/openai/v1")),
+        ("OPENAI_API_KEY".into(), nonce.clone()),
+        ("ANTHROPIC_BASE_URL".into(), format!("{base}/anthropic")),
+        ("ANTHROPIC_API_KEY".into(), nonce.clone()),
+        ("FACTORY_MCP_URL".into(), format!("{base}/mcp")),
+        ("FACTORY_PROXY_NONCE".into(), nonce.clone()),
+    ])
 }
 
 impl Drop for ProxyServer {

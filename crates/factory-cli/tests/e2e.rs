@@ -103,6 +103,9 @@ printf '%s\n' verified > "$FACTORY_EVIDENCE_DIR/result.txt""#,
         config.factory.holdouts_dir = holdouts;
         config.factory.heartbeat_interval_sec = 1;
         config.factory.lease_ttl_sec = 9;
+        // Let these tests exercise dispatch regardless of the host's resource usage.
+        config.factory.scheduling.max_mem_usage_pct = 100;
+        config.factory.scheduling.min_free_disk_pct = 0;
         config.proxy.enabled = false;
         config.factory.hydrate_worktrees = false;
         fs::write(root.join("factory.toml"), toml::to_string(&config).unwrap()).unwrap();

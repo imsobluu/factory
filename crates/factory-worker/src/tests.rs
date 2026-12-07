@@ -39,8 +39,11 @@ fn isolated(case: &str) {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("HOME", dir.path())
+        .env("OPENAI_API_KEY_FIXTURE", "fixture-host-key")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
         .output()
         .unwrap();
     assert!(
@@ -75,10 +78,19 @@ cases!(
     slow_scanner,
     claude,
     oauth_telemetry,
+    account_failover_mock,
     tamper,
     compact,
     ignored_repro
 );
+
+#[cfg(target_os = "macos")]
+#[test]
+fn account_failover() {
+    if !seatbelt::seatbelt_blocked() {
+        isolated("account_failover");
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn fixture_process() {
@@ -117,6 +129,43 @@ async fn fixture_process() {
     cfg.factory.hydrate_worktrees = case == "resume";
     cfg.factory.heartbeat_interval_sec = 1;
     cfg.proxy.enabled = matches!(case.as_str(), "feature" | "zero_budget" | "invalid_budget");
+    let factory_root = if case.starts_with("account_failover") {
+        let factory_root = root.join("factory");
+        fs::create_dir(&factory_root).unwrap();
+        cfg.proxy.enabled = true;
+        cfg.accounts = FactoryConfig::parse_at(
+            &root,
+            include_str!("../../../factory.toml"),
+            Some(
+                r#"
+            [accounts.codex]
+            entries = [
+                { id = "pro", kind = "oauth", profile = "profiles/pro" },
+                { id = "host", kind = "api_key", key_env = "OPENAI_API_KEY_FIXTURE" },
+            ]
+            [accounts.claude]
+            entries = [
+                { id = "first", kind = "oauth", profile = "profiles/first" },
+                { id = "second", kind = "oauth", profile = "profiles/second" },
+            ]
+        "#,
+            ),
+        )
+        .unwrap()
+        .accounts;
+        for (account, file) in [
+            ("pro", "auth.json"),
+            ("first", ".credentials.json"),
+            ("second", ".credentials.json"),
+        ] {
+            let dir = root.join("profiles").join(account);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(file), "inert profile marker\n").unwrap();
+        }
+        factory_root
+    } else {
+        root.clone()
+    };
     let holdout = match case.as_str() {
         "budget" => "exit 1",
         "infra" => "echo private-diagnostic; exit 3",
@@ -225,6 +274,45 @@ echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens"
 echo '{"type":"result","is_error":false,"structured_output":{"verdict":"PASS","summary":"ok","findings":[]},"total_cost_usd":0.125,"usage":{"input_tokens":20,"cache_read_input_tokens":40,"cache_creation_input_tokens":10,"output_tokens":10},"modelUsage":{"claude-sonnet-5-fixture":{"outputTokens":10}}}'"#,
         );
     }
+    if case.starts_with("account_failover") {
+        script(
+            &bin.join("codex"),
+            r#"
+cat >/dev/null
+test -z "${OPENAI_API_KEY_FIXTURE-}${ANTHROPIC_API_KEY-}"
+if cat "$HOME/profiles/first/.credentials.json" >/dev/null 2>&1; then exit 24; fi
+case "$CODEX_HOME" in
+    */profiles/pro)
+        test -z "${OPENAI_API_KEY-}"
+        grep -qx 'inert profile marker' "$CODEX_HOME/auth.json"
+        printf 'updated fixture marker\n' > "$CODEX_HOME/auth.json"
+        if ( : > "$CODEX_HOME/fixture-marker" ) 2>/dev/null; then exit 29; fi
+        echo '{"type":"turn.failed","error":{"code":"usage_limit_reached"}}'
+        exit 1 ;;
+esac
+test -n "$FACTORY_PROXY_NONCE"
+test "$OPENAI_API_KEY" = "$FACTORY_PROXY_NONCE"
+if cat "$HOME/profiles/pro/auth.json" >/dev/null 2>&1; then exit 25; fi
+echo patched > value
+"#,
+        );
+        script(
+            &bin.join("claude"),
+            r#"
+cat >/dev/null
+case "$*" in *'--setting-sources user'*) ;; *) exit 26;; esac
+test -z "${OPENAI_API_KEY_FIXTURE-}${OPENAI_API_KEY-}${ANTHROPIC_API_KEY-}"
+grep -qx 'inert profile marker' "$CLAUDE_CONFIG_DIR/.credentials.json"
+case "$CLAUDE_CONFIG_DIR" in
+    */profiles/first)
+        if cat "$HOME/profiles/second/.credentials.json" >/dev/null 2>&1; then exit 27; fi
+        echo "{\"type\":\"result\",\"is_error\":true,\"result\":\"You've hit your limit\"}"; exit 0 ;;
+esac
+if cat "$HOME/profiles/first/.credentials.json" >/dev/null 2>&1; then exit 28; fi
+echo '{"verdict":"PASS","summary":"ok","findings":[]}'
+"#,
+        );
+    }
     let kind = if matches!(
         case.as_str(),
         "bugfix" | "green_repro" | "altered_test" | "ignored_repro"
@@ -249,6 +337,10 @@ echo '{"type":"result","is_error":false,"structured_output":{"verdict":"PASS","s
     }
     run.options.unsafe_no_sandbox = case != "remote"
         && (case != "feature" || !cfg!(target_os = "macos") || seatbelt::seatbelt_blocked());
+    if case.starts_with("account_failover") {
+        run.options.unsafe_no_sandbox = false;
+        run.options.execution.skip_holdout = true;
+    }
     if case == "budget" {
         run.options.budget.max_budget_usd = Some(0.5);
         run.options.execution.no_gate = true;
@@ -305,7 +397,14 @@ echo '{"type":"result","is_error":false,"structured_output":{"verdict":"PASS","s
     if case == "remote" {
         return remote_fixture(&root, cfg, run, store).await;
     }
-    let opts = RunTaskOptions::new(root.clone(), cfg, run.clone());
+    let opts = RunTaskOptions::new(factory_root, cfg, run.clone());
+    if case == "account_failover_mock" {
+        let events = runner::exercise_account_failover(opts, store.as_ref())
+            .await
+            .unwrap();
+        assert_account_events(&events);
+        return;
+    }
     if case == "invalid_budget" {
         let err = run_factory_task(opts, store.as_ref()).await.unwrap_err();
         assert!(matches!(err, WorkerError::Invalid(s) if s.contains("proxy accounting")));
@@ -375,6 +474,10 @@ echo '{"type":"result","is_error":false,"structured_output":{"verdict":"PASS","s
     let p = &result.proof;
     let turns = store.turns(run.run_id).unwrap();
     let builders = turns.iter().filter(|t| t.role == TurnRole::Builder).count();
+    if case == "account_failover" {
+        assert_eq!((builders, turns.len()), (2, 4));
+        assert_account_events(&p.account_events);
+    }
     if case == "oauth_telemetry" {
         assert_eq!(turns.len(), 2);
         let builder = turns.iter().find(|t| t.role == TurnRole::Builder).unwrap();
@@ -512,6 +615,20 @@ echo '{"type":"result","is_error":false,"structured_output":{"verdict":"PASS","s
             .unwrap()
             .iter()
             .all(|w| w.active_run_id.is_none())
+    );
+}
+
+fn assert_account_events(events: &[String]) {
+    assert_eq!(
+        events,
+        [
+            "provider account Codex/pro active for builder",
+            "provider account Codex/pro cooldown for 300s (builder)",
+            "provider account Codex/host active for builder",
+            "provider account Claude/first active for reviewer Change",
+            "provider account Claude/first cooldown for 300s (reviewer Change)",
+            "provider account Claude/second active for reviewer Change",
+        ]
     );
 }
 

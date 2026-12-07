@@ -6,8 +6,9 @@ use crate::{
 };
 use factory_core::{
     AgentCli, CliTelemetry, REVIEW_OUTPUT_SCHEMA_JSON, RepoConfig, ReviewConfig, ReviewRole,
-    ReviewVerdict, ReviewerRoleConfig, ReviewerSummary, claude_cli_telemetry, codex_cli_telemetry,
-    compile_globs, parse_structured_review,
+    ReviewVerdict, ReviewerRoleConfig, ReviewerSummary, SandboxBackend, SandboxMode,
+    SandboxPlatform, SandboxSpec, SandboxedCommand, claude_cli_telemetry, cli_quota_error,
+    codex_cli_telemetry, compile_globs, parse_structured_review,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -168,6 +169,7 @@ async fn review(
     config: ReviewerRoleConfig,
     limits: ReviewerInput,
     telemetry: &mut CliTelemetry,
+    sandbox: Option<(&dyn SandboxBackend, &SandboxSpec)>,
 ) -> Result<factory_core::StructuredReview> {
     let tmp = tempfile::tempdir()?;
     let output = tmp.path().join("review.json");
@@ -257,19 +259,56 @@ async fn review(
         cmd.args(["--model", model]);
     }
     if cli == AgentCli::Codex {
+        if sandbox.is_some() {
+            cmd.args(["-c", "cli_auth_credentials_store=\"file\""]);
+        }
         cmd.arg("-");
     }
-    cmd.current_dir(dir)
-        .env_clear()
-        .envs(clean_env())
-        .envs(&limits.env);
     const LIMIT: usize = 1024 * 1024;
-    let out = run(&mut cmd, Some(prompt.as_bytes()), limits.timeout, LIMIT + 1).await?;
+    let out = if let Some((backend, spec)) = sandbox {
+        if spec.policy.mode != SandboxMode::Strict
+            || backend.platform() == SandboxPlatform::Disabled
+        {
+            return Err(VerifyError::Invalid(
+                "pooled review requires a strict sandbox".into(),
+            ));
+        }
+        let mut spec = spec.clone();
+        spec.policy.deny_write.push(dir.clone());
+        spec.policy.writable.push(tmp.path().canonicalize()?);
+        let cmd = cmd.as_std();
+        let args = cmd
+            .get_args()
+            .map(|arg| {
+                arg.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| VerifyError::Invalid("non-UTF-8 review argument".into()))
+            })
+            .collect::<Result<_>>()?;
+        backend
+            .run(
+                &spec,
+                SandboxedCommand {
+                    program: cmd.get_program().into(),
+                    args,
+                    cwd: dir,
+                    env: limits.env.clone(),
+                    stdin: Some(prompt.into_bytes()),
+                    timeout: limits.timeout,
+                },
+            )
+            .await?
+    } else {
+        cmd.current_dir(dir)
+            .env_clear()
+            .envs(clean_env())
+            .envs(&limits.env);
+        run(&mut cmd, Some(prompt.as_bytes()), limits.timeout, LIMIT + 1).await?
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     *telemetry = match cli {
-        AgentCli::Codex => codex_cli_telemetry(
-            &String::from_utf8_lossy(&out.stdout),
-            &String::from_utf8_lossy(&out.stderr),
-        ),
+        AgentCli::Codex => codex_cli_telemetry(&stdout, &stderr),
         AgentCli::Claude if out.stdout.len() <= LIMIT => serde_json::from_slice(&out.stdout)
             .ok()
             .map(|value| claude_cli_telemetry(&value))
@@ -285,26 +324,35 @@ async fn review(
         }
     }
     if !out.status.success() {
+        if cli_quota_error(cli, &stdout, &stderr) {
+            return Err(VerifyError::QuotaLimited);
+        }
         return Err(VerifyError::Command {
             program: format!("{cli:?}"),
             code: out.status.code(),
         });
     }
+    let review_file;
     let bytes = if cli == AgentCli::Codex {
-        read_prefix(
+        review_file = read_prefix(
             open_regular(tmp.path(), Path::new("review.json"))?,
             (LIMIT + 1) as u64,
-        )?
+        )?;
+        review_file.as_slice()
     } else {
-        out.stdout
+        out.stdout.as_slice()
     };
     if bytes.len() > LIMIT {
         return Err(VerifyError::Invalid("review exceeds output limit".into()));
     }
-    Ok(parse_structured_review(
-        std::str::from_utf8(&bytes)
+    let result = parse_structured_review(
+        std::str::from_utf8(bytes)
             .map_err(|_| VerifyError::Invalid("review is not UTF-8".into()))?,
-    )?)
+    );
+    if result.is_err() && cli_quota_error(cli, &stdout, &stderr) {
+        return Err(VerifyError::QuotaLimited);
+    }
+    Ok(result?)
 }
 struct ReviewerInput {
     context: String,
@@ -312,6 +360,75 @@ struct ReviewerInput {
     images: Vec<PathBuf>,
     timeout: Duration,
     env: BTreeMap<String, String>,
+}
+
+pub async fn run_sandboxed_review_role(
+    opts: &ReviewGateOptions<'_>,
+    item: &ReviewPlanItem,
+    cli: AgentCli,
+    backend: &dyn SandboxBackend,
+    spec: &SandboxSpec,
+    env: BTreeMap<String, String>,
+) -> Result<(ReviewerSummary, CliTelemetry, bool)> {
+    let role = item.role;
+    let config = opts.review_config.roles.get(&role).cloned();
+    let Some(config) = config else {
+        return Ok((
+            reviewer_summary(
+                role,
+                cli,
+                Err(VerifyError::Invalid(
+                    "missing reviewer configuration".into(),
+                )),
+            ),
+            CliTelemetry::default(),
+            false,
+        ));
+    };
+    let input = ReviewerInput {
+        context: serde_json::to_string(&(opts.diff, &item.matched_files))?,
+        evidence_root: opts.evidence_root.map(Path::canonicalize).transpose()?,
+        images: opts
+            .evidence_root
+            .map(|root| filter_safe_evidence_images(opts.evidence_images, root))
+            .unwrap_or_default(),
+        timeout: Duration::from_secs(opts.review_config.default_timeout_sec.into()),
+        env,
+    };
+    let mut telemetry = CliTelemetry::default();
+    let result = review(
+        opts.worktree_dir.canonicalize()?,
+        cli,
+        role,
+        config,
+        input,
+        &mut telemetry,
+        Some((backend, spec)),
+    )
+    .await;
+    let quota = matches!(result, Err(VerifyError::QuotaLimited));
+    Ok((reviewer_summary(role, cli, result), telemetry, quota))
+}
+
+fn reviewer_summary(
+    role: ReviewRole,
+    cli: AgentCli,
+    result: Result<factory_core::StructuredReview>,
+) -> ReviewerSummary {
+    match result {
+        Ok(review) => ReviewerSummary {
+            role,
+            cli,
+            review: Some(review),
+            error: None,
+        },
+        Err(e) => ReviewerSummary {
+            role,
+            cli,
+            review: None,
+            error: Some(e.to_string()),
+        },
+    }
 }
 
 pub async fn run_review_gate(opts: &ReviewGateOptions<'_>) -> Result<ReviewGateOutput> {
@@ -368,21 +485,8 @@ pub async fn run_metered_review_gate(
         let dir = dir.clone();
         jobs.spawn(async move {
             let mut telemetry = CliTelemetry::default();
-            let result = review(dir, cli, role, config, limits, &mut telemetry).await;
-            let summary = match result {
-                Ok(review) => ReviewerSummary {
-                    role,
-                    cli,
-                    review: Some(review),
-                    error: None,
-                },
-                Err(e) => ReviewerSummary {
-                    role,
-                    cli,
-                    review: None,
-                    error: Some(e.to_string()),
-                },
-            };
+            let result = review(dir, cli, role, config, limits, &mut telemetry, None).await;
+            let summary = reviewer_summary(role, cli, result);
             (summary, telemetry)
         });
     }

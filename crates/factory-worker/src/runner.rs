@@ -1,4 +1,10 @@
-use crate::{remote::RemoteAttempt, repro::assertion, *};
+use crate::{
+    accounts::{AccountAccess, AccountPolicy, AccountState},
+    builder::run_builder_turn_with_auth,
+    remote::RemoteAttempt,
+    repro::assertion,
+    *,
+};
 use factory_core::*;
 use factory_proxy::{
     FeatureMapTool, PricingTable, ProxyConfigRuntime, ProxyServer, RepoInfoTool, ToolScope,
@@ -8,7 +14,7 @@ use factory_sandbox::{
 };
 use factory_verify::*;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -28,6 +34,7 @@ pub struct RunTaskOptions {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub timeout: Duration,
+    pub(crate) account_state: Arc<AccountState>,
 }
 impl RunTaskOptions {
     pub fn new(factory_root: PathBuf, config: Arc<FactoryConfig>, request: NewRun) -> Self {
@@ -41,6 +48,7 @@ impl RunTaskOptions {
             model: None,
             effort: None,
             timeout: Duration::from_secs(900),
+            account_state: Arc::default(),
         }
     }
 }
@@ -214,6 +222,7 @@ fn initial_proof(run: &NewRun) -> ProofPacket {
             budget_usd: run.options.budget.max_budget_usd,
         },
         diff_stat: String::new(),
+        account_events: Vec::new(),
     }
 }
 
@@ -353,6 +362,14 @@ pub(crate) async fn execute(
         }
     };
     proof.status = status;
+    if !opts.config.accounts.is_empty() {
+        proof.account_events = store
+            .events(id)?
+            .into_iter()
+            .filter(|event| event.message.starts_with(ACCOUNT_EVENT_PREFIX))
+            .map(|event| event.message)
+            .collect();
+    }
     let record = store
         .get_run(id)?
         .ok_or_else(|| WorkerError::Invalid("run missing".into()))?;
@@ -440,6 +457,7 @@ struct Task<'a> {
     backend: BuildBackend,
     spec: SandboxSpec,
     proxy: Option<ProxyServer>,
+    accounts: Option<AccountPolicy>,
 }
 fn spent_usd(store: &WorkerStore, id: Uuid, remote: Option<&RemoteAttempt>) -> Result<f64> {
     let run = store
@@ -451,6 +469,10 @@ fn spent_usd(store: &WorkerStore, id: Uuid, remote: Option<&RemoteAttempt>) -> R
 impl Task<'_> {
     fn event(&self, phase: RunPhase, message: &str) -> Result<()> {
         Ok(self.store.append_event(self.lease, phase, message)?)
+    }
+    fn account_event(&self, phase: RunPhase, message: &str) -> Result<()> {
+        tracing::info!(run_id = %self.lease.run_id, "{message}");
+        self.event(phase, message)
     }
     fn repro_options(&self) -> ReproCheckOptions<'_> {
         ReproCheckOptions {
@@ -494,50 +516,100 @@ impl Task<'_> {
     }
     async fn turn(&self, phase: RunPhase, prompt: String) -> Result<String> {
         let run = &self.opts.request;
-        let spent = self.spent()?;
-        if !run.options.budget.allows_turn(spent) {
-            return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
-        }
-        self.event(phase, "builder turn")?;
-        let id = Uuid::new_v4();
-        let result = run_builder_turn(
-            &BuilderTurnOptions {
-                cli: run.builder,
-                prompt: &prompt,
-                model: self.opts.model.as_deref(),
-                effort: self.opts.effort.as_deref(),
-                budget: run.options.budget,
-                spent_usd: spent,
-                spec: &self.spec,
-                proxy_server: self.proxy.as_ref(),
-                pricing: &PricingTable::from_config(&self.opts.config.pricing),
-                tool_env: &self.backend.env,
-                log_path: &self.dir.join(format!("turn-{id}.log")),
-                timeout: self.opts.timeout,
-            },
-            self.backend.inner.as_ref(),
-        )
-        .await?;
-        if result.launched {
-            self.record_turn(
-                &Turn {
-                    turn_id: id,
-                    role: TurnRole::Builder,
+        let pricing = PricingTable::from_config(&self.opts.config.pricing);
+        let mut tried = BTreeSet::new();
+        loop {
+            let spent = self.spent()?;
+            if !run.options.budget.allows_turn(spent) {
+                return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
+            }
+            self.event(phase, "builder turn")?;
+            let auth = if let Some(accounts) = &self.accounts {
+                let Some(auth) = accounts.prepare(
+                    &self.opts.account_state,
+                    run.builder,
+                    &mut tried,
+                    &self.spec,
+                    self.proxy.as_ref(),
+                    AccountAccess {
+                        capped: run.options.budget.max_budget_usd.is_some(),
+                        allow_mcp: true,
+                    },
+                )?
+                else {
+                    let message = format!(
+                        "{ACCOUNT_EVENT_PREFIX}{:?} builder has no eligible account",
+                        run.builder
+                    );
+                    self.account_event(phase, &message)?;
+                    return Err(WorkerError::Invalid(message));
+                };
+                self.account_event(
+                    phase,
+                    &format!(
+                        "{ACCOUNT_EVENT_PREFIX}{:?}/{} active for builder",
+                        run.builder, auth.id
+                    ),
+                )?;
+                Some(auth)
+            } else {
+                None
+            };
+            let id = Uuid::new_v4();
+            let result = run_builder_turn_with_auth(
+                &BuilderTurnOptions {
                     cli: run.builder,
-                    model: result.model,
-                    effort: self.opts.effort.clone(),
-                    verdict: None,
-                    usage: result.usage,
+                    prompt: &prompt,
+                    model: self.opts.model.as_deref(),
+                    effort: self.opts.effort.as_deref(),
+                    budget: run.options.budget,
+                    spent_usd: spent,
+                    spec: &self.spec,
+                    proxy_server: self.proxy.as_ref(),
+                    pricing: &pricing,
+                    tool_env: &self.backend.env,
+                    log_path: &self.dir.join(format!("turn-{id}.log")),
+                    timeout: self.opts.timeout,
                 },
-                &[],
+                self.backend.inner.as_ref(),
+                auth.as_ref(),
             )
             .await?;
+            if result.launched {
+                self.record_turn(
+                    &Turn {
+                        turn_id: id,
+                        role: TurnRole::Builder,
+                        cli: run.builder,
+                        model: result.model,
+                        effort: self.opts.effort.clone(),
+                        verdict: None,
+                        usage: result.usage,
+                    },
+                    &[],
+                )
+                .await?;
+            }
+            if result.quota_limited
+                && let (Some(accounts), Some(auth)) = (&self.accounts, auth)
+            {
+                let seconds = accounts.cooldown(&self.opts.account_state, run.builder, &auth.id);
+                self.account_event(
+                    phase,
+                    &format!(
+                        "{ACCOUNT_EVENT_PREFIX}{:?}/{} cooldown for {seconds}s (builder)",
+                        run.builder, auth.id
+                    ),
+                )?;
+                self.check_branch()?;
+                continue;
+            }
+            if result.status != RunStatus::Pass {
+                return Err(WorkerError::Stopped(result.status));
+            }
+            self.check_branch()?;
+            return Ok(result.last_message);
         }
-        if result.status != RunStatus::Pass {
-            return Err(WorkerError::Stopped(result.status));
-        }
-        self.check_branch()?;
-        Ok(result.last_message)
     }
     fn blocking<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
         let interval = Duration::from_secs(self.opts.config.factory.heartbeat_interval_sec.into());
@@ -662,7 +734,7 @@ async fn pipeline(
         .map(|p| FeatureMap::load(&p))
         .transpose()
         .map_err(|e| WorkerError::Invalid(e.to_string()))?;
-    if opts.config.proxy.enabled {
+    if opts.config.proxy.enabled && opts.config.accounts.is_empty() {
         for root in std::env::home_dir()
             .into_iter()
             .flat_map(|p| [p.join(".codex"), p.join(".claude")])
@@ -678,6 +750,11 @@ async fn pipeline(
                 .extend(["auth.json", ".credentials.json"].map(|f| root.join(f)));
         }
     }
+    let mut spec = SandboxSpec {
+        worktree: wt,
+        policy,
+    };
+    let accounts = AccountPolicy::new(&opts.config, &mut spec)?;
     let mut frozen = None;
     let proxy = if opts.config.proxy.enabled {
         if !opts.config.proxy.bind.ip().is_loopback() {
@@ -712,11 +789,9 @@ async fn pipeline(
             inner: backend,
             env,
         },
-        spec: SandboxSpec {
-            worktree: wt,
-            policy,
-        },
+        spec,
         proxy,
+        accounts,
     };
     let result = phases(&task, proof, map.as_ref(), resume).await;
     if let Some(proxy) = task.proxy {
@@ -1181,6 +1256,37 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
     } else {
         vec![]
     };
+    if let Some(accounts) = &t.accounts {
+        let config = &t.opts.config;
+        return Box::pin(
+            PooledReview {
+                opts: &ReviewGateOptions {
+                    worktree_dir: &t.spec.worktree,
+                    repo_config: t.repo,
+                    review_config: &config.review,
+                    diff,
+                    builder_cli: Some(run.builder),
+                    override_cli: execution.reviewer_cli,
+                    full,
+                    ui,
+                    no_ui,
+                    evidence_root: evidence.is_dir().then_some(evidence.as_path()),
+                    evidence_images: &images,
+                    env: BTreeMap::new(),
+                },
+                accounts,
+                state: &t.opts.account_state,
+                spec: &t.spec,
+                backend: t.backend.inner.as_ref(),
+                proxy: t.proxy.as_ref(),
+                config,
+                task: Some(t),
+            }
+            .run(),
+        )
+        .await
+        .map(|(summary, _)| summary);
+    }
     for item in plan {
         let role = item.role;
         let mut config = t.opts.config.review.clone();
@@ -1293,6 +1399,365 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
         results,
     })
 }
+
+pub async fn run_account_review_gate(
+    opts: &ReviewGateOptions<'_>,
+    config: &FactoryConfig,
+    mut spec: SandboxSpec,
+) -> Result<(ReviewSummary, f64)> {
+    let accounts = AccountPolicy::new(config, &mut spec)?
+        .ok_or_else(|| WorkerError::Invalid("no account pools configured".into()))?;
+    let backend = default_backend(spec.policy.mode)?;
+    let proxy = if config.proxy.enabled {
+        if !config.proxy.bind.ip().is_loopback() {
+            return Err(WorkerError::Invalid(
+                "review proxy must bind loopback".into(),
+            ));
+        }
+        Some(
+            ProxyServer::start(ProxyConfigRuntime::from_config(
+                config,
+                BudgetPolicy::default(),
+            ))
+            .await?,
+        )
+    } else {
+        None
+    };
+    let result = PooledReview {
+        opts,
+        accounts: &accounts,
+        state: &AccountState::default(),
+        spec: &spec,
+        backend: backend.as_ref(),
+        proxy: proxy.as_ref(),
+        config,
+        task: None,
+    }
+    .run()
+    .await;
+    if let Some(proxy) = proxy {
+        proxy.shutdown().await;
+    }
+    result
+}
+
+struct PooledReview<'a> {
+    opts: &'a ReviewGateOptions<'a>,
+    accounts: &'a AccountPolicy,
+    state: &'a AccountState,
+    spec: &'a SandboxSpec,
+    backend: &'a dyn SandboxBackend,
+    proxy: Option<&'a ProxyServer>,
+    config: &'a FactoryConfig,
+    task: Option<&'a Task<'a>>,
+}
+
+impl PooledReview<'_> {
+    fn event(&self, message: &str) -> Result<()> {
+        if let Some(task) = self.task {
+            task.account_event(RunPhase::Reviewing, message)?;
+        } else {
+            tracing::info!("{message}");
+        }
+        Ok(())
+    }
+
+    async fn run(&self) -> Result<(ReviewSummary, f64)> {
+        let opts = self.opts;
+        let pricing = PricingTable::from_config(&self.config.pricing);
+        let capped = self
+            .task
+            .is_some_and(|t| t.opts.request.options.budget.max_budget_usd.is_some());
+        let mut cost = 0.;
+        let mut results = Vec::new();
+        for item in select_reviewers(
+            opts.repo_config,
+            &opts.diff.changed_files,
+            opts.full,
+            opts.ui,
+            opts.no_ui,
+        ) {
+            let role = item.role;
+            let role_config = opts.review_config.roles.get(&role);
+            let cli = if opts.review_config.cross_model_diversity
+                && let Some(builder) = opts.builder_cli
+            {
+                match builder {
+                    AgentCli::Codex => AgentCli::Claude,
+                    AgentCli::Claude => AgentCli::Codex,
+                }
+            } else {
+                opts.override_cli
+                    .or_else(|| role_config.and_then(|r| r.cli))
+                    .unwrap_or(opts.review_config.default_cli)
+            };
+            let mut tried = BTreeSet::new();
+            let context = format!("{cli:?} reviewer {role:?}");
+            loop {
+                if let Some(task) = self.task
+                    && !task.opts.request.options.budget.allows_turn(task.spent()?)
+                {
+                    return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
+                }
+                let Some(auth) = self.accounts.prepare(
+                    self.state,
+                    cli,
+                    &mut tried,
+                    self.spec,
+                    self.proxy,
+                    AccountAccess {
+                        capped,
+                        allow_mcp: false,
+                    },
+                )?
+                else {
+                    let message =
+                        format!("{ACCOUNT_EVENT_PREFIX}{context} has no eligible account");
+                    self.event(&message)?;
+                    results.push(ReviewerSummary {
+                        role,
+                        cli,
+                        review: None,
+                        error: Some(message),
+                    });
+                    break;
+                };
+                self.event(&format!(
+                    "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for reviewer {role:?}",
+                    auth.id
+                ))?;
+                let (result, telemetry, quota) = run_sandboxed_review_role(
+                    opts,
+                    &item,
+                    cli,
+                    self.backend,
+                    &auth.spec,
+                    auth.env.clone(),
+                )
+                .await?;
+                let model = auth
+                    .session
+                    .as_ref()
+                    .and_then(|p| p.last_model())
+                    .or(telemetry.model)
+                    .unwrap_or_default();
+                let usage = auth.session.as_ref().map(|p| p.usage()).unwrap_or_else(|| {
+                    telemetry
+                        .usage
+                        .as_ref()
+                        .map(|tokens| pricing.cli_usage(&model, tokens))
+                        .unwrap_or_default()
+                });
+                cost += usage.cost_usd;
+                if let Some(task) = self.task {
+                    let turn = Turn {
+                        turn_id: Uuid::new_v4(),
+                        role: TurnRole::Reviewer(role),
+                        cli,
+                        model,
+                        effort: role_config.and_then(|r| r.effort.clone()),
+                        verdict: result.review.as_ref().map(|review| review.verdict),
+                        usage,
+                    };
+                    let findings = result
+                        .review
+                        .as_ref()
+                        .map(|review| review.findings.as_slice())
+                        .unwrap_or_default();
+                    task.record_turn(&turn, findings).await?;
+                }
+                if auth
+                    .session
+                    .as_ref()
+                    .map_or(quota, |p| result.review.is_none() && p.quota_limited())
+                {
+                    let seconds = self.accounts.cooldown(self.state, cli, &auth.id);
+                    self.event(&format!("{ACCOUNT_EVENT_PREFIX}{cli:?}/{} cooldown for {seconds}s (reviewer {role:?})", auth.id))?;
+                    continue;
+                }
+                results.push(result);
+                break;
+            }
+        }
+        let ok = !results.is_empty()
+            && results.iter().all(|result| {
+                result
+                    .review
+                    .as_ref()
+                    .is_some_and(|r| r.verdict == ReviewVerdict::Pass)
+            });
+        Ok((ReviewSummary { ok, results }, cost))
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) async fn exercise_account_failover(
+    opts: RunTaskOptions,
+    store: &WorkerStore,
+) -> Result<Vec<String>> {
+    use std::{
+        os::unix::process::ExitStatusExt,
+        process::{ExitStatus, Output},
+    };
+
+    struct FixtureBackend(PathBuf);
+
+    impl SandboxBackend for FixtureBackend {
+        fn platform(&self) -> SandboxPlatform {
+            SandboxPlatform::MacOsSeatbelt
+        }
+
+        fn run<'a>(
+            &'a self,
+            spec: &'a SandboxSpec,
+            command: SandboxedCommand,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = std::result::Result<Output, SandboxError>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                let env = &command.env;
+                assert!(!env.contains_key("OPENAI_API_KEY_FIXTURE"));
+                assert!(!env.contains_key("ANTHROPIC_API_KEY"));
+                let (profile, code, output) = if command.program == Path::new("codex") {
+                    if let Some(nonce) = env.get("OPENAI_API_KEY") {
+                        assert_eq!(nonce, &env["FACTORY_PROXY_NONCE"]);
+                        assert!(matches!(spec.policy.network, SandboxNetwork::ProxyOnly(_)));
+                        for file in ["auth.json", ".credentials.json"] {
+                            assert!(
+                                spec.policy
+                                    .deny_read
+                                    .contains(&Path::new(&env["CODEX_HOME"]).join(file))
+                            );
+                        }
+                        (None, 0, "done")
+                    } else {
+                        assert_eq!(Path::new(&env["CODEX_HOME"]), self.0.join("pro"));
+                        (
+                            Some("pro"),
+                            1,
+                            r#"{"type":"turn.failed","error":{"code":"usage_limit_reached"}}"#,
+                        )
+                    }
+                } else {
+                    assert!(spec.policy.deny_write.contains(&spec.worktree));
+                    match Path::new(&env["CLAUDE_CONFIG_DIR"])
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                    {
+                        Some("first") => (
+                            Some("first"),
+                            0,
+                            r#"{"type":"result","is_error":true,"result":"You've hit your limit"}"#,
+                        ),
+                        Some("second") => (
+                            Some("second"),
+                            0,
+                            r#"{"verdict":"PASS","summary":"ok","findings":[]}"#,
+                        ),
+                        other => panic!("unexpected fixture account {other:?}"),
+                    }
+                };
+                for account in ["pro", "first", "second"] {
+                    let path = self.0.join(account);
+                    let selected = Some(account) == profile;
+                    assert_eq!(spec.policy.readable.contains(&path), selected);
+                    assert_eq!(
+                        spec.policy.deny_write.contains(&path),
+                        selected && cfg!(target_os = "macos")
+                    );
+                    assert_eq!(spec.policy.deny_read.contains(&path), !selected);
+                    let credential = path.join(if account == "pro" {
+                        "auth.json"
+                    } else {
+                        ".credentials.json"
+                    });
+                    let writable = spec.policy.writable.iter().filter(|p| p.starts_with(&path));
+                    assert!(writable.eq(selected.then_some(&credential)));
+                    if selected {
+                        let mounts = factory_sandbox::bwrap_args(spec, &command)?;
+                        for (flag, source) in [("--ro-bind", path), ("--bind", credential)] {
+                            assert!(mounts.windows(3).any(|args| {
+                                args[0] == flag
+                                    && args[1] == source.as_os_str()
+                                    && args[2] == source.as_os_str()
+                            }));
+                        }
+                    }
+                }
+                Ok(Output {
+                    status: ExitStatus::from_raw(code << 8),
+                    stdout: output.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                })
+            })
+        }
+    }
+
+    let repo = lookup(&opts)?;
+    let run = &opts.request;
+    let worktree = repo.path.canonicalize()?;
+    let mut spec = SandboxSpec {
+        policy: build_default_policy(
+            &worktree,
+            &[],
+            Some(&opts.factory_root),
+            None,
+            &[],
+            SandboxMode::Strict,
+            SandboxNetwork::Denied,
+        ),
+        worktree: worktree.clone(),
+    };
+    let accounts = AccountPolicy::new(&opts.config, &mut spec)?;
+    let dir = &opts.factory_root;
+    let profiles = dir.join("../profiles").canonicalize()?;
+    store.register_local_worker(&crate::remote::registration(&opts.worker_id, &opts.config))?;
+    let lease = store.start_local_attempt(run, &opts.worker_id, 60, false)?;
+    let meta = WorktreeMeta {
+        run_id: run.run_id,
+        repo_name: run.repo.clone(),
+        repo_dir: worktree.clone(),
+        worktree_dir: worktree.clone(),
+        branch: git(&worktree, &["branch", "--show-current"])?,
+        base_sha: git(&worktree, &["rev-parse", "HEAD"])?,
+        meta_path: dir.join("fixture-meta"),
+    };
+    let task = Task {
+        opts: &opts,
+        store,
+        lease: &lease,
+        dir,
+        repo,
+        meta,
+        remote: None,
+        backend: BuildBackend {
+            inner: Box::new(FixtureBackend(profiles)),
+            env: BTreeMap::new(),
+        },
+        spec,
+        accounts,
+        proxy: Some(ProxyServer::start(ProxyConfigRuntime::new(opts.config.proxy.bind)).await?),
+    };
+    assert_eq!(
+        task.turn(RunPhase::Building, "fixture".into()).await?,
+        "done"
+    );
+    let diff = collect_diff_context(&worktree, Some("HEAD"), "main", "origin")?;
+    assert!(reviewers(&task, &diff).await?.ok);
+    assert_eq!(store.turns(run.run_id)?.len(), 4);
+    Ok(store
+        .events(run.run_id)?
+        .into_iter()
+        .filter_map(|event| {
+            event
+                .message
+                .starts_with(ACCOUNT_EVENT_PREFIX)
+                .then_some(event.message)
+        })
+        .collect())
+}
+
 fn seal(t: &Task<'_>, p: &mut ProofPacket, tree: &str) -> Result<RunStatus> {
     let m = &t.meta;
     let wt = &m.worktree_dir;
