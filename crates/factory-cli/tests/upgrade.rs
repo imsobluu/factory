@@ -2,12 +2,30 @@ use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use factory_core::{BUILD_ID, RELEASE_ASSETS, ReleaseManifest, sha256};
 use std::{
     fs,
+    io::ErrorKind,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 use tokio::{net::TcpListener, process::Command};
+
+// On Linux, parallel tests that copy an executable and immediately fork/exec can
+// transiently hit ETXTBSY while a sibling thread's forked child closes inherited
+// O_CLOEXEC descriptors (rust-lang/rust#114554).
+async fn spawn_retrying_busy(cmd: &mut Command) -> tokio::process::Child {
+    for _ in 0..50 {
+        match cmd.spawn() {
+            Ok(child) => return child,
+            Err(err) if err.kind() == ErrorKind::ExecutableFileBusy => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => panic!("failed to spawn fixture binary: {err}"),
+        }
+    }
+    cmd.spawn().unwrap()
+}
 
 fn platform_asset() -> Option<&'static str> {
     Some(match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -67,11 +85,15 @@ async fn upgrade_cli_verifies_and_swaps_its_running_executable() {
     let source = env!("CARGO_BIN_EXE_factory");
     fs::copy(source, &installed).unwrap();
     let run = || async {
-        Command::new(&installed)
-            .args(["upgrade", "--server", &url])
+        let mut cmd = Command::new(&installed);
+        cmd.args(["upgrade", "--server", &url])
             .env("FACTORY_SERVER_TOKEN", "fixture-token")
             .env("FACTORY_ROOT", dir.path().join("missing-root"))
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        spawn_retrying_busy(&mut cmd)
+            .await
+            .wait_with_output()
             .await
             .unwrap()
     };
@@ -95,7 +117,6 @@ async fn upgrade_cli_verifies_and_swaps_its_running_executable() {
 async fn upgrade_worker_exits_after_installing_an_idle_offer() {
     use axum::routing::post;
     use serde_json::json;
-    use std::time::Duration;
     use tokio::sync::Notify;
 
     let Some(asset) = platform_asset() else {
@@ -161,21 +182,20 @@ async fn upgrade_worker_exits_after_installing_an_idle_offer() {
         .join(format!("factory{}", std::env::consts::EXE_SUFFIX));
     fs::copy(env!("CARGO_BIN_EXE_factory"), &installed).unwrap();
 
-    let mut child = Command::new(&installed)
-        .args([
-            "worker",
-            "--server",
-            &url,
-            "--worker-id",
-            "worker",
-            "--poll-ms",
-            "20",
-        ])
-        .env("FACTORY_ROOT", dir.path())
-        .env_remove("FACTORY_SERVER_TOKEN")
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut cmd = Command::new(&installed);
+    cmd.args([
+        "worker",
+        "--server",
+        &url,
+        "--worker-id",
+        "worker",
+        "--poll-ms",
+        "20",
+    ])
+    .env("FACTORY_ROOT", dir.path())
+    .env_remove("FACTORY_SERVER_TOKEN")
+    .kill_on_drop(true);
+    let mut child = spawn_retrying_busy(&mut cmd).await;
     tokio::time::timeout(Duration::from_secs(10), polled.notified())
         .await
         .unwrap();
