@@ -383,6 +383,24 @@ pub(crate) async fn execute(
     })
 }
 
+#[test]
+fn execute_future_fits_stack_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let store = factory_store::SqliteStore::open(root.path().join("state.db")).unwrap();
+    let config = FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap();
+    let request = NewRun::new(
+        "fixture",
+        "Measure the worker future",
+        BlueprintKind::Feature,
+        RiskTier::T0,
+        AgentCli::Codex,
+    );
+    let opts = RunTaskOptions::new(root.path().into(), Arc::new(config), request);
+    let future = execute(opts, &store, false, None);
+    let size = std::mem::size_of_val(&future);
+    assert!(size <= 16 * 1024, "Worker execute future is {size} bytes");
+}
+
 // The stack-check API builds its own command environment. Apply the same slot settings
 // to checks, regression assertions and builders at the common sandbox boundary.
 struct BuildBackend {
@@ -938,7 +956,7 @@ async fn gates(
                 tamper.violations
             ));
         } else {
-            let checks = run_stack_checks(
+            let checks = Box::pin(run_stack_checks(
                 wt,
                 &StackCheckOptions {
                     secrets_already_verified: true,
@@ -946,7 +964,7 @@ async fn gates(
                     ..Default::default()
                 },
                 Some((&t.backend, &t.spec)),
-            )
+            ))
             .await?;
             p.verify.mode = checks.mode;
             p.verify.steps = checks.steps.iter().map(|s| s.summary.clone()).collect();

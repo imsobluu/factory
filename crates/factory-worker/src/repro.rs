@@ -92,14 +92,14 @@ pub(crate) async fn assertion(
             format!("{cmd}: {}", output.status),
         ));
     }
-    let result = run_stack_checks(
+    let result = Box::pin(run_stack_checks(
         &spec.worktree,
         &StackCheckOptions {
             timeout,
             ..Default::default()
         },
         Some((backend, &spec)),
-    )
+    ))
     .await?;
     let failed = result.steps.last().is_some_and(|s| {
         let code = s.summary.exit_code;
