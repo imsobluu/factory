@@ -1,5 +1,5 @@
 import {
-  ChevronRight, Command, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCw, Square,
+  ChevronRight, Command, PanelLeftOpen, PanelRightClose, PanelRightOpen, RotateCw, Square, SquarePen,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -119,8 +119,11 @@ export function TopBar({
           <GhostIcon label="Expand sidebar" onClick={onToggleSidebar}>
             <PanelLeftOpen size={15} />
           </GhostIcon>
-          <GhostIcon label="New run" onClick={onOpenNewRun}>
-            <Plus size={15} />
+          <GhostIcon label="Command palette (⌘K)" onClick={onOpenCommandPalette}>
+            <Command size={14} />
+          </GhostIcon>
+          <GhostIcon label="New run (⌘N)" onClick={onOpenNewRun}>
+            <SquarePen size={15} />
           </GhostIcon>
         </div>
       )}
@@ -204,11 +207,13 @@ export function TopBar({
       </div>
 
       {/* Actions */}
-      <div className="flex shrink-0 items-center gap-0.5">
+      <div className="flex shrink-0 items-center gap-1">
         {coordinatorBuild && (
-          <span className="badge badge-neutral mr-1" title={`Coordinator build ${coordinatorBuild}`}>
-            <span className="sr-only sm:not-sr-only">Coordinator</span>
-            <code>{coordinatorBuild.slice(0, 7)}</code>
+          <span
+            className="metric mr-1 hidden text-[11px] text-fg-faint sm:inline"
+            title={`Coordinator build ${coordinatorBuild}`}
+          >
+            {coordinatorBuild.slice(0, 7)}
           </span>
         )}
         {cancelError && (
@@ -235,17 +240,6 @@ export function TopBar({
         <GhostIcon label="Refresh" onClick={handleRefresh}>
           <RotateCw size={14} className={refreshing ? 'animate-spin [animation-duration:700ms]' : ''} />
         </GhostIcon>
-        <button
-          type="button"
-          onClick={onOpenCommandPalette}
-          aria-label="Open command palette"
-          title="Command palette (⌘K)"
-          className="flex h-7 items-center gap-1 rounded-md px-1.5 text-fg-muted transition-colors hover:bg-hover hover:text-fg"
-        >
-          <span className="kbd gap-0.5">
-            <Command size={10} />K
-          </span>
-        </button>
         {activeView === 'runs' && (
           <GhostIcon
             label={inspectorOpen ? 'Hide inspector' : 'Show inspector'}

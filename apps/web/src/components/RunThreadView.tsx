@@ -1,6 +1,27 @@
-import { ArrowUpRight, Check, ChevronRight, Circle, ExternalLink, GitBranch, ListTree, LoaderCircle, Minus, Plus, Terminal, X } from 'lucide-react';
+import {
+  ArrowUpRight,
+  Check,
+  ChevronRight,
+  Circle,
+  ExternalLink,
+  GitBranch,
+  ListTree,
+  LoaderCircle,
+  Minus,
+  SquarePen,
+  Terminal,
+  X,
+} from 'lucide-react';
 import { useState } from 'react';
-import { formatClockTime, formatDurationMs, formatTokens, formatUsd, normalizeKey, riskMeta, statusMeta } from '../lib/format';
+import {
+  formatClockTime,
+  formatDurationMs,
+  formatTokens,
+  formatUsd,
+  normalizeKey,
+  riskMeta,
+  statusMeta,
+} from '../lib/format';
 import { safeUrl } from '../lib/safeUrl';
 import { useFactory } from '../store/FactoryContext';
 import type { Event, FindingSeverity, ProofPacketBody, RunDetail, RunSummary, Turn } from '../types/factory';
@@ -11,15 +32,17 @@ export interface RunThreadViewProps {
   onJumpToCompaction: (repo?: string) => void;
 }
 
-const card = 'rounded-xl border border-line-subtle bg-surface';
-const pill = 'inline-flex items-center gap-1.5 rounded-md border border-line-subtle bg-white/[0.035] px-2 py-0.5 text-xs font-medium';
-const passTone = 'text-emerald-300';
-const failTone = 'text-rose-300';
-const muted = 'text-zinc-400';
+const surfaceRow = 'rounded-lg border border-line-subtle bg-surface';
+const pill =
+  'inline-flex items-center gap-1.5 rounded-md border border-line-subtle bg-input px-2 py-0.5 text-xs font-medium text-fg-secondary';
+const passTone = 'text-pass';
+const failTone = 'text-block';
+const muted = 'text-fg-muted';
 const filters = ['All', 'BLOCK', 'NIT'] as const;
-const tabTone = (active: boolean) => active
-  ? 'border-zinc-300 text-zinc-100'
-  : 'border-transparent text-zinc-400 hover:text-zinc-100';
+const tabTone = (active: boolean) =>
+  active
+    ? 'border-fg text-fg'
+    : 'border-transparent text-fg-muted hover:text-fg';
 
 const prefixes = {
   bugfix: [['hydrate', 'Hydrate'], ['repro', 'Repro'], ['build', 'Implement']],
@@ -28,17 +51,27 @@ const prefixes = {
   gc: [['hydrate', 'Hydrate'], ['drift', 'Drift Scan'], ['build', 'Minimal Fix']],
   compact: [['analyze', 'Analyze Findings'], ['build', 'Generate Rule']],
 } as const;
+
 const stagesByPhase = {
-  hydrating: 'hydrate', reproducing: 'repro', building: 'build', verifying: 'verify', repairing: 'verify',
-  holdout: 'holdout', sealing: 'seal', reviewing: 'review', review_fixing: 'review',
-  committed: 'commit', pr_opened: 'commit',
+  hydrating: 'hydrate',
+  reproducing: 'repro',
+  building: 'build',
+  verifying: 'verify',
+  repairing: 'verify',
+  holdout: 'holdout',
+  sealing: 'seal',
+  reviewing: 'review',
+  review_fixing: 'review',
+  committed: 'commit',
+  pr_opened: 'commit',
 } as const;
+
 const indicator = {
   Passed: { Icon: Check, tone: passTone },
   Failed: { Icon: X, tone: failTone },
-  Active: { Icon: LoaderCircle, tone: 'text-sky-300' },
-  Skipped: { Icon: Minus, tone: 'text-zinc-400' },
-  Pending: { Icon: Circle, tone: 'text-zinc-500' },
+  Active: { Icon: LoaderCircle, tone: 'text-running animate-spin' },
+  Skipped: { Icon: Minus, tone: 'text-fg-muted' },
+  Pending: { Icon: Circle, tone: 'text-fg-faint' },
 } as const;
 
 function stageForPhase(phase: string) {
@@ -47,54 +80,84 @@ function stageForPhase(phase: string) {
 
 function BlueprintStrip({ run, events, proof }: { run: RunSummary; events: Event[]; proof: ProofPacketBody | null }) {
   const stages: ReadonlyArray<readonly [string, string]> = [
-    ...prefixes[run.blueprint], ['verify', 'Verify'],
-    ...(run.blueprint === 'gc' || run.blueprint === 'compact' ? [] : [['holdout', 'Holdout']] as const),
-    ['seal', 'Seal'], ['review', 'Review'], ['commit', 'Commit'],
+    ...prefixes[run.blueprint],
+    ['verify', 'Verify'],
+    ...(run.blueprint === 'gc' || run.blueprint === 'compact' ? [] : ([['holdout', 'Holdout']] as const)),
+    ['seal', 'Seal'],
+    ['review', 'Review'],
+    ['commit', 'Commit'],
   ];
   const lastEvent = events.filter(({ phase }) => stageForPhase(phase)).at(-1);
-  const latestStage = lastEvent?.message === 'inspect drift in the minimal fix turn' ? 'drift' : stageForPhase(lastEvent?.phase ?? '');
-  const current = run.phase === 'building' && latestStage === 'drift' ? 'drift' : stageForPhase(run.phase) ?? latestStage;
+  const latestStage =
+    lastEvent?.message === 'inspect drift in the minimal fix turn' ? 'drift' : stageForPhase(lastEvent?.phase ?? '');
+  const current =
+    run.phase === 'building' && latestStage === 'drift' ? 'drift' : stageForPhase(run.phase) ?? latestStage;
   const progress = run.status === 'queued' ? -1 : stages.findIndex(([stage]) => stage === current);
   const options = run.options.execution;
   const verifyRecorded = proof?.verify && proof.verify.mode !== 'pending';
   const holdoutRecorded = proof?.holdout && normalizeKey(proof.holdout.status) !== 'pending';
   const reviewRecorded = Boolean(proof?.review.results.length);
-  const skipHydration = options.no_hydrate || (
-    events.some(({ phase }) => phase === 'hydrating') &&
-    events.filter(({ phase }) => phase === 'hydrating').every(({ message }) => message.startsWith('hydration skipped'))
-  );
+  const skipHydration =
+    options.no_hydrate ||
+    (events.some(({ phase }) => phase === 'hydrating') &&
+      events.filter(({ phase }) => phase === 'hydrating').every(({ message }) => message.startsWith('hydration skipped')));
   const skipped = {
-    hydrate: skipHydration, holdout: options.skip_holdout || proof?.holdout.skipped,
-    review: options.no_gate, commit: options.no_commit,
+    hydrate: skipHydration,
+    holdout: options.skip_holdout || proof?.holdout.skipped,
+    review: options.no_gate,
+    commit: options.no_commit,
   };
   const recorded: Record<string, boolean | undefined> = {
     repro: proof?.repro.base_failed ?? undefined,
     verify: verifyRecorded ? proof.verify.ok : undefined,
     holdout: holdoutRecorded ? proof.holdout.ok && !proof.holdout.infra_error : undefined,
     review: reviewRecorded ? proof?.review.ok : undefined,
-    seal: run.status === 'fail_tree_mutated' ? false : Boolean(proof?.verified_tree_sha ?? run.verified_tree_sha) || undefined,
-    commit: Boolean(proof?.commit_sha || events.some(({ phase }) => phase === 'committed' || phase === 'pr_opened')) || undefined,
+    seal:
+      run.status === 'fail_tree_mutated'
+        ? false
+        : Boolean(proof?.verified_tree_sha ?? run.verified_tree_sha) || undefined,
+    commit:
+      Boolean(proof?.commit_sha || events.some(({ phase }) => phase === 'committed' || phase === 'pr_opened')) ||
+      undefined,
   };
-  const failure = run.status === 'fail_repro' ? 'repro' : run.status === 'block' ? 'review'
-    : run.status === 'fail_verify' && !holdoutRecorded && current !== 'commit' ? 'verify'
-    : ['fail_verify', 'infra_error', 'error', 'budget_exceeded', 'fail_branch_drift'].includes(run.status) ? current : undefined;
+  const failure =
+    run.status === 'fail_repro'
+      ? 'repro'
+      : run.status === 'block'
+        ? 'review'
+        : run.status === 'fail_verify' && !holdoutRecorded && current !== 'commit'
+          ? 'verify'
+          : ['fail_verify', 'infra_error', 'error', 'budget_exceeded', 'fail_branch_drift'].includes(run.status)
+            ? current
+            : undefined;
 
   return (
-    <section aria-label="Blueprint stages" className={`${card} overflow-x-auto`}>
-      <ol className="flex w-max min-w-full items-center gap-2 px-3 py-2.5">
+    <section aria-label="Blueprint stages" className="overflow-x-auto border-y border-line-subtle py-2.5">
+      <ol className="flex w-max min-w-full items-center gap-2">
         {stages.map(([stage, label], index) => {
           const result = recorded[stage];
-          const state = skipped[stage as keyof typeof skipped] ? 'Skipped'
-            : run.status === 'running' && stage === current ? 'Active'
-            : result === false || stage === failure ? 'Failed'
-            : result === true || index < progress || (run.status === 'pass' && stage !== 'commit') ? 'Passed' : 'Pending';
+          const state = skipped[stage as keyof typeof skipped]
+            ? 'Skipped'
+            : run.status === 'running' && stage === current
+              ? 'Active'
+              : result === false || stage === failure
+                ? 'Failed'
+                : result === true || index < progress || (run.status === 'pass' && stage !== 'commit')
+                  ? 'Passed'
+                  : 'Pending';
           const { Icon, tone } = indicator[state];
           return (
             <li key={stage} className="flex shrink-0 items-center gap-2">
-              {index > 0 && <ChevronRight size={12} className="text-zinc-600" aria-hidden />}
-              <span title={`${label} · ${state}`} className="inline-flex items-center gap-1.5 rounded-md px-1 py-0.5 text-xs text-zinc-300">
-                <Icon size={13} className={tone} aria-hidden />
-                {label}<span className="sr-only"> {state}</span>
+              {index > 0 && <ChevronRight size={11} className="text-fg-faint" aria-hidden />}
+              <span
+                title={`${label} · ${state}`}
+                className={`inline-flex items-center gap-1.5 rounded-md px-1 py-0.5 text-xs ${
+                  state === 'Active' ? 'font-medium text-fg' : state === 'Passed' ? 'text-fg-secondary' : 'text-fg-muted'
+                }`}
+              >
+                <Icon size={12} className={tone} aria-hidden />
+                {label}
+                <span className="sr-only"> {state}</span>
               </span>
             </li>
           );
@@ -107,74 +170,109 @@ function BlueprintStrip({ run, events, proof }: { run: RunSummary; events: Event
 function Verification({ run, detail, proof }: { run: RunSummary; detail: RunDetail | null; proof: ProofPacketBody | null }) {
   const { verify, holdout, repro } = proof ?? {};
   const checked = verify && verify.mode !== 'pending';
-  const stackOk = checked && verify.mode !== 'preflight'
-    ? verify.steps.length ? verify.steps.every((step) => step.ok) : verify.ok
-    : null;
-  const holdoutStatus = holdout?.skipped || run.options.execution.skip_holdout ? 'Skipped'
-    : !holdout || normalizeKey(holdout.status) === 'pending' ? 'Pending'
-    : holdout.infra_error ? 'Infra error' : holdout.ok ? 'Pass' : 'Fail';
+  const stackOk =
+    checked && verify.mode !== 'preflight'
+      ? verify.steps.length
+        ? verify.steps.every((step) => step.ok)
+        : verify.ok
+      : null;
+  const holdoutStatus =
+    holdout?.skipped || run.options.execution.skip_holdout
+      ? 'Skipped'
+      : !holdout || normalizeKey(holdout.status) === 'pending'
+        ? 'Pending'
+        : holdout.infra_error
+          ? 'Infra error'
+          : holdout.ok
+            ? 'Pass'
+            : 'Fail';
   const parity = treeParity(run, detail, proof);
   const checks = [
-    ['Stack checks', stackOk == null ? 'Pending' : stackOk ? 'Pass' : 'Fail', stackOk == null ? muted : stackOk ? passTone : failTone],
+    ['Stack', stackOk == null ? 'Pending' : stackOk ? 'Pass' : 'Fail', stackOk == null ? muted : stackOk ? passTone : failTone],
     ['Anti-tamper', checked ? (verify.tamper_ok ? 'Intact' : 'Failed') : 'Pending', checked ? (verify.tamper_ok ? passTone : failTone) : muted],
     ['gitleaks', checked ? (verify.secrets_ok ? 'Clean' : 'Failed') : 'Pending', checked ? (verify.secrets_ok ? passTone : failTone) : muted],
     ['Holdout', holdoutStatus, holdoutStatus === 'Pass' ? passTone : holdoutStatus === 'Fail' || holdoutStatus === 'Infra error' ? failTone : muted],
-    ['Sealed tree parity', parity.label, parity.tone],
+    ['Tree parity', parity.label, parity.tone],
   ];
 
   return (
-    <section className={`${card} space-y-3 p-4`} aria-label="Verification and holdout">
+    <section className="space-y-3" aria-label="Verification and holdout">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-sm font-medium text-zinc-100">Verification &amp; Holdout</h2>
-        {checked && <span className="font-mono text-xs text-zinc-400">{verify.mode}</span>}
+        <h2 className="text-xs font-medium uppercase tracking-[0.06em] text-fg-muted">Verification &amp; Holdout</h2>
+        {checked && <span className="metric text-xs text-fg-faint">{verify.mode}</span>}
       </div>
-      <dl className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+      <dl className="grid divide-y divide-line-subtle overflow-hidden rounded-lg border border-line-subtle bg-surface sm:grid-cols-5 sm:divide-x sm:divide-y-0">
         {checks.map(([label, value, tone]) => (
-          <div key={label} className="flex items-center justify-between gap-2 rounded-md border border-line-subtle bg-elevated px-2.5 py-2 text-xs">
-            <dt className="text-zinc-400">{label}</dt>
-            <dd className={`text-right font-medium ${tone}`}>{value}</dd>
+          <div key={label} className="flex items-center justify-between gap-2 px-3 py-2.5 sm:flex-col sm:items-start sm:gap-1">
+            <dt className="text-[11px] text-fg-muted">{label}</dt>
+            <dd className={`text-xs font-medium ${tone}`}>{value}</dd>
           </div>
         ))}
       </dl>
       {!!verify?.steps.length && (
-        <details className="rounded-md border border-line-subtle px-3 py-2 text-xs text-zinc-400">
-          <summary className="cursor-pointer hover:text-zinc-100">Verification steps ({verify.steps.length})</summary>
+        <details className={`${surfaceRow} px-3 py-2 text-xs text-fg-muted`}>
+          <summary className="cursor-pointer transition-colors hover:text-fg">
+            Verification steps ({verify.steps.length})
+          </summary>
           <ul className="mt-2 divide-y divide-line-subtle">
             {verify.steps.map((step, index) => (
               <li key={index} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2">
                 <span className={step.ok ? passTone : failTone}>{step.ok ? 'Pass' : 'Fail'}</span>
-                <code className="min-w-0 break-all text-zinc-200">{step.name}</code>
-                <span className="ml-auto">{formatDurationMs(step.duration_ms)}{step.exit_code == null ? '' : ` · exit ${step.exit_code}`}</span>
+                <code className="min-w-0 break-all text-fg-secondary">{step.name}</code>
+                <span className="metric ml-auto text-fg-muted">
+                  {formatDurationMs(step.duration_ms)}
+                  {step.exit_code == null ? '' : ` · exit ${step.exit_code}`}
+                </span>
               </li>
             ))}
           </ul>
         </details>
       )}
       {(holdout?.symptom_summary || (holdout?.duration_ms ?? 0) > 0) && (
-        <div className="space-y-2 rounded-md border border-line-subtle bg-elevated p-3 text-xs">
-          <p className="font-medium text-zinc-300">
+        <div className="space-y-1.5 rounded-lg border border-line-subtle bg-surface p-3 text-xs">
+          <p className="font-medium text-fg-secondary">
             {holdout?.symptom_summary ? 'Holdout symptom' : 'Holdout duration'}
-            {!!holdout?.duration_ms && <span className="ml-2 font-normal text-zinc-400">{formatDurationMs(holdout.duration_ms)}</span>}
+            {!!holdout?.duration_ms && (
+              <span className="metric ml-2 font-normal text-fg-muted">{formatDurationMs(holdout.duration_ms)}</span>
+            )}
           </p>
-          {holdout?.symptom_summary && <pre className="whitespace-pre-wrap break-words text-zinc-300">{holdout.symptom_summary}</pre>}
+          {holdout?.symptom_summary && (
+            <pre className="whitespace-pre-wrap break-words text-fg-secondary">{holdout.symptom_summary}</pre>
+          )}
         </div>
       )}
       {(repro?.required ?? (run.blueprint === 'bugfix' || run.blueprint === 'security')) && (
-        <details className="rounded-md border border-line-subtle px-3 py-2 text-xs text-zinc-400">
-          <summary className="cursor-pointer hover:text-zinc-100">
-            Repro gate <span className="ml-2">{repro?.base_failed === false || repro?.patched_passed === false
-              ? 'Failed' : repro?.base_failed && repro.patched_passed ? 'Verified' : 'Pending'}</span>
+        <details className={`${surfaceRow} px-3 py-2 text-xs text-fg-muted`}>
+          <summary className="cursor-pointer transition-colors hover:text-fg">
+            Repro gate{' '}
+            <span className="ml-2 text-fg-secondary">
+              {repro?.base_failed === false || repro?.patched_passed === false
+                ? 'Failed'
+                : repro?.base_failed && repro.patched_passed
+                  ? 'Verified'
+                  : 'Pending'}
+            </span>
           </summary>
           <div className="mt-2 space-y-2">
-            <p>Base {repro?.base_failed === true ? 'failed as expected' : repro?.base_failed === false ? 'passed without reproducing' : 'pending'}</p>
-            <p>Patched tree {repro?.patched_passed === true ? 'passed' : repro?.patched_passed === false ? 'failed' : 'pending'}</p>
+            <p>
+              Base{' '}
+              {repro?.base_failed === true
+                ? 'failed as expected'
+                : repro?.base_failed === false
+                  ? 'passed without reproducing'
+                  : 'pending'}
+            </p>
+            <p>
+              Patched tree{' '}
+              {repro?.patched_passed === true ? 'passed' : repro?.patched_passed === false ? 'failed' : 'pending'}
+            </p>
             {repro?.test_command && (
-              <div className="flex items-center gap-2 rounded bg-canvas px-2">
-                <code className="min-w-0 flex-1 break-all text-zinc-200">{repro.test_command}</code>
+              <div className="flex items-center gap-2 rounded-md border border-line-subtle bg-canvas px-2.5 py-1">
+                <code className="min-w-0 flex-1 break-all text-fg-secondary">{repro.test_command}</code>
                 <CopyButton value={repro.test_command} label="Copy test command" />
               </div>
             )}
-            {repro?.excerpt && <pre className="whitespace-pre-wrap break-words text-zinc-300">{repro.excerpt}</pre>}
+            {repro?.excerpt && <pre className="whitespace-pre-wrap break-words text-fg-secondary">{repro.excerpt}</pre>}
           </div>
         </details>
       )}
@@ -186,57 +284,83 @@ function Timeline({ events, turns }: { events: Event[]; turns: Turn[] }) {
   const [mode, setMode] = useState<'Events' | 'Agent Turns'>('Events');
   return (
     <div className="space-y-3">
-      <div role="group" aria-label="Timeline view" className="flex flex-wrap gap-2">
-        {(['Events', 'Agent Turns'] as const).map((value, index) => (
-          <button key={value} type="button" onClick={() => setMode(value)} aria-pressed={mode === value}
-            className={`${pill} ${mode === value ? 'bg-white/[0.09]' : 'hover:bg-white/[0.06]'}`}>
-            {value} <span className="text-zinc-400">{index === 0 ? events.length : turns.length}</span>
-          </button>
-        ))}
+      <div role="group" aria-label="Timeline view" className="inline-flex items-center gap-0.5 rounded-lg border border-line-subtle bg-surface p-0.5">
+        {(['Events', 'Agent Turns'] as const).map((value, index) => {
+          const active = mode === value;
+          return (
+            <button
+              key={value}
+              type="button"
+              onClick={() => setMode(value)}
+              aria-pressed={active}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                active ? 'bg-active text-fg' : 'text-fg-muted hover:text-fg-secondary'
+              }`}
+            >
+              {value}
+              <span className="tnum text-[11px] text-fg-faint">{index === 0 ? events.length : turns.length}</span>
+            </button>
+          );
+        })}
       </div>
-      {mode === 'Events' ? (events.length ? (
-        <ol className="space-y-2">
-          {events.map((event) => (
-            <li key={event.sequence}>
-              <details className={card}>
-                <summary className="flex cursor-pointer list-none items-center gap-3 px-3 py-2.5 text-sm">
-                  <ListTree size={15} className="shrink-0 text-zinc-500" aria-hidden />
-                  <span className="shrink-0 text-xs capitalize text-zinc-300">{event.phase.replace(/_/g, ' ')}</span>
-                  <span className="min-w-0 flex-1 truncate text-zinc-400">{event.message}</span>
-                  <time className="shrink-0 font-mono text-xs text-zinc-400">{formatClockTime(event.created_at)}</time>
-                </summary>
-                <div className="space-y-1 border-t border-line-subtle px-3 py-2.5 text-sm">
-                  {event.kind && <p className="font-mono text-xs text-zinc-400">{event.kind}</p>}
-                  <p className="whitespace-pre-wrap break-words text-zinc-200">{event.message}</p>
-                </div>
-              </details>
-            </li>
-          ))}
-        </ol>
-      ) : <p className="text-sm text-zinc-400">No run events yet.</p>) : <AgentTurnRows turns={turns} />}
+      {mode === 'Events' ? (
+        events.length ? (
+          <ol className="divide-y divide-line-subtle overflow-hidden rounded-lg border border-line-subtle bg-surface">
+            {events.map((event) => (
+              <li key={event.sequence}>
+                <details className="group">
+                  <summary className="flex cursor-pointer list-none items-center gap-3 px-3 py-2.5 text-[13px] transition-colors hover:bg-hover">
+                    <ListTree size={14} className="shrink-0 text-fg-faint" aria-hidden />
+                    <span className="shrink-0 text-xs font-medium capitalize text-fg-secondary">
+                      {event.phase.replace(/_/g, ' ')}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-fg-muted">{event.message}</span>
+                    <time className="metric shrink-0 text-[11.5px] text-fg-faint">{formatClockTime(event.created_at)}</time>
+                  </summary>
+                  <div className="space-y-1 border-t border-line-subtle bg-canvas/60 px-3 py-2.5 text-[13px]">
+                    {event.kind && <p className="font-mono text-xs text-fg-muted">{event.kind}</p>}
+                    <p className="whitespace-pre-wrap break-words text-fg-secondary">{event.message}</p>
+                  </div>
+                </details>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <p className="text-sm text-fg-muted">No run events yet.</p>
+        )
+      ) : (
+        <AgentTurnRows turns={turns} />
+      )}
     </div>
   );
 }
 
 export function AgentTurnRows({ turns }: { turns: Turn[] }) {
-  if (!turns.length) return <p className="text-sm text-zinc-400">No agent turns yet.</p>;
+  if (!turns.length) return <p className="text-sm text-fg-muted">No agent turns yet.</p>;
   return (
-    <ol className="space-y-2">
+    <ol className="divide-y divide-line-subtle overflow-hidden rounded-lg border border-line-subtle bg-surface">
       {turns.map((turn) => {
         const verdict = turn.status ?? turn.verdict;
         return (
           <li key={turn.turn_id}>
-            <details className={card}>
-              <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2.5 text-sm">
-                <Terminal size={15} className="shrink-0 text-zinc-500" aria-hidden />
-                <span className="capitalize text-zinc-200">{turn.role.replace(/[:_]/g, ' ')}</span>
-                <span className={pill}>Model <code className="break-all">{turn.model || 'unknown'}</code></span>
-                <span className={pill}>Effort <code className="break-all">{turn.effort || 'unknown'}</code></span>
+            <details className="group">
+              <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2.5 gap-y-1 px-3 py-2.5 text-[13px] transition-colors hover:bg-hover">
+                <Terminal size={14} className="shrink-0 text-fg-faint" aria-hidden />
+                <span className="font-medium capitalize text-fg">{turn.role.replace(/[:_]/g, ' ')}</span>
+                <span className={pill}>
+                  Model <code className="break-all text-fg">{turn.model || 'unknown'}</code>
+                </span>
+                <span className={pill}>
+                  Effort <code className="break-all text-fg">{turn.effort || 'unknown'}</code>
+                </span>
                 {verdict && <span className={pill}>{statusMeta(verdict).label}</span>}
               </summary>
-              <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-line-subtle px-3 py-2.5 font-mono text-xs text-zinc-300">
+              <div className="metric flex flex-wrap gap-x-4 gap-y-1 border-t border-line-subtle bg-canvas/60 px-3 py-2.5 text-xs text-fg-secondary">
                 <span>{turn.cli}</span>
-                <span>{formatTokens(turn.usage?.input_tokens ?? turn.input_tokens)} in · {formatTokens(turn.usage?.output_tokens ?? turn.output_tokens)} out</span>
+                <span>
+                  {formatTokens(turn.usage?.input_tokens ?? turn.input_tokens)} in ·{' '}
+                  {formatTokens(turn.usage?.output_tokens ?? turn.output_tokens)} out
+                </span>
                 <span>{formatUsd(turn.usage?.cost_usd ?? turn.cost_usd)}</span>
                 {turn.duration_ms != null && <span>{formatDurationMs(turn.duration_ms)}</span>}
               </div>
@@ -252,13 +376,30 @@ function reviewerRole(role: string) {
   return role.replace(/^review[:_]/, '');
 }
 
-function ReviewFindings({ detail, proof, onCompaction }: { detail: RunDetail | null; proof: ProofPacketBody | null; onCompaction: () => void }) {
+function ReviewFindings({
+  detail,
+  proof,
+  onCompaction,
+}: {
+  detail: RunDetail | null;
+  proof: ProofPacketBody | null;
+  onCompaction: () => void;
+}) {
   const [filter, setFilter] = useState<(typeof filters)[number]>('All');
   const reviewers = proof?.review.results ?? [];
   const turns = detail?.turns ?? [];
   const roleTurn = (role: string, cli?: string) =>
     turns.filter((turn) => reviewerRole(turn.role) === role && (!cli || turn.cli === cli)).at(-1);
-  type FindingView = { severity: FindingSeverity; role: string; model?: string; file: string; line: number; title: string; suggestion?: string; rule?: string };
+  type FindingView = {
+    severity: FindingSeverity;
+    role: string;
+    model?: string;
+    file: string;
+    line: number;
+    title: string;
+    suggestion?: string;
+    rule?: string;
+  };
   const merged = new Map<string, FindingView>();
   const add = (finding: FindingView) => {
     const key = JSON.stringify([finding.role, finding.severity, finding.file, finding.line, finding.title]);
@@ -274,49 +415,72 @@ function ReviewFindings({ detail, proof, onCompaction }: { detail: RunDetail | n
     const turn = turns.find((turn) => turn.turn_id === finding.turn_id);
     const role = reviewerRole(finding.role || turn?.role || 'reviewer');
     const model = turn?.model || reviewers.find((reviewer) => reviewer.role === role)?.model;
-    add({ ...finding, role, model, title: finding.message || finding.title, suggestion: finding.suggestion || finding.detail || finding.description });
+    add({
+      ...finding,
+      role,
+      model,
+      title: finding.message || finding.title,
+      suggestion: finding.suggestion || finding.detail || finding.description,
+    });
   }
   const findings = [...merged.entries()];
   const blocks = findings.filter(([, finding]) => finding.severity === 'BLOCK').length;
   const visible = findings.filter(([, finding]) => filter === 'All' || finding.severity === filter);
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
       {reviewers.length > 0 && (
-        <section aria-label="Reviewer verdicts" className="grid gap-2 sm:grid-cols-2">
+        <section aria-label="Reviewer verdicts" className="grid gap-2.5 sm:grid-cols-2">
           {reviewers.map((reviewer, index) => {
             const model = reviewer.model || roleTurn(reviewer.role, reviewer.cli)?.model;
             const verdict = reviewer.review?.verdict ?? reviewer.verdict;
             const summary = reviewer.review?.summary ?? reviewer.summary;
             return (
-              <div key={index} className={`${card} min-w-0 space-y-2 p-3`}>
+              <div key={index} className={`${surfaceRow} min-w-0 space-y-1.5 p-3`}>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-medium capitalize text-zinc-200">{reviewer.label || reviewer.role}</span>
-                  <span className={`text-xs ${verdict === 'PASS' ? passTone : verdict === 'BLOCK' || reviewer.error ? failTone : muted}`}>
+                  <span className="text-[13px] font-medium capitalize text-fg">{reviewer.label || reviewer.role}</span>
+                  <span className={`text-xs font-medium ${verdict === 'PASS' ? passTone : verdict === 'BLOCK' || reviewer.error ? failTone : muted}`}>
                     {verdict ?? (reviewer.error ? 'ERROR' : 'PENDING')}
                   </span>
                 </div>
-                <p className="font-mono text-xs break-all text-zinc-400">
-                  {[reviewer.cli, model, reviewer.duration_ms == null ? '' : formatDurationMs(reviewer.duration_ms)].filter(Boolean).join(' · ')}
+                <p className="metric text-[11.5px] break-all text-fg-muted">
+                  {[reviewer.cli, model, reviewer.duration_ms == null ? '' : formatDurationMs(reviewer.duration_ms)]
+                    .filter(Boolean)
+                    .join(' · ')}
                 </p>
-                {summary && <p className="text-sm break-words text-zinc-300">{summary}</p>}
-                {reviewer.error && <p className="text-sm break-words text-rose-300">{reviewer.error}</p>}
+                {summary && <p className="text-[13px] break-words text-fg-secondary">{summary}</p>}
+                {reviewer.error && <p className="text-[13px] break-words text-block">{reviewer.error}</p>}
               </div>
             );
           })}
         </section>
       )}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div role="group" aria-label="Finding severity" className="flex flex-wrap gap-2">
-          {filters.map((value, index) => (
-            <button key={value} type="button" onClick={() => setFilter(value)} aria-pressed={filter === value}
-              className={`${pill} ${filter === value ? 'bg-white/[0.09]' : 'hover:bg-white/[0.06]'}`}>
-              {value} <span className="text-zinc-400">{[findings.length, blocks, findings.length - blocks][index]}</span>
-            </button>
-          ))}
+        <div role="group" aria-label="Finding severity" className="inline-flex items-center gap-0.5 rounded-lg border border-line-subtle bg-surface p-0.5">
+          {filters.map((value, index) => {
+            const active = filter === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                onClick={() => setFilter(value)}
+                aria-pressed={active}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                  active ? 'bg-active text-fg' : 'text-fg-muted hover:text-fg-secondary'
+                }`}
+              >
+                {value}
+                <span className="tnum text-[11px] text-fg-faint">{[findings.length, blocks, findings.length - blocks][index]}</span>
+              </button>
+            );
+          })}
         </div>
         {blocks > 0 && (
-          <button type="button" onClick={onCompaction} className="inline-flex items-center gap-1 text-xs text-zinc-300 hover:text-zinc-100 hover:underline">
+          <button
+            type="button"
+            onClick={onCompaction}
+            className="inline-flex items-center gap-1 text-xs text-fg-secondary transition-colors hover:text-fg hover:underline"
+          >
             View in Compaction <ArrowUpRight size={13} aria-hidden />
           </button>
         )}
@@ -324,20 +488,29 @@ function ReviewFindings({ detail, proof, onCompaction }: { detail: RunDetail | n
       {visible.length ? (
         <ul className="space-y-2">
           {visible.map(([key, finding]) => (
-            <li key={key} className={`${card} space-y-2 p-3`}>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className={`${pill} ${finding.severity === 'BLOCK' ? 'text-rose-300' : 'text-amber-200'}`}>{finding.severity}</span>
-                <code className="min-w-0 text-xs break-all text-zinc-200">{finding.file || 'General'}{finding.line > 0 ? `:${finding.line}` : ''}</code>
+            <li key={key} className={`${surfaceRow} space-y-2 p-3.5`}>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className={`badge ${finding.severity === 'BLOCK' ? 'badge-block' : 'badge-queued'}`}>
+                  {finding.severity}
+                </span>
+                <code className="min-w-0 text-xs break-all text-fg">
+                  {finding.file || 'General'}
+                  {finding.line > 0 ? `:${finding.line}` : ''}
+                </code>
                 <span className={`${pill} capitalize`}>{finding.role}</span>
                 {finding.model && <span className={`${pill} max-w-full font-mono break-all`}>{finding.model}</span>}
                 {finding.rule && <span className={pill}>{finding.rule}</span>}
               </div>
-              <p className="text-sm whitespace-pre-wrap break-words text-zinc-200">{finding.title}</p>
-              {finding.suggestion && <p className="text-sm whitespace-pre-wrap break-words text-zinc-400">{finding.suggestion}</p>}
+              <p className="text-[13px] whitespace-pre-wrap break-words text-fg">{finding.title}</p>
+              {finding.suggestion && (
+                <p className="text-[13px] whitespace-pre-wrap break-words text-fg-secondary">{finding.suggestion}</p>
+              )}
             </li>
           ))}
         </ul>
-      ) : <p className="text-sm text-zinc-400">{filter === 'All' ? 'No review findings.' : `No ${filter} findings.`}</p>}
+      ) : (
+        <p className="text-sm text-fg-muted">{filter === 'All' ? 'No review findings.' : `No ${filter} findings.`}</p>
+      )}
     </div>
   );
 }
@@ -347,12 +520,21 @@ function SelectedThread({ run, onJumpToCompaction }: { run: RunSummary } & Pick<
   const proof = selectedProof ?? detail?.proof_packet ?? run.proof_packet;
   const status = statusMeta(run.status);
   const risk = riskMeta(run.risk_tier);
-  const statusTone = status.key === 'pass' ? passTone : status.key === 'running' ? 'text-sky-300'
-    : status.key === 'queued' ? 'text-amber-200' : status.cls === 'badge-neutral' ? muted : failTone;
+  const statusTone =
+    status.key === 'pass'
+      ? passTone
+      : status.key === 'running'
+        ? 'text-running'
+        : status.key === 'queued'
+          ? 'text-queued'
+          : status.cls === 'badge-neutral'
+            ? muted
+            : failTone;
   const branch = proof?.branch ?? run.branch ?? run.options.execution.branch;
   const pr = safeUrl(proof?.pr_url);
   const routing = proof?.builder_routing;
-  const command = status.key === 'pass' && /^[a-z0-9][a-z0-9_-]*$/i.test(run.run_id) ? `factory land ${run.run_id}` : null;
+  const command =
+    status.key === 'pass' && /^[a-z0-9][a-z0-9_-]*$/i.test(run.run_id) ? `factory land ${run.run_id}` : null;
   const events = [...(detail?.events ?? [])].sort((a, b) => a.sequence - b.sequence);
   const [tab, setTab] = useState<'Timeline' | 'Review Findings'>('Timeline');
   const [cancelState, setCancelState] = useState<'idle' | 'pending' | 'sent'>('idle');
@@ -371,70 +553,121 @@ function SelectedThread({ run, onJumpToCompaction }: { run: RunSummary } & Pick<
   }
 
   return (
-    <div className="mx-auto max-w-4xl space-y-5 px-6 py-6">
+    <div className="mx-auto max-w-3xl space-y-6 px-6 py-7">
       <header className="space-y-3">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-sm font-medium text-zinc-300">{run.repo}</span>
+          <span className="text-[13px] font-medium text-fg-secondary">{run.repo}</span>
           <span className={`${pill} capitalize`}>{run.blueprint}</span>
-          <span className={pill} title={risk.title}>{risk.label}</span>
+          <span className={pill} title={risk.title}>
+            {risk.label}
+          </span>
           <span className={`${pill} ${statusTone}`}>
-            <span className="size-1.5 rounded-full bg-current" aria-hidden />{status.label}
+            <span className="size-1.5 rounded-full bg-current" aria-hidden />
+            {status.label}
           </span>
           {proof && <CopyButton value={JSON.stringify(proof, null, 2)} label="Copy Proof Packet JSON" />}
           {status.isActive && (
-            <button type="button" disabled={cancelState !== 'idle'} onClick={cancelRun}
-              className="ml-auto rounded-md border border-line-subtle px-2.5 py-1 text-xs text-zinc-300 hover:bg-white/[0.06] enabled:hover:text-rose-300 disabled:opacity-60">
-              {cancelState === 'pending' ? 'Cancelling…' : cancelState === 'sent' ? 'Cancellation requested' : 'Cancel Run'}
+            <button
+              type="button"
+              disabled={cancelState !== 'idle'}
+              onClick={cancelRun}
+              className="ml-auto rounded-md border border-line-subtle px-2.5 py-1 text-xs font-medium text-fg-secondary transition-colors hover:bg-hover enabled:hover:text-block disabled:opacity-50"
+            >
+              {cancelState === 'pending'
+                ? 'Cancelling…'
+                : cancelState === 'sent'
+                  ? 'Cancellation requested'
+                  : 'Cancel Run'}
             </button>
           )}
         </div>
-        <h1 className="text-lg font-medium leading-relaxed whitespace-pre-wrap break-words text-zinc-100">
+        <h1 className="text-[18px] font-medium leading-relaxed tracking-tight whitespace-pre-wrap break-words text-fg">
           {run.task || (run.issue != null ? `Issue ${run.issue}` : run.run_id)}
         </h1>
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-zinc-400">
-          {run.task && run.issue != null && <span>Issue {typeof run.issue === 'number' ? '#' : ''}{run.issue}</span>}
-          {branch && <span className="inline-flex min-w-0 items-center gap-1.5 font-mono break-all"><GitBranch size={14} className="shrink-0" aria-hidden />{branch}</span>}
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-fg-muted">
+          {run.task && run.issue != null && (
+            <span>
+              Issue {typeof run.issue === 'number' ? '#' : ''}
+              {run.issue}
+            </span>
+          )}
+          {branch && (
+            <span className="inline-flex min-w-0 items-center gap-1.5 font-mono break-all">
+              <GitBranch size={13} className="shrink-0" aria-hidden />
+              {branch}
+            </span>
+          )}
           {pr && (
-            <a href={pr} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 text-zinc-200 hover:underline">
+            <a
+              href={pr}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 text-fg-secondary transition-colors hover:text-fg hover:underline"
+            >
               Open PR / MR <ExternalLink size={12} aria-hidden />
             </a>
           )}
         </div>
         {routing ? (
-          <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs break-all text-zinc-400">
+          <div className="metric flex flex-wrap gap-x-3 gap-y-1 text-[11.5px] break-all text-fg-muted">
             <span>Builder {routing.cli}</span>
             {routing.rule && <span>Route {routing.rule}</span>}
             {routing.model && <span>Model {routing.model}</span>}
             {routing.effort && <span>Effort {routing.effort}</span>}
-            {routing.repair_effort && <span>Repair effort {routing.repair_effort}</span>}
+            {routing.repair_effort && <span>Repair {routing.repair_effort}</span>}
             {routing.fallback_from && <span>{routing.fallback_from} unavailable on worker</span>}
           </div>
-        ) : run.status === 'queued' && run.options.builder_route?.name && (
-          <p className="text-xs break-all text-zinc-400">Planned builder {run.builder} · Route {run.options.builder_route.name}</p>
+        ) : (
+          run.status === 'queued' &&
+          run.options.builder_route?.name && (
+            <p className="metric text-[11.5px] break-all text-fg-muted">
+              Planned builder {run.builder} · Route {run.options.builder_route.name}
+            </p>
+          )
         )}
         {command && (
-          <div className="inline-flex max-w-full items-center gap-2 rounded-md border border-line-subtle bg-surface pl-2.5 text-xs text-zinc-300">
-            <Terminal size={13} className="shrink-0 text-zinc-500" aria-hidden />
+          <div className="inline-flex max-w-full items-center gap-2 rounded-lg border border-line-subtle bg-surface pl-3 pr-1 py-0.5 text-xs text-fg-secondary">
+            <Terminal size={13} className="shrink-0 text-fg-faint" aria-hidden />
             <code className="min-w-0 break-all">{command}</code>
             <CopyButton value={command} label="Copy factory land command" />
           </div>
         )}
-        {cancelError && <p role="alert" className="text-sm text-rose-300">{cancelError}</p>}
+        {cancelError && (
+          <p role="alert" className="text-sm text-block">
+            {cancelError}
+          </p>
+        )}
       </header>
       <BlueprintStrip run={run} events={events} proof={proof} />
       <Verification run={run} detail={detail} proof={proof} />
       <div role="group" aria-label="Run thread sections" className="flex gap-5 border-b border-line-subtle">
         {(['Timeline', 'Review Findings'] as const).map((value) => (
-          <button key={value} type="button" aria-pressed={tab === value} onClick={() => setTab(value)}
-            className={`border-b px-0.5 pb-2.5 text-sm font-medium ${tabTone(tab === value)}`}>
+          <button
+            key={value}
+            type="button"
+            aria-pressed={tab === value}
+            onClick={() => setTab(value)}
+            className={`border-b-2 px-0.5 pb-2.5 text-[13px] font-medium transition-colors ${tabTone(tab === value)}`}
+          >
             {value}
           </button>
         ))}
       </div>
-      {selectedRunError && <p role="alert" className="text-sm text-rose-300">{selectedRunError}</p>}
-      {selectedRunLoading && !detail && <p role="status" className="text-sm text-zinc-400">Loading run details…</p>}
-      {tab === 'Timeline' ? <Timeline events={events} turns={detail?.turns ?? []} />
-        : <ReviewFindings detail={detail} proof={proof} onCompaction={() => onJumpToCompaction(run.repo)} />}
+      {selectedRunError && (
+        <p role="alert" className="text-sm text-block">
+          {selectedRunError}
+        </p>
+      )}
+      {selectedRunLoading && !detail && (
+        <p role="status" className="text-sm text-fg-muted">
+          Loading run details…
+        </p>
+      )}
+      {tab === 'Timeline' ? (
+        <Timeline events={events} turns={detail?.turns ?? []} />
+      ) : (
+        <ReviewFindings detail={detail} proof={proof} onCompaction={() => onJumpToCompaction(run.repo)} />
+      )}
     </div>
   );
 }
@@ -442,21 +675,31 @@ function SelectedThread({ run, onJumpToCompaction }: { run: RunSummary } & Pick<
 export function RunThreadView({ onOpenNewRun, onJumpToCompaction }: RunThreadViewProps) {
   const { selectedRun, selectedRunError, selectedRunLoading } = useFactory();
   return (
-    <section aria-label="Run thread" className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-canvas text-zinc-100">
+    <section aria-label="Run thread" className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-canvas text-fg">
       {selectedRun ? (
         <SelectedThread key={selectedRun.run_id} run={selectedRun} onJumpToCompaction={onJumpToCompaction} />
       ) : (
         <div className="grid min-h-full place-items-center px-6 py-12">
-          <div className="flex flex-col items-center gap-3 text-center">
-            <span className="rounded-xl border border-line-subtle bg-surface p-3 text-zinc-400">
-              <ListTree size={22} aria-hidden />
-            </span>
-            <h1 className="text-lg font-medium">{selectedRunLoading ? 'Loading run…' : 'Select a run'}</h1>
-            {selectedRunError && <p role="alert" className="text-sm text-rose-300">{selectedRunError}</p>}
-            <button type="button" onClick={onOpenNewRun}
-              className="mt-1 inline-flex items-center gap-2 rounded-lg border border-line bg-elevated px-3 py-2 text-sm font-medium hover:bg-white/[0.09]">
-              <Plus size={15} aria-hidden /> New Run
-              <kbd className="rounded border border-line-subtle px-1.5 py-0.5 font-sans text-xs text-zinc-400">⌘K</kbd>
+          <div className="flex max-w-md flex-col items-center gap-3 text-center">
+            <h1 className="text-xl font-semibold tracking-tight text-fg">
+              {selectedRunLoading ? 'Loading run…' : 'Start a run'}
+            </h1>
+            <p className="text-[13px] text-fg-muted">
+              Select a run from the sidebar, or launch a new blueprint across your fleet.
+            </p>
+            {selectedRunError && (
+              <p role="alert" className="text-sm text-block">
+                {selectedRunError}
+              </p>
+            )}
+            <button
+              type="button"
+              onClick={onOpenNewRun}
+              className="mt-2 inline-flex h-9 items-center gap-2 rounded-lg bg-accent px-4 text-[13px] font-medium text-accent-fg transition-opacity hover:opacity-90"
+            >
+              <SquarePen size={14} aria-hidden />
+              New Run
+              <span className="ml-1 text-[11px] opacity-60">⌘N</span>
             </button>
           </div>
         </div>
