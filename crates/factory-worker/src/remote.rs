@@ -194,7 +194,7 @@ impl RemoteAttempt {
             .local_start
             .lock()
             .map_err(|_| WorkerError::Invalid("local worker initialization failed".into()))?;
-        store.register_worker(&worker_registration(cfg, &cfg.config))?;
+        store.register_local_worker(&worker_registration(cfg, &cfg.config))?;
         Ok(store.start_local_attempt(run, &cfg.worker_id, ttl, resume)?)
     }
 

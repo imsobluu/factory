@@ -533,9 +533,8 @@ pub(crate) async fn claim(
     if let Some(tags) = &tags {
         valid_tags(tags)?;
     }
-    let ttl = snapshot.effective.factory.lease_ttl_sec;
-    let (stale, offline) = worker_thresholds(ttl);
     let id = worker_id.clone();
+    let config = snapshot.effective.clone();
     let gate = s.claim_gate.clone().read_owned().await;
     if s.is_draining() {
         return Ok(StatusCode::NO_CONTENT.into_response());
@@ -543,18 +542,7 @@ pub(crate) async fn claim(
     let claimed = s
         .db(move |st| {
             let _gate = gate;
-            let tags = match tags {
-                Some(tags) => tags,
-                None => {
-                    st.workers(stale, offline)?
-                        .into_iter()
-                        .find(|w| w.registration.worker_id == id)
-                        .ok_or(StoreError::UnknownWorker)?
-                        .registration
-                        .tags
-                }
-            };
-            st.claim_next_run(&id, &tags, ttl)
+            st.claim_scheduled_run(&id, tags.as_deref(), &config)
         })
         .await?;
     let Some(claimed) = claimed else {

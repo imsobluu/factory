@@ -6,11 +6,14 @@ use axum::{
     response::IntoResponse,
     routing::any,
 };
-use factory_core::{BudgetPolicy, BuildClass, GitHost, ProxyConfig, RepoConfig, RiskTier};
+use factory_core::{BuildClass, GitHost, ProxyConfig, RepoConfig, RiskTier};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -21,7 +24,7 @@ const REAL_ANTHROPIC: &str = "sk-ant-real-key";
 struct Seen(Arc<Mutex<Vec<(String, HeaderMap, Bytes)>>>);
 
 /// Local mock upstream: JSON usage for `/v1/chat/completions`, SSE for `/v1/messages`.
-/// An `x-mock` request header selects `slow`, `sse-no-usage` or `redirect` (to `x-mock-location`).
+/// An `x-mock` request header selects `sse-no-usage` or `redirect` (to `x-mock-location`).
 async fn mock_upstream(seen: Seen) -> String {
     let app = Router::new().fallback(any(move |uri: Uri, headers: HeaderMap, body: Bytes| {
         let seen = seen.clone();
@@ -37,14 +40,6 @@ async fn mock_upstream(seen: Seen) -> String {
             if mock == "redirect" {
                 let to = headers["x-mock-location"].clone();
                 return (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, to)]).into_response();
-            }
-            if mock == "slow" {
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                return axum::Json(json!({
-                    "model": "gpt-5-mini",
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 1}
-                }))
-                .into_response();
             }
             if mock == "sse-no-usage" {
                 let sse = concat!(
@@ -76,6 +71,10 @@ async fn mock_upstream(seen: Seen) -> String {
             }
         }
     }));
+    serve_mock(app).await
+}
+
+async fn serve_mock(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -95,12 +94,8 @@ fn proxy_cfg(max: usize) -> ProxyConfig {
 async fn start(upstream: &str, budget: Option<f64>) -> (ProxyServer, Arc<Mutex<Vec<TurnUsage>>>) {
     let turns = Arc::new(Mutex::new(Vec::new()));
     let hook_turns = turns.clone();
-    let mut cfg = ProxyConfigRuntime::from_config(
-        &proxy_cfg(15),
-        BudgetPolicy {
-            max_budget_usd: budget,
-        },
-    );
+    let mut cfg = ProxyConfigRuntime::new(proxy_cfg(15).bind);
+    cfg.budget.max_budget_usd = budget;
     cfg.openai_upstream = upstream.into();
     cfg.anthropic_upstream = upstream.into();
     cfg.openai_api_key = Some(REAL_OPENAI.into());
@@ -494,23 +489,50 @@ async fn never_follows_upstream_redirects() {
 
 #[tokio::test]
 async fn concurrent_requests_cannot_race_past_budget() {
-    let seen = Seen::default();
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+
+    let forwarded = Arc::new(AtomicUsize::new(0));
+    let (release, held) = tokio::sync::watch::channel(false);
+    let count = forwarded.clone();
+    let upstream = serve_mock(Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            let mut held = held.clone();
+            async move {
+                held.wait_for(|released| *released).await.expect("release");
+                axum::Json(json!({
+                    "model": "gpt-5-mini",
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 1}
+                }))
+            }
+        }),
+    ))
+    .await;
     // Default reserve is $0.05, so a $0.10 cap admits exactly two in-flight requests.
-    let (p, _) = start(&mock_upstream(seen.clone()).await, Some(0.1)).await;
+    let (p, _) = start(&upstream, Some(0.1)).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("client");
     let send = || {
-        post(&p, "/openai/v1/chat/completions")
-            .header("x-mock", "slow")
+        client
+            .post(url(&p, "/openai/v1/chat/completions"))
+            .bearer_auth(p.handle().nonce)
             .json(&json!({"model": "gpt-5-mini"}))
             .send()
     };
-    let results = futures_util::future::join_all((0..5).map(|_| send())).await;
-    let mut codes: Vec<u16> = results
-        .into_iter()
-        .map(|r| r.expect("send").status().as_u16())
-        .collect();
-    codes.sort_unstable();
-    assert_eq!(codes, [200, 200, 402, 402, 402]);
-    assert_eq!(seen.0.lock().expect("lock").len(), 2);
+    let mut requests: FuturesUnordered<_> = (0..5).map(|_| send()).collect();
+    for _ in 0..3 {
+        let response = requests.next().await.expect("request").expect("send");
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+    }
+    release.send(true).expect("release upstream responses");
+    while let Some(response) = requests.next().await {
+        assert_eq!(response.expect("send").status(), StatusCode::OK);
+    }
+    assert_eq!(forwarded.load(Ordering::Relaxed), 2);
     // Settled usage replaced the holds, so budget is available again.
     let u = p.usage();
     assert!(u.cost_usd > 0.0 && u.cost_usd < 0.01, "{u:?}");

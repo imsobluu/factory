@@ -42,14 +42,25 @@ impl SqliteStore {
             }
             1 if app_id == FACTORY_APP_ID => {
                 // Keep the schema version readable by older binaries during a rollback.
-                for column in ["build_id", "resources_json"] {
+                for (column, definition) in [
+                    ("build_id", "TEXT"),
+                    ("resources_json", "TEXT"),
+                    ("claim_tags_json", "TEXT"),
+                    (
+                        "accepts_pull",
+                        "INTEGER NOT NULL DEFAULT 1 CHECK(accepts_pull IN (0, 1))",
+                    ),
+                ] {
                     let exists: bool = tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workers') WHERE name=?)",
                         [column],
                         |r| r.get(0),
                     )?;
                     if !exists {
-                        tx.execute(&format!("ALTER TABLE workers ADD COLUMN {column} TEXT"), [])?;
+                        tx.execute(
+                            &format!("ALTER TABLE workers ADD COLUMN {column} {definition}"),
+                            [],
+                        )?;
                     }
                 }
             }

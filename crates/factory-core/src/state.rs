@@ -397,6 +397,10 @@ pub trait StateStore: Send + Sync {
     fn cache_clean_check(&self, key: &str) -> Result<(), Self::Error>;
     fn has_clean_check(&self, key: &str) -> Result<bool, Self::Error>;
     fn register_worker(&self, worker: &WorkerRegistration) -> Result<(), Self::Error>;
+    /// Register a worker that acquires only locally requested runs.
+    fn register_local_worker(&self, worker: &WorkerRegistration) -> Result<(), Self::Error> {
+        self.register_worker(worker)
+    }
     fn heartbeat(
         &self,
         worker_id: &str,

@@ -80,6 +80,39 @@ fn config_rejects_invalid_overlay_types_typos_globs_versions_and_timeouts() {
     assert!(FactoryConfig::load(root.path()).is_err());
 }
 
+#[test]
+fn scheduling_config_defaults_overrides_and_catalog_round_trip() {
+    let defaults = FactoryConfig::parse(BASE, None).unwrap();
+    assert_eq!(defaults.factory.scheduling.max_mem_usage_pct, 85);
+    assert_eq!(defaults.factory.scheduling.min_free_disk_pct, 10);
+    assert_eq!(defaults.fleet.devices["macbook-pro"].weight.get(), 1);
+    let catalog = defaults.catalog_toml().unwrap();
+    assert!(!catalog.contains("[factory.scheduling]"));
+    assert!(!catalog.contains("weight ="));
+
+    let overlay =
+        "[factory.scheduling]\nmax_mem_usage_pct=72\n[fleet.devices.macbook-pro]\nweight=3";
+    let config = FactoryConfig::parse(BASE, Some(overlay)).unwrap();
+    let catalog = config.catalog_toml().unwrap();
+    let round_trip = FactoryConfig::parse(&catalog, None).unwrap();
+    assert_eq!(round_trip.factory.scheduling.max_mem_usage_pct, 72);
+    assert_eq!(round_trip.factory.scheduling.min_free_disk_pct, 10);
+    assert_eq!(round_trip.fleet.devices["macbook-pro"].weight.get(), 3);
+
+    for overlay in [
+        "[factory.scheduling]\nmax_mem_usage_pct=0",
+        "[factory.scheduling]\nmax_mem_usage_pct=101",
+        "[factory.scheduling]\nmin_free_disk_pct=101",
+        "[fleet.devices.macbook-pro]\nweight=0",
+        "[fleet.devices.macbook-pro]\nweight=-1",
+    ] {
+        assert!(
+            FactoryConfig::parse(BASE, Some(overlay)).is_err(),
+            "{overlay}"
+        );
+    }
+}
+
 fn git(root: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")

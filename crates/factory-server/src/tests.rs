@@ -123,6 +123,76 @@ impl Fx {
 }
 
 #[tokio::test]
+async fn coordinator_claims_apply_weights_load_and_heartbeat_pressure() {
+    let fx = Fx::start(None, |cfg| {
+        cfg.factory.scheduling.max_mem_usage_pct = 75;
+        cfg.factory.scheduling.min_free_disk_pct = 20;
+        cfg.fleet.devices.get_mut("macbook-pro").unwrap().weight = 3.try_into().unwrap();
+    })
+    .await;
+    let enqueue = |task| fx.enqueue(json!({"repo": "factory", "task": task}));
+    let oracle = "/api/v1/workers/oracle-arm64/claim";
+    let mac = "/api/v1/workers/macbook-pro/claim";
+
+    fx.register("oracle-arm64", &["rust"]).await;
+    let offline = enqueue("preferred workstation offline").await;
+    let (status, claim) = fx.post(oracle, json!({})).await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(claim["lease"]["run_id"], offline["run_id"]);
+    let cancel = format!(
+        "/api/v1/runs/{}/cancel",
+        offline["run_id"].as_str().unwrap()
+    );
+    assert_eq!(fx.post(&cancel, Value::Null).await.0, Status::OK);
+
+    fx.register("macbook-pro", &["rust"]).await;
+    let preferred = enqueue("prefer the higher weight at equal utilization").await;
+    assert_eq!(fx.post(oracle, json!({})).await.0, Status::NO_CONTENT);
+    let (status, claim) = fx.post(mac, json!({"tags": ["rust"]})).await;
+    assert_eq!(status, Status::OK);
+    let mac_lease = &claim["lease"];
+    assert_eq!(mac_lease["run_id"], preferred["run_id"]);
+
+    let next = enqueue("give the next run to the idle worker").await;
+    let ((mac_status, _), (oracle_status, claim)) =
+        tokio::join!(fx.post(mac, json!({})), fx.post(oracle, json!({})),);
+    assert_eq!(mac_status, Status::NO_CONTENT);
+    assert_eq!(oracle_status, Status::OK);
+    assert_eq!(claim["lease"]["run_id"], next["run_id"]);
+
+    let heartbeat = |used, free| {
+        fx.post(
+            "/api/v1/workers/macbook-pro/heartbeat",
+            json!({
+                "leases": [mac_lease],
+                "resources": {
+                    "cpu_cores": 8, "mem_used_bytes": used, "mem_total_bytes": 100,
+                    "disk_free_bytes": free, "disk_total_bytes": 100
+                }
+            }),
+        )
+    };
+    let memory = enqueue("defer the preferred worker under memory pressure").await;
+    assert_eq!(fx.post(oracle, json!({})).await.0, Status::NO_CONTENT);
+    let (status, beat) = heartbeat(76, 20).await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(beat["leases"][0]["token"], mac_lease["token"]);
+    assert_eq!(fx.post(mac, json!({})).await.0, Status::NO_CONTENT);
+    let (status, claim) = fx.post(oracle, json!({})).await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(claim["lease"]["run_id"], memory["run_id"]);
+
+    let disk = enqueue("defer new work until there is space").await;
+    assert_eq!(heartbeat(75, 19).await.0, Status::OK);
+    assert_eq!(fx.post(mac, json!({})).await.0, Status::NO_CONTENT);
+    assert_eq!(heartbeat(75, 20).await.0, Status::OK);
+    let (status, claim) = fx.post(mac, json!({})).await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(claim["lease"]["run_id"], disk["run_id"]);
+    fx.stop().await;
+}
+
+#[tokio::test]
 async fn embedded_ui_assets_have_exact_types_and_security_headers() {
     let fx = Fx::start(Some("tok"), |_| {}).await;
     for (path, ctype, body) in [
@@ -258,6 +328,14 @@ async fn worker_heartbeat_reports_latest_resources_and_accepts_legacy_bodies() {
             .all(|w| w.get("resources") == Some(&Value::Null))
     );
 
+    fx.enqueue(json!({"repo": "factory", "task": "Telemetry fixture"}))
+        .await;
+    let (status, claimed) = fx
+        .post(&format!("/api/v1/workers/{id}/claim"), json!({}))
+        .await;
+    assert_eq!(status, Status::OK, "{claimed}");
+    events = events.resubscribe();
+
     let sample = json!({
         "cpu_cores": 4, "cpu_usage_pct": 12.5,
         "mem_used_bytes": 900, "mem_total_bytes": 1000,
@@ -270,14 +348,6 @@ async fn worker_heartbeat_reports_latest_resources_and_accepts_legacy_bodies() {
     let event = events.try_recv().unwrap();
     assert_eq!(event.kind, "worker_heartbeat");
     assert_eq!(event.data, json!({"worker_id": id, "resources": sample}));
-
-    fx.enqueue(json!({"repo": "factory", "task": "Telemetry fixture"}))
-        .await;
-    let (status, claimed) = fx
-        .post(&format!("/api/v1/workers/{id}/claim"), json!({}))
-        .await;
-    assert_eq!(status, Status::OK, "{claimed}");
-    events = events.resubscribe();
 
     let mut invalid = sample.clone();
     invalid["disk_free_bytes"] = json!(1001);
