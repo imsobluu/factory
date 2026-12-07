@@ -53,6 +53,10 @@ Runs zero-daemon locally, serves a live Coordinator HTTP/SSE API with an embedde
 - **Required host tools**: `git`, `gitleaks`, `codex` / `claude`, `node`
 - **Optional tools**: `gh` (GitHub), `glab` (GitLab), `sccache`, `uv`, `pnpm`
 
+### Desktop App
+
+Download the installer for your platform from [GitHub Releases](https://github.com/imsobluu/factory/releases). See the [desktop installation guide](docs/desktop-release.md) for checksums, Homebrew Cask, and updates.
+
 ### Install & Run Locally
 
 ```sh

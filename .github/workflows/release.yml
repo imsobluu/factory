@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -83,8 +84,113 @@ jobs:
           path: release/*
           if-no-files-found: error
 
+  desktop:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: web
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            platform: macos-arm64
+            bundles: app,dmg
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            platform: windows-x64
+            bundles: msi,nsis
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x64
+            bundles: appimage,deb
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: apps/web/dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 patchelf
+      - name: Install desktop build tools
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --target "${{ matrix.target }}"
+          pnpm --dir apps/desktop install --frozen-lockfile
+      - name: Configure desktop release
+        env:
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+        run: python apps/desktop/release.py config apps/desktop/src-tauri/tauri.release.json
+      - name: Compile desktop app
+        working-directory: apps/desktop
+        env:
+          RUSTUP_TOOLCHAIN: '1.99.1'
+        run: |
+          pnpm exec tauri build --ci --no-bundle --target "${{ matrix.target }}" \
+            --config src-tauri/tauri.release.json -- --locked
+      - name: Bundle desktop installers
+        working-directory: apps/desktop
+        env:
+          RUSTUP_TOOLCHAIN: '1.99.1'
+          TAURI_SIGNING_PRIVATE_KEY: ${{ github.ref_type == 'tag' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ github.ref_type == 'tag' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          APPLE_CERTIFICATE: ${{ github.ref_type == 'tag' && runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ github.ref_type == 'tag' && runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ github.ref_type == 'tag' && runner.os == 'macOS' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_ID: ${{ github.ref_type == 'tag' && runner.os == 'macOS' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ github.ref_type == 'tag' && runner.os == 'macOS' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ github.ref_type == 'tag' && runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag && -z "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
+            echo "::error::Set the TAURI_SIGNING_PRIVATE_KEY secret for tagged desktop builds."
+            exit 1
+          fi
+          # Tauri treats some empty Apple variables as configured.
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [[ -z "${!name}" ]]; then unset "$name"; fi
+          done
+          pnpm exec tauri bundle --ci --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" \
+            --config src-tauri/tauri.release.json
+      - name: Collect desktop installers
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          BUNDLE_DIR: apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle
+        run: |
+          if [[ "$RUNNER_OS" == macOS && "$GITHUB_REF_TYPE" != tag ]]; then
+            tar -czf "$BUNDLE_DIR/macos/Factory.app.tar.gz" -C "$BUNDLE_DIR/macos" Factory.app
+          fi
+          python apps/desktop/release.py collect "$PLATFORM" "$BUNDLE_DIR" desktop-release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: desktop-release/*
+          if-no-files-found: error
+
   publish:
-    needs: binaries
+    needs: [binaries, desktop]
+    if: >-
+      ${{ !cancelled() && needs.binaries.result == 'success' &&
+          ((github.ref == 'refs/heads/main' &&
+            (needs.desktop.result == 'success' || needs.desktop.result == 'skipped')) ||
+           (startsWith(github.ref, 'refs/tags/v') && needs.desktop.result == 'success')) }}
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: write
@@ -92,6 +198,7 @@ jobs:
     env:
       IMAGE: ghcr.io/imsobluu/factory-coordinator
       GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -107,19 +214,40 @@ jobs:
         run: |
           sha256sum factory-aarch64-apple-darwin factory-x86_64-unknown-linux-gnu \
             factory-aarch64-unknown-linux-gnu factory-x86_64-pc-windows-msvc.exe > SHA256SUMS
+      - uses: actions/download-artifact@v4
+        if: needs.desktop.result == 'success'
+        with:
+          path: ${{ runner.temp }}/github-release
+          pattern: desktop-*
+          merge-multiple: true
+      - name: Prepare GitHub release assets
+        run: |
+          assets="$RUNNER_TEMP/github-release"
+          mkdir -p "$assets"
+          cp release/factory-* "$assets/"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            python3 apps/desktop/release.py manifest "$assets"
+          fi
+          cd "$assets"
+          sha256sum factory-* > SHA256SUMS
       - name: Publish GitHub release
         run: |
+          cd "$RUNNER_TEMP/github-release"
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
             tag="main-$GITHUB_SHA"
             options=(--target "$GITHUB_SHA" --prerelease --latest=false)
           else
             tag="$GITHUB_REF_NAME"
             options=(--verify-tag)
+            if [[ "$tag" == *-* ]]; then options+=(--prerelease --latest=false); fi
           fi
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" release/* --clobber
+            gh release upload "$tag" factory-* SHA256SUMS --clobber
+            if [[ -f latest.json ]]; then
+              gh release upload "$tag" latest.json --clobber
+            fi
           else
-            gh release create "$tag" release/* --title "Factory $tag" "${options[@]}"
+            gh release create "$tag" * --title "Factory $tag" "${options[@]}"
           fi
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
