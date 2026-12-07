@@ -222,7 +222,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens"
         script(
             &bin.join("claude"),
             r#"cat >/dev/null
-echo '{"type":"result","is_error":false,"structured_output":{"verdict":"PASS","summary":"ok","findings":[]},"total_cost_usd":0.125,"usage":{"input_tokens":70,"output_tokens":10},"modelUsage":{"claude-sonnet-5-fixture":{"outputTokens":10}}}'"#,
+echo '{"type":"result","is_error":false,"structured_output":{"verdict":"PASS","summary":"ok","findings":[]},"total_cost_usd":0.125,"usage":{"input_tokens":20,"cache_read_input_tokens":40,"cache_creation_input_tokens":10,"output_tokens":10},"modelUsage":{"claude-sonnet-5-fixture":{"outputTokens":10}}}'"#,
         );
     }
     let kind = if matches!(
@@ -384,10 +384,13 @@ echo '{"type":"result","is_error":false,"structured_output":{"verdict":"PASS","s
             .unwrap();
         assert_eq!(builder.model, "gpt-5-mini-fixture");
         assert_eq!(reviewer.model, "claude-sonnet-5-fixture");
+        assert_eq!(builder.usage.cached_input_tokens, 80);
+        assert_eq!(reviewer.usage.cached_input_tokens, 40);
         assert_eq!((p.cost.input_tokens, p.cost.output_tokens), (170, 30));
         assert!((p.cost.total_usd - 0.125047).abs() < 1e-12);
         let stats = store.get_stats(Some("factory"), 1).unwrap();
         assert_eq!(stats.total_usage.input_tokens, 170);
+        assert_eq!(stats.total_usage.cached_input_tokens, 120);
         assert_eq!(stats.total_usage.output_tokens, 30);
         assert!((stats.builder_cost_usd - 0.000047).abs() < 1e-12);
         assert_eq!(stats.reviewer_cost_usd, 0.125);
@@ -789,7 +792,7 @@ async fn builder_records_incremental_proxy_usage() {
                 }
             }
             io.read_exact(&mut vec![0u8; size]).await.unwrap();
-            let body = r#"{"model":"gpt-5","usage":{"input_tokens":12,"output_tokens":3}}"#;
+            let body = r#"{"model":"gpt-5","usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":8},"output_tokens":3}}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -851,6 +854,7 @@ async fn builder_records_incremental_proxy_usage() {
         "gpt-5",
         factory_proxy::ModelPrice {
             input_per_mtok: 0.,
+            cached_input_per_mtok: 0.,
             output_per_mtok: 125000. / 3.,
         },
     );
@@ -879,6 +883,7 @@ async fn builder_records_incremental_proxy_usage() {
         spent_usd: 0.,
         spec: &spec,
         proxy_server: Some(&proxy),
+        pricing: &factory_proxy::PricingTable::default(),
         tool_env: &env,
         log_path: &log,
         timeout: Duration::from_secs(5),
@@ -887,6 +892,7 @@ async fn builder_records_incremental_proxy_usage() {
         let turn = run_builder_turn(&opts, &MeteredBackend).await.unwrap();
         assert_eq!(turn.status, RunStatus::Pass);
         assert_eq!((turn.usage.input_tokens, turn.usage.output_tokens), (12, 3));
+        assert_eq!(turn.usage.cached_input_tokens, 8);
         assert!(turn.usage.cost_usd > 0.);
         assert_eq!(turn.last_message, "[redacted]");
         opts.spent_usd += turn.usage.cost_usd;

@@ -3,6 +3,7 @@ import type {
   CancelResponse, ConfigCatalog, EnqueuePayload, Event, Finding, FindingsQuery, FindingsResponse,
   Health, PlanResponse, ProofPacket, RepoStatus, ReviewRole, ReviewerSummary,
   RunDetail, RunSummary, Stats, StatsQuery, Status, StructuredFinding, Turn, Usage, Worker,
+  UsageGroup, UsageReport, UsageTotals, UsageWindow,
 } from '../types/factory';
 
 const repositories = {
@@ -473,7 +474,7 @@ function createDemoFixtures() {
       ],
       turns: [
         { turn_index: 1, role: 'repro', cli: 'codex', model: 'gpt-5', input_tokens: 11200, output_tokens: 1840, cost_usd: 0.09, duration_ms: 19400, status: 'pass' },
-        { turn_index: 2, role: 'builder', cli: 'codex', model: 'gpt-5', input_tokens: 16400, output_tokens: 3120, cost_usd: 0.14, duration_ms: 28100, status: 'pass' },
+        { turn_index: 2, role: 'builder', cli: 'codex', model: 'gpt-5', input_tokens: 16400, cached_input_tokens: 12100, output_tokens: 3120, cost_usd: 0.14, duration_ms: 28100, status: 'pass' },
         { turn_index: 3, role: 'review:change', cli: 'claude', model: 'claude-sonnet-4', input_tokens: 7800, output_tokens: 1100, cost_usd: 0.06, duration_ms: 14200, status: 'pass' },
         { turn_index: 4, role: 'review:security', cli: 'codex', model: 'gpt-5', input_tokens: 6900, output_tokens: 980, cost_usd: 0.07, duration_ms: 16800, status: 'pass' },
         { turn_index: 5, role: 'review:qa', cli: 'claude', model: 'claude-sonnet-4', input_tokens: 5900, output_tokens: 900, cost_usd: 0.05, duration_ms: 11400, status: 'pass' },
@@ -489,7 +490,7 @@ function createDemoFixtures() {
         { timestamp: ago(6), phase: 'verifying', kind: 'verify_step', message: 'Running cargo test --workspace inside Seatbelt sandbox…' },
       ],
       turns: [
-        { turn_index: 1, role: 'builder', cli: 'codex', model: 'gpt-5', input_tokens: 21400, output_tokens: 3820, cost_usd: 0.19, duration_ms: 41200, status: 'pass' },
+        { turn_index: 1, role: 'builder', cli: 'codex', model: 'gpt-5', input_tokens: 21400, cached_input_tokens: 14900, output_tokens: 3820, cost_usd: 0.19, duration_ms: 41200, status: 'pass' },
       ],
       findings: [],
     },
@@ -650,10 +651,10 @@ export function createDemoStore() {
       events: events.map(({ timestamp, ...event }, index) => ({
         ...event, sequence: index + 1, run_id: id, created_at: timestamp,
       })),
-      turns: turns.map(({ turn_index, ...turn }) => ({
+      turns: turns.map(({ turn_index, ...turn }: DemoTurn) => ({
         ...turn, turn_id: `${id}-turn-${turn_index}`, effort: null,
         verdict: turn.role.startsWith('review:') ? (turn.status === 'block' ? 'BLOCK' : 'PASS') : null,
-        usage: { cost_usd: turn.cost_usd, input_tokens: turn.input_tokens, output_tokens: turn.output_tokens },
+        usage: { cost_usd: turn.cost_usd, input_tokens: turn.input_tokens, cached_input_tokens: turn.cached_input_tokens, output_tokens: turn.output_tokens },
       })),
       findings: findings.map((finding) => {
         const role = proof.review.results.find((result) =>
@@ -724,8 +725,58 @@ export function createDemoStore() {
     return record;
   }
 
+  function usage(window: UsageWindow): UsageReport {
+    const end_at = Math.floor(Date.now() / 1000);
+    const bucket_seconds = window === '24h' ? 3600 : 86400;
+    const start_at = end_at - ({ '24h': 1, '7d': 7, '30d': 30, '90d': 90 })[window] * 86400;
+    const bucketStart = (timestamp: number) => Math.floor(timestamp / bucket_seconds) * bucket_seconds;
+    const entries = [...records.values()].flatMap(({ run }) => run.turns.map((turn) => ({ run, turn })))
+      .filter(({ run }) => run.updated_at >= start_at && run.updated_at <= end_at);
+
+    function summarize(rows: typeof entries): UsageTotals {
+      const totals = { total_usd: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0,
+        cache_hit_rate_pct: 0, run_count: new Set(rows.map(({ run }) => run.run_id)).size, turn_count: rows.length };
+      for (const { turn } of rows) {
+        totals.total_usd += turn.usage.cost_usd;
+        totals.input_tokens += turn.usage.input_tokens;
+        totals.cached_input_tokens += turn.usage.cached_input_tokens ?? 0;
+        totals.output_tokens += turn.usage.output_tokens;
+      }
+      if (totals.input_tokens) totals.cache_hit_rate_pct = 100 * totals.cached_input_tokens / totals.input_tokens;
+      return totals;
+    }
+
+    function breakdown(key: (entry: typeof entries[number]) => [UsageGroup['name'], UsageGroup['provider']?]) {
+      const groups = new Map<string, typeof entries>();
+      for (const entry of entries) {
+        const id = JSON.stringify(key(entry));
+        const group = groups.get(id) ?? [];
+        group.push(entry);
+        groups.set(id, group);
+      }
+      return [...groups.values()].map((rows) => {
+        const [name, provider] = key(rows[0]);
+        return { name, provider, ...summarize(rows) };
+      });
+    }
+
+    const buckets: UsageReport['buckets'] = [];
+    for (let start = bucketStart(start_at); start <= end_at; start += bucket_seconds) {
+      buckets.push({ start_at: start, ...summarize(entries.filter(({ run }) => bucketStart(run.updated_at) === start)) });
+    }
+    return {
+      window, start_at, end_at, bucket_seconds, totals: summarize(entries), buckets,
+      breakdowns: {
+        provider: breakdown(({ turn }) => [turn.cli]),
+        model: breakdown(({ turn }) => [turn.model, turn.cli]),
+        repo: breakdown(({ run }) => [run.repo]),
+        worker: breakdown(({ run }) => [run.worker_id]),
+      },
+    };
+  }
+
   return {
-    health, config, status, runs, stats, findings,
+    health, config, status, runs, stats, findings, usage,
     workers: () => workers,
     run: (id: string) => get(id).run,
     proof: (id: string) => get(id).proof,

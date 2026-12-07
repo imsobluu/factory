@@ -1,5 +1,5 @@
 import {
-  ChevronRight, Command, Factory, FolderGit2, Layers, PanelLeftClose, Plus, Search, Server, Settings, X,
+  ChartNoAxesColumn, ChevronRight, Command, Factory, FolderGit2, Layers, PanelLeftClose, Plus, Search, Server, Settings, X,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -9,7 +9,7 @@ import { useFactory } from '../store/FactoryContext';
 import type { RunSummary } from '../types/factory';
 import { ResizablePane } from './ResizablePane';
 
-type View = 'runs' | 'fleet' | 'compaction';
+type View = 'runs' | 'fleet' | 'compaction' | 'usage';
 
 export interface SidebarProps {
   activeView: View;
@@ -343,6 +343,12 @@ export function Sidebar({
                 </span>
               ) : null
             }
+          />
+          <NavItem
+            icon={<ChartNoAxesColumn size={14} />}
+            label="Usage"
+            active={activeView === 'usage'}
+            onClick={() => onChangeView('usage')}
           />
           <div className="mt-1.5 flex items-center gap-1.5 px-1.5 pt-1">
             <span

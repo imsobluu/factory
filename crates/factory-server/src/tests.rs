@@ -252,6 +252,8 @@ async fn bearer_token_guards_api_but_not_health() {
     assert_eq!(resp.headers()["www-authenticate"], "Bearer");
     let body: Value = resp.json().await.expect("json");
     assert!(body["error"].is_string());
+    let usage = fx.http.get(url("/api/v1/usage")).send().await.unwrap();
+    assert_eq!(usage.status(), Status::UNAUTHORIZED);
 
     for bad in ["wrong-token", "s3cret-toke", ""] {
         let resp = fx
@@ -531,6 +533,7 @@ async fn fleet_worker_lifecycle_end_to_end() {
         usage: UsageMetrics {
             cost_usd: 0.5,
             input_tokens: 1000,
+            cached_input_tokens: 800,
             output_tokens: 200,
         },
     };
@@ -551,6 +554,7 @@ async fn fleet_worker_lifecycle_end_to_end() {
         usage: UsageMetrics {
             cost_usd: 0.25,
             input_tokens: 500,
+            cached_input_tokens: 100,
             output_tokens: 50,
         },
     };
@@ -658,6 +662,7 @@ async fn fleet_worker_lifecycle_end_to_end() {
     assert_eq!(detail["run_id"], run_id.as_str());
     assert!(detail["events"].as_array().map(Vec::len) >= Some(4));
     assert_eq!(detail["turns"][1]["role"], "security");
+    assert_eq!(detail["turns"][1]["usage"]["cached_input_tokens"], 100);
     assert_eq!(detail["findings"][0]["role"], "security");
     assert_eq!(detail["findings"][0]["repo"], "factory");
 
@@ -688,6 +693,38 @@ async fn fleet_worker_lifecycle_end_to_end() {
     assert_eq!(stats["reviewer_block_rates"]["security"], 1.0);
     assert_eq!(stats["cost_breakdown"]["builder_usd"], 0.5);
     assert_eq!(stats["top_recurring_findings"][0]["count"], 1);
+
+    for (window, seconds) in [
+        ("24h", 3600),
+        ("7d", 86400),
+        ("30d", 86400),
+        ("90d", 86400),
+        ("all", 86400),
+    ] {
+        let (status, usage) = fx.get(&format!("/api/v1/usage?window={window}")).await;
+        assert_eq!(status, Status::OK, "{usage}");
+        assert_eq!(usage["window"], window);
+        assert_eq!(usage["bucket_seconds"], seconds);
+        assert_eq!(
+            usage["totals"],
+            json!({
+                "total_usd": 0.75, "input_tokens": 1500, "cached_input_tokens": 900,
+                "output_tokens": 250, "cache_hit_rate_pct": 60.0, "run_count": 1, "turn_count": 2,
+            })
+        );
+        let rows = &usage["breakdowns"];
+        assert_eq!(rows["provider"][0]["name"], "claude");
+        assert_eq!(rows["provider"][1]["total_usd"], 0.5);
+        assert_eq!(rows["model"][1]["name"], "gpt");
+        assert_eq!(rows["model"][1]["provider"], "codex");
+        assert_eq!(rows["repo"][0]["name"], "factory");
+        assert_eq!(rows["worker"][0]["name"], "macbook-pro");
+    }
+    assert_eq!(fx.get("/api/v1/usage").await.1["window"], "30d");
+    assert_eq!(
+        fx.get("/api/v1/usage?window=12h").await.0,
+        Status::BAD_REQUEST
+    );
 
     let (_, findings) = fx.get("/api/v1/findings?severity=BLOCK&limit=50").await;
     assert_eq!(findings["findings"][0]["repo"], "factory");

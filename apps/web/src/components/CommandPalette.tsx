@@ -1,5 +1,5 @@
 import {
-  CornerDownLeft, FlaskConical, Layers, Plus, RotateCw, Search, Server, Settings,
+  ChartNoAxesColumn, CornerDownLeft, FlaskConical, Layers, Plus, RotateCw, Search, Server, Settings,
 } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
@@ -7,7 +7,7 @@ import { formatRelativeTime, shortId, statusMeta } from '../lib/format';
 import { useFactory } from '../store/FactoryContext';
 import type { RunSummary } from '../types/factory';
 
-type View = 'runs' | 'fleet' | 'compaction';
+type View = 'runs' | 'fleet' | 'compaction' | 'usage';
 
 export interface CommandPaletteProps {
   open: boolean;
@@ -92,6 +92,11 @@ function PaletteDialog({ onClose, onSelectRun, onChangeView, onOpenNewRun, onOpe
         id: 'view-compaction', group: 'Actions', label: 'Go to Compaction', hint: 'Recurring BLOCK findings',
         keywords: 'compaction compact findings recurring block go view', icon: <Layers size={14} />,
         run: act(() => onChangeView('compaction')),
+      },
+      {
+        id: 'view-usage', group: 'Actions', label: 'Go to Usage', hint: 'Fleet spend & tokens',
+        keywords: 'usage spend cost cache tokens go view', icon: <ChartNoAxesColumn size={14} />,
+        run: act(() => onChangeView('usage')),
       },
       {
         id: 'toggle-demo', group: 'Actions', label: demoMode ? 'Exit Demo Mode' : 'Enter Demo Mode',

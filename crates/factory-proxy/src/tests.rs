@@ -53,7 +53,7 @@ async fn mock_upstream(seen: Seen) -> String {
             if uri.path() == "/v1/messages" {
                 let sse = concat!(
                     "event: message_start\n",
-                    "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":1}}}\n\n",
+                    "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":800,\"cache_creation_input_tokens\":100,\"cache_creation\":{\"ephemeral_1h_input_tokens\":40},\"output_tokens\":1}}}\n\n",
                     "event: message_delta\n",
                     "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":500}}\n\n",
                     "event: message_stop\n",
@@ -65,7 +65,8 @@ async fn mock_upstream(seen: Seen) -> String {
                     "id": "x",
                     "model": "gpt-5-2026",
                     "choices": [],
-                    "usage": {"prompt_tokens": 2_000_000, "completion_tokens": 100_000}
+                    "usage": {"prompt_tokens": 2_000_000, "completion_tokens": 100_000,
+                        "prompt_tokens_details": {"cached_tokens": if mock == "cache" { 1_800_000 } else { 0 }}}
                 }))
                 .into_response()
             }
@@ -163,6 +164,7 @@ async fn openai_injects_real_key_and_meters_usage() {
     let resp = reqwest::Client::new()
         .post(format!("{}/chat/completions?x=1", env["OPENAI_BASE_URL"]))
         .bearer_auth(&nonce)
+        .header("x-mock", "cache")
         .json(&json!({"model": "gpt-5-mini", "messages": []}))
         .send()
         .await
@@ -187,9 +189,11 @@ async fn openai_injects_real_key_and_meters_usage() {
     // Request model (gpt-5-mini: $0.25 in / $2 out) wins over the response model.
     let u = p.usage();
     assert_eq!((u.input_tokens, u.output_tokens), (2_000_000, 100_000));
-    assert!((u.cost_usd - 0.7).abs() < 1e-9, "{u:?}");
+    assert_eq!(u.cached_input_tokens, 1_800_000);
+    assert!((u.cost_usd - 0.295).abs() < 1e-9, "{u:?}");
     let t = turns.lock().expect("lock").clone();
     assert_eq!(t.len(), 1);
+    assert_eq!(t[0].usage, u);
     assert_eq!(
         (t[0].provider, t[0].model.as_str()),
         (Provider::OpenAi, "gpt-5-mini")
@@ -228,8 +232,9 @@ async fn anthropic_streams_sse_and_meters_final_usage() {
         u = p.usage();
     }
     assert_eq!((u.input_tokens, u.output_tokens), (1000, 500));
-    // claude-opus-5-5: $4 in / $20 out per MTok.
-    assert!((u.cost_usd - 0.014).abs() < 1e-9, "{u:?}");
+    assert_eq!(u.cached_input_tokens, 800);
+    // $4 in, $0.20 cache read, $5 / $8 cache creation, $20 out per MTok.
+    assert!((u.cost_usd - 0.01118).abs() < 1e-9, "{u:?}");
     assert_eq!(turns.lock().expect("lock")[0].provider, Provider::Anthropic);
     p.shutdown().await;
 }

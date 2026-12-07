@@ -42,23 +42,31 @@ impl SqliteStore {
             }
             1 if app_id == FACTORY_APP_ID => {
                 // Keep the schema version readable by older binaries during a rollback.
-                for (column, definition) in [
-                    ("build_id", "TEXT"),
-                    ("resources_json", "TEXT"),
-                    ("claim_tags_json", "TEXT"),
+                for (table, column, definition) in [
+                    ("workers", "build_id", "TEXT"),
+                    ("workers", "resources_json", "TEXT"),
+                    ("workers", "claim_tags_json", "TEXT"),
                     (
+                        "workers",
                         "accepts_pull",
                         "INTEGER NOT NULL DEFAULT 1 CHECK(accepts_pull IN (0, 1))",
                     ),
+                    ("runs", "cached_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                    (
+                        "turns",
+                        "cached_input_tokens",
+                        "INTEGER NOT NULL DEFAULT 0 CHECK(cached_input_tokens BETWEEN 0 AND input_tokens)",
+                    ),
+                    ("turns", "worker_id", "TEXT"),
                 ] {
                     let exists: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workers') WHERE name=?)",
-                        [column],
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
+                        [table, column],
                         |r| r.get(0),
                     )?;
                     if !exists {
                         tx.execute(
-                            &format!("ALTER TABLE workers ADD COLUMN {column} {definition}"),
+                            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
                             [],
                         )?;
                     }
@@ -66,6 +74,10 @@ impl SqliteStore {
             }
             _ => return Err(StoreError::Invalid("unsupported database version")),
         }
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS turns_created_at ON turns(created_at)",
+            [],
+        )?;
         tx.commit()?;
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         if mode != "wal" {
@@ -204,7 +216,7 @@ pub(crate) const RUN_COLUMNS: &str =
     "run_id, repo, task, blueprint, risk_tier, builder, required_tags_json, worktree_key,
     max_attempts, options_json, issue_json, status, phase, attempts, repairs,
     assigned_worker_id, created_at, updated_at, verified_tree_sha, proof_packet_json,
-    total_cost_usd, input_tokens, output_tokens";
+    total_cost_usd, input_tokens, output_tokens, cached_input_tokens";
 pub(crate) fn read_run(r: &Row) -> rusqlite::Result<RunRecord> {
     Ok(RunRecord {
         request: NewRun {
@@ -237,6 +249,7 @@ pub(crate) fn usage(r: &Row, i: usize) -> rusqlite::Result<UsageMetrics> {
         cost_usd: r.get(i)?,
         input_tokens: r.get(i + 1)?,
         output_tokens: r.get(i + 2)?,
+        cached_input_tokens: r.get(i + 3)?,
     })
 }
 pub(crate) fn get_run(db: &Connection, id: Uuid) -> Result<Option<RunRecord>> {
@@ -248,8 +261,7 @@ pub(crate) fn get_run(db: &Connection, id: Uuid) -> Result<Option<RunRecord>> {
         )
         .optional()?)
 }
-pub(crate) const TURN_COLUMNS: &str =
-    "turn_id, role, cli, model, effort, verdict, cost_usd, input_tokens, output_tokens";
+pub(crate) const TURN_COLUMNS: &str = "turn_id, role, cli, model, effort, verdict, cost_usd, input_tokens, output_tokens, cached_input_tokens";
 pub(crate) fn read_turn(r: &Row) -> rusqlite::Result<Turn> {
     let role: String = r.get(1)?;
     let role = if role == "builder" {

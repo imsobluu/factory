@@ -115,6 +115,10 @@ pub(crate) fn run_view(r: &RunRecord) -> Value {
     if let Some(o) = v.as_object_mut() {
         o.insert("cost_usd".into(), json!(r.usage.cost_usd));
         o.insert("input_tokens".into(), json!(r.usage.input_tokens));
+        o.insert(
+            "cached_input_tokens".into(),
+            json!(r.usage.cached_input_tokens),
+        );
         o.insert("output_tokens".into(), json!(r.usage.output_tokens));
         o.insert("worker_id".into(), json!(r.assigned_worker_id));
         o.insert("draft_pr".into(), json!(r.request.options.draft_pr));
@@ -144,6 +148,7 @@ fn turn_view(t: &Turn) -> Value {
         "usage": t.usage,
         "cost_usd": t.usage.cost_usd,
         "input_tokens": t.usage.input_tokens,
+        "cached_input_tokens": t.usage.cached_input_tokens,
         "output_tokens": t.usage.output_tokens,
     })
 }
@@ -1296,6 +1301,21 @@ fn recurring_view(r: &RecurringFinding, repo: Option<&str>) -> Value {
         "locations": [r.file],
         "sample_file": r.file,
     })
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct UsageQuery {
+    #[serde(default)]
+    window: factory_store::UsageWindow,
+}
+
+pub(crate) async fn usage(
+    State(s): State<AppState>,
+    Query(query): Query<UsageQuery>,
+) -> Result<Json<factory_store::UsageReport>, ApiError> {
+    Ok(Json(
+        s.db(move |store| store.get_usage(query.window)).await?,
+    ))
 }
 
 pub(crate) async fn stats(

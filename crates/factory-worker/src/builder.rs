@@ -18,6 +18,7 @@ pub struct BuilderTurnOptions<'a> {
     pub spent_usd: f64,
     pub spec: &'a SandboxSpec,
     pub proxy_server: Option<&'a ProxyServer>,
+    pub pricing: &'a PricingTable,
     pub tool_env: &'a BTreeMap<String, String>,
     pub log_path: &'a Path,
     pub timeout: Duration,
@@ -232,6 +233,9 @@ pub async fn run_builder_turn(
         UsageMetrics {
             cost_usd: after.cost_usd - before.cost_usd,
             input_tokens: after.input_tokens.saturating_sub(before.input_tokens),
+            cached_input_tokens: after
+                .cached_input_tokens
+                .saturating_sub(before.cached_input_tokens),
             output_tokens: after.output_tokens.saturating_sub(before.output_tokens),
         }
     });
@@ -279,7 +283,7 @@ pub async fn run_builder_turn(
                 telemetry
                     .usage
                     .as_ref()
-                    .map(|tokens| PricingTable::default().cli_usage(&model, tokens))
+                    .map(|tokens| opts.pricing.cli_usage(&model, tokens))
             });
             let status = if usage.is_none() && opts.budget.max_budget_usd.is_some() {
                 RunStatus::BudgetExceeded
@@ -304,6 +308,12 @@ pub async fn run_builder_turn(
         }
     }
     atomic_write(opts.log_path, log.as_bytes())?;
+    if (usage.input_tokens > 0 || usage.output_tokens > 0)
+        && model.is_empty()
+        && let Some(resolved) = opts.proxy_server.and_then(ProxyServer::last_model)
+    {
+        model = resolved;
+    }
     Ok(BuilderTurnResult {
         status,
         usage,

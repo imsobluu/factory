@@ -164,7 +164,34 @@ export interface PlanResponse {
 export interface Usage {
   cost_usd: number;
   input_tokens: number;
+  cached_input_tokens?: number;
   output_tokens: number;
+}
+
+export type UsageWindow = '24h' | '7d' | '30d' | '90d';
+export type UsageMetric = 'cost' | 'tokens';
+
+export interface UsageTotals {
+  total_usd: number;
+  input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  cache_hit_rate_pct: number;
+  run_count: number;
+  turn_count: number;
+}
+
+export type UsageBucket = UsageTotals & { start_at: number };
+export type UsageGroup = UsageTotals & { name: string | null; provider?: AgentCli };
+
+export interface UsageReport {
+  window: UsageWindow | 'all';
+  start_at: number | null;
+  end_at: number;
+  bucket_seconds: number;
+  totals: UsageTotals;
+  buckets: UsageBucket[];
+  breakdowns: Record<'provider' | 'model' | 'repo' | 'worker', UsageGroup[]>;
 }
 
 export interface RunSummary extends PlanResponse, Usage {
