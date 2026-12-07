@@ -559,7 +559,19 @@ pub(crate) async fn claim(
             "worker_id": worker_id,
         }),
     );
-    with_digest(Json(claimed).into_response())
+    let digest =
+        match crate::holdouts::load(&snapshot.effective, claimed.run.request.repo.clone()).await {
+            Ok(body) => body.map(|body| factory_core::sha256(&body)),
+            Err(_) => Some(factory_core::holdout_bundle::UNAVAILABLE.into()),
+        };
+    let mut response = Json(claimed).into_response();
+    if let Some(digest) = digest {
+        response.headers_mut().insert(
+            factory_core::holdout_bundle::DIGEST_HEADER,
+            digest.parse().map_err(|_| ApiError::internal())?,
+        );
+    }
+    with_digest(response)
 }
 
 // ---------------------------------------------------------------- runs

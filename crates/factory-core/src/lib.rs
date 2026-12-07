@@ -2,6 +2,7 @@
 mod cli_usage;
 mod config;
 mod domain;
+pub mod holdout_bundle;
 mod release;
 mod review;
 mod runtime;

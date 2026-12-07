@@ -374,6 +374,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "globset",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -480,6 +481,7 @@ dependencies = [
  "factory-store",
  "factory-verify",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

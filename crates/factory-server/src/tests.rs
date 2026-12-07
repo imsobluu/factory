@@ -31,6 +31,7 @@ impl Fx {
         fs::create_dir_all(&runs_dir).expect("runs dir");
         let mut config =
             FactoryConfig::parse(include_str!("../../../factory.toml"), None).expect("config");
+        config.factory.holdouts_dir = dir.path().canonicalize().unwrap().join("holdouts");
         tweak(&mut config);
         let configured_devices = config.fleet.devices.len();
         let configured_repos = config.repos.len();
@@ -1175,7 +1176,7 @@ async fn catalog_reload_keeps_leases_and_rejects_invalid_files() {
     fs::write(dir.path().join("factory.toml"), base).unwrap();
     fs::write(
         dir.path().join("factory.local.toml"),
-        "[repos.factory]\npath = 'coordinator-checkout'",
+        "[factory]\nholdouts_dir = 'holdouts'\n[repos.factory]\npath = 'coordinator-checkout'",
     )
     .unwrap();
     let mut options = ServerOptions::new(
@@ -1307,4 +1308,58 @@ async fn catalog_reload_keeps_leases_and_rejects_invalid_files() {
     assert_eq!(last_good.headers()["etag"], format!("\"{new_digest}\""));
     assert!(last_good.text().await.unwrap().contains("Reloaded fixture"));
     server.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn holdout_endpoint_requires_authentication_and_observes_changes() {
+    use std::os::unix::fs::symlink;
+
+    let fx = Fx::start(Some("holdout-fixture"), |_| {}).await;
+    let endpoint = "/api/v1/holdouts/factory";
+    let root = fx.dir.path().join("holdouts");
+    let suite = root.join("factory");
+    fs::create_dir_all(suite.join("fixtures")).unwrap();
+    fs::write(suite.join("run.sh"), "exit 0\n").unwrap();
+    fs::write(suite.join("fixtures/input"), "fixture").unwrap();
+    assert_eq!(
+        fx.http
+            .get(format!("{}{endpoint}", fx.base))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        Status::UNAUTHORIZED
+    );
+    let request = || fx.req(reqwest::Method::GET, endpoint);
+    let response = request().send().await.unwrap().error_for_status().unwrap();
+    let digest = response.headers()[holdout_bundle::DIGEST_HEADER]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(response.headers()["etag"], format!("\"{digest}\""));
+    let body = response.bytes().await.unwrap();
+    assert_eq!(sha256(&body), digest);
+    let bundle = holdout_bundle::Bundle::decode(&body).unwrap();
+    assert_eq!(
+        bundle.entries()["fixtures/input"].as_ref().unwrap().bytes,
+        b"fixture"
+    );
+
+    fs::write(suite.join("run.sh"), "exit 77\n").unwrap();
+    let changed = request().send().await.unwrap().error_for_status().unwrap();
+    assert_ne!(changed.headers()[holdout_bundle::DIGEST_HEADER], digest);
+
+    assert_eq!(
+        fx.get("/api/v1/holdouts/factory%2Ffixtures").await.0,
+        Status::NOT_FOUND
+    );
+    symlink(suite.join("run.sh"), suite.join("alias")).unwrap();
+    assert_eq!(
+        request().send().await.unwrap().status(),
+        Status::SERVICE_UNAVAILABLE
+    );
+    fs::remove_dir_all(&suite).unwrap();
+    assert_eq!(request().send().await.unwrap().status(), Status::NOT_FOUND);
+    fx.stop().await;
 }

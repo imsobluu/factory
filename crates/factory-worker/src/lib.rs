@@ -1,6 +1,8 @@
 //! Local and pull-based execution of Factory blueprints.
 pub mod builder;
 mod health;
+#[cfg(unix)]
+mod holdouts;
 pub mod remote;
 pub mod repro;
 pub mod runner;

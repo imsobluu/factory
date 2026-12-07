@@ -1108,7 +1108,26 @@ fn skipped_holdout() -> HoldoutSummary {
     }
 }
 async fn holdout_check(t: &Task<'_>) -> Result<HoldoutSummary> {
-    let roots = [t.opts.config.factory.holdouts_dir.clone()];
+    let root = std::path::absolute(&t.opts.config.factory.holdouts_dir)?;
+    #[cfg(unix)]
+    let _cache = if let Some(remote) = t.remote {
+        for checkout in [&t.meta.repo_dir, &t.meta.worktree_dir] {
+            let checkout = checkout.canonicalize()?;
+            if root.starts_with(&checkout) || checkout.starts_with(&root) {
+                return Err(WorkerError::Invalid(
+                    "holdout cache overlaps a checkout".into(),
+                ));
+            }
+        }
+        Some(remote.sync_holdout(&root, &t.opts.request.repo).await?)
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    if let Some(remote) = t.remote {
+        remote.check_local_holdout_allowed()?;
+    }
+    let roots = [root];
     let Some(script) = resolve_holdout_script(&roots, &t.opts.request.repo, &t.meta.repo_dir)
     else {
         return Err(WorkerError::Invalid(

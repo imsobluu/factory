@@ -215,6 +215,17 @@ async fn real_coordinator_worker_feature() {
     let catalog_root = f.root.join("coordinator-config");
     fs::create_dir(&catalog_root).unwrap();
     let mut shared = f.config.clone();
+    let worker_suite = f.config.factory.holdouts_dir.join("factory");
+    let coordinator_root = catalog_root.join("holdouts");
+    let coordinator_suite = coordinator_root.join("factory");
+    fs::create_dir_all(&coordinator_suite).unwrap();
+    fs::copy(
+        worker_suite.join("run.sh"),
+        coordinator_suite.join("run.sh"),
+    )
+    .unwrap();
+    script(&worker_suite.join("run.sh"), "exit 3");
+    shared.factory.holdouts_dir = coordinator_root;
     shared.repos.get_mut("factory").unwrap().path = "coordinator-checkout".into();
     let mut device = shared.fleet.devices["oracle-arm64"].clone();
     device.tags = vec!["catalog-fixture".into()];
@@ -333,6 +344,10 @@ async fn real_coordinator_worker_feature() {
         "pass",
         "{p}\n{:?}",
         fs::read_to_string(f.root.join(format!("runs/factory-{id}/report.md")))
+    );
+    assert_eq!(
+        fs::read(worker_suite.join("run.sh")).unwrap(),
+        fs::read(coordinator_suite.join("run.sh")).unwrap()
     );
     assert_eq!(p["verify"]["ok"], true);
     assert_eq!(p["verify"]["tamper_ok"], true);
