@@ -63,6 +63,15 @@ export interface RepoStatus {
   latest_updated_at: number | null;
 }
 
+export interface WorkerResources {
+  cpu_cores: number;
+  cpu_usage_pct?: number | null;
+  mem_used_bytes: number;
+  mem_total_bytes: number;
+  disk_free_bytes: number;
+  disk_total_bytes: number;
+}
+
 export interface Worker {
   worker_id: string;
   build_id?: string | null;
@@ -75,6 +84,7 @@ export interface Worker {
   status: WorkerStatus;
   active_run_id: string | null;
   last_heartbeat_at: number | null;
+  resources?: WorkerResources | null;
   device_id: string | null;
   role: string | null;
   configured: boolean;

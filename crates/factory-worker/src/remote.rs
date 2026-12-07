@@ -1,6 +1,7 @@
 use crate::{
     Result, RunTaskOptions, WorkerError, WorkerStore,
     health::{self, Health},
+    resources::ResourceSampler,
     runner::{execute, shutdown_signal},
     upgrade::{
         coordinator_url, endpoint, install_release, lock_installation, release_asset,
@@ -293,11 +294,24 @@ impl Coordinator {
         let req = self.authenticate(self.client.post(self.url(parts)?).json(body));
         Ok(req.send().await?.error_for_status()?)
     }
-    async fn beat(&self, lease: Option<&Lease>) -> Result<Heartbeat> {
+    async fn beat(
+        &self,
+        lease: Option<&Lease>,
+        resources: Option<WorkerResources>,
+    ) -> Result<Heartbeat> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            leases: &'a [&'a Lease],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            resources: Option<WorkerResources>,
+        }
         let reply: Heartbeat = self
             .post(
                 &["workers", &self.cfg.worker_id, "heartbeat"],
-                &json!({"leases":lease.as_slice()}),
+                &Body {
+                    leases: lease.as_slice(),
+                    resources,
+                },
             )
             .await?
             .json()
@@ -592,7 +606,7 @@ async fn handle_claim(
     };
     // Renew before starting local work. The coordinator's TTL avoids client wall-clock skew.
     let start = tokio::time::Instant::now();
-    let ttl = Duration::from_secs(c.beat(Some(lease)).await?.lease_ttl_sec.into());
+    let ttl = Duration::from_secs(c.beat(Some(lease), None).await?.lease_ttl_sec.into());
     let mut deadline = start + ttl;
     let interval = Duration::from_secs(c.cfg.config.factory.heartbeat_interval_sec.max(1).into());
     let mut heartbeat = interval.min(ttl / 3);
@@ -617,7 +631,7 @@ async fn handle_claim(
         let renew = async {
             tokio::time::sleep(delay).await;
             let sent = tokio::time::Instant::now();
-            c.beat(Some(lease))
+            c.beat(Some(lease), None)
                 .await
                 .map(|reply| (sent, Duration::from_secs(reply.lease_ttl_sec.into())))
         };
@@ -758,6 +772,8 @@ async fn run_daemon(
     let shutdown_rx = shutdown_tx.subscribe();
     let mut jobs = tokio::task::JoinSet::new();
     let daemon = async {
+        let mut sampler = ResourceSampler::default();
+        let mut next_sample = tokio::time::Instant::now();
         let mut registered = false;
         let mut fetched = None;
         let mut applied = None;
@@ -776,7 +792,15 @@ async fn run_daemon(
                 }
                 // Use the daemon heartbeat to track worker registration and connectivity.
                 // Per-run renewals can fail independently when the coordinator revokes a lease.
-                let beat = c.beat(None).await;
+                let now = tokio::time::Instant::now();
+                let resources = if now >= next_sample {
+                    next_sample =
+                        now + Duration::from_secs(config.factory.heartbeat_interval_sec.into());
+                    sampler.sample(&cfg.factory_root)
+                } else {
+                    None
+                };
+                let beat = c.beat(None, resources).await;
                 health_tx.send_modify(|health| match &beat {
                     Ok(reply) => health.record_heartbeat(reply.lease_ttl_sec),
                     Err(_) => health.disconnect(),

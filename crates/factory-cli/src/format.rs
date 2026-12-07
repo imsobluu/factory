@@ -1,5 +1,6 @@
 use crate::Result;
 use factory_core::*;
+use serde::Deserialize;
 use serde_json::Value;
 
 fn cell(v: &Value) -> String {
@@ -21,6 +22,32 @@ fn time(v: &Value) -> String {
         .map(|t| t.format("%Y-%m-%d %H:%MZ").to_string())
         .unwrap_or_else(|| "-".into())
 }
+
+fn worker_resources(worker: &Value) -> String {
+    if worker["status"] != "online" {
+        return "-".into();
+    }
+    let Ok(resources) = WorkerResources::deserialize(&worker["resources"]) else {
+        return "-".into();
+    };
+    if !resources.is_valid() {
+        return "-".into();
+    }
+    let cores = resources.cpu_cores;
+    let cpu = match resources.cpu_usage_pct {
+        Some(pct) => format!("{pct:.1}% / {cores}c"),
+        None => format!("{cores}c"),
+    };
+    let gib = |bytes: u64| bytes as f64 / 1024_f64.powi(3);
+    format!(
+        "CPU {cpu} · RAM {:.1}/{:.1} GiB · Disk {:.1}/{:.1} GiB free",
+        gib(resources.mem_used_bytes),
+        gib(resources.mem_total_bytes),
+        gib(resources.disk_free_bytes),
+        gib(resources.disk_total_bytes),
+    )
+}
+
 pub fn status(repos: &Value, workers: &Value) -> Result<()> {
     let coordinator_build = repos["coordinator_build_id"].as_str().unwrap_or("-");
     let target = repos["target_version"].as_str();
@@ -57,7 +84,7 @@ pub fn status(repos: &Value, workers: &Value) -> Result<()> {
             time(&r["latest_updated_at"])
         );
     }
-    println!("\nWORKER\tLABEL\tOS/ARCH\tSTATUS\tTAGS\tACTIVE RUN\tBUILD ID\tROLLOUT");
+    println!("\nWORKER\tLABEL\tOS/ARCH\tSTATUS\tTAGS\tACTIVE RUN\tBUILD ID\tROLLOUT\tRESOURCES");
     for w in rows(workers)? {
         let build_id = w["build_id"].as_str();
         let rollout = match (build_id, target) {
@@ -67,7 +94,7 @@ pub fn status(repos: &Value, workers: &Value) -> Result<()> {
             (Some(_), Some(_)) => "outdated",
         };
         println!(
-            "{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}",
             cell(&w["worker_id"]),
             cell(&w["label"]),
             cell(&w["os"]),
@@ -76,7 +103,8 @@ pub fn status(repos: &Value, workers: &Value) -> Result<()> {
             cell(&w["tags"]),
             cell(&w["active_run_id"]),
             build_id.unwrap_or("-"),
-            rollout
+            rollout,
+            worker_resources(w)
         );
     }
     Ok(())

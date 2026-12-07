@@ -163,12 +163,79 @@ pub struct WorkerRegistration {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerResources {
+    pub cpu_cores: u32,
+    pub cpu_usage_pct: Option<f32>,
+    pub mem_used_bytes: u64,
+    pub mem_total_bytes: u64,
+    pub disk_free_bytes: u64,
+    pub disk_total_bytes: u64,
+}
+
+impl WorkerResources {
+    pub fn is_valid(&self) -> bool {
+        self.cpu_cores > 0
+            && self
+                .cpu_usage_pct
+                .is_none_or(|pct| (0.0..=100.0).contains(&pct))
+            && self.mem_total_bytes > 0
+            && self.mem_used_bytes <= self.mem_total_bytes
+            && self.disk_total_bytes > 0
+            && self.disk_free_bytes <= self.disk_total_bytes
+    }
+}
+
+#[test]
+fn worker_resources_round_trip_and_validate_capacity() {
+    let json = serde_json::json!({
+        "cpu_cores": 8, "cpu_usage_pct": 12.5,
+        "mem_used_bytes": 4_294_967_296u64, "mem_total_bytes": 17_179_869_184u64,
+        "disk_free_bytes": 109_951_162_777u64, "disk_total_bytes": 1_099_511_627_776u64,
+    });
+    let sample: WorkerResources = serde_json::from_value(json.clone()).unwrap();
+    assert!(sample.is_valid());
+    assert_eq!(serde_json::to_value(&sample).unwrap(), json);
+
+    for (field, value) in [
+        ("cpu_cores", serde_json::json!(0)),
+        ("cpu_usage_pct", serde_json::json!(-1)),
+        ("cpu_usage_pct", serde_json::json!(101)),
+        ("mem_total_bytes", serde_json::json!(0)),
+        ("mem_used_bytes", serde_json::json!(u64::MAX)),
+        ("disk_total_bytes", serde_json::json!(0)),
+        ("disk_free_bytes", serde_json::json!(u64::MAX)),
+    ] {
+        let mut invalid = json.clone();
+        invalid[field] = value;
+        assert!(
+            !serde_json::from_value::<WorkerResources>(invalid)
+                .unwrap()
+                .is_valid(),
+            "{field}"
+        );
+    }
+    let mut without_cpu = json;
+    without_cpu.as_object_mut().unwrap().remove("cpu_usage_pct");
+    let without_cpu: WorkerResources = serde_json::from_value(without_cpu).unwrap();
+    assert_eq!(without_cpu.cpu_usage_pct, None);
+    assert!(without_cpu.is_valid());
+    assert!(
+        !WorkerResources {
+            cpu_usage_pct: Some(f32::NAN),
+            ..sample
+        }
+        .is_valid()
+    );
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerInfo {
     #[serde(flatten)]
     pub registration: WorkerRegistration,
     pub active_run_id: Option<Uuid>,
     pub last_heartbeat_at: i64,
     pub status: WorkerStatus,
+    pub resources: Option<WorkerResources>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -330,7 +397,11 @@ pub trait StateStore: Send + Sync {
     fn cache_clean_check(&self, key: &str) -> Result<(), Self::Error>;
     fn has_clean_check(&self, key: &str) -> Result<bool, Self::Error>;
     fn register_worker(&self, worker: &WorkerRegistration) -> Result<(), Self::Error>;
-    fn heartbeat(&self, worker_id: &str) -> Result<(), Self::Error>;
+    fn heartbeat(
+        &self,
+        worker_id: &str,
+        resources: Option<&WorkerResources>,
+    ) -> Result<(), Self::Error>;
     fn workers(
         &self,
         stale_after_sec: u32,
