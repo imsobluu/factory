@@ -361,7 +361,7 @@ test('usage renders ranked breakdowns and provider-filtered charts, including em
   assert.match(cost, /Estimated API-Equivalent Cost/);
   assert.match(cost, /\$1\.27/);
   assert.match(cost, /Estimated cost over time/);
-  assert.match(cost, /<svg.*<line.*<rect/);
+  assert.match(cost, /<svg.*<line.*<path/);
   const filtered = demo.usage('24h', 'claude');
   assert.ok(filtered.totals.turn_count > 0 && filtered.totals.turn_count < report.totals.turn_count);
   assert.deepEqual(filtered.breakdowns.provider.map(({ name }) => name), ['claude']);
