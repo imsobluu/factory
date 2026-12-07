@@ -100,5 +100,7 @@ if ! start_image "$candidate_image" ||
     echo "Candidate Coordinator failed its rollout health check." >&2
     exit 1
 fi
-rm -f -- "$pending"
+rm -f -- "$pending" "$drain"
 echo "Coordinator updated to $candidate"
+docker image prune -f || echo "Coordinator dangling image cleanup failed." >&2
+docker builder prune -f || echo "Coordinator dangling build cache cleanup failed." >&2

@@ -81,6 +81,36 @@ fn config_rejects_invalid_overlay_types_typos_globs_versions_and_timeouts() {
 }
 
 #[test]
+fn worktree_gc_config_defaults_and_overrides() {
+    let base = FactoryConfig::parse(BASE, None).unwrap();
+    assert!(base.factory.worktree_gc_enabled);
+    assert_eq!(base.factory.worktree_retention_hours, 24);
+    assert_eq!(base.factory.failed_worktree_retention_hours, 72);
+    assert!(
+        !base
+            .catalog_toml()
+            .unwrap()
+            .contains("worktree_retention_hours")
+    );
+
+    let config = FactoryConfig::parse(
+        BASE,
+        Some("[factory]\nworktree_gc_enabled=false\nworktree_retention_hours=12\nfailed_worktree_retention_hours=48"),
+    )
+    .unwrap();
+    let restored = FactoryConfig::parse(&config.catalog_toml().unwrap(), None).unwrap();
+    assert!(!restored.factory.worktree_gc_enabled);
+    assert_eq!(restored.factory.worktree_retention_hours, 12);
+    assert_eq!(restored.factory.failed_worktree_retention_hours, 48);
+    for key in [
+        "worktree_retention_hours",
+        "failed_worktree_retention_hours",
+    ] {
+        assert!(FactoryConfig::parse(BASE, Some(&format!("[factory]\n{key}=0"))).is_err());
+    }
+}
+
+#[test]
 fn scheduling_config_defaults_overrides_and_catalog_round_trip() {
     let defaults = FactoryConfig::parse(BASE, None).unwrap();
     assert_eq!(defaults.factory.scheduling.max_mem_usage_pct, 85);

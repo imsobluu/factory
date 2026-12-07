@@ -65,8 +65,44 @@ pub struct FactoryDefaults {
     pub sandbox_mode: SandboxMode,
     pub lease_ttl_sec: u32,
     pub heartbeat_interval_sec: u32,
+    #[serde(default = "worktree_gc_enabled", skip_serializing_if = "enabled")]
+    pub worktree_gc_enabled: bool,
+    #[serde(
+        default = "worktree_retention_hours",
+        skip_serializing_if = "default_worktree_retention"
+    )]
+    pub worktree_retention_hours: u32,
+    #[serde(
+        default = "failed_worktree_retention_hours",
+        skip_serializing_if = "default_failed_worktree_retention"
+    )]
+    pub failed_worktree_retention_hours: u32,
     #[serde(default, skip_serializing_if = "SchedulingConfig::is_default")]
     pub scheduling: SchedulingConfig,
+}
+
+const fn worktree_gc_enabled() -> bool {
+    true
+}
+
+fn enabled(value: &bool) -> bool {
+    *value
+}
+
+const fn worktree_retention_hours() -> u32 {
+    24
+}
+
+fn default_worktree_retention(hours: &u32) -> bool {
+    *hours == worktree_retention_hours()
+}
+
+const fn failed_worktree_retention_hours() -> u32 {
+    72
+}
+
+fn default_failed_worktree_retention(hours: &u32) -> bool {
+    *hours == failed_worktree_retention_hours()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +418,11 @@ impl FactoryConfig {
             )));
         }
         let f = &cfg.factory;
+        if f.worktree_retention_hours == 0 || f.failed_worktree_retention_hours == 0 {
+            return Err(ConfigError::Invalid(
+                "worktree retention hours must be positive".into(),
+            ));
+        }
         if f.heartbeat_interval_sec == 0 || f.heartbeat_interval_sec >= f.lease_ttl_sec {
             return Err(ConfigError::Invalid(
                 "heartbeat must be positive and shorter than the lease".into(),

@@ -241,7 +241,7 @@ pub fn create_worktree_at(
     Ok(meta)
 }
 
-pub fn list_worktrees(root: &Path, repo_filter: Option<&str>) -> Result<Vec<WorktreeInfo>> {
+pub fn list_worktree_metadata(root: &Path, repo_filter: Option<&str>) -> Result<Vec<WorktreeMeta>> {
     let mut result = Vec::new();
     if !root.try_exists()? {
         return Ok(result);
@@ -272,9 +272,23 @@ pub fn list_worktrees(root: &Path, repo_filter: Option<&str>) -> Result<Vec<Work
                     "worktree metadata path mismatch".into(),
                 ));
             }
-            let exists =
-                beneath(&repo.path(), Path::new(&meta.run_id.to_string()))?.try_exists()?;
-            result.push(WorktreeInfo {
+            result.push(meta);
+        }
+    }
+    result.sort_by_key(|w| (w.repo_name.clone(), w.run_id));
+    Ok(result)
+}
+
+pub fn list_worktrees(root: &Path, repo_filter: Option<&str>) -> Result<Vec<WorktreeInfo>> {
+    list_worktree_metadata(root, repo_filter)?
+        .into_iter()
+        .map(|meta| {
+            let exists = beneath(
+                root,
+                &Path::new(&meta.repo_name).join(meta.run_id.to_string()),
+            )?
+            .try_exists()?;
+            Ok(WorktreeInfo {
                 head_sha: if exists {
                     Some(commit(&meta.worktree_dir, "HEAD")?)
                 } else {
@@ -287,11 +301,74 @@ pub fn list_worktrees(root: &Path, repo_filter: Option<&str>) -> Result<Vec<Work
                     )?
                     .is_empty(),
                 meta,
-            });
+            })
+        })
+        .collect()
+}
+
+/// Read the head from the registered linked worktree and respect Git's worktree locks.
+pub fn unlocked_worktree_head(meta: &WorktreeMeta) -> Result<Option<String>> {
+    let Some(parent) = meta.worktree_dir.parent() else {
+        return Ok(None);
+    };
+    if beneath(parent, Path::new(&meta.run_id.to_string()))? != meta.worktree_dir {
+        return Ok(None);
+    }
+    let path = git_worktree_path(&meta.worktree_dir)?;
+    let registered = format!("worktree {path}");
+    let branch = format!("branch refs/heads/{}", meta.branch);
+    let list = git(&meta.repo_dir, &["worktree", "list", "--porcelain", "-z"])?;
+    for entry in list.split("\0\0").skip(1) {
+        let mut fields = entry.split('\0');
+        if fields.next() != Some(&registered) {
+            continue;
+        }
+        let head = fields.next().and_then(|f| f.strip_prefix("HEAD "));
+        if fields.next() == Some(&branch)
+            && !fields.any(|f| f.starts_with("locked") || f.starts_with("prunable"))
+            && fs::symlink_metadata(&meta.worktree_dir)?.is_dir()
+        {
+            open_regular(&meta.worktree_dir, Path::new(".git"))?;
+            let common_dir = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+            if git(&meta.worktree_dir, &common_dir)? == git(&meta.repo_dir, &common_dir)? {
+                return Ok(head.map(str::to_owned));
+            }
         }
     }
-    result.sort_by_key(|w| (w.repo_name.clone(), w.run_id));
-    Ok(result)
+    Ok(None)
+}
+
+pub fn prune_worktrees(repo_dir: &Path) -> Result<()> {
+    git(repo_dir, &["worktree", "prune"])?;
+    Ok(())
+}
+
+pub async fn remote_branch_deleted(repo: &RepoConfig, branch: &str) -> Result<bool> {
+    use crate::process::run;
+    use std::time::Duration;
+
+    let remote = repo.remote.as_deref().unwrap_or("origin");
+    let reference = format!("refs/heads/{branch}");
+    git(&repo.path, &["check-ref-format", &reference])?;
+    let fetch = git(&repo.path, &["remote", "get-url", "--all", "--", remote])?;
+    let push = git(
+        &repo.path,
+        &["remote", "get-url", "--push", "--all", "--", remote],
+    )?;
+    if fetch != push || fetch.contains('\n') {
+        return Ok(false);
+    }
+    let mut cmd = tokio::process::Command::from(git_cmd(&repo.path));
+    cmd.args([
+        "ls-remote",
+        "--exit-code",
+        "--refs",
+        "--",
+        remote,
+        &reference,
+    ]);
+    let output = run(&mut cmd, None, Duration::from_secs(5), 8192).await?;
+    Ok(output.status.code() == Some(2))
 }
 
 pub fn remove_worktree(meta: &WorktreeMeta, force: bool, delete_branch: bool) -> Result<()> {

@@ -30,6 +30,13 @@ case "$1 $2" in
             *) cat available ;;
         esac
         ;;
+    'image prune'|'builder prune')
+        test "$#" -eq 3 && test "$3" = -f || exit 1
+        test ! -e rollout/drain && test ! -e rollout/pending-image || exit 1
+        test "$(<running)" = "$(<candidate)" && test -s rollback || exit 1
+        echo "$1 prune" >> calls
+        test ! -e prune-fails
+        ;;
     'tag '*)
         case "$3" in
             *candidate*) echo "$2" > candidate ;;
@@ -70,11 +77,13 @@ printf 'new\n' > available
 ./update-coordinator.sh
 [[ $(<running) == new && ! -e rollout/drain && ! -e rollout/pending-image ]]
 [[ $(head -n 4 calls) == $'pull\nactive\ndrained\nstart factory-coordinator-candidate:local' ]]
+[[ $(tail -n 2 calls) == $'image prune\nbuilder prune' && $(<rollback) == old ]]
 
 printf 'bad\n' > available
 if ./update-coordinator.sh; then exit 1; fi
 [[ $(<running) == new && $(<rollout/rejected-image) == bad && ! -e rollout/drain ]]
 grep -qx 'start factory-coordinator-rollback:local' calls
+[[ $(grep -c ' prune$' calls) == 2 ]]
 ./update-coordinator.sh
 [[ $(tail -n 1 calls) == pull ]]
 
@@ -84,5 +93,12 @@ printf 'bad\n' > rollout/pending-image
 touch rollout/drain
 ./update-coordinator.sh
 [[ $(<running) == new && ! -e rollout/pending-image && ! -e rollout/drain ]]
+
+# Cleanup errors must leave a healthy rollout committed, with its rollback tag available.
+touch prune-fails
+printf 'next\n' > available
+./update-coordinator.sh
+[[ $(<running) == next && $(<rollback) == new && ! -e rollout/pending-image && ! -e rollout/drain ]]
+[[ $(grep -c ' prune$' calls) == 4 ]]
 [[ $(<data/state.db-wal) == 'fixture WAL' ]]
 echo "Coordinator rollout fixtures passed"
