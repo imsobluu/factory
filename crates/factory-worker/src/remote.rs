@@ -1252,6 +1252,13 @@ mod config_tests {
             .unwrap()
             .model = Some("fixture-model".into());
         shared.factory.default_builder = AgentCli::Claude;
+        shared.builder.insert(
+            AgentCli::Codex,
+            BuilderDefaults {
+                model: Some("gpt-catalog-fixture".into()),
+                effort: Some("medium".into()),
+            },
+        );
         shared.factory.worktree_gc_enabled = false;
         shared.factory.worktree_retention_hours = 1;
         let base = worker_catalog(shared, &startup).unwrap();
@@ -1266,10 +1273,14 @@ mod config_tests {
         );
         std::fs::write(
             &override_file,
-            "[repos.factory]\npath = 'local-checkout'\n[proxy]\nmax_mcp_tools = 7",
+            "[repos.factory]\npath = 'local-checkout'\n[proxy]\nmax_mcp_tools = 7\n\
+             [builder.codex]\neffort = 'high'",
         )
         .unwrap();
         let config = load().unwrap();
+        let builder = &config.builder[&AgentCli::Codex];
+        assert_eq!(builder.model.as_deref(), Some("gpt-catalog-fixture"));
+        assert_eq!(builder.effort.as_deref(), Some("high"));
         assert_eq!(
             config.repos["factory"].path,
             root.path().join("local-checkout")
