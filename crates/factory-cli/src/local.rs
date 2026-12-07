@@ -84,8 +84,8 @@ impl Local {
         );
         let mut failures = Vec::new();
         for tool in [
-            "git", "gitleaks", "codex", "claude", "gh", "glab", "cargo", "rustc", "sccache", "uv",
-            "pnpm", "node",
+            "git", "gitleaks", "codex", "claude", "agy", "gh", "glab", "cargo", "rustc", "sccache",
+            "uv", "pnpm", "node",
         ] {
             let required = match tool {
                 "git" | "gitleaks" => true,
@@ -98,6 +98,16 @@ impl Local {
                     self.config.factory.default_builder == AgentCli::Claude
                         || self.config.review.cross_model_diversity
                         || self.config.review.default_cli == AgentCli::Claude
+                }
+                "agy" => {
+                    self.config.factory.default_builder == AgentCli::Antigravity
+                        || self.config.review.default_cli == AgentCli::Antigravity
+                        || self
+                            .config
+                            .review
+                            .roles
+                            .values()
+                            .any(|role| role.cli == Some(AgentCli::Antigravity))
                 }
                 "cargo" | "rustc" => self
                     .config
@@ -390,17 +400,9 @@ impl Local {
         }
         let timeout = Duration::from_secs(cfg.default_timeout_sec.into());
         let builder = self.config.factory.default_builder;
-        let cli = if cfg.cross_model_diversity {
-            if review.reviewer_cli == Some(builder) {
-                return Err("cross-model review requires the opposite CLI".into());
-            }
-            Some(match builder {
-                AgentCli::Codex => AgentCli::Claude,
-                AgentCli::Claude => AgentCli::Codex,
-            })
-        } else {
-            review.reviewer_cli
-        };
+        if cfg.cross_model_diversity && review.reviewer_cli == Some(builder) {
+            return Err("cross-model review requires a different CLI".into());
+        }
         let roles = select_reviewers(
             t.config,
             &diff.changed_files,
@@ -446,7 +448,7 @@ impl Local {
             review_config: &cfg,
             diff: &diff,
             builder_cli: Some(builder),
-            override_cli: cli,
+            override_cli: review.reviewer_cli,
             full: review.full,
             ui: review.ui,
             no_ui: review.no_ui,
@@ -490,9 +492,31 @@ impl Local {
             } else {
                 standalone_review_env(|key| std::env::var(key).ok())
             };
-            let result = run_review_gate(&opts).await?;
+            let spec = self.sandbox_spec(&t, unsafe_no_sandbox)?;
+            let (result, telemetry) =
+                run_metered_review_gate_with_sandbox(&opts, Some(&spec)).await?;
+            let pricing = factory_proxy::PricingTable::from_config(&self.config.pricing);
+            let mut cost = 0.;
+            for reviewer in &result.results {
+                if reviewer.cli == AgentCli::Antigravity
+                    && let Some(entry) = telemetry.get(&reviewer.role)
+                    && let Some(tokens) = &entry.usage
+                {
+                    cost += pricing
+                        .cli_usage(entry.model.as_deref().unwrap_or("unknown"), tokens)
+                        .cost_usd;
+                }
+            }
+            if proxy.is_some()
+                || result
+                    .results
+                    .iter()
+                    .any(|r| r.cli == AgentCli::Antigravity)
+            {
+                cost += proxy.as_ref().map_or(0., |proxy| proxy.usage().cost_usd);
+                println!("Review cost ${cost:.4}");
+            }
             if let Some(proxy) = proxy {
-                println!("Review cost ${:.4}", proxy.usage().cost_usd);
                 proxy.shutdown().await;
             }
             result

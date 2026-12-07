@@ -2,13 +2,14 @@ use crate::{
     Result, VerifyError,
     git::DiffContext,
     paths::{open_regular, read_prefix},
-    process::{available, clean_env, run},
+    process::{clean_env, run},
 };
 use factory_core::{
-    AgentCli, CliTelemetry, REVIEW_OUTPUT_SCHEMA_JSON, RepoConfig, ReviewConfig, ReviewRole,
-    ReviewVerdict, ReviewerRoleConfig, ReviewerSummary, SandboxBackend, SandboxMode,
-    SandboxPlatform, SandboxSpec, SandboxedCommand, claude_cli_telemetry, cli_quota_error,
-    codex_cli_telemetry, codex_config_telemetry, compile_globs, parse_structured_review,
+    AgentCli, AntigravityEnvelope, CliTelemetry, REVIEW_OUTPUT_SCHEMA_JSON, RepoConfig,
+    ReviewConfig, ReviewRole, ReviewVerdict, ReviewerRoleConfig, ReviewerSummary, SandboxBackend,
+    SandboxMode, SandboxPlatform, SandboxSpec, SandboxedCommand, claude_cli_telemetry,
+    cli_quota_error, codex_cli_telemetry, codex_config_telemetry, compile_globs,
+    parse_structured_review,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -79,25 +80,38 @@ pub fn select_reviewers(
     plan
 }
 
-fn cli_choice(
-    role: &ReviewerRoleConfig,
+pub fn available_reviewer_clis() -> Vec<AgentCli> {
+    AgentCli::ALL
+        .into_iter()
+        .filter(|cli| factory_sandbox::find_on_path(cli.binary()).is_some())
+        .collect()
+}
+
+pub fn choose_reviewer_cli(
+    role: Option<&ReviewerRoleConfig>,
     review: &ReviewConfig,
     override_cli: Option<AgentCli>,
     builder: Option<AgentCli>,
-    codex: bool,
-    claude: bool,
+    available: &[AgentCli],
 ) -> AgentCli {
     if let Some(cli) = override_cli {
         return cli;
     }
-    if review.cross_model_diversity {
-        match builder {
-            Some(AgentCli::Codex) if claude => return AgentCli::Claude,
-            Some(AgentCli::Claude) if codex => return AgentCli::Codex,
-            _ => {}
+    let configured = role.and_then(|role| role.cli).unwrap_or(review.default_cli);
+    if review.cross_model_diversity
+        && let Some(builder) = builder
+    {
+        if configured != builder
+            && (configured == AgentCli::Antigravity || available.contains(&configured))
+        {
+            return configured;
         }
+        return AgentCli::ALL
+            .into_iter()
+            .find(|cli| *cli != builder && available.contains(cli))
+            .unwrap_or(configured);
     }
-    role.cli.unwrap_or(review.default_cli)
+    configured
 }
 pub fn resolve_reviewer_cli(
     role_cfg: &ReviewerRoleConfig,
@@ -107,17 +121,21 @@ pub fn resolve_reviewer_cli(
     available_codex: bool,
     available_claude: bool,
 ) -> String {
-    match cli_choice(
-        role_cfg,
+    let available = [
+        (available_codex, AgentCli::Codex),
+        (available_claude, AgentCli::Claude),
+    ]
+    .into_iter()
+    .filter_map(|(available, cli)| available.then_some(cli))
+    .collect::<Vec<_>>();
+    choose_reviewer_cli(
+        Some(role_cfg),
         review_cfg,
         override_cli,
         builder_cli,
-        available_codex,
-        available_claude,
-    ) {
-        AgentCli::Codex => "codex",
-        AgentCli::Claude => "claude",
-    }
+        &available,
+    )
+    .binary()
     .into()
 }
 
@@ -167,8 +185,13 @@ pub fn cli_profile_settings(cli: AgentCli, env: &BTreeMap<String, String>) -> Cl
     let (default_dir, filename) = match cli {
         AgentCli::Codex => (".codex", "config.toml"),
         AgentCli::Claude => (".claude", "settings.json"),
+        AgentCli::Antigravity => return CliTelemetry::default(),
     };
-    let file = if let Some(root) = env.get(cli.profile_env()).filter(|root| !root.is_empty()) {
+    let file = if let Some(root) = cli
+        .profile_env()
+        .and_then(|key| env.get(key))
+        .filter(|root| !root.is_empty())
+    {
         let root = Path::new(root);
         if !root.is_absolute() {
             return CliTelemetry::default();
@@ -194,6 +217,7 @@ pub fn cli_profile_settings(cli: AgentCli, env: &BTreeMap<String, String>) -> Cl
         AgentCli::Claude => serde_json::from_slice(&bytes)
             .map(|value| claude_cli_telemetry(&value))
             .unwrap_or_default(),
+        AgentCli::Antigravity => CliTelemetry::default(),
     }
 }
 
@@ -206,7 +230,13 @@ async fn review(
     telemetry: &mut CliTelemetry,
     sandbox: Option<(&dyn SandboxBackend, &SandboxSpec)>,
 ) -> Result<factory_core::StructuredReview> {
-    let mut env = if sandbox.is_none() {
+    let direct = cli == AgentCli::Antigravity;
+    if direct && sandbox.is_none() {
+        return Err(VerifyError::Invalid(
+            "Antigravity review requires a strict sandbox".into(),
+        ));
+    }
+    let mut env = if sandbox.is_none() || direct {
         clean_env()
     } else {
         BTreeMap::new()
@@ -296,6 +326,28 @@ async fn review(
             }
             c
         }
+        AgentCli::Antigravity => {
+            if !images.is_empty() {
+                prompt.push_str(&format!(
+                    "\nReview the evidence images listed here: {}",
+                    serde_json::to_string(&images)?
+                ));
+            }
+            let mut c = tokio::process::Command::new("agy");
+            c.args([
+                "-p",
+                &prompt,
+                "--output-format",
+                "json",
+                "--json-schema",
+                REVIEW_OUTPUT_SCHEMA_JSON,
+                "--disable-slash-commands",
+            ]);
+            if let Some(effort) = &config.effort {
+                c.args(["--effort", effort]);
+            }
+            c
+        }
     };
     if let Some(model) = &config.model {
         cmd.args(["--model", model]);
@@ -318,6 +370,10 @@ async fn review(
         let mut spec = spec.clone();
         spec.policy.deny_write.push(dir.clone());
         spec.policy.writable.push(tmp.path().canonicalize()?);
+        if direct {
+            spec.policy.writable.retain(|path| !path.starts_with(&dir));
+            factory_sandbox::configure_antigravity(&mut spec, &mut env)?;
+        }
         let cmd = cmd.as_std();
         let args = cmd
             .get_args()
@@ -335,7 +391,7 @@ async fn review(
                     args,
                     cwd: dir,
                     env: env.clone(),
-                    stdin: Some(prompt.into_bytes()),
+                    stdin: (!direct).then(|| prompt.into_bytes()),
                     timeout: limits.timeout,
                 },
             )
@@ -345,6 +401,11 @@ async fn review(
         cmd.current_dir(dir).env_clear().envs(&env);
         run(&mut cmd, Some(prompt.as_bytes()), limits.timeout, LIMIT + 1).await
     };
+    let antigravity = out
+        .as_ref()
+        .ok()
+        .filter(|out| direct && out.stdout.len() <= LIMIT)
+        .map(|out| serde_json::from_slice::<AntigravityEnvelope>(&out.stdout));
     if let Ok(out) = &out {
         *telemetry = match cli {
             AgentCli::Codex => codex_cli_telemetry(
@@ -355,6 +416,11 @@ async fn review(
                 .map(|value| claude_cli_telemetry(&value))
                 .unwrap_or_default(),
             AgentCli::Claude => CliTelemetry::default(),
+            AgentCli::Antigravity => antigravity
+                .as_ref()
+                .and_then(|value| value.as_ref().ok())
+                .map(AntigravityEnvelope::telemetry)
+                .unwrap_or_default(),
         };
     }
     // Proxied turns can resolve defaults from the inference request before these fallbacks.
@@ -397,10 +463,14 @@ async fn review(
     if bytes.len() > LIMIT {
         return Err(VerifyError::Invalid("review exceeds output limit".into()));
     }
-    let result = parse_structured_review(
-        std::str::from_utf8(bytes)
-            .map_err(|_| VerifyError::Invalid("review is not UTF-8".into()))?,
-    );
+    let result = if let Some(envelope) = antigravity {
+        envelope?.review()
+    } else {
+        parse_structured_review(
+            std::str::from_utf8(bytes)
+                .map_err(|_| VerifyError::Invalid("review is not UTF-8".into()))?,
+        )
+    };
     if result.is_err() && cli_quota_error(cli, &stdout, &stderr) {
         return Err(VerifyError::QuotaLimited);
     }
@@ -492,6 +562,13 @@ pub async fn run_review_gate(opts: &ReviewGateOptions<'_>) -> Result<ReviewGateO
 pub async fn run_metered_review_gate(
     opts: &ReviewGateOptions<'_>,
 ) -> Result<(ReviewGateOutput, BTreeMap<ReviewRole, CliTelemetry>)> {
+    run_metered_review_gate_with_sandbox(opts, None).await
+}
+
+pub async fn run_metered_review_gate_with_sandbox(
+    opts: &ReviewGateOptions<'_>,
+    spec: Option<&SandboxSpec>,
+) -> Result<(ReviewGateOutput, BTreeMap<ReviewRole, CliTelemetry>)> {
     let mut jobs = JoinSet::new();
     let mut results = Vec::new();
     let root = opts.evidence_root.map(Path::canonicalize).transpose()?;
@@ -500,8 +577,7 @@ pub async fn run_metered_review_gate(
         .map(|r| filter_safe_evidence_images(opts.evidence_images, r))
         .unwrap_or_default();
     let dir = opts.worktree_dir.canonicalize()?;
-    let codex = available("codex");
-    let claude = available("claude");
+    let available = available_reviewer_clis();
     for item in select_reviewers(
         opts.repo_config,
         &opts.diff.changed_files,
@@ -519,14 +595,26 @@ pub async fn run_metered_review_gate(
             });
             continue;
         };
-        let cli = cli_choice(
-            &config,
+        let cli = choose_reviewer_cli(
+            Some(&config),
             opts.review_config,
             opts.override_cli,
             opts.builder_cli,
-            codex,
-            claude,
+            &available,
         );
+        if spec.is_some()
+            && opts.review_config.cross_model_diversity
+            && opts.builder_cli == Some(cli)
+        {
+            results.push(reviewer_summary(
+                role,
+                cli,
+                Err(VerifyError::Invalid(
+                    "no different reviewer CLI available".into(),
+                )),
+            ));
+            continue;
+        }
         let limits = ReviewerInput {
             context: serde_json::to_string(&(opts.diff, &item.matched_files))?,
             evidence_root: root.clone(),
@@ -535,9 +623,28 @@ pub async fn run_metered_review_gate(
             timeout: Duration::from_secs(opts.review_config.default_timeout_sec.into()),
         };
         let dir = dir.clone();
+        let spec = spec.filter(|_| cli == AgentCli::Antigravity).cloned();
         jobs.spawn(async move {
             let mut telemetry = CliTelemetry::default();
-            let result = review(dir, cli, role, config, limits, &mut telemetry, None).await;
+            let result = match spec
+                .as_ref()
+                .map(|spec| factory_sandbox::default_backend(spec.policy.mode))
+                .transpose()
+            {
+                Ok(backend) => {
+                    review(
+                        dir,
+                        cli,
+                        role,
+                        config,
+                        limits,
+                        &mut telemetry,
+                        backend.as_deref().zip(spec.as_ref()),
+                    )
+                    .await
+                }
+                Err(error) => Err(error.into()),
+            };
             let summary = reviewer_summary(role, cli, result);
             (summary, telemetry)
         });
@@ -561,4 +668,187 @@ pub async fn run_metered_review_gate(
         },
         telemetry,
     ))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_reviewer_uses_structured_output_in_a_read_only_sandbox() {
+    use factory_core::{FactoryConfig, SandboxError, SandboxNetwork};
+    use std::{os::unix::process::ExitStatusExt, process::Output};
+
+    struct Fixture;
+    impl SandboxBackend for Fixture {
+        fn platform(&self) -> SandboxPlatform {
+            SandboxPlatform::MacOsSeatbelt
+        }
+
+        fn run<'a>(
+            &'a self,
+            spec: &'a SandboxSpec,
+            cmd: SandboxedCommand,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = std::result::Result<Output, SandboxError>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                assert_eq!(spec.policy.mode, SandboxMode::Strict);
+                assert!(matches!(spec.policy.network, SandboxNetwork::AllowOutbound));
+                assert!(spec.policy.deny_write.contains(&spec.worktree));
+                assert_eq!(cmd.program, Path::new("agy"));
+                assert_eq!(cmd.cwd, spec.worktree);
+                let home = Path::new(&cmd.env["HOME"]);
+                let settings = home.join(".gemini/antigravity-cli/settings.json");
+                assert!(spec.policy.readable.contains(&settings));
+                assert!(spec.policy.deny_write.contains(&settings));
+                assert!(spec.policy.deny_read.contains(&home.join("other-profile")));
+                assert!(spec.policy.deny_read.contains(&home.join(".gemini")));
+                assert_eq!(cmd.env["PATH"], "/usr/bin");
+                assert_eq!(cmd.args[0], "-p");
+                assert!(cmd.args[1].contains("read-only Change review"));
+                assert_eq!(
+                    cmd.args[2..],
+                    [
+                        "--output-format",
+                        "json",
+                        "--json-schema",
+                        REVIEW_OUTPUT_SCHEMA_JSON,
+                        "--disable-slash-commands",
+                        "--effort",
+                        "low",
+                        "--model",
+                        "gemini-fixture"
+                    ]
+                );
+                assert!(cmd.stdin.is_none());
+                for key in ["ANTHROPIC_API_KEY", "FACTORY_PROXY_NONCE", "GEMINI_API_KEY"] {
+                    assert!(!cmd.env.contains_key(key));
+                }
+                Ok(Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: br#"{"status":"SUCCESS","response":"ignored","structured_output":{"verdict":"PASS","summary":"fixture","findings":[]},"usage":{"input_tokens":12,"output_tokens":5,"thinking_tokens":3,"cache_read_tokens":8,"total_tokens":17}}"#.to_vec(),
+                    stderr: vec![],
+                })
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+    fs::write(home.join(".gemini/antigravity-cli/settings.json"), "{}").unwrap();
+    let home = home.canonicalize().unwrap();
+    let worktree = dir.path().join("checkout");
+    fs::create_dir(&worktree).unwrap();
+    let worktree = worktree.canonicalize().unwrap();
+    let spec = SandboxSpec {
+        worktree: worktree.clone(),
+        policy: factory_sandbox::build_default_policy(
+            &worktree,
+            &[],
+            None,
+            None,
+            &[],
+            SandboxMode::Strict,
+            SandboxNetwork::Denied,
+        ),
+    };
+    let cfg = FactoryConfig::parse(
+        include_str!("../../../factory.toml"),
+        Some(
+            r#"
+        [review.roles.change]
+        cli = 'agy'
+        model = 'gemini-fixture'
+        effort = 'low'
+    "#,
+        ),
+    )
+    .unwrap();
+    let repo = cfg.repos.values().next().unwrap();
+    let diff = DiffContext {
+        branch: "fixture".into(),
+        head_sha: "fixture".into(),
+        base_ref: "fixture".into(),
+        changed_files: vec!["fixture.txt".into()],
+        diff_stat: String::new(),
+        diff_excerpt: String::new(),
+    };
+    let cli = AgentCli::Antigravity;
+    let opts = ReviewGateOptions {
+        worktree_dir: &worktree,
+        repo_config: repo,
+        review_config: &cfg.review,
+        diff: &diff,
+        builder_cli: Some(AgentCli::Codex),
+        override_cli: None,
+        full: false,
+        ui: false,
+        no_ui: true,
+        evidence_root: None,
+        evidence_images: &[],
+        env: BTreeMap::new(),
+    };
+    let item = select_reviewers(repo, &diff.changed_files, false, false, true).remove(0);
+    let role = cfg.review.roles.get(&item.role);
+    assert_eq!(
+        choose_reviewer_cli(
+            role,
+            &cfg.review,
+            None,
+            Some(AgentCli::Codex),
+            &AgentCli::ALL
+        ),
+        cli
+    );
+    assert_eq!(
+        choose_reviewer_cli(role, &cfg.review, None, Some(cli), &AgentCli::ALL),
+        AgentCli::Codex
+    );
+    assert_eq!(
+        choose_reviewer_cli(
+            None,
+            &cfg.review,
+            None,
+            Some(AgentCli::Codex),
+            &[AgentCli::Codex, cli]
+        ),
+        cli
+    );
+    assert!(!run_review_gate(&opts).await.unwrap().ok);
+    let env = BTreeMap::from([
+        ("HOME".into(), home.display().to_string()),
+        (
+            "CODEX_HOME".into(),
+            home.join("other-profile").display().to_string(),
+        ),
+        ("PATH".into(), format!(".:{}:/usr/bin", worktree.display())),
+        ("FACTORY_PROXY_NONCE".into(), "fixture".into()),
+        ("ANTHROPIC_API_KEY".into(), "fixture".into()),
+        ("GEMINI_API_KEY".into(), "fixture".into()),
+    ]);
+    let (summary, telemetry, _) =
+        run_sandboxed_review_role(&opts, &item, cli, &Fixture, &spec, env)
+            .await
+            .unwrap();
+    assert_eq!(summary.review.unwrap().summary, "fixture");
+    assert_eq!(telemetry.model.as_deref(), Some("gemini-fixture"));
+    let usage = telemetry.usage.unwrap();
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.cached_input_tokens,
+            usage.output_tokens
+        ),
+        (12, 8, 5)
+    );
+    let (summary, _, _) = run_sandboxed_review_role(
+        &opts,
+        &item,
+        cli,
+        &factory_sandbox::DisabledBackend,
+        &spec,
+        BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+    assert!(summary.review.is_none());
 }

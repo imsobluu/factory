@@ -546,6 +546,50 @@ fn standalone_gate_uses_checkout_root_and_can_skip_holdout() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn standalone_gate_runs_antigravity_in_the_native_sandbox() {
+    if seatbelt_blocked() {
+        return;
+    }
+    let f = Fixture::new();
+    fs::write(f.repo.join("value"), "feature\n").unwrap();
+    let settings_dir = f._temp.path().join(".gemini/antigravity-cli");
+    fs::create_dir_all(&settings_dir).unwrap();
+    fs::write(settings_dir.join("settings.json"), "{}\n").unwrap();
+    script(
+        &f.executable.with_file_name("agy"),
+        r#"
+test "$1" = -p
+test "$3" = --output-format
+test "$4" = json
+test "$5" = --json-schema
+test "$7" = --disable-slash-commands
+test -z "${GEMINI_API_KEY-}${OPENAI_API_KEY-}${ANTHROPIC_API_KEY-}${FACTORY_PROXY_NONCE-}"
+grep -qx feature value
+grep -Fxq '{}' "$HOME/.gemini/antigravity-cli/settings.json"
+if ( : > forbidden-write ) 2>/dev/null; then exit 23; fi
+printf '%s\n' '{"status":"SUCCESS","response":"","structured_output":{"verdict":"PASS","summary":"Native Antigravity fixture verified","findings":[]}}'
+"#,
+    );
+    assert!(
+        f.run(&["doctor"])
+            .lines()
+            .any(|line| line.starts_with("agy") && line.ends_with("/agy"))
+    );
+    let text = f.run(&[
+        "gate",
+        "--base",
+        "HEAD",
+        "--skip-holdout",
+        "--reviewer-cli",
+        "agy",
+    ]);
+    assert!(text.contains("Native Antigravity fixture verified"));
+    assert!(text.contains("Verified tree"));
+    assert!(!f.repo.join("forbidden-write").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn seatbelt_holdout_confines_candidate_and_allows_evidence() {
     let mut f = Fixture::new();
     let home = f._temp.path();

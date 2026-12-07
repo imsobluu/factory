@@ -1,5 +1,5 @@
 //! Host credential scrubbing and the default fail-closed filesystem policy.
-use factory_core::{SandboxMode, SandboxNetwork, SandboxPolicy};
+use factory_core::{SandboxError, SandboxMode, SandboxNetwork, SandboxPolicy, SandboxSpec};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -70,6 +70,121 @@ fn env_path(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+/// Scope the official CLI's cached login to its own strict, direct turn.
+pub fn configure_antigravity(
+    spec: &mut SandboxSpec,
+    env: &mut BTreeMap<String, String>,
+) -> Result<(), SandboxError> {
+    if spec.policy.mode != SandboxMode::Strict {
+        return Err(SandboxError::Policy(
+            "Antigravity requires a strict sandbox".into(),
+        ));
+    }
+    let profile_overrides = ["CODEX_HOME", "CLAUDE_CONFIG_DIR"]
+        .into_iter()
+        .flat_map(|key| {
+            env_path(key)
+                .into_iter()
+                .chain(env.get(key).map(PathBuf::from))
+        })
+        .collect::<Vec<_>>();
+    env.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "PATH"
+                | "HOME"
+                | "USERPROFILE"
+                | "SystemRoot"
+                | "PATHEXT"
+                | "TMPDIR"
+                | "TMP"
+                | "TEMP"
+                | "LANG"
+                | "LC_ALL"
+                | "USER"
+                | "CARGO_TERM_COLOR"
+                | "CARGO_BUILD_JOBS"
+                | "FACTORY_PORT_BASE"
+        )
+    });
+    if let Some(path) = env.get_mut("PATH") {
+        let outside_worktree = std::env::split_paths(path.as_str()).filter(|dir| {
+            dir.is_absolute()
+                && !dir.starts_with(&spec.worktree)
+                && !dir
+                    .canonicalize()
+                    .is_ok_and(|real| real.starts_with(&spec.worktree))
+        });
+        *path = std::env::join_paths(outside_worktree)
+            .ok()
+            .and_then(|path| path.into_string().ok())
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| SandboxError::Policy("Antigravity requires a host PATH".into()))?;
+    }
+    spec.policy.network = SandboxNetwork::AllowOutbound;
+    let Some(home) = env.get(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) else {
+        return Ok(());
+    };
+    let home = Path::new(home).canonicalize().map_err(SandboxError::Io)?;
+    let google = home.join(".gemini");
+    let profile = google.join("antigravity-cli");
+    let settings = profile.join("settings.json");
+    let mut foreign_profiles = [".codex", ".claude", ".claude.json"]
+        .map(|dir| home.join(dir))
+        .to_vec();
+    foreign_profiles.extend(
+        profile_overrides
+            .into_iter()
+            .filter(|path| path.is_absolute()),
+    );
+    let resolved: Vec<_> = foreign_profiles
+        .iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .collect();
+    foreign_profiles.extend(resolved);
+    let foreign = |path: &PathBuf| {
+        let real = path.canonicalize();
+        foreign_profiles.iter().any(|profile| {
+            path.starts_with(profile) || real.as_ref().is_ok_and(|p| p.starts_with(profile))
+        })
+    };
+    if foreign(&spec.worktree) {
+        return Err(SandboxError::Policy(
+            "Antigravity worktree overlaps another provider profile".into(),
+        ));
+    }
+    spec.policy.writable.retain(|path| !foreign(path));
+    spec.policy.readable.retain(|path| !foreign(path));
+    // bwrap could otherwise rebind a protected config file under a masked profile.
+    spec.policy.deny_read.extend(
+        spec.policy
+            .deny_write
+            .iter()
+            .filter(|path| foreign(path))
+            .cloned(),
+    );
+    spec.policy.deny_read.extend(foreign_profiles);
+    // agy reads its own settings and uses the OS keyring directly.
+    let settings_are_local = settings.symlink_metadata().is_ok_and(|meta| {
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+            return false;
+        }
+        meta.is_file() && settings.canonicalize().ok().as_ref() == Some(&settings)
+    });
+    if settings_are_local
+        && !spec.policy.deny_read.iter().any(|path| {
+            let path = path.canonicalize().unwrap_or_else(|_| path.clone());
+            path != profile && settings.starts_with(&path)
+        })
+    {
+        spec.policy.readable.push(settings.clone());
+        spec.policy.deny_write.push(settings);
+    }
+    spec.policy.deny_read.push(google);
+    Ok(())
 }
 
 /// Build the SPEC §4 Rule 3 policy. Backends order rules by path depth (most specific wins), so a
@@ -147,6 +262,7 @@ pub fn build_default_policy(
             ".config/gh",
             ".config/glab-cli",
             ".config/gcloud",
+            ".gemini/antigravity-cli",
             ".kube",
             ".netrc",
             ".npmrc",

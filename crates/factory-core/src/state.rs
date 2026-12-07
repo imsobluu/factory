@@ -56,7 +56,7 @@ impl ExecutionOptions {
             return Err("timeout must be positive");
         }
         if diversity && self.reviewer_cli == Some(builder) {
-            return Err("cross-model review requires the opposite CLI");
+            return Err("cross-model review requires a different CLI");
         }
         Ok(())
     }

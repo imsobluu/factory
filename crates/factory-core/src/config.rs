@@ -193,17 +193,19 @@ impl ProviderAccount {
 }
 
 impl AgentCli {
-    pub fn api_key_env(self) -> &'static str {
+    pub fn api_key_env(self) -> Option<&'static str> {
         match self {
-            Self::Codex => "OPENAI_API_KEY",
-            Self::Claude => "ANTHROPIC_API_KEY",
+            Self::Codex => Some("OPENAI_API_KEY"),
+            Self::Claude => Some("ANTHROPIC_API_KEY"),
+            Self::Antigravity => None,
         }
     }
 
-    pub fn profile_env(self) -> &'static str {
+    pub fn profile_env(self) -> Option<&'static str> {
         match self {
-            Self::Codex => "CODEX_HOME",
-            Self::Claude => "CLAUDE_CONFIG_DIR",
+            Self::Codex => Some("CODEX_HOME"),
+            Self::Claude => Some("CLAUDE_CONFIG_DIR"),
+            Self::Antigravity => None,
         }
     }
 }
@@ -351,12 +353,15 @@ impl FactoryConfig {
     }
 
     pub fn parse(base: &str, local: Option<&str>) -> Result<Self, ConfigError> {
-        let mut value: toml::Value = toml::from_str(base)?;
+        let mut value = parse_config_layer(base)?;
         if let Some(local) = local {
-            merge(&mut value, toml::from_str(local)?);
+            merge(&mut value, parse_config_layer(local)?);
         }
         let cfg: Self = value.try_into()?;
         for (&cli, pool) in &cfg.accounts {
+            let prefix = cli.api_key_env().ok_or_else(|| {
+                ConfigError::Invalid("Antigravity uses its own cached CLI login".into())
+            })?;
             let mut ids = BTreeSet::new();
             let mut env_keys = BTreeSet::new();
             if pool.cooldown_sec == 0 || !(1..=32).contains(&pool.entries.len()) {
@@ -384,7 +389,6 @@ impl FactoryConfig {
                         )));
                     }
                     ProviderAccount::ApiKey { key_env, .. } => {
-                        let prefix = cli.api_key_env();
                         let key = key_env.as_deref().unwrap_or(prefix);
                         if !(key == prefix
                             || key
@@ -508,6 +512,19 @@ pub fn valid_capability_tags(tags: &[String]) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b":._+-".contains(&b))
         })
+}
+
+fn parse_config_layer(raw: &str) -> Result<toml::Value, ConfigError> {
+    let mut layer: toml::Value = toml::from_str(raw)?;
+    if let Some(builders) = layer.get_mut("builder").and_then(toml::Value::as_table_mut)
+        && let Some(settings) = builders.remove("agy")
+        && builders.insert("antigravity".into(), settings).is_some()
+    {
+        return Err(ConfigError::Invalid(
+            "duplicate Antigravity builder defaults".into(),
+        ));
+    }
+    Ok(layer)
 }
 
 fn merge(base: &mut toml::Value, local: toml::Value) {
@@ -671,6 +688,53 @@ mod tests {
         let claude = &cfg.builder[&AgentCli::Claude];
         assert_eq!(claude.model.as_deref(), Some("claude-fixture"));
         assert_eq!(claude.effort, None);
+    }
+
+    #[test]
+    fn antigravity_config_accepts_aliases_and_uses_only_the_cli_login() {
+        let base = include_str!("../../../factory.toml");
+        let local = r#"
+            [factory]
+            default_builder = 'agy'
+            [builder.antigravity]
+            model = 'gemini-fixture'
+            effort = 'high'
+            [review]
+            default_cli = 'antigravity'
+            [review.roles.change]
+            cli = 'agy'
+            model = 'gemini-review-fixture'
+            effort = 'low'
+        "#;
+        let config = FactoryConfig::parse(base, Some(local)).unwrap();
+        let cli = AgentCli::Antigravity;
+        assert_eq!(config.factory.default_builder, cli);
+        assert_eq!(config.review.default_cli, cli);
+        let role = &config.review.roles[&ReviewRole::Change];
+        assert_eq!(role.cli, Some(cli));
+        assert_eq!(role.model.as_deref(), Some("gemini-review-fixture"));
+        assert_eq!(role.effort.as_deref(), Some("low"));
+        let builder = &config.builder[&cli];
+        assert_eq!(builder.model.as_deref(), Some("gemini-fixture"));
+        assert_eq!(builder.effort.as_deref(), Some("high"));
+        let shared = config.catalog_toml().unwrap();
+        let config = FactoryConfig::parse(&shared, Some("[builder.agy]\neffort = 'low'")).unwrap();
+        assert_eq!(
+            config.builder[&cli].model.as_deref(),
+            Some("gemini-fixture")
+        );
+        assert_eq!(config.builder[&cli].effort.as_deref(), Some("low"));
+        let ambiguous = format!("{shared}\n[builder.agy]\neffort = 'low'");
+        assert!(FactoryConfig::parse(&ambiguous, None).is_err());
+        assert_eq!(serde_json::to_string(&cli).unwrap(), r#""antigravity""#);
+        assert!(
+            FactoryConfig::parse(
+                base,
+                Some("[accounts.agy]\nentries = [{ id = 'fixture', kind = 'api_key' }]")
+            )
+            .is_err()
+        );
+        assert!(FactoryConfig::parse(base, Some("[accounts.antigravity]\nentries = [{ id = 'fixture', kind = 'oauth', profile = 'fixture' }]" )).is_err());
     }
 
     #[test]
