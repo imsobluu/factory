@@ -18,10 +18,33 @@ pub struct FactoryConfig {
     pub version: u32,
     pub factory: FactoryDefaults,
     pub proxy: ProxyConfig,
+    #[serde(default, skip_serializing_if = "PricingConfig::is_empty")]
+    pub pricing: PricingConfig,
     pub server: ServerConfig,
     pub review: ReviewConfig,
     pub fleet: FleetConfig,
     pub repos: BTreeMap<String, RepoConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PricingConfig {
+    pub models: BTreeMap<String, ModelPrice>,
+}
+
+impl PricingConfig {
+    fn is_empty(&self) -> bool {
+        self.models.is_empty()
+    }
+}
+
+/// USD per million tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPrice {
+    pub input_per_mtok: f64,
+    pub cached_input_per_mtok: f64,
+    pub output_per_mtok: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,6 +235,22 @@ impl FactoryConfig {
             merge(&mut value, toml::from_str(local)?);
         }
         let cfg: Self = value.try_into()?;
+        for (model, rate) in &cfg.pricing.models {
+            if model.trim().is_empty()
+                || [
+                    rate.input_per_mtok,
+                    rate.cached_input_per_mtok,
+                    rate.output_per_mtok,
+                ]
+                .into_iter()
+                .any(|rate| !rate.is_finite() || rate < 0.0)
+                || rate.cached_input_per_mtok > rate.input_per_mtok
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "invalid pricing for model {model}"
+                )));
+            }
+        }
         if cfg.version != 2 {
             return Err(ConfigError::Invalid(format!(
                 "unsupported version {}",

@@ -80,6 +80,7 @@ fn turn(role: TurnRole) -> Turn {
         usage: UsageMetrics {
             cost_usd: 0.25,
             input_tokens: 40,
+            cached_input_tokens: 30,
             output_tokens: 5,
         },
     }
@@ -168,6 +169,132 @@ fn worker_build_id_migrates_existing_rows_and_persists_registration_updates() {
         assert_eq!(workers.len(), 1);
         assert_eq!(workers[0].registration, registration);
     }
+}
+
+#[test]
+fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
+    let f = Fixture::new();
+    let mut run = new_run("fixture");
+    run.max_attempts = 2;
+    f.store.enqueue(&run).unwrap();
+    f.store.register_worker(&worker("first", 1)).unwrap();
+    let first = f
+        .store
+        .acquire_lease(run.run_id, "first", 90)
+        .unwrap()
+        .unwrap();
+    let mut legacy = turn(TurnRole::Builder);
+    legacy.usage.cached_input_tokens = 0;
+    f.store.record_turn(&first, &legacy, &[]).unwrap();
+    f.store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE turns DROP COLUMN cached_input_tokens;
+         ALTER TABLE turns DROP COLUMN worker_id;
+         ALTER TABLE runs DROP COLUMN cached_input_tokens;
+         UPDATE turns SET created_at = unixepoch() - 91 * 86400;",
+        )
+        .unwrap();
+
+    let store = SqliteStore::open(&f.path).unwrap();
+    assert_eq!(store.turns(run.run_id).unwrap(), [legacy]);
+    let recent = turn(TurnRole::Builder);
+    for _ in 0..2 {
+        store.record_turn(&first, &recent, &[]).unwrap();
+    }
+    let mut invalid = turn(TurnRole::Builder);
+    invalid.usage.cached_input_tokens = 41;
+    assert!(store.record_turn(&first, &invalid, &[]).is_err());
+    f.expire(&first);
+    assert_eq!(store.reap_expired_leases().unwrap(), 1);
+    store.register_worker(&worker("second", 1)).unwrap();
+    let second = store
+        .acquire_lease(run.run_id, "second", 90)
+        .unwrap()
+        .unwrap();
+    let mut other = turn(TurnRole::Builder);
+    other.cli = AgentCli::Codex;
+    store.record_turn(&second, &other, &[]).unwrap();
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE turns SET created_at = unixepoch() - 8 * 86400 WHERE turn_id = ?",
+            [recent.turn_id.to_string()],
+        )
+        .unwrap();
+    store
+        .complete_run(&second, RunStatus::NoChanges, None)
+        .unwrap();
+    drop(store);
+
+    let reopened = SqliteStore::open(&f.path).unwrap();
+    assert_eq!(
+        reopened
+            .get_run(run.run_id)
+            .unwrap()
+            .unwrap()
+            .usage
+            .cached_input_tokens,
+        60
+    );
+    for (window, count, step) in [
+        (UsageWindow::Day, 1, 3600),
+        (UsageWindow::Week, 1, 86400),
+        (UsageWindow::Month, 2, 86400),
+        (UsageWindow::Quarter, 2, 86400),
+        (UsageWindow::All, 3, 86400),
+    ] {
+        let usage = reopened.get_usage(window).unwrap();
+        assert_eq!(usage.bucket_seconds, step);
+        assert_eq!(usage.totals.run_count, 1);
+        assert_eq!(usage.totals.turn_count, count);
+        assert_eq!(
+            usage
+                .buckets
+                .iter()
+                .map(|b| b.totals.turn_count)
+                .sum::<u64>(),
+            count
+        );
+        assert!(usage.buckets.iter().all(|b| b.start_at % step == 0));
+    }
+
+    let daily = reopened.get_usage(UsageWindow::Day).unwrap();
+    assert!(
+        daily
+            .buckets
+            .iter()
+            .any(|bucket| bucket.totals.turn_count == 0)
+    );
+    assert_eq!(daily.breakdowns.worker[0].name.as_deref(), Some("second"));
+    let all = reopened.get_usage(UsageWindow::All).unwrap();
+    assert_eq!(
+        (
+            all.totals.input_tokens,
+            all.totals.cached_input_tokens,
+            all.totals.output_tokens
+        ),
+        (120, 60, 15)
+    );
+    assert_eq!(all.totals.cache_hit_rate_pct, 50.0);
+    assert_eq!(all.totals.total_usd, 0.75);
+    let workers: Vec<_> = all
+        .breakdowns
+        .worker
+        .iter()
+        .map(|row| (row.name.as_deref(), row.totals.turn_count))
+        .collect();
+    assert_eq!(
+        workers,
+        [(None, 1), (Some("first"), 1), (Some("second"), 1)]
+    );
+    assert_eq!(
+        all.breakdowns.model.len(),
+        2,
+        "same model name across providers"
+    );
 }
 
 #[test]

@@ -1,6 +1,9 @@
 //! Bundled SQLite coordinator store. Each mutation is a short, synchronous transaction.
 mod db;
 mod queue;
+mod usage;
+
+pub use usage::{UsageReport, UsageWindow};
 
 use db::*;
 use factory_core::*;
@@ -476,14 +479,16 @@ impl StateStore for SqliteStore {
                 WHERE (?1 IS NULL OR repo=?1) AND updated_at>=?2 AND status NOT IN ('queued','running')", params![repo, cutoff], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?;
-        let (total_usage, builder_cost_usd, reviewer_cost_usd) =
-            tx.query_row("SELECT coalesce(sum(cost_usd),0), coalesce(sum(t.input_tokens),0),
-                coalesce(sum(t.output_tokens),0), coalesce(sum(cost_usd) FILTER(WHERE role='builder'),0),
+        let (total_usage, builder_cost_usd, reviewer_cost_usd) = tx.query_row(
+            "SELECT coalesce(sum(cost_usd),0), coalesce(sum(t.input_tokens),0),
+                coalesce(sum(t.output_tokens),0), coalesce(sum(t.cached_input_tokens),0),
+                coalesce(sum(cost_usd) FILTER(WHERE role='builder'),0),
                 coalesce(sum(cost_usd) FILTER(WHERE role<>'builder'),0)
                 FROM turns t JOIN runs USING(run_id)
-                WHERE (?1 IS NULL OR repo=?1) AND t.created_at>=?2", params![repo, cutoff], |r| {
-                Ok((usage(r, 0)?, r.get(3)?, r.get(4)?))
-            })?;
+                WHERE (?1 IS NULL OR repo=?1) AND t.created_at>=?2",
+            params![repo, cutoff],
+            |r| Ok((usage(r, 0)?, r.get(4)?, r.get(5)?)),
+        )?;
         let reviewers: BTreeMap<_, _> = list(
             &tx,
             "SELECT role, count(*), count(*) FILTER(WHERE verdict='BLOCK')
@@ -558,6 +563,9 @@ fn validate_turn(turn: &Turn, findings: &[StructuredFinding]) -> Result<()> {
     if !u.cost_usd.is_finite() || u.cost_usd < 0.0 {
         return Err(StoreError::Invalid("invalid turn cost"));
     }
+    if u.cached_input_tokens > u.input_tokens {
+        return Err(StoreError::Invalid("cached input exceeds total input"));
+    }
     if turn.verdict == Some(ReviewVerdict::Pass)
         && findings
             .iter()
@@ -605,8 +613,8 @@ fn record_turn(
     }
     db.execute(
         "INSERT INTO turns(turn_id, run_id, role, cli, model, effort, verdict, cost_usd,
-            input_tokens, output_tokens)
-            VALUES(?,?,?,?,?,?,?,?,?,?)",
+            input_tokens, output_tokens, cached_input_tokens, worker_id)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             turn_id,
             id,
@@ -617,15 +625,17 @@ fn record_turn(
             turn.verdict.map(name).transpose()?,
             u.cost_usd,
             u.input_tokens,
-            u.output_tokens
+            u.output_tokens,
+            u.cached_input_tokens,
+            lease.worker_id
         ],
     )?;
     db.execute(
         "UPDATE runs
             SET total_cost_usd=total_cost_usd+?, input_tokens=input_tokens+?,
-            output_tokens=output_tokens+?, updated_at=unixepoch()
+            output_tokens=output_tokens+?, cached_input_tokens=cached_input_tokens+?, updated_at=unixepoch()
             WHERE run_id=?",
-        params![u.cost_usd, u.input_tokens, u.output_tokens, id],
+        params![u.cost_usd, u.input_tokens, u.output_tokens, u.cached_input_tokens, id],
     )?;
     for f in findings {
         db.execute(

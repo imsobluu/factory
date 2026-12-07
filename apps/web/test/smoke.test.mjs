@@ -206,6 +206,51 @@ test('demo keeps run, proof, fleet and findings coherent across actions', async 
   assert.match(await blob.text(), /<svg/);
 });
 
+test('usage client requests the selected window and carries auth and cancellation', async (t) => {
+  const { createFactoryClient } = await vite.ssrLoadModule('/src/api/client.ts');
+  const fixture = { window: '24h', totals: { total_usd: 0.25, cached_input_tokens: 80 } };
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(fixture));
+  const controller = new AbortController();
+  const client = createFactoryClient({ baseUrl: 'http://127.0.0.1:8787/', token: 'fixture-token' });
+  assert.deepEqual(await client.usage('24h', controller.signal), fixture);
+  const [[url, init]] = fetch.mock.calls.map((call) => call.arguments);
+  assert.equal(url, 'http://127.0.0.1:8787/api/v1/usage?window=24h');
+  assert.equal(init.headers.get('authorization'), 'Bearer fixture-token');
+  assert.equal(init.signal, controller.signal);
+});
+
+test('usage dashboard renders controls, estimates, stacked tokens and fleet breakdowns', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { createDemoStore } = await vite.ssrLoadModule('/src/demo/demoStore.ts');
+  const { UsageDashboard, UsageView } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
+  const { FactoryProvider } = await vite.ssrLoadModule('/src/store/FactoryContext.tsx');
+  const report = createDemoStore().usage('24h');
+  assert.equal(report.totals.cached_input_tokens, 27000);
+  assert.equal(report.totals.run_count, 3);
+  assert.equal(report.buckets.reduce((total, row) => total + row.turn_count, 0), report.totals.turn_count);
+  const controls = renderToStaticMarkup(createElement(FactoryProvider, null,
+    createElement(UsageView, { metric: 'cost', onMetric() {} }),
+  ));
+  assert.match(controls, /Usage &amp; Spend/);
+  assert.match(controls, /aria-pressed="true">7d/);
+  assert.match(controls, /24h.*30d.*90d/);
+  assert.match(controls, /aria-keyshortcuts="C".*aria-keyshortcuts="T".*disabled=""[^>]*>Limits/);
+  const render = (metric) => renderToStaticMarkup(createElement(UsageDashboard, { report, metric }));
+  const cost = render('cost');
+  assert.match(cost, /Estimated API-Equivalent Cost/);
+  assert.match(cost, /\$1\.27/);
+  assert.match(cost, /Estimated cost over time/);
+  const tokens = render('tokens');
+  assert.match(tokens, /Tokens over time/);
+  assert.ok(tokens.includes(`Cached input ${new Intl.NumberFormat().format(27000)}`));
+  assert.match(tokens, /Cache Hit Rate/);
+  for (const label of ['Provider', 'Model', 'Repository', 'Worker']) {
+    assert.match(tokens, new RegExp(`<caption[^>]*>${label}</caption>`));
+  }
+  assert.match(tokens, /aria-label="[^"]+ UTC, [^"]+ tokens"/);
+});
+
 test('worker rollout compares full build IDs and handles missing versions', async () => {
   const { workerRollout } = await vite.ssrLoadModule('/src/lib/format.ts');
   const target = '1234567abc';

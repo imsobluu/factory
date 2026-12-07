@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS runs (
     assigned_worker_id TEXT REFERENCES workers(worker_id),
     created_at INTEGER NOT NULL DEFAULT(unixepoch()), updated_at INTEGER NOT NULL DEFAULT(unixepoch()),
     verified_tree_sha TEXT, proof_packet_json TEXT,
-    total_cost_usd REAL NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0
+    total_cost_usd REAL NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_input_tokens INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX IF NOT EXISTS runs_queue ON runs(status, created_at);
 CREATE INDEX IF NOT EXISTS runs_repo ON runs(repo, created_at DESC);
@@ -29,7 +30,9 @@ CREATE TABLE IF NOT EXISTS turns (
     turn_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs, role TEXT NOT NULL,
     cli TEXT NOT NULL, model TEXT NOT NULL, effort TEXT, verdict TEXT,
     cost_usd REAL NOT NULL CHECK(cost_usd>=0), input_tokens INTEGER NOT NULL CHECK(input_tokens>=0),
-    output_tokens INTEGER NOT NULL CHECK(output_tokens>=0), created_at INTEGER NOT NULL DEFAULT(unixepoch())
+    output_tokens INTEGER NOT NULL CHECK(output_tokens>=0), created_at INTEGER NOT NULL DEFAULT(unixepoch()),
+    cached_input_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cached_input_tokens BETWEEN 0 AND input_tokens),
+    worker_id TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS turns_run ON turns(run_id);
 CREATE TABLE IF NOT EXISTS findings (

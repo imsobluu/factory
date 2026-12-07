@@ -100,7 +100,10 @@ pub struct ProxyHandle {
 #[derive(Debug, Default, Copy, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageMetrics {
     pub cost_usd: f64,
+    /// Total input, including cache reads and writes.
     pub input_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
     pub output_tokens: u64,
 }
 

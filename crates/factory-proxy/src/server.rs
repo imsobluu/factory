@@ -11,7 +11,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, post},
 };
-use factory_core::{BudgetPolicy, ProxyConfig, ProxyHandle, SandboxNetwork, UsageMetrics, Uuid};
+use factory_core::{
+    BudgetPolicy, CliTokenUsage, FactoryConfig, ProxyHandle, SandboxNetwork, UsageMetrics, Uuid,
+};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{
@@ -77,13 +79,14 @@ impl ProxyConfigRuntime {
     }
 
     /// From `[proxy]` config plus the host's `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`.
-    pub fn from_config(config: &ProxyConfig, budget: BudgetPolicy) -> Self {
+    pub fn from_config(config: &FactoryConfig, budget: BudgetPolicy) -> Self {
         let key = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         Self {
             openai_api_key: key("OPENAI_API_KEY"),
             anthropic_api_key: key("ANTHROPIC_API_KEY"),
             budget,
-            ..Self::new(config.bind)
+            pricing: PricingTable::from_config(&config.pricing),
+            ..Self::new(config.proxy.bind)
         }
     }
 }
@@ -109,6 +112,7 @@ struct ProxyState {
 struct Ledger {
     settled: UsageMetrics,
     reserved: f64,
+    last_model: Option<String>,
 }
 
 /// USD held for one in-flight request. Dropping it without `settle`/`release` keeps the hold as
@@ -122,14 +126,13 @@ struct Reservation {
 
 impl Reservation {
     /// Replace the hold with the metered cost (at least the hold when `floor`).
-    fn settle(mut self, model: &str, input: u64, output: u64, floor: bool) {
+    fn settle(mut self, model: &str, tokens: &CliTokenUsage, floor: bool) {
         self.done = true;
-        let mut cost = self.state.pricing.cost_usd(model, input, output);
+        let mut usage = self.state.pricing.cli_usage(model, tokens);
         if floor {
-            cost = cost.max(self.amount);
+            usage.cost_usd = usage.cost_usd.max(self.amount);
         }
-        self.state
-            .apply(self.provider, model, input, output, cost, self.amount);
+        self.state.apply(self.provider, model, usage, self.amount);
     }
     /// Nothing billable happened (transport error, non-metered response).
     fn release(mut self) {
@@ -186,30 +189,29 @@ impl ProxyState {
     fn forfeit(&self, provider: Provider, amount: f64) {
         if amount > 0.0 {
             tracing::warn!(usd = amount, "upstream usage missing; charging reservation");
-            self.apply(provider, "unmetered", 0, 0, amount, amount);
+            self.apply(
+                provider,
+                "unmetered",
+                UsageMetrics {
+                    cost_usd: amount,
+                    ..Default::default()
+                },
+                amount,
+            );
         }
     }
 
-    fn apply(
-        &self,
-        provider: Provider,
-        model: &str,
-        input: u64,
-        output: u64,
-        cost: f64,
-        held: f64,
-    ) {
-        let turn = UsageMetrics {
-            cost_usd: cost,
-            input_tokens: input,
-            output_tokens: output,
-        };
+    fn apply(&self, provider: Provider, model: &str, turn: UsageMetrics, held: f64) {
         {
             let mut l = self.ledger();
             l.reserved = (l.reserved - held).max(0.0);
             l.settled.cost_usd += turn.cost_usd;
             l.settled.input_tokens += turn.input_tokens;
+            l.settled.cached_input_tokens += turn.cached_input_tokens;
             l.settled.output_tokens += turn.output_tokens;
+            if !matches!(model, "" | "unmetered" | "unknown") {
+                l.last_model = Some(model.to_owned());
+            }
         }
         if let Some(hook) = &self.usage_hook {
             hook(&TurnUsage {
@@ -270,7 +272,7 @@ struct SseMeter {
     reservation: Option<Reservation>,
     model: Option<String>,
     line: Vec<u8>,
-    usage: Option<(u64, u64)>,
+    usage: Option<CliTokenUsage>,
     /// Saw the provider's end-of-stream event, so `usage` is final.
     complete: bool,
 }
@@ -309,10 +311,22 @@ impl SseMeter {
             if self.model.is_none() {
                 self.model = extract_model(&v);
             }
-            if let Some((i, o)) = extract_usage(&v) {
+            if let Some(tokens) = extract_usage(&v) {
                 // Anthropic reports input at message_start and cumulative output at message_delta.
-                let (pi, po) = self.usage.unwrap_or_default();
-                self.usage = Some((pi.max(i), po.max(o)));
+                let usage = self.usage.get_or_insert_default();
+                usage.input_tokens = usage.input_tokens.max(tokens.input_tokens);
+                usage.cached_input_tokens =
+                    usage.cached_input_tokens.max(tokens.cached_input_tokens);
+                usage.cache_creation_input_tokens = usage
+                    .cache_creation_input_tokens
+                    .max(tokens.cache_creation_input_tokens);
+                usage.cache_creation_1h_input_tokens = usage
+                    .cache_creation_1h_input_tokens
+                    .max(tokens.cache_creation_1h_input_tokens);
+                usage.cache_creation_12h_input_tokens = usage
+                    .cache_creation_12h_input_tokens
+                    .max(tokens.cache_creation_12h_input_tokens);
+                usage.output_tokens = usage.output_tokens.max(tokens.output_tokens);
             }
         }
     }
@@ -322,11 +336,10 @@ impl Drop for SseMeter {
     fn drop(&mut self) {
         // Without usage the reservation drops unsettled and is kept as spend; a stream cut short
         // after partial usage is charged at least the reservation.
-        if let (Some(r), Some((i, o))) = (self.reservation.take(), self.usage) {
+        if let (Some(r), Some(tokens)) = (self.reservation.take(), self.usage) {
             r.settle(
                 self.model.as_deref().unwrap_or("unknown"),
-                i,
-                o,
+                &tokens,
                 !self.complete,
             );
         }
@@ -526,9 +539,9 @@ async fn forward(
         };
         let parsed = serde_json::from_slice::<Value>(&bytes).ok();
         match parsed.as_ref().and_then(extract_usage) {
-            Some((i, o)) => {
+            Some(tokens) => {
                 let model = request_model.or_else(|| parsed.as_ref().and_then(extract_model));
-                reservation.settle(model.as_deref().unwrap_or("unknown"), i, o, false);
+                reservation.settle(model.as_deref().unwrap_or("unknown"), &tokens, false);
             }
             // Complete non-streaming bodies without usage (errors, model lists) are not billed.
             None => reservation.release(),
@@ -641,6 +654,10 @@ impl ProxyServer {
 
     pub fn usage(&self) -> UsageMetrics {
         self.state.usage()
+    }
+
+    pub fn last_model(&self) -> Option<String> {
+        self.state.ledger().last_model.clone()
     }
 
     /// Network policy restricting a sandbox to this proxy.

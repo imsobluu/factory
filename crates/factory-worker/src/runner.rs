@@ -1,6 +1,8 @@
 use crate::{remote::RemoteAttempt, repro::assertion, *};
 use factory_core::*;
-use factory_proxy::{FeatureMapTool, ProxyConfigRuntime, ProxyServer, RepoInfoTool, ToolScope};
+use factory_proxy::{
+    FeatureMapTool, PricingTable, ProxyConfigRuntime, ProxyServer, RepoInfoTool, ToolScope,
+};
 use factory_sandbox::{
     BuildSemaphore, build_default_policy, build_tool_env, default_backend, hydrate_worktree,
 };
@@ -508,6 +510,7 @@ impl Task<'_> {
                 spent_usd: spent,
                 spec: &self.spec,
                 proxy_server: self.proxy.as_ref(),
+                pricing: &PricingTable::from_config(&self.opts.config.pricing),
                 tool_env: &self.backend.env,
                 log_path: &self.dir.join(format!("turn-{id}.log")),
                 timeout: self.opts.timeout,
@@ -684,7 +687,7 @@ async fn pipeline(
             .options
             .budget
             .remaining(spent_usd(store, run.run_id, remote)?);
-        let mut cfg = ProxyConfigRuntime::from_config(&opts.config.proxy, budget);
+        let mut cfg = ProxyConfigRuntime::from_config(&opts.config, budget);
         cfg.tool_scope = ToolScope::for_blueprint(run.blueprint, &opts.config.proxy)?;
         cfg.tools.push(Arc::new(RepoInfoTool::new(&run.repo, repo)));
         if let Some(map) = &map {
@@ -1201,6 +1204,7 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
         let evidence = evidence.clone();
         let builder = run.builder;
         let upstream = t.proxy.as_ref().map(ProxyServer::handle);
+        let pricing = PricingTable::from_config(&t.opts.config.pricing);
         jobs.spawn(async move {
             // Per-role meters forward to the run-wide proxy so concurrent requests share its cap.
             let meter = if let Some(parent) = upstream {
@@ -1209,6 +1213,7 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                 config.anthropic_upstream = format!("http://{}/anthropic", parent.listen_addr);
                 config.openai_api_key = Some(parent.nonce.clone());
                 config.anthropic_api_key = Some(parent.nonce);
+                config.pricing = pricing.clone();
                 Some(ProxyServer::start(config).await?)
             } else {
                 None
@@ -1236,15 +1241,17 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                 .ok_or_else(|| WorkerError::Invalid("missing review role".into()))?;
             let rc = config.roles.get(&role);
             let telemetry = telemetry.remove(&role).unwrap_or_default();
-            let model = telemetry
-                .model
+            let model = meter
+                .as_ref()
+                .and_then(ProxyServer::last_model)
+                .or(telemetry.model)
                 .or_else(|| rc.and_then(|c| c.model.clone()))
                 .unwrap_or_default();
             let usage = meter.as_ref().map(ProxyServer::usage).unwrap_or_else(|| {
                 telemetry
                     .usage
                     .as_ref()
-                    .map(|tokens| factory_proxy::PricingTable::default().cli_usage(&model, tokens))
+                    .map(|tokens| pricing.cli_usage(&model, tokens))
                     .unwrap_or_default()
             });
             if let Some(meter) = meter {

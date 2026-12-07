@@ -198,6 +198,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/runs/{run_id}/complete", post(complete))
         .route("/api/v1/runs/{run_id}/cancel", post(cancel))
         .route("/api/v1/stats", get(stats))
+        .route("/api/v1/usage", get(usage))
         .route("/api/v1/findings", get(findings))
         .route("/api/v1/intake/{source}", post(intake::intake))
         .route("/api/v1/events/stream", get(event_stream))

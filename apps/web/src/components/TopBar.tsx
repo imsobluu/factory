@@ -8,7 +8,7 @@ import {
 } from '../lib/format';
 import { useFactory } from '../store/FactoryContext';
 
-type View = 'runs' | 'fleet' | 'compaction';
+type View = 'runs' | 'fleet' | 'compaction' | 'usage';
 
 export interface TopBarProps {
   activeView: View;
@@ -184,6 +184,9 @@ export function TopBar({
               )}
             </span>
           </>
+        )}
+        {activeView === 'usage' && (
+          <span data-tauri-drag-region className="text-[13px] font-medium text-fg">Usage</span>
         )}
         {activeView === 'compaction' && (
           <>

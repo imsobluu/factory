@@ -431,7 +431,7 @@ impl Local {
             }
             Some(
                 factory_proxy::ProxyServer::start(factory_proxy::ProxyConfigRuntime::from_config(
-                    &self.config.proxy,
+                    &self.config,
                     Default::default(),
                 ))
                 .await?,

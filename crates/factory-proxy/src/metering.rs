@@ -1,5 +1,6 @@
 //! Token usage extraction and USD pricing.
-use factory_core::{CliTokenUsage, UsageMetrics};
+pub use factory_core::ModelPrice;
+use factory_core::{CliTokenUsage, PricingConfig, UsageMetrics};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -18,17 +19,11 @@ pub struct TurnUsage {
     pub usage: UsageMetrics,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ModelPrice {
-    pub input_per_mtok: f64,
-    pub output_per_mtok: f64,
-}
-
 /// Longest-prefix model pricing in USD per million tokens. Unknown models are charged at the most
 /// expensive listed rate so budgets fail safe.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PricingTable {
-    entries: Vec<(String, ModelPrice)>,
+    entries: Vec<(String, ModelPrice, bool)>,
 }
 
 impl Default for PricingTable {
@@ -51,6 +46,12 @@ impl Default for PricingTable {
             ("claude-sonnet-4", 3.0, 15.0),
             ("claude-haiku-5-5", 0.10, 0.50),
             ("claude-haiku-4-5", 1.0, 5.0),
+            ("gpt-6.2-astra", 8.0, 40.0),
+            ("gpt-6.2-sol", 2.0, 10.0),
+            ("gpt-6.1-sol", 2.0, 10.0),
+            ("gpt-6.1-terra", 1.0, 5.0),
+            ("gpt-6-astra", 10.0, 50.0),
+            ("gpt-6-luna", 0.10, 0.50),
             ("gpt-5-mini", 0.25, 2.0),
             ("gpt-5-nano", 0.05, 0.40),
             ("gpt-5", 1.25, 10.0),
@@ -63,12 +64,23 @@ impl Default for PricingTable {
             entries: table
                 .iter()
                 .map(|&(m, i, o)| {
+                    let cache_multiplier = match m {
+                        "claude-fable-5-2" | "claude-mythos-5-2" | "claude-fable-5-1"
+                        | "claude-mythos-5-1" => 0.025,
+                        "claude-opus-5-5" | "claude-sonnet-5-5" | "gpt-6.2-astra"
+                        | "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra" => 0.05,
+                        "gpt-4.1" | "o3" | "o4-mini" => 0.25,
+                        "gpt-4o" => 0.5,
+                        _ => 0.1,
+                    };
                     (
                         m.to_string(),
                         ModelPrice {
                             input_per_mtok: i,
+                            cached_input_per_mtok: i * cache_multiplier,
                             output_per_mtok: o,
                         },
+                        false,
                     )
                 })
                 .collect(),
@@ -77,79 +89,114 @@ impl Default for PricingTable {
 }
 
 impl PricingTable {
+    pub fn from_config(config: &PricingConfig) -> Self {
+        let mut table = Self::default();
+        for (model, rate) in &config.models {
+            table.set(model, *rate);
+        }
+        table
+    }
+
     pub fn set(&mut self, model_prefix: impl Into<String>, price: ModelPrice) {
         let prefix = model_prefix.into();
-        self.entries.retain(|(p, _)| *p != prefix);
-        self.entries.push((prefix, price));
+        self.entries.retain(|(p, _, _)| *p != prefix);
+        self.entries.push((prefix, price, true));
+    }
+
+    fn matching_price(&self, model: &str) -> Option<&(String, ModelPrice, bool)> {
+        let leaf = model.rsplit('/').next().unwrap_or(model);
+        self.entries
+            .iter()
+            .filter(|(p, _, _)| model.starts_with(p.as_str()) || leaf.starts_with(p.as_str()))
+            .max_by_key(|(p, _, _)| p.len())
     }
 
     pub fn price(&self, model: &str) -> ModelPrice {
-        let model = model.rsplit('/').next().unwrap_or(model);
-        self.entries
-            .iter()
-            .filter(|(p, _)| model.starts_with(p.as_str()))
-            .max_by_key(|(p, _)| p.len())
-            .or_else(|| {
-                self.entries
-                    .iter()
-                    .max_by(|a, b| a.1.output_per_mtok.total_cmp(&b.1.output_per_mtok))
-            })
-            .map(|(_, price)| *price)
-            .unwrap_or(ModelPrice {
-                input_per_mtok: 0.0,
-                output_per_mtok: 0.0,
-            })
+        if let Some((_, price, _)) = self.matching_price(model) {
+            return *price;
+        }
+        let mut fallback = ModelPrice {
+            input_per_mtok: 0.0,
+            cached_input_per_mtok: 0.0,
+            output_per_mtok: 0.0,
+        };
+        for (_, rate, _) in &self.entries {
+            fallback.input_per_mtok = fallback.input_per_mtok.max(rate.input_per_mtok);
+            fallback.output_per_mtok = fallback.output_per_mtok.max(rate.output_per_mtok);
+        }
+        fallback.cached_input_per_mtok = fallback.input_per_mtok;
+        fallback
     }
 
     pub fn cost_usd(&self, model: &str, input_tokens: u64, output_tokens: u64) -> f64 {
-        let p = self.price(model);
-        (input_tokens as f64 * p.input_per_mtok + output_tokens as f64 * p.output_per_mtok) / 1e6
+        self.cli_usage(
+            model,
+            &CliTokenUsage {
+                input_tokens,
+                output_tokens,
+                ..Default::default()
+            },
+        )
+        .cost_usd
     }
 
     /// Price CLI usage while preserving total input tokens, including cache hits.
     pub fn cli_usage(&self, model: &str, tokens: &CliTokenUsage) -> UsageMetrics {
-        let cost_usd = tokens.total_cost_usd.unwrap_or_else(|| {
-            let model_name = model.rsplit('/').next().unwrap_or(model);
-            let cached_multiplier = if model_name.starts_with("gpt-5") {
-                0.1
-            } else if ["gpt-4.1", "o3", "o4-mini"]
-                .iter()
-                .any(|prefix| model_name.starts_with(prefix))
-            {
-                0.25
-            } else if model_name.starts_with("gpt-4o") {
-                0.5
-            } else {
-                1.0
-            };
-            let price = self.price(model);
-            let cached = tokens.cached_input_tokens.min(tokens.input_tokens);
-            let input_usd_per_mtok = (tokens.input_tokens - cached) as f64 * price.input_per_mtok;
-            let cached_usd_per_mtok = cached as f64 * price.input_per_mtok * cached_multiplier;
-            let output_usd_per_mtok = tokens.output_tokens as f64 * price.output_per_mtok;
-            (input_usd_per_mtok + cached_usd_per_mtok + output_usd_per_mtok) / 1e6
-        });
+        let overridden = self
+            .matching_price(model)
+            .is_some_and(|(_, _, custom)| *custom);
+        let cached = tokens.cached_input_tokens.min(tokens.input_tokens);
+        let cost_usd = tokens
+            .total_cost_usd
+            .filter(|_| !overridden)
+            .unwrap_or_else(|| {
+                let price = self.price(model);
+                let uncached = tokens.input_tokens - cached;
+                let writes = tokens.cache_creation_input_tokens.min(uncached);
+                let hour = tokens.cache_creation_1h_input_tokens.min(writes);
+                let twelve_hours = tokens.cache_creation_12h_input_tokens.min(writes - hour);
+                let input_usd_per_mtok = ((uncached - writes) as f64
+                    + (writes - hour - twelve_hours) as f64 * 1.25
+                    + hour as f64 * 2.0
+                    + twelve_hours as f64 * 2.5)
+                    * price.input_per_mtok;
+                let cached_usd_per_mtok = cached as f64 * price.cached_input_per_mtok;
+                let output_usd_per_mtok = tokens.output_tokens as f64 * price.output_per_mtok;
+                (input_usd_per_mtok + cached_usd_per_mtok + output_usd_per_mtok) / 1e6
+            });
         UsageMetrics {
             input_tokens: tokens.input_tokens,
+            cached_input_tokens: cached,
             output_tokens: tokens.output_tokens,
             cost_usd,
         }
     }
 }
 
-/// `(input, output)` tokens from an OpenAI (chat/responses) or Anthropic JSON body or SSE event.
-// ponytail: Anthropic cache read/write tokens are charged at the full input rate (over-estimates
-// cost, never under). Split them out if exact cache pricing matters.
-pub fn extract_usage(v: &Value) -> Option<(u64, u64)> {
+/// Tokens from an OpenAI (chat/responses) or Anthropic JSON body or SSE event.
+pub fn extract_usage(v: &Value) -> Option<CliTokenUsage> {
     let usage = [&v["usage"], &v["response"]["usage"], &v["message"]["usage"]]
         .into_iter()
         .find(|u| u.is_object())?;
     let n = |k: &str| usage[k].as_u64().unwrap_or(0);
-    let input = n("input_tokens").max(n("prompt_tokens"))
-        + n("cache_creation_input_tokens")
-        + n("cache_read_input_tokens");
-    let output = n("output_tokens").max(n("completion_tokens"));
-    Some((input, output))
+    let input_tokens = n("input_tokens").max(n("prompt_tokens"));
+    let cached_input_tokens = [
+        &usage["input_tokens_details"],
+        &usage["prompt_tokens_details"],
+    ]
+    .into_iter()
+    .find_map(|details| details["cached_tokens"].as_u64())
+    .unwrap_or(0)
+    .min(input_tokens);
+    let mut tokens = CliTokenUsage {
+        input_tokens,
+        cached_input_tokens,
+        output_tokens: n("output_tokens").max(n("completion_tokens")),
+        ..Default::default()
+    };
+    tokens.add_claude_cache(usage)?;
+    tokens.set_openai_cache_writes(&usage["input_tokens_details"]);
+    Some(tokens)
 }
 
 pub fn extract_model(v: &Value) -> Option<String> {
@@ -201,11 +248,78 @@ truncated line
     #[test]
     fn extracts_all_usage_shapes() {
         let chat = json!({"usage": {"prompt_tokens": 10, "completion_tokens": 5}});
-        let responses = json!({"type": "response.completed", "response": {"usage": {"input_tokens": 7, "output_tokens": 3}}});
-        let start = json!({"type": "message_start", "message": {"usage": {"input_tokens": 4, "cache_read_input_tokens": 6, "output_tokens": 1}}});
-        assert_eq!(extract_usage(&chat), Some((10, 5)));
-        assert_eq!(extract_usage(&responses), Some((7, 3)));
-        assert_eq!(extract_usage(&start), Some((10, 1)));
+        let responses = json!({"type": "response.completed", "response": {"usage": {"input_tokens": 7, "input_tokens_details": {"cached_tokens": 5}, "output_tokens": 3}}});
+        let start = json!({"type": "message_start", "message": {"usage": {"input_tokens": 4, "cache_read_input_tokens": 6, "cache_creation_input_tokens": null, "output_tokens": 1}}});
+        let counts = |value| {
+            let usage = extract_usage(value).unwrap();
+            (
+                usage.input_tokens,
+                usage.cached_input_tokens,
+                usage.output_tokens,
+            )
+        };
+        assert_eq!(counts(&chat), (10, 0, 5));
+        assert_eq!(counts(&responses), (7, 5, 3));
+        assert_eq!(counts(&start), (10, 6, 1));
         assert_eq!(extract_usage(&json!({"type": "ping"})), None);
+    }
+
+    #[test]
+    fn prices_responses_cache_reads_and_writes_separately() {
+        let value = json!({"type": "response.completed", "response": {"model": "gpt-6.2-sol", "usage": {
+            "input_tokens": 12_000, "output_tokens": 500, "input_tokens_details": {
+                "cached_tokens": 4000, "cache_write_tokens": 7000,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 3000, "ttl_12h_tokens": 4000}
+            }
+        }}});
+        let cost =
+            PricingTable::default().cli_usage("gpt-6.2-sol", &extract_usage(&value).unwrap());
+        assert_eq!(
+            (cost.input_tokens, cost.cached_input_tokens),
+            (12_000, 4000)
+        );
+        assert!((cost.cost_usd - 0.0349).abs() < 1e-12);
+    }
+
+    #[test]
+    fn configured_prices_apply_to_proxy_and_cli_estimates() {
+        let base = include_str!("../../../factory.toml");
+        let section = "[pricing.models.claude-sonnet-5-fixture]
+            input_per_mtok = 4.0
+            cached_input_per_mtok = 0.5
+            output_per_mtok = 12.0";
+        let config = factory_core::FactoryConfig::parse(base, Some(section)).unwrap();
+        assert_eq!(
+            factory_core::FactoryConfig::parse(base, None)
+                .unwrap()
+                .pricing
+                .models
+                .len(),
+            0
+        );
+        for invalid in ["-1.0", "nan", "inf", "4.5"] {
+            assert!(
+                factory_core::FactoryConfig::parse(
+                    base,
+                    Some(&section.replace("= 0.5", &format!("= {invalid}")))
+                )
+                .is_err()
+            );
+        }
+        let pricing = PricingTable::from_config(&config.pricing);
+        let value = json!({"usage": {"input_tokens": 20, "cache_read_input_tokens": 70,
+            "cache_creation_input_tokens": 10, "output_tokens": 5}, "total_cost_usd": 1.0});
+        let model = "anthropic/claude-sonnet-5-fixture-extra";
+        let api = pricing.cli_usage(model, &extract_usage(&value).unwrap());
+        let cli = pricing.cli_usage(
+            model,
+            &factory_core::claude_cli_telemetry(&value).usage.unwrap(),
+        );
+        assert_eq!(api, cli);
+        assert_eq!(
+            (api.input_tokens, api.cached_input_tokens, api.output_tokens),
+            (100, 70, 5)
+        );
+        assert!((api.cost_usd - 0.000225).abs() < 1e-12);
     }
 }
