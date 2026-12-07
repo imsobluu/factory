@@ -1,6 +1,7 @@
 //! Coordinator HTTP/SSE server: run queue, TTL leases, webhook intake and the embedded Proof UI.
 mod assets;
 mod auth;
+mod config;
 mod holdouts;
 mod intake;
 mod reaper;
@@ -56,8 +57,12 @@ struct Catalog {
 }
 
 impl ConfigSnapshot {
-    fn load(root: &std::path::Path) -> Result<Self, ConfigError> {
-        let (shared, effective) = FactoryConfig::load_catalog(root)?;
+    fn from_base(
+        root: &std::path::Path,
+        base: &str,
+        shared: &FactoryConfig,
+    ) -> Result<Self, ConfigError> {
+        let effective = FactoryConfig::load_with_base(root, base)?;
         let body = shared.catalog_toml()?;
         if body.len() > MAX_CATALOG_BYTES {
             return Err(ConfigError::Invalid("oversized coordinator catalog".into()));
@@ -76,6 +81,7 @@ impl ConfigSnapshot {
 pub struct AppState {
     pub store: Arc<SqliteStore>,
     config: Arc<watch::Sender<Arc<ConfigSnapshot>>>,
+    config_source: Option<Arc<config::Source>>,
     /// `<runs_dir>/<repo>-<run_id>/evidence/<file>` is served by the evidence endpoint.
     pub runs_dir: Arc<PathBuf>,
     pub server_token: Option<Arc<str>>,
@@ -105,6 +111,7 @@ impl AppState {
                 }))
                 .0,
             ),
+            config_source: None,
             runs_dir: Arc::new(runs_dir),
             // An empty token would accept `Authorization: Bearer `.
             server_token: server_token
@@ -177,7 +184,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/status", get(status))
         .route("/api/v1/release", get(release::manifest))
         .route("/api/v1/release/{version}/{asset}", get(release::asset))
-        .route("/api/v1/config", get(config_catalog))
+        .route("/api/v1/config", get(config_catalog).put(config::save))
+        .route("/api/v1/config/raw", get(config::raw))
+        .route("/api/v1/config/validate", post(config::validate))
         .route("/api/v1/holdouts/{repo}", get(holdouts::get))
         .route("/api/v1/workers", get(workers))
         .route("/api/v1/workers/register", post(register_worker))
@@ -289,10 +298,11 @@ pub async fn start_server(opts: ServerOptions) -> Result<ServerHandle, ServerErr
         .transpose()?
         .map(Arc::new);
     state.drain_file = opts.drain_file.map(Arc::new);
-    if let Some(root) = &opts.config_root {
-        state
-            .config
-            .send_replace(Arc::new(ConfigSnapshot::load(root)?));
+    if let Some(root) = opts.config_root {
+        let allow_writes = opts.bind.ip().is_loopback() || state.server_token.is_some();
+        let source = Arc::new(config::Source::new(root, allow_writes));
+        source.reload(&state)?;
+        state.config_source = Some(source);
     }
     let listener = TcpListener::bind(opts.bind)
         .await
@@ -306,8 +316,8 @@ pub async fn start_server(opts: ServerOptions) -> Result<ServerHandle, ServerErr
         state.shutdown.subscribe(),
     );
     let mut stop = state.shutdown.subscribe();
-    let config_watch = opts.config_root.map(|root| {
-        let config = state.config.clone();
+    let config_watch = state.config_source.clone().map(|source| {
+        let state = state.clone();
         let mut shutdown = state.shutdown.subscribe();
         tokio::spawn(async move {
             let mut warned = false;
@@ -316,12 +326,10 @@ pub async fn start_server(opts: ServerOptions) -> Result<ServerHandle, ServerErr
                     _ = shutdown.wait_for(|stop| *stop) => break,
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
-                let root = root.clone();
-                match tokio::task::spawn_blocking(move || ConfigSnapshot::load(&root)).await {
-                    Ok(Ok(snapshot)) => {
-                        config.send_replace(Arc::new(snapshot));
-                        warned = false;
-                    }
+                let source = source.clone();
+                let state = state.clone();
+                match tokio::task::spawn_blocking(move || source.reload(&state)).await {
+                    Ok(Ok(())) => warned = false,
                     _ if !warned => {
                         tracing::warn!(
                             "coordinator config reload failed; retaining previous configuration"

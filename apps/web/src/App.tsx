@@ -2,6 +2,7 @@ import { AlertTriangle, KeyRound, Sparkles } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { CommandPalette } from './components/CommandPalette';
 import { CompactionView } from './components/CompactionView';
+import { ConfigView } from './components/ConfigView';
 import { FleetView } from './components/FleetView';
 import { NewRunComposer } from './components/NewRunComposer';
 import { RunInspector } from './components/RunInspector';
@@ -24,9 +25,7 @@ import {
   updateTrayStatus,
 } from './lib/desktop';
 import { FactoryProvider, useFactory } from './store/FactoryContext';
-import type { BlueprintKind, RiskTier, UsageTab } from './types/factory';
-
-type ActiveView = 'runs' | 'fleet' | 'compaction' | 'usage';
+import type { ActiveView, BlueprintKind, RiskTier, UsageTab } from './types/factory';
 
 interface ComposerDraft {
   repo?: string;
@@ -311,6 +310,7 @@ function WorkspaceShell({
               <FleetView onOpenNewRun={() => openNewRun(null)} />
             )}
             {activeView === 'usage' && <UsageView tab={usageTab} onTab={setUsageTab} />}
+            <ConfigView key={coordinatorUrl} active={activeView === 'config'} />
             {activeView === 'compaction' && (
               <CompactionView
                 initialRepo={compactionRepo}

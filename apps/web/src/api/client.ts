@@ -1,5 +1,6 @@
 import type {
-  CancelResponse, ConfigCatalog, EnqueuePayload, FindingsQuery, FindingsResponse, Health,
+  CancelResponse, ConfigCatalog, ConfigDiagnostic, ConfigValidation, EditableConfig, EnqueuePayload,
+  FindingsQuery, FindingsResponse, Health,
   PlanResponse, ProofPacket, RunDetail, RunsQuery, RunSummary, Stats, StatsQuery, Status, Worker,
   LimitsReport, UsageProvider, UsageReport, UsageWindow,
 } from '../types/factory';
@@ -29,7 +30,7 @@ export interface FactoryClientOptions {
 }
 
 export class ApiError extends Error {
-  constructor(public readonly status: number, message: string) {
+  constructor(public readonly status: number, message: string, public readonly errors?: ConfigDiagnostic[]) {
     super(message);
     this.name = 'ApiError';
   }
@@ -69,21 +70,29 @@ export function createFactoryClient({ baseUrl = '', token }: FactoryClientOption
     const fallback = `${response.status} ${response.statusText}`.trim();
     const text = await response.text();
     let detail = text.slice(0, 220) || fallback;
+    let diagnostics: ConfigDiagnostic[] | undefined;
     try {
       const error: unknown = JSON.parse(text);
       detail = fallback;
       if (error && typeof error === 'object') {
         if ('error' in error && typeof error.error === 'string') detail = error.error;
         else if ('message' in error && typeof error.message === 'string') detail = error.message;
+        if ('errors' in error && Array.isArray(error.errors)) diagnostics = error.errors;
       }
     } catch {
       // Axum can return plain text for request extraction errors.
     }
-    throw new ApiError(response.status, detail);
+    throw new ApiError(response.status, detail, diagnostics);
   }
 
   async function json<T>(path: string, init?: RequestInit): Promise<T> {
     return (await request(path, init)).json();
+  }
+
+  async function editableConfig(path: string, init?: RequestInit): Promise<EditableConfig> {
+    const response = await request(path, init);
+    const config: Omit<EditableConfig, 'etag'> = await response.json();
+    return { ...config, etag: response.headers.get('etag') };
   }
 
   return {
@@ -94,6 +103,11 @@ export function createFactoryClient({ baseUrl = '', token }: FactoryClientOption
       const response = await request('/config', { signal }, 'application/toml');
       return { toml: await response.text(), etag: response.headers.get('etag') };
     },
+    editableConfig: (signal?: AbortSignal) => editableConfig('/config/raw', { signal, cache: 'no-store' }),
+    validateConfig: (toml: string, signal?: AbortSignal) =>
+      json<ConfigValidation>('/config/validate', { method: 'POST', body: JSON.stringify({ toml }), signal }),
+    saveConfig: (toml: string, etag: string, signal?: AbortSignal) =>
+      editableConfig('/config', { method: 'PUT', headers: { 'If-Match': etag }, body: JSON.stringify({ toml }), signal }),
     workers: (signal?: AbortSignal) => json<Worker[]>('/workers', { signal }),
     runs: (filters: RunsQuery = {}, signal?: AbortSignal) =>
       json<RunSummary[]>(query('/runs', filters), { signal }),

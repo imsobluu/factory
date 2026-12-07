@@ -243,6 +243,80 @@ test('usage and limits requests carry filtering, authentication and cancellation
   }
 });
 
+test('Coordinator Config appears in navigation and edits fields without rewriting surrounding TOML', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { Sidebar } = await vite.ssrLoadModule('/src/components/Sidebar.tsx');
+  const { StructuredEditor } = await vite.ssrLoadModule('/src/components/ConfigView.tsx');
+  const { FactoryProvider } = await vite.ssrLoadModule('/src/store/FactoryContext.tsx');
+  const { structuredConfig, setConfigField, configDiff } = await vite.ssrLoadModule('/src/lib/configEditor.ts');
+  const noop = () => {};
+  const sidebar = renderToStaticMarkup(createElement(FactoryProvider, null, createElement(Sidebar, {
+    activeView: 'config', onChangeView: noop, onOpenNewRun: noop, onOpenCommandPalette: noop,
+    onOpenSettings: noop, isDesktop: false, collapsed: false, onToggleCollapse: noop,
+  })));
+  assert.match(sidebar, /aria-current="page"[^>]*>.*?Coordinator Config/);
+  const draft = [
+    '# fixture', '[[builder.routes]]', 'model = "initial" # keep this',
+    '[review.roles.qa]', 'label = "QA"',
+    '[fleet.devices."fixture.node"] # keep this too', 'max_concurrency = 2',
+    '[factory.scheduling]', 'min_free_disk_pct = 10', '[repos.sample]', 'path = "."',
+  ].join('\r\n');
+  const parsed = structuredConfig(draft);
+  const markup = renderToStaticMarkup(createElement(StructuredEditor, { draft, onChange: noop }));
+  for (const label of ['Builders &amp; Routing', 'Reviewers', 'Fleet Devices', 'Scheduling &amp; Worktree GC', 'Repositories',
+    'host_group', 'weight', 'max_concurrency', 'Add route']) assert.ok(markup.includes(label), label);
+
+  const group = parsed.sections[2].groups[0];
+  const updated = setConfigField(draft, group, group.fields.find((field) => field.key === 'max_concurrency'), 3);
+  assert.equal(updated, draft.replace('max_concurrency = 2', 'max_concurrency = 3'));
+  const withHost = setConfigField(updated, group, group.fields.find((field) => field.key === 'host_group'), 'fixture-host');
+  assert.match(withHost, /# keep this too\r\nhost_group = "fixture-host"\r\nmax_concurrency = 3/);
+  assert.equal(structuredConfig(withHost).sections[2].groups[0].fields.find((field) => field.key === 'host_group').value, 'fixture-host');
+  assert.deepEqual(configDiff(draft, updated).map(({ marker, line }) => marker + line.trim()), [
+    '-max_concurrency = 2', '+max_concurrency = 3',
+  ]);
+  assert.equal(structuredConfig('broken = ]'), null);
+  const inline = structuredConfig('builder = { codex = { model = "fixture" } }');
+  assert.equal(inline.addRoute, false);
+  assert.equal(inline.sections[0].groups.length, 1);
+});
+
+test('config editor client uses the raw ETag, carries validation errors, and surfaces stale writes', async (t) => {
+  const { createFactoryClient } = await vite.ssrLoadModule('/src/api/client.ts');
+  const diagnostic = { message: 'Invalid configuration', line: 1, column: 2 };
+  const responses = [
+    Response.json({ toml: 'fixture = true', writable: true }, { headers: { etag: '"raw-1"' } }),
+    Response.json({ valid: false, errors: [diagnostic] }),
+    Response.json({ error: 'Reload before saving' }, { status: 412 }),
+    Response.json({ error: diagnostic.message, errors: [diagnostic] }, { status: 422 }),
+    Response.json({ toml: 'fixture = false', writable: true }, { headers: { etag: '"raw-2"' } }),
+  ];
+  const fetch = t.mock.method(globalThis, 'fetch', async () => responses.shift());
+  const client = createFactoryClient({ baseUrl: 'http://127.0.0.1:8787', token: 'fixture-token' });
+  const { etag, writable } = await client.editableConfig();
+  assert.equal(etag, '"raw-1"');
+  assert.equal(writable, true);
+  const draft = 'fixture = false';
+  assert.deepEqual(await client.validateConfig(draft), { valid: false, errors: [diagnostic] });
+  await assert.rejects(client.saveConfig(draft, etag), { status: 412, message: 'Reload before saving' });
+  await assert.rejects(client.saveConfig(draft, etag), { status: 422, errors: [diagnostic] });
+  assert.equal((await client.saveConfig(draft, etag)).etag, '"raw-2"');
+  const [raw, validation, ...saves] = fetch.mock.calls.map((call) => call.arguments);
+  assert.equal(new URL(raw[0]).pathname, '/api/v1/config/raw');
+  assert.equal(new URL(validation[0]).pathname, '/api/v1/config/validate');
+  assert.equal(validation[1].method, 'POST');
+  for (const [url, request] of saves) {
+    assert.equal(new URL(url).pathname, '/api/v1/config');
+    assert.equal(request.method, 'PUT');
+    assert.equal(request.headers.get('if-match'), etag);
+    assert.deepEqual(JSON.parse(request.body), { toml: draft });
+  }
+  for (const [, request] of [raw, validation, ...saves]) {
+    assert.equal(request.headers.get('authorization'), 'Bearer fixture-token');
+  }
+});
+
 test('usage tabs switch between cost, tokens and limits with active shortcuts', async () => {
   const { createElement } = await import('react');
   const { renderToStaticMarkup } = await import('react-dom/server');

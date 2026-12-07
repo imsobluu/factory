@@ -5,15 +5,13 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { formatRelativeTime, shortId, statusMeta } from '../lib/format';
 import { useFactory } from '../store/FactoryContext';
-import type { RunSummary } from '../types/factory';
-
-type View = 'runs' | 'fleet' | 'compaction' | 'usage';
+import type { ActiveView, RunSummary } from '../types/factory';
 
 export interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
   onSelectRun: (id: string) => void;
-  onChangeView: (v: View) => void;
+  onChangeView: (v: ActiveView) => void;
   onOpenNewRun: () => void;
   onOpenSettings: () => void;
 }
@@ -97,6 +95,11 @@ function PaletteDialog({ onClose, onSelectRun, onChangeView, onOpenNewRun, onOpe
         id: 'view-usage', group: 'Actions', label: 'Go to Usage', hint: 'Fleet spend & tokens',
         keywords: 'usage spend cost cache tokens go view', icon: <ChartNoAxesColumn size={14} />,
         run: act(() => onChangeView('usage')),
+      },
+      {
+        id: 'view-config', group: 'Actions', label: 'Go to Coordinator Config', hint: 'Edit factory.toml',
+        keywords: 'config toml coordinator settings', icon: <Settings size={14} />,
+        run: act(() => onChangeView('config')),
       },
       {
         id: 'toggle-demo', group: 'Actions', label: demoMode ? 'Exit Demo Mode' : 'Enter Demo Mode',
