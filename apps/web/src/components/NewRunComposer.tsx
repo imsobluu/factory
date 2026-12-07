@@ -18,7 +18,7 @@ const steps: Record<BlueprintKind, string[]> = {
   compact: ['Analyze findings', 'Generate rule', 'Verify', 'Seal', 'Review', 'Commit'],
 };
 
-const inputClass = 'w-full rounded-md border border-white/[0.12] bg-[#141518] px-2.5 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500';
+const inputClass = 'w-full rounded-md border border-line bg-elevated px-2.5 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500';
 const labelClass = 'grid gap-1.5 text-xs font-medium text-zinc-400';
 
 export function NewRunComposer({ open, ...props }: NewRunComposerProps) {
@@ -102,7 +102,7 @@ function ComposerDialog({ initialDraft, onClose, onEnqueued }: Omit<NewRunCompos
 
   return (
     <dialog ref={dialog} aria-labelledby="new-run-title"
-      className="fixed inset-0 m-auto max-h-[90dvh] w-[min(42rem,calc(100%-2rem))] max-w-none overflow-y-auto rounded-xl border border-white/[0.12] bg-[#111215] p-0 text-zinc-100 shadow-2xl backdrop:bg-black/70"
+      className="surface-glass fixed inset-0 m-auto max-h-[90dvh] w-[min(42rem,calc(100%-2rem))] max-w-none overflow-y-auto rounded-xl border border-line p-0 text-fg shadow-2xl backdrop:bg-black/70"
       onCancel={event => { event.preventDefault(); onClose(); }}
       onClick={event => { if (event.target === event.currentTarget) onClose(); }}
       onKeyDown={event => {
@@ -112,7 +112,7 @@ function ComposerDialog({ initialDraft, onClose, onEnqueued }: Omit<NewRunCompos
         }
       }}>
       <form ref={form} onChange={clearFeedback} onSubmit={event => { event.preventDefault(); void submit('enqueue'); }}>
-        <header className="flex items-center justify-between border-b border-white/[0.07] px-5 py-4">
+        <header className="flex items-center justify-between border-b border-line-subtle px-5 py-4">
           <h2 id="new-run-title" className="flex items-center gap-2 text-base font-semibold"><Plus size={17} />New run</h2>
           <button type="button" aria-label="Close composer" onClick={onClose} className="rounded p-1 text-zinc-400 hover:bg-white/5 hover:text-white"><X size={17} /></button>
         </header>
@@ -131,11 +131,11 @@ function ComposerDialog({ initialDraft, onClose, onEnqueued }: Omit<NewRunCompos
             <div className="flex flex-wrap gap-1">
               {(Object.keys(steps) as BlueprintKind[]).map(kind => (
                 <button key={kind} type="button" aria-pressed={blueprint === kind}
-                  className={`rounded-md border px-3 py-1.5 text-xs font-medium ${blueprint === kind ? 'border-white/15 bg-white/10 text-zinc-100' : 'border-transparent text-zinc-400 hover:bg-white/5'}`}
+                  className={`rounded-md border px-3 py-1.5 text-xs font-medium ${blueprint === kind ? 'border-line-strong bg-active text-fg' : 'border-transparent text-fg-secondary hover:bg-hover'}`}
                   onClick={() => { setBlueprint(kind); clearFeedback(); }}>{kind}</button>
               ))}
             </div>
-            <div aria-label="Blueprint steps" className="mt-2 flex flex-wrap items-center gap-1 rounded-md bg-[#0a0a0c] px-2.5 py-2 text-[11px] text-zinc-400">
+            <div aria-label="Blueprint steps" className="mt-2 flex flex-wrap items-center gap-1 rounded-md bg-canvas px-2.5 py-2 text-[11px] text-zinc-400">
               {steps[blueprint].map((step, index) => <Fragment key={step}>{index > 0 && <ChevronRight size={11} aria-hidden="true" />}{step}</Fragment>)}
             </div>
           </fieldset>
@@ -165,15 +165,15 @@ function ComposerDialog({ initialDraft, onClose, onEnqueued }: Omit<NewRunCompos
           </div>
         </fieldset>
         {error && <p role="alert" className="mx-5 mb-4 rounded-md border border-rose-300/20 bg-rose-400/5 px-3 py-2 text-sm text-rose-200">{error}</p>}
-        {preview && <section role="status" className="mx-5 mb-4 space-y-1 rounded-md border border-white/10 bg-[#141518] p-3 text-xs text-zinc-400">
+        {preview && <section role="status" className="mx-5 mb-4 space-y-1 rounded-md border border-line bg-elevated p-3 text-xs text-fg-secondary">
           <h3 className="font-semibold text-zinc-100">Plan preview</h3>
           <p className="break-words text-zinc-300">{preview.task}</p>
           <p>{preview.repo} · {preview.blueprint} · {preview.risk_tier.toUpperCase()} · {preview.builder} · {preview.max_attempts} attempts{preview.options.draft_pr && ' · Draft PR'}</p>
           {preview.required_tags.length > 0 && <p className="break-words">Required tags · {preview.required_tags.join(', ')}</p>}
         </section>}
-        <footer className="flex flex-wrap justify-end gap-2 border-t border-white/[0.07] px-5 py-3">
+        <footer className="flex flex-wrap justify-end gap-2 border-t border-line-subtle px-5 py-3">
           <button type="button" disabled={Boolean(busy)} onClick={() => void submit('plan')}
-            className="flex items-center gap-2 rounded-md border border-white/[0.12] px-3 py-2 text-xs font-medium text-zinc-300 hover:bg-white/5 disabled:opacity-50">
+            className="flex items-center gap-2 rounded-md border border-line px-3 py-2 text-xs font-medium text-zinc-300 hover:bg-white/5 disabled:opacity-50">
             <ListTree size={14} />{busy === 'plan' ? 'Previewing…' : 'Preview Plan'}
           </button>
           <button type="submit" disabled={Boolean(busy)}

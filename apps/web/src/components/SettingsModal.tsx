@@ -191,7 +191,7 @@ function SettingsDialog({ onClose, isDesktop, coordinatorUrl, onSaveCoordinatorU
         aria-modal="true"
         aria-labelledby={titleId}
         onKeyDown={onKeyDown}
-        className="animate-pop-in w-full max-w-[520px] overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface shadow-[var(--shadow-pop)]"
+        className="animate-pop-in surface-glass w-full max-w-[520px] overflow-hidden rounded-[var(--radius-lg)] border border-line shadow-[var(--shadow-pop)]"
       >
         <div className="flex h-12 items-center justify-between border-b border-line-subtle pl-5 pr-2.5">
           <h2 id={titleId} className="text-[14px] font-semibold tracking-tight text-fg">Settings</h2>

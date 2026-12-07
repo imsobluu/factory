@@ -2,7 +2,7 @@
 
 ## T3 Code (`pingdotgg/t3code`)
 
-Portions of the Usage & Spend visualization components in `apps/web/src/components/UsageView.tsx` (monotone cubic-bezier SVG area chart math, segmented share bar layout, and provider color palette) are adapted from `pingdotgg/t3code`, licensed under the MIT License:
+Portions of the Operator Console in `apps/web/src/components/UsageView.tsx` (monotone cubic-bezier SVG area chart math, segmented share bar layout, and provider color palette) and `apps/web/src/index.css` (dark theme CSS custom properties, scrollbar styling, and glassmorphic surface tokens) are adapted from `pingdotgg/t3code`, licensed under the MIT License:
 
 ```text
 MIT License

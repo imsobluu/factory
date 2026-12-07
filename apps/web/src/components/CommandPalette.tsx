@@ -219,7 +219,7 @@ function PaletteDialog({ onClose, onSelectRun, onChangeView, onOpenNewRun, onOpe
         aria-modal="true"
         aria-label="Command palette"
         onKeyDown={onKeyDown}
-        className="animate-pop-in flex max-h-[min(560px,70vh)] w-full max-w-[600px] flex-col overflow-hidden rounded-[var(--radius-lg)] border border-line bg-surface shadow-[var(--shadow-pop)]"
+        className="animate-pop-in surface-glass flex max-h-[min(560px,70vh)] w-full max-w-[600px] flex-col overflow-hidden rounded-[var(--radius-lg)] border border-line shadow-[var(--shadow-pop)]"
       >
         <div className="flex h-12 shrink-0 items-center gap-2.5 border-b border-line-subtle px-4">
           <Search size={15} className="shrink-0 text-fg-muted" aria-hidden="true" />

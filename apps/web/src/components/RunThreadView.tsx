@@ -11,8 +11,8 @@ export interface RunThreadViewProps {
   onJumpToCompaction: (repo?: string) => void;
 }
 
-const card = 'rounded-xl border border-white/[0.07] bg-[#111215]';
-const pill = 'inline-flex items-center gap-1.5 rounded-md border border-white/[0.07] bg-white/[0.035] px-2 py-0.5 text-xs font-medium';
+const card = 'rounded-xl border border-line-subtle bg-surface';
+const pill = 'inline-flex items-center gap-1.5 rounded-md border border-line-subtle bg-white/[0.035] px-2 py-0.5 text-xs font-medium';
 const passTone = 'text-emerald-300';
 const failTone = 'text-rose-300';
 const muted = 'text-zinc-400';
@@ -130,16 +130,16 @@ function Verification({ run, detail, proof }: { run: RunSummary; detail: RunDeta
       </div>
       <dl className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
         {checks.map(([label, value, tone]) => (
-          <div key={label} className="flex items-center justify-between gap-2 rounded-md border border-white/[0.07] bg-[#141518] px-2.5 py-2 text-xs">
+          <div key={label} className="flex items-center justify-between gap-2 rounded-md border border-line-subtle bg-elevated px-2.5 py-2 text-xs">
             <dt className="text-zinc-400">{label}</dt>
             <dd className={`text-right font-medium ${tone}`}>{value}</dd>
           </div>
         ))}
       </dl>
       {!!verify?.steps.length && (
-        <details className="rounded-md border border-white/[0.07] px-3 py-2 text-xs text-zinc-400">
+        <details className="rounded-md border border-line-subtle px-3 py-2 text-xs text-zinc-400">
           <summary className="cursor-pointer hover:text-zinc-100">Verification steps ({verify.steps.length})</summary>
-          <ul className="mt-2 divide-y divide-white/[0.07]">
+          <ul className="mt-2 divide-y divide-line-subtle">
             {verify.steps.map((step, index) => (
               <li key={index} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2">
                 <span className={step.ok ? passTone : failTone}>{step.ok ? 'Pass' : 'Fail'}</span>
@@ -151,7 +151,7 @@ function Verification({ run, detail, proof }: { run: RunSummary; detail: RunDeta
         </details>
       )}
       {(holdout?.symptom_summary || (holdout?.duration_ms ?? 0) > 0) && (
-        <div className="space-y-2 rounded-md border border-white/[0.07] bg-[#141518] p-3 text-xs">
+        <div className="space-y-2 rounded-md border border-line-subtle bg-elevated p-3 text-xs">
           <p className="font-medium text-zinc-300">
             {holdout?.symptom_summary ? 'Holdout symptom' : 'Holdout duration'}
             {!!holdout?.duration_ms && <span className="ml-2 font-normal text-zinc-400">{formatDurationMs(holdout.duration_ms)}</span>}
@@ -160,7 +160,7 @@ function Verification({ run, detail, proof }: { run: RunSummary; detail: RunDeta
         </div>
       )}
       {(repro?.required ?? (run.blueprint === 'bugfix' || run.blueprint === 'security')) && (
-        <details className="rounded-md border border-white/[0.07] px-3 py-2 text-xs text-zinc-400">
+        <details className="rounded-md border border-line-subtle px-3 py-2 text-xs text-zinc-400">
           <summary className="cursor-pointer hover:text-zinc-100">
             Repro gate <span className="ml-2">{repro?.base_failed === false || repro?.patched_passed === false
               ? 'Failed' : repro?.base_failed && repro.patched_passed ? 'Verified' : 'Pending'}</span>
@@ -169,7 +169,7 @@ function Verification({ run, detail, proof }: { run: RunSummary; detail: RunDeta
             <p>Base {repro?.base_failed === true ? 'failed as expected' : repro?.base_failed === false ? 'passed without reproducing' : 'pending'}</p>
             <p>Patched tree {repro?.patched_passed === true ? 'passed' : repro?.patched_passed === false ? 'failed' : 'pending'}</p>
             {repro?.test_command && (
-              <div className="flex items-center gap-2 rounded bg-[#0a0a0c] px-2">
+              <div className="flex items-center gap-2 rounded bg-canvas px-2">
                 <code className="min-w-0 flex-1 break-all text-zinc-200">{repro.test_command}</code>
                 <CopyButton value={repro.test_command} label="Copy test command" />
               </div>
@@ -205,7 +205,7 @@ function Timeline({ events, turns }: { events: Event[]; turns: Turn[] }) {
                   <span className="min-w-0 flex-1 truncate text-zinc-400">{event.message}</span>
                   <time className="shrink-0 font-mono text-xs text-zinc-400">{formatClockTime(event.created_at)}</time>
                 </summary>
-                <div className="space-y-1 border-t border-white/[0.07] px-3 py-2.5 text-sm">
+                <div className="space-y-1 border-t border-line-subtle px-3 py-2.5 text-sm">
                   {event.kind && <p className="font-mono text-xs text-zinc-400">{event.kind}</p>}
                   <p className="whitespace-pre-wrap break-words text-zinc-200">{event.message}</p>
                 </div>
@@ -234,7 +234,7 @@ export function AgentTurnRows({ turns }: { turns: Turn[] }) {
                 <span className={pill}>Effort <code className="break-all">{turn.effort || 'unknown'}</code></span>
                 {verdict && <span className={pill}>{statusMeta(verdict).label}</span>}
               </summary>
-              <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-white/[0.07] px-3 py-2.5 font-mono text-xs text-zinc-300">
+              <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-line-subtle px-3 py-2.5 font-mono text-xs text-zinc-300">
                 <span>{turn.cli}</span>
                 <span>{formatTokens(turn.usage?.input_tokens ?? turn.input_tokens)} in · {formatTokens(turn.usage?.output_tokens ?? turn.output_tokens)} out</span>
                 <span>{formatUsd(turn.usage?.cost_usd ?? turn.cost_usd)}</span>
@@ -383,7 +383,7 @@ function SelectedThread({ run, onJumpToCompaction }: { run: RunSummary } & Pick<
           {proof && <CopyButton value={JSON.stringify(proof, null, 2)} label="Copy Proof Packet JSON" />}
           {status.isActive && (
             <button type="button" disabled={cancelState !== 'idle'} onClick={cancelRun}
-              className="ml-auto rounded-md border border-white/[0.07] px-2.5 py-1 text-xs text-zinc-300 hover:bg-white/[0.06] enabled:hover:text-rose-300 disabled:opacity-60">
+              className="ml-auto rounded-md border border-line-subtle px-2.5 py-1 text-xs text-zinc-300 hover:bg-white/[0.06] enabled:hover:text-rose-300 disabled:opacity-60">
               {cancelState === 'pending' ? 'Cancelling…' : cancelState === 'sent' ? 'Cancellation requested' : 'Cancel Run'}
             </button>
           )}
@@ -413,7 +413,7 @@ function SelectedThread({ run, onJumpToCompaction }: { run: RunSummary } & Pick<
           <p className="text-xs break-all text-zinc-400">Planned builder {run.builder} · Route {run.options.builder_route.name}</p>
         )}
         {command && (
-          <div className="inline-flex max-w-full items-center gap-2 rounded-md border border-white/[0.07] bg-[#111215] pl-2.5 text-xs text-zinc-300">
+          <div className="inline-flex max-w-full items-center gap-2 rounded-md border border-line-subtle bg-surface pl-2.5 text-xs text-zinc-300">
             <Terminal size={13} className="shrink-0 text-zinc-500" aria-hidden />
             <code className="min-w-0 break-all">{command}</code>
             <CopyButton value={command} label="Copy factory land command" />
@@ -423,7 +423,7 @@ function SelectedThread({ run, onJumpToCompaction }: { run: RunSummary } & Pick<
       </header>
       <BlueprintStrip run={run} events={events} proof={proof} />
       <Verification run={run} detail={detail} proof={proof} />
-      <div role="group" aria-label="Run thread sections" className="flex gap-5 border-b border-white/[0.07]">
+      <div role="group" aria-label="Run thread sections" className="flex gap-5 border-b border-line-subtle">
         {(['Timeline', 'Review Findings'] as const).map((value) => (
           <button key={value} type="button" aria-pressed={tab === value} onClick={() => setTab(value)}
             className={`border-b px-0.5 pb-2.5 text-sm font-medium ${tabTone(tab === value)}`}>
@@ -442,21 +442,21 @@ function SelectedThread({ run, onJumpToCompaction }: { run: RunSummary } & Pick<
 export function RunThreadView({ onOpenNewRun, onJumpToCompaction }: RunThreadViewProps) {
   const { selectedRun, selectedRunError, selectedRunLoading } = useFactory();
   return (
-    <section aria-label="Run thread" className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-[#0a0a0c] text-zinc-100">
+    <section aria-label="Run thread" className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-canvas text-zinc-100">
       {selectedRun ? (
         <SelectedThread key={selectedRun.run_id} run={selectedRun} onJumpToCompaction={onJumpToCompaction} />
       ) : (
         <div className="grid min-h-full place-items-center px-6 py-12">
           <div className="flex flex-col items-center gap-3 text-center">
-            <span className="rounded-xl border border-white/[0.07] bg-[#111215] p-3 text-zinc-400">
+            <span className="rounded-xl border border-line-subtle bg-surface p-3 text-zinc-400">
               <ListTree size={22} aria-hidden />
             </span>
             <h1 className="text-lg font-medium">{selectedRunLoading ? 'Loading run…' : 'Select a run'}</h1>
             {selectedRunError && <p role="alert" className="text-sm text-rose-300">{selectedRunError}</p>}
             <button type="button" onClick={onOpenNewRun}
-              className="mt-1 inline-flex items-center gap-2 rounded-lg border border-white/[0.12] bg-[#141518] px-3 py-2 text-sm font-medium hover:bg-white/[0.09]">
+              className="mt-1 inline-flex items-center gap-2 rounded-lg border border-line bg-elevated px-3 py-2 text-sm font-medium hover:bg-white/[0.09]">
               <Plus size={15} aria-hidden /> New Run
-              <kbd className="rounded border border-white/[0.07] px-1.5 py-0.5 font-sans text-xs text-zinc-400">⌘K</kbd>
+              <kbd className="rounded border border-line-subtle px-1.5 py-0.5 font-sans text-xs text-zinc-400">⌘K</kbd>
             </button>
           </div>
         </div>

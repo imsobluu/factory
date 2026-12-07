@@ -29,18 +29,18 @@ export function FleetView({ onOpenNewRun }: FleetViewProps) {
     <div className="mx-auto w-full max-w-5xl space-y-6 px-6 py-6 text-zinc-100">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-xl font-semibold tracking-tight">Fleet overview</h1>
-        <button type="button" onClick={onOpenNewRun} className="flex items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#141518] px-3 py-1.5 text-sm font-medium hover:bg-white/10">
+        <button type="button" onClick={onOpenNewRun} className="flex items-center gap-1.5 rounded-md border border-line bg-elevated px-3 py-1.5 text-sm font-medium hover:bg-white/10">
           <Plus size={14} />New run
         </button>
       </header>
       <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
-        {metrics.map(({ label, value, icon: Icon }) => <div key={label} className="rounded-lg border border-white/[0.07] bg-[#111215] p-4">
+        {metrics.map(({ label, value, icon: Icon }) => <div key={label} className="rounded-lg border border-line-subtle bg-surface p-4">
           <dt className="flex items-center gap-2 text-xs text-zinc-400"><Icon size={14} aria-hidden="true" />{label}</dt>
           <dd className="mt-3 text-2xl font-medium tabular-nums tracking-tight">{value ?? '—'}</dd>
         </div>)}
       </dl>
-      <section className="rounded-lg border border-white/[0.07] bg-[#111215]">
-        <h2 className="flex items-center gap-2 border-b border-white/[0.07] px-4 py-3 text-sm font-medium"><Server size={15} className="text-zinc-400" />Coordinator</h2>
+      <section className="rounded-lg border border-line-subtle bg-surface">
+        <h2 className="flex items-center gap-2 border-b border-line-subtle px-4 py-3 text-sm font-medium"><Server size={15} className="text-zinc-400" />Coordinator</h2>
         <dl className="grid grid-cols-2 gap-4 p-4 sm:grid-cols-3 lg:grid-cols-5">
           {coordinator.map(([label, value]) => <div key={label}>
             <dt className="text-xs text-zinc-400">{label}</dt>
@@ -55,9 +55,9 @@ export function FleetView({ onOpenNewRun }: FleetViewProps) {
             Rollout target <code>{targetVersion.slice(0, 7)}</code>
           </span>}
         </div>
-        {workers.length === 0 && <p className="rounded-lg border border-dashed border-white/10 p-5 text-sm text-zinc-400">{status ? 'No worker devices reported.' : 'Worker data unavailable.'}</p>}
+        {workers.length === 0 && <p className="rounded-lg border border-dashed border-line p-5 text-sm text-fg-secondary">{status ? 'No worker devices reported.' : 'Worker data unavailable.'}</p>}
         <div className="grid gap-3 sm:grid-cols-2">
-          {workers.map(worker => <article key={worker.worker_id} className="min-w-0 space-y-4 rounded-lg border border-white/[0.07] bg-[#111215] p-4">
+          {workers.map(worker => <article key={worker.worker_id} className="min-w-0 space-y-4 rounded-lg border border-line-subtle bg-surface p-4">
             <header className="flex items-start justify-between gap-3">
               <div className="flex min-w-0 items-start gap-3">
                 <Monitor size={18} className="mt-0.5 shrink-0 text-zinc-400" />
@@ -85,9 +85,9 @@ export function FleetView({ onOpenNewRun }: FleetViewProps) {
             </dl>
             <WorkerResourceUsage status={worker.status} resources={worker.resources} />
             {worker.tags.length > 0 && <ul aria-label="Capabilities" className="flex flex-wrap gap-1.5">
-              {worker.tags.map(tag => <li key={tag} className="break-all rounded border border-white/[0.07] bg-[#141518] px-1.5 py-0.5 font-mono text-[11px] text-zinc-400">{tag}</li>)}
+              {worker.tags.map(tag => <li key={tag} className="break-all rounded border border-line-subtle bg-elevated px-1.5 py-0.5 font-mono text-[11px] text-zinc-400">{tag}</li>)}
             </ul>}
-            <p className="flex items-center gap-1.5 border-t border-white/[0.07] pt-3 text-xs text-zinc-400">
+            <p className="flex items-center gap-1.5 border-t border-line-subtle pt-3 text-xs text-zinc-400">
               <Activity size={13} />Last heartbeat · {formatRelativeTime(worker.last_heartbeat_at)}
             </p>
           </article>)}

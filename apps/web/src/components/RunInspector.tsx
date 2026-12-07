@@ -28,7 +28,7 @@ type InspectorDetail = RunDetail & Provenance & {
 };
 
 const tabs = ['Diff & Files', 'Evidence', 'Metadata'] as const;
-const card = 'rounded-lg border border-white/[0.07] bg-[#111215] p-3';
+const card = 'rounded-lg border border-line-subtle bg-surface p-3';
 const iconButton = 'rounded-md p-1.5 text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100';
 const parityTone = { pass: 'text-emerald-300', fail: 'text-rose-300', pending: 'text-zinc-400' };
 
@@ -107,7 +107,7 @@ function DiffFiles({ run, detail, proof }: { run: RunSummary; detail: InspectorD
           )}
         </div>
         {files.length > 0 && (
-          <ul className="mt-2 divide-y divide-white/[0.07]">
+          <ul className="mt-2 divide-y divide-line-subtle">
             {files.map((file) => (
               <li key={file} className="flex items-start gap-2 py-2">
                 <File size={14} className="mt-0.5 shrink-0 text-zinc-500" aria-hidden />
@@ -119,7 +119,7 @@ function DiffFiles({ run, detail, proof }: { run: RunSummary; detail: InspectorD
         {stat ? (
           <details className="mt-2 text-xs text-zinc-400">
             <summary className="cursor-pointer hover:text-zinc-100">Git diff stat</summary>
-            <pre className="mt-2 overflow-x-auto rounded-md bg-[#0a0a0c] p-2 text-zinc-300">{stat}</pre>
+            <pre className="mt-2 overflow-x-auto rounded-md bg-canvas p-2 text-zinc-300">{stat}</pre>
           </details>
         ) : files.length === 0 && <p className="mt-2 text-xs text-zinc-400">No diff recorded.</p>}
       </section>
@@ -128,7 +128,7 @@ function DiffFiles({ run, detail, proof }: { run: RunSummary; detail: InspectorD
           <h3 className="text-sm font-medium text-zinc-100">Tree parity</h3>
           <span className={`text-xs ${parity.tone}`}>{parity.label}</span>
         </div>
-        <dl className="mt-2 divide-y divide-white/[0.07] text-xs">
+        <dl className="mt-2 divide-y divide-line-subtle text-xs">
           {shas.map(([label, value]) => (
             <div key={label} className="py-2">
               <dt className="text-zinc-400">{label}</dt>
@@ -139,7 +139,7 @@ function DiffFiles({ run, detail, proof }: { run: RunSummary; detail: InspectorD
             </div>
           ))}
         </dl>
-        <div className="space-y-2 border-t border-white/[0.07] pt-2 text-xs">
+        <div className="space-y-2 border-t border-line-subtle pt-2 text-xs">
           <div className="flex items-center justify-between gap-2">
             <span className="shrink-0 text-zinc-400">Branch</span>
             <code className="ml-auto text-right break-all text-zinc-200">{branch ?? '—'}</code>
@@ -219,13 +219,13 @@ function Artifact({ runId, item }: { runId: string; item: EvidenceItem }) {
 
   const size = formatBytes(item.size_bytes ?? data?.bytes);
   return (
-    <li className="overflow-hidden rounded-lg border border-white/[0.07] bg-[#111215]">
+    <li className="overflow-hidden rounded-lg border border-line-subtle bg-surface">
       <button type="button" onClick={openPreview} className="block w-full text-left hover:bg-white/[0.04]" aria-label={`Preview ${item.filename}`}>
         {image && (
           data?.image && data.url ? (
-            <img src={data.url} alt={item.caption || item.filename} className="h-36 w-full bg-[#0a0a0c] object-contain" />
+            <img src={data.url} alt={item.caption || item.filename} className="h-36 w-full bg-canvas object-contain" />
           ) : (
-            <span className="flex h-28 items-center justify-center gap-2 bg-[#0a0a0c] text-xs text-zinc-400">
+            <span className="flex h-28 items-center justify-center gap-2 bg-canvas text-xs text-zinc-400">
               <Image size={16} aria-hidden /> {error || data ? 'Preview unavailable' : 'Loading image…'}
             </span>
           )
@@ -242,9 +242,9 @@ function Artifact({ runId, item }: { runId: string; item: EvidenceItem }) {
         ref={dialog}
         aria-labelledby={title}
         onClick={(event) => { if (event.target === event.currentTarget) dialog.current?.close(); }}
-        className="fixed inset-0 m-auto max-h-[90dvh] w-[min(56rem,calc(100vw-2rem))] overflow-auto rounded-xl border border-white/[0.12] bg-[#111215] text-zinc-100 backdrop:bg-black/75"
+        className="fixed inset-0 m-auto max-h-[90dvh] w-[min(56rem,calc(100vw-2rem))] overflow-auto rounded-xl border border-line bg-surface text-zinc-100 backdrop:bg-black/75"
       >
-        <div className="flex items-center justify-between gap-3 border-b border-white/[0.07] px-4 py-3">
+        <div className="flex items-center justify-between gap-3 border-b border-line-subtle px-4 py-3">
           <h3 id={title} className="min-w-0 text-sm font-medium break-all">{item.filename}</h3>
           <div className="flex shrink-0 items-center gap-1">
             {data?.url && (
@@ -269,7 +269,7 @@ function Artifact({ runId, item }: { runId: string; item: EvidenceItem }) {
               {data.image && data.url ? (
                 <img src={data.url} alt={item.caption || item.filename} className="mx-auto max-h-[72dvh] max-w-full object-contain" />
               ) : data.text !== null ? (
-                <pre className="overflow-auto rounded-md bg-[#0a0a0c] p-3 font-mono text-xs whitespace-pre-wrap break-words">{data.text || 'Empty artifact.'}</pre>
+                <pre className="overflow-auto rounded-md bg-canvas p-3 font-mono text-xs whitespace-pre-wrap break-words">{data.text || 'Empty artifact.'}</pre>
               ) : <p className="text-sm text-zinc-400">Download this artifact to inspect it.</p>}
               {data.truncated && <p className="text-xs text-zinc-400">Showing the first 256 KiB. Download for the complete artifact.</p>}
               {item.sha256 && <p className="font-mono text-xs break-all text-zinc-400">SHA-256 {item.sha256}</p>}
@@ -307,7 +307,7 @@ function Metadata({ run, detail, proof }: { run: RunSummary; detail: InspectorDe
     ['Budget', budget == null ? '—' : formatUsd(budget)],
   ];
   return (
-    <dl className={`${card} divide-y divide-white/[0.07] py-1`}>
+    <dl className={`${card} divide-y divide-line-subtle py-1`}>
       {rows.map(([label, value]) => (
         <div key={label} className="grid grid-cols-[auto_minmax(0,1fr)] gap-3 py-2.5 text-xs">
           <dt className="text-zinc-400">{label}</dt>
@@ -346,7 +346,7 @@ export function RunInspector({ open, onClose }: RunInspectorProps) {
           <X size={16} aria-hidden />
         </button>
       </div>
-      <div role="group" aria-label="Inspector sections" className="flex gap-4 border-b border-white/[0.07] px-4">
+      <div role="group" aria-label="Inspector sections" className="flex gap-4 border-b border-line-subtle px-4">
         {tabs.map((value) => (
           <button type="button" key={value} aria-pressed={tab === value} onClick={() => setTab(value)}
             className={`border-b px-0.5 py-2 text-xs font-medium whitespace-nowrap ${tab === value ? 'border-zinc-300 text-zinc-100' : 'border-transparent text-zinc-400 hover:text-zinc-100'}`}>

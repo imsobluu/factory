@@ -139,7 +139,7 @@ export function Sidebar({
         {/* Header / drag region */}
         <div
           data-tauri-drag-region
-          className={`flex h-11 shrink-0 items-center gap-2 pr-2 ${isDesktop ? 'pl-[var(--traffic-light-inset)]' : 'pl-3.5'}`}
+          className={`flex h-[var(--topbar-height)] shrink-0 items-center gap-2 pr-2 ${isDesktop ? 'pl-[var(--traffic-light-inset)]' : 'pl-3.5'}`}
         >
           <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2">
             <span
