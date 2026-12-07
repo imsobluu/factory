@@ -11,6 +11,24 @@ const vite = await createServer({
 });
 after(() => vite.close());
 
+test('Proof Packet shows model and effort on collapsed agent turn rows', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { AgentTurnRows } = await vite.ssrLoadModule('/src/components/RunThreadView.tsx');
+  const html = renderToStaticMarkup(createElement(AgentTurnRows, {
+    turns: [
+      { turn_id: 'builder', role: 'builder', cli: 'codex', model: 'gpt-fixture', effort: 'high' },
+      { turn_id: 'reviewer', role: 'security', cli: 'claude', model: 'claude-fixture', effort: 'medium', verdict: 'PASS' },
+      { turn_id: 'legacy', role: 'builder', cli: 'codex', model: '' },
+    ],
+  }));
+  const rows = [...html.matchAll(/<summary[^>]*>(.*?)<\/summary>/g)].map((row) => row[1]);
+  assert.equal(rows.length, 3);
+  assert.match(rows[0], /builder.*Model <code[^>]*>gpt-fixture<\/code>.*Effort <code[^>]*>high<\/code>/);
+  assert.match(rows[1], /security.*Model <code[^>]*>claude-fixture<\/code>.*Effort <code[^>]*>medium<\/code>/);
+  assert.match(rows[2], /Model <code[^>]*>unknown<\/code>.*Effort <code[^>]*>unknown<\/code>/);
+});
+
 test('pane widths use independent defaults, limits and saved values', async () => {
   const { clampPaneWidth, loadPaneWidth, savePaneWidth } = await vite.ssrLoadModule('/src/lib/paneWidth.ts');
   const values = new Map();

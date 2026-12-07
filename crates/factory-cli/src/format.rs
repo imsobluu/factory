@@ -241,3 +241,23 @@ pub fn proof(p: &ProofPacket, finalized: bool) {
         println!("{url}");
     }
 }
+
+pub fn proof_turns(turns: &Value) -> Result<()> {
+    for turn in rows(turns)? {
+        let setting = |key| {
+            turn[key]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .unwrap_or("unknown")
+                .escape_default()
+        };
+        println!(
+            "Turn  {} ({})  [Model {}] [Effort {}]",
+            setting("role"),
+            setting("cli"),
+            setting("model"),
+            setting("effort"),
+        );
+    }
+    Ok(())
+}

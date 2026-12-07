@@ -582,7 +582,7 @@ impl Task<'_> {
                         role: TurnRole::Builder,
                         cli: run.builder,
                         model: result.model,
-                        effort: self.opts.effort.clone(),
+                        effort: result.effort,
                         verdict: None,
                         usage: result.usage,
                     },
@@ -1346,13 +1346,17 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                 .find(|r| r.role == role)
                 .ok_or_else(|| WorkerError::Invalid("missing review role".into()))?;
             let rc = config.roles.get(&role);
-            let telemetry = telemetry.remove(&role).unwrap_or_default();
-            let model = meter
+            let mut telemetry = telemetry.remove(&role).unwrap_or_default();
+            let (model, effort) = meter
                 .as_ref()
-                .and_then(ProxyServer::last_model)
-                .or(telemetry.model)
-                .or_else(|| rc.and_then(|c| c.model.clone()))
+                .map(ProxyServer::last_settings)
                 .unwrap_or_default();
+            telemetry.fill_settings(model.as_deref(), effort.as_deref());
+            telemetry.fill_settings(
+                rc.and_then(|c| c.model.as_deref()),
+                rc.and_then(|c| c.effort.as_deref()),
+            );
+            let model = telemetry.model.unwrap_or_else(|| "unknown".into());
             let usage = meter.as_ref().map(ProxyServer::usage).unwrap_or_else(|| {
                 telemetry
                     .usage
@@ -1368,7 +1372,7 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                 role: TurnRole::Reviewer(role),
                 cli,
                 model,
-                effort: rc.and_then(|c| c.effort.clone()),
+                effort: telemetry.effort,
                 verdict: result.review.as_ref().map(|r| r.verdict),
                 usage,
             };
@@ -1527,7 +1531,7 @@ impl PooledReview<'_> {
                     "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for reviewer {role:?}",
                     auth.id
                 ))?;
-                let (result, telemetry, quota) = run_sandboxed_review_role(
+                let (result, mut telemetry, quota) = run_sandboxed_review_role(
                     opts,
                     &item,
                     cli,
@@ -1536,12 +1540,17 @@ impl PooledReview<'_> {
                     auth.env.clone(),
                 )
                 .await?;
-                let model = auth
+                let (model, effort) = auth
                     .session
                     .as_ref()
-                    .and_then(|p| p.last_model())
-                    .or(telemetry.model)
+                    .map(|p| p.last_settings())
                     .unwrap_or_default();
+                telemetry.fill_settings(model.as_deref(), effort.as_deref());
+                telemetry.fill_settings(
+                    role_config.and_then(|c| c.model.as_deref()),
+                    role_config.and_then(|c| c.effort.as_deref()),
+                );
+                let model = telemetry.model.unwrap_or_else(|| "unknown".into());
                 let usage = auth.session.as_ref().map(|p| p.usage()).unwrap_or_else(|| {
                     telemetry
                         .usage
@@ -1556,7 +1565,7 @@ impl PooledReview<'_> {
                         role: TurnRole::Reviewer(role),
                         cli,
                         model,
-                        effort: role_config.and_then(|r| r.effort.clone()),
+                        effort: telemetry.effort,
                         verdict: result.review.as_ref().map(|review| review.verdict),
                         usage,
                     };
@@ -1758,6 +1767,130 @@ pub(crate) async fn exercise_account_failover(
         .collect())
 }
 
+fn commit_message(title: &str, turns: &[Turn], review: &ReviewSummary) -> String {
+    let model_id = |model: &str| {
+        !matches!(model, "" | "unknown" | "unmetered")
+            && model.len() <= 160
+            && model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._/:".contains(&b))
+    };
+    let mut builders = BTreeSet::new();
+    let mut latest = BTreeMap::new();
+    for turn in turns {
+        match turn.role {
+            TurnRole::Builder if model_id(&turn.model) => {
+                builders.insert((turn.cli, turn.model.as_str()));
+            }
+            TurnRole::Builder => {}
+            TurnRole::Reviewer(role) => {
+                latest.insert(role, turn);
+            }
+        }
+    }
+    let mut reviewers = BTreeMap::<_, Vec<_>>::new();
+    for (role, turn) in latest {
+        if turn.verdict == Some(ReviewVerdict::Pass)
+            && model_id(&turn.model)
+            && review.results.iter().any(|r| {
+                r.role == role
+                    && r.cli == turn.cli
+                    && r.review
+                        .as_ref()
+                        .is_some_and(|r| r.verdict == ReviewVerdict::Pass)
+            })
+        {
+            let label = match role {
+                ReviewRole::Change => "change",
+                ReviewRole::Security => "security",
+                ReviewRole::Qa => "qa",
+                ReviewRole::Design => "design",
+            };
+            reviewers
+                .entry((turn.cli, turn.model.as_str()))
+                .or_default()
+                .push(label);
+        }
+    }
+    let identity = |cli| match cli {
+        AgentCli::Codex => ("Codex", "noreply@openai.com"),
+        AgentCli::Claude => ("Claude", "noreply@anthropic.com"),
+    };
+    let mut trailers = Vec::new();
+    for (cli, model) in builders {
+        let (name, email) = identity(cli);
+        trailers.push(format!("Co-Authored-By: {name} ({model}) <{email}>"));
+    }
+    for ((cli, model), roles) in reviewers {
+        let (name, email) = identity(cli);
+        trailers.push(format!(
+            "Reviewed-by: {name} ({model}, {}) <{email}>",
+            roles.join(", ")
+        ));
+    }
+    if trailers.is_empty() {
+        title.to_owned()
+    } else {
+        format!("{title}\n\n{}", trailers.join("\n"))
+    }
+}
+
+#[test]
+fn commit_trailers_credit_only_recorded_builders_and_current_passing_reviewers() {
+    use AgentCli::{Claude, Codex};
+    use ReviewRole::{Change, Design, Qa, Security};
+    use ReviewVerdict::{Block, Pass};
+    use TurnRole::{Builder, Reviewer};
+
+    let turn = |role, cli, model: &str, verdict| Turn {
+        turn_id: Uuid::new_v4(),
+        role,
+        cli,
+        model: model.into(),
+        effort: None,
+        verdict,
+        usage: UsageMetrics::default(),
+    };
+    let turns = [
+        turn(Builder, Codex, "gpt-fixture", None),
+        turn(Builder, Codex, "gpt-fixture", None),
+        turn(Builder, Codex, "unknown", None),
+        turn(Builder, Codex, "gpt fixture", None),
+        turn(Builder, Claude, "claude-fixture", None),
+        turn(Reviewer(Change), Claude, "claude-old-tree", Some(Pass)),
+        turn(Reviewer(Change), Claude, "claude-fixture", Some(Pass)),
+        turn(Reviewer(Security), Claude, "claude-fixture", Some(Pass)),
+        turn(Reviewer(Qa), Codex, "gpt-fixture", Some(Pass)),
+        turn(Reviewer(Qa), Codex, "gpt-fixture", Some(Block)),
+        turn(Reviewer(Design), Codex, "gpt-design", Some(Pass)),
+    ];
+    let results = [
+        (Change, Claude, Pass),
+        (Security, Claude, Pass),
+        (Qa, Codex, Block),
+        (Design, Codex, Pass),
+    ]
+    .into_iter()
+    .map(|(role, cli, verdict)| ReviewerSummary {
+        role,
+        cli,
+        review: Some(StructuredReview {
+            verdict,
+            summary: "fixture".into(),
+            findings: vec![],
+        }),
+        error: None,
+    })
+    .collect();
+    assert_eq!(
+        commit_message("Fixture", &turns, &ReviewSummary { ok: false, results }),
+        "Fixture\n\nCo-Authored-By: Codex (gpt-fixture) <noreply@openai.com>\n\
+         Co-Authored-By: Claude (claude-fixture) <noreply@anthropic.com>\n\
+         Reviewed-by: Codex (gpt-design, design) <noreply@openai.com>\n\
+         Reviewed-by: Claude (claude-fixture, change, security) <noreply@anthropic.com>"
+    );
+}
+
 fn seal(t: &Task<'_>, p: &mut ProofPacket, tree: &str) -> Result<RunStatus> {
     let m = &t.meta;
     let wt = &m.worktree_dir;
@@ -1788,7 +1921,12 @@ fn seal(t: &Task<'_>, p: &mut ProofPacket, tree: &str) -> Result<RunStatus> {
         .chars()
         .take(180)
         .collect::<String>();
-    let commit = git(wt, &["commit-tree", tree, "-p", &m.base_sha, "-m", &title])?;
+    let turns = t.store.turns(t.lease.run_id)?;
+    let message = commit_message(&title, &turns, &p.review);
+    let commit = git(
+        wt,
+        &["commit-tree", tree, "-p", &m.base_sha, "-m", &message],
+    )?;
     t.fence()?;
     git(
         wt,

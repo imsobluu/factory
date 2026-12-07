@@ -29,6 +29,7 @@ pub struct BuilderTurnResult {
     pub last_message: String,
     pub usage: UsageMetrics,
     pub model: String,
+    pub effort: Option<String>,
     pub launched: bool,
     pub quota_limited: bool,
 }
@@ -112,7 +113,8 @@ pub(crate) async fn run_builder_turn_with_auth(
             status: RunStatus::BudgetExceeded,
             last_message: String::new(),
             usage: UsageMetrics::default(),
-            model: opts.model.unwrap_or_default().to_owned(),
+            model: opts.model.unwrap_or("unknown").to_owned(),
+            effort: opts.effort.map(str::to_owned),
             launched: false,
             quota_limited: false,
         });
@@ -144,6 +146,7 @@ pub(crate) async fn run_builder_turn_with_auth(
             env.insert(key.into(), v.clone());
         }
     }
+    let defaults = factory_verify::cli_profile_settings(opts.cli, &env);
     let mut spec = auth.map_or(opts.spec, |auth| &auth.spec).clone();
     if auth.is_none() {
         spec.policy.network = opts
@@ -255,8 +258,25 @@ pub(crate) async fn run_builder_turn_with_auth(
             }
         })
     };
+    let (proxy_model, proxy_effort) = if let Some(auth) = auth {
+        auth.session
+            .as_ref()
+            .map(|p| p.last_settings())
+            .unwrap_or_default()
+    } else if usage.is_some_and(|u| u.input_tokens > 0 || u.output_tokens > 0) {
+        opts.proxy_server
+            .map(ProxyServer::last_settings)
+            .unwrap_or_default()
+    } else {
+        (None, None)
+    };
     let mut message = String::new();
-    let mut model = opts.model.unwrap_or_default().to_owned();
+    let mut settings = CliTelemetry::default();
+    let resolve = |settings: &mut CliTelemetry| {
+        settings.fill_settings(proxy_model.as_deref(), proxy_effort.as_deref());
+        settings.fill_settings(opts.model, opts.effort);
+        settings.fill_settings(defaults.model.as_deref(), defaults.effort.as_deref());
+    };
     let quota_limited;
     let proxy_quota = || {
         auth.and_then(|auth| auth.session.as_ref())
@@ -264,6 +284,7 @@ pub(crate) async fn run_builder_turn_with_auth(
     };
     let (status, usage) = match output {
         Err(e) => {
+            resolve(&mut settings);
             quota_limited = proxy_quota();
             log.push_str(&e.to_string());
             (RunStatus::InfraError, usage.unwrap_or_default())
@@ -289,10 +310,14 @@ pub(crate) async fn run_builder_turn_with_auth(
                 AgentCli::Claude => {
                     let (result, mut telemetry, valid) = claude_output(&stdout);
                     message = result;
-                    if valid && telemetry.usage.is_none() {
+                    if valid
+                        && (telemetry.usage.is_none()
+                            || telemetry.effort.is_none()
+                            || telemetry.model.is_none())
+                    {
                         let legacy = cli_stderr_telemetry(&stderr);
-                        telemetry.model = telemetry.model.or(legacy.model);
-                        telemetry.usage = legacy.usage;
+                        telemetry.fill_settings(legacy.model.as_deref(), legacy.effort.as_deref());
+                        telemetry.usage = telemetry.usage.or(legacy.usage);
                     }
                     (telemetry, valid)
                 }
@@ -313,14 +338,13 @@ pub(crate) async fn run_builder_turn_with_auth(
             } else {
                 log.push_str(&format!("stdout:\n{message}\nstderr:\n{stderr}\n"));
             }
-            if let Some(resolved) = telemetry.model {
-                model = resolved;
-            }
+            settings = telemetry;
+            resolve(&mut settings);
             let usage = usage.or_else(|| {
-                telemetry
-                    .usage
-                    .as_ref()
-                    .map(|tokens| opts.pricing.cli_usage(&model, tokens))
+                settings.usage.as_ref().map(|tokens| {
+                    opts.pricing
+                        .cli_usage(settings.model.as_deref().unwrap_or("unknown"), tokens)
+                })
             });
             let status = if quota_limited {
                 RunStatus::Error
@@ -339,30 +363,24 @@ pub(crate) async fn run_builder_turn_with_auth(
             (status, usage.unwrap_or_default())
         }
     };
+    let mut model = settings.model.unwrap_or_else(|| "unknown".into());
+    let mut effort = settings.effort;
     for k in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "FACTORY_PROXY_NONCE"] {
         if let Some(secret) = env.get(k).filter(|s| !s.is_empty()) {
             log = log.replace(secret, "[redacted]");
             message = message.replace(secret, "[redacted]");
             model = model.replace(secret, "[redacted]");
+            if let Some(effort) = &mut effort {
+                *effort = effort.replace(secret, "[redacted]");
+            }
         }
     }
     atomic_write(opts.log_path, log.as_bytes())?;
-    if (usage.input_tokens > 0 || usage.output_tokens > 0)
-        && model.is_empty()
-        && let Some(resolved) = auth
-            .and_then(|auth| auth.session.as_ref()?.last_model())
-            .or_else(|| {
-                auth.is_none()
-                    .then(|| opts.proxy_server.and_then(ProxyServer::last_model))
-                    .flatten()
-            })
-    {
-        model = resolved;
-    }
     Ok(BuilderTurnResult {
         status,
         usage,
         model,
+        effort,
         last_message: message.trim().chars().take(16384).collect(),
         launched: true,
         quota_limited,

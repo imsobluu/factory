@@ -6,7 +6,19 @@ use serde_json::Value;
 #[derive(Debug, Default)]
 pub struct CliTelemetry {
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub usage: Option<CliTokenUsage>,
+}
+
+impl CliTelemetry {
+    pub fn fill_settings(&mut self, model: Option<&str>, effort: Option<&str>) {
+        if self.model.is_none() {
+            self.model = model.and_then(setting).map(str::to_owned);
+        }
+        if self.effort.is_none() {
+            self.effort = effort.and_then(setting).map(str::to_owned);
+        }
+    }
 }
 
 pub fn provider_quota_error(error: &Value) -> bool {
@@ -144,11 +156,46 @@ impl CliTokenUsage {
     }
 }
 
+fn setting(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty() && !value.chars().any(char::is_control)).then_some(value)
+}
+
 fn model(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
+    value.as_str().and_then(setting).map(str::to_owned)
+}
+
+pub fn cli_reasoning_effort(value: &Value) -> Option<String> {
+    [
+        &value["reasoning"]["effort"],
+        &value["output_config"]["effort"],
+        &value["reasoning_effort"],
+        &value["model_reasoning_effort"],
+        &value["effortLevel"],
+        &value["effort"],
+    ]
+    .into_iter()
+    .find_map(model)
+}
+
+pub fn codex_config_telemetry(contents: &str) -> CliTelemetry {
+    let Ok(config) = toml::from_str::<toml::Table>(contents) else {
+        return CliTelemetry::default();
+    };
+    let profile = config
+        .get("profile")
+        .and_then(toml::Value::as_str)
+        .and_then(|name| config.get("profiles")?.get(name)?.as_table());
+    let mut telemetry = CliTelemetry::default();
+    for table in profile.into_iter().chain([&config]) {
+        telemetry.fill_settings(
+            table.get("model").and_then(toml::Value::as_str),
+            table
+                .get("model_reasoning_effort")
+                .and_then(toml::Value::as_str),
+        );
+    }
+    telemetry
 }
 
 fn tokens(value: &Value) -> Option<CliTokenUsage> {
@@ -177,6 +224,11 @@ pub fn codex_cli_telemetry(stdout: &str, stderr: &str) -> CliTelemetry {
                 {
                     telemetry.model = Some(name);
                 }
+                if let Some(effort) = cli_reasoning_effort(&event["response"])
+                    .or_else(|| cli_reasoning_effort(&event))
+                {
+                    telemetry.effort = Some(effort);
+                }
             }
             _ => continue,
         }
@@ -190,21 +242,24 @@ pub fn codex_cli_telemetry(stdout: &str, stderr: &str) -> CliTelemetry {
         }
     }
     telemetry.usage = telemetry.usage.or(response_usage);
-    if telemetry.usage.is_none() {
+    if telemetry.usage.is_none() || telemetry.model.is_none() || telemetry.effort.is_none() {
         let legacy = cli_stderr_telemetry(stderr);
-        telemetry.model = telemetry.model.or(legacy.model);
-        telemetry.usage = legacy.usage;
+        telemetry.fill_settings(legacy.model.as_deref(), legacy.effort.as_deref());
+        telemetry.usage = telemetry.usage.or(legacy.usage);
     }
-    if telemetry.model.is_none() {
-        telemetry.model = stderr
+    if telemetry.model.is_none() || telemetry.effort.is_none() {
+        for line in stderr
             .lines()
             .skip_while(|line| !line.starts_with("OpenAI Codex "))
             .skip_while(|line| *line != "--------")
             .skip(1)
             .take_while(|line| *line != "--------")
-            .filter_map(|line| line.strip_prefix("model: ").map(str::trim))
-            .find(|name| !name.is_empty())
-            .map(str::to_owned);
+        {
+            telemetry.fill_settings(
+                line.strip_prefix("model: "),
+                line.strip_prefix("reasoning effort: "),
+            );
+        }
     }
     telemetry
 }
@@ -231,8 +286,10 @@ pub fn claude_cli_telemetry(envelope: &Value) -> CliTelemetry {
     let model = model(&envelope["model"]).or_else(|| {
         model_usage?
             .iter()
-            .max_by_key(|(_, usage)| usage["outputTokens"].as_u64().unwrap_or_default())
-            .map(|(name, _)| name.clone())
+            .filter_map(|(name, usage)| Some((setting(name)?, &usage["outputTokens"])))
+            .max_by_key(|(_, count)| count.as_u64().unwrap_or_default())
+            .map(|(name, _)| name)
+            .map(str::to_owned)
     });
     let usage = tokens(&envelope["usage"]).and_then(|mut usage| {
         usage.add_claude_cache(&envelope["usage"])?;
@@ -241,5 +298,54 @@ pub fn claude_cli_telemetry(envelope: &Value) -> CliTelemetry {
         (envelope.get("total_cost_usd").is_none() || usage.total_cost_usd.is_some())
             .then_some(usage)
     });
-    CliTelemetry { model, usage }
+    CliTelemetry {
+        model,
+        effort: cli_reasoning_effort(envelope),
+        usage,
+    }
+}
+
+#[test]
+fn resolves_codex_settings_without_losing_metered_usage() {
+    let mut telemetry = codex_cli_telemetry(
+        r#"{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":3}}"#,
+        "OpenAI Codex v1\n--------\nmodel: gpt-fixture\nreasoning effort: high\n--------",
+    );
+    let config = codex_config_telemetry(
+        r#"model = "gpt-base"
+model_reasoning_effort = "medium"
+profile = "fixture"
+[profiles.fixture]
+model = "gpt-profile"
+model_reasoning_effort = "low""#,
+    );
+    assert_eq!(config.model.as_deref(), Some("gpt-profile"));
+    assert_eq!(config.effort.as_deref(), Some("low"));
+    telemetry.fill_settings(config.model.as_deref(), config.effort.as_deref());
+    assert_eq!(telemetry.model.as_deref(), Some("gpt-fixture"));
+    assert_eq!(telemetry.effort.as_deref(), Some("high"));
+    assert_eq!(telemetry.usage.unwrap().output_tokens, 3);
+
+    let telemetry = codex_cli_telemetry(
+        r#"{"type":"response.completed","response":{"model":"gpt-resolved","reasoning":{"effort":"xhigh"}}}"#,
+        "",
+    );
+    assert_eq!(telemetry.model.as_deref(), Some("gpt-resolved"));
+    assert_eq!(telemetry.effort.as_deref(), Some("xhigh"));
+}
+
+#[test]
+fn resolves_claude_envelope_model_and_effort() {
+    let telemetry = claude_cli_telemetry(&serde_json::json!({
+        "type": "result",
+        "model": "",
+        "modelUsage": {
+            "claude-helper": {"outputTokens": 1},
+            "claude-fixture": {"outputTokens": 15}
+        },
+        "effortLevel": "medium",
+        "result": "{\"model\":\"ignored\"}"
+    }));
+    assert_eq!(telemetry.model.as_deref(), Some("claude-fixture"));
+    assert_eq!(telemetry.effort.as_deref(), Some("medium"));
 }

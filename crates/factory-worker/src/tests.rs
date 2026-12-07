@@ -258,6 +258,17 @@ echo '{"type":"turn.completed","model":"gpt-5-mini-review","usage":{"input_token
         );
     }
     if case == "oauth_telemetry" {
+        fs::create_dir(root.join(".codex")).unwrap();
+        fs::write(
+            root.join(".codex/config.toml"),
+            "model = \"gpt-configured-fixture\"\nmodel_reasoning_effort = \"xhigh\"\n",
+        )
+        .unwrap();
+        cfg.review
+            .roles
+            .get_mut(&ReviewRole::Change)
+            .unwrap()
+            .effort = None;
         script(
             &bin.join("codex"),
             r#"case " $* " in *' --json '*) ;; *) exit 24 ;; esac
@@ -271,7 +282,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens"
         script(
             &bin.join("claude"),
             r#"cat >/dev/null
-echo '{"type":"result","is_error":false,"structured_output":{"verdict":"PASS","summary":"ok","findings":[]},"total_cost_usd":0.125,"usage":{"input_tokens":20,"cache_read_input_tokens":40,"cache_creation_input_tokens":10,"output_tokens":10},"modelUsage":{"claude-sonnet-5-fixture":{"outputTokens":10}}}'"#,
+echo '{"type":"result","is_error":false,"structured_output":{"verdict":"PASS","summary":"ok","findings":[]},"effortLevel":"medium","total_cost_usd":0.125,"usage":{"input_tokens":20,"cache_read_input_tokens":40,"cache_creation_input_tokens":10,"output_tokens":10},"modelUsage":{"claude-sonnet-5-fixture":{"outputTokens":10}}}'"#,
         );
     }
     if case.starts_with("account_failover") {
@@ -486,7 +497,9 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
             .find(|t| matches!(t.role, TurnRole::Reviewer(_)))
             .unwrap();
         assert_eq!(builder.model, "gpt-5-mini-fixture");
+        assert_eq!(builder.effort.as_deref(), Some("xhigh"));
         assert_eq!(reviewer.model, "claude-sonnet-5-fixture");
+        assert_eq!(reviewer.effort.as_deref(), Some("medium"));
         assert_eq!(builder.usage.cached_input_tokens, 80);
         assert_eq!(reviewer.usage.cached_input_tokens, 40);
         assert_eq!((p.cost.input_tokens, p.cost.output_tokens), (170, 30));
@@ -569,6 +582,13 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
             Some(runner::git(&wt, &["rev-parse", "HEAD"]).unwrap()),
             p.commit_sha
         );
+        if case == "oauth_telemetry" {
+            assert_eq!(
+                runner::git(&wt, &["log", "-1", "--format=%B"]).unwrap(),
+                "fixture change\n\nCo-Authored-By: Codex (gpt-5-mini-fixture) <noreply@openai.com>\n\
+                 Reviewed-by: Claude (claude-sonnet-5-fixture, change) <noreply@anthropic.com>"
+            );
+        }
         assert!(p.review.ok && p.verify.ok && p.holdout.ok);
         assert!(p.review.results.iter().all(|r| r.cli != run.builder));
     } else {
@@ -911,7 +931,7 @@ async fn builder_records_incremental_proxy_usage() {
                 }
             }
             io.read_exact(&mut vec![0u8; size]).await.unwrap();
-            let body = r#"{"model":"gpt-5","usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":8},"output_tokens":3}}"#;
+            let body = r#"{"model":"gpt-5-fixture","usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":8},"output_tokens":3}}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -946,7 +966,7 @@ async fn builder_records_incremental_proxy_usage() {
                 let response = reqwest::Client::new()
                     .post(format!("http://{addr}/openai/v1/responses"))
                     .bearer_auth(&cmd.env["OPENAI_API_KEY"])
-                    .json(&serde_json::json!({"model":"gpt-5"}))
+                    .json(&serde_json::json!({"model":"gpt-5", "reasoning":{"effort":"high"}}))
                     .send()
                     .await
                     .unwrap()
@@ -957,7 +977,7 @@ async fn builder_records_incremental_proxy_usage() {
                 fs::write(&cmd.args[last], &cmd.env["FACTORY_PROXY_NONCE"]).unwrap();
                 Ok(Output {
                     status: std::process::ExitStatus::from_raw(0),
-                    stdout: br#"{"type":"turn.completed","model":"gpt-5","usage":{"input_tokens":900,"output_tokens":800}}"#.to_vec(),
+                    stdout: br#"{"type":"turn.completed","usage":{"input_tokens":900,"output_tokens":800}}"#.to_vec(),
                     stderr: vec![],
                 })
             })
@@ -1010,6 +1030,8 @@ async fn builder_records_incremental_proxy_usage() {
     for _ in 0..2 {
         let turn = run_builder_turn(&opts, &MeteredBackend).await.unwrap();
         assert_eq!(turn.status, RunStatus::Pass);
+        assert_eq!(turn.model, "gpt-5-fixture");
+        assert_eq!(turn.effort.as_deref(), Some("high"));
         assert_eq!((turn.usage.input_tokens, turn.usage.output_tokens), (12, 3));
         assert_eq!(turn.usage.cached_input_tokens, 8);
         assert!(turn.usage.cost_usd > 0.);

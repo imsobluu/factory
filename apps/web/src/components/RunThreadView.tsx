@@ -213,32 +213,38 @@ function Timeline({ events, turns }: { events: Event[]; turns: Turn[] }) {
             </li>
           ))}
         </ol>
-      ) : <p className="text-sm text-zinc-400">No run events yet.</p>) : (turns.length ? (
-        <ol className="space-y-2">
-          {turns.map((turn) => {
-            const verdict = turn.status ?? turn.verdict;
-            return (
-              <li key={turn.turn_id}>
-                <details className={card}>
-                  <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2.5 text-sm">
-                    <Terminal size={15} className="shrink-0 text-zinc-500" aria-hidden />
-                    <span className="capitalize text-zinc-200">{turn.role.replace(/[:_]/g, ' ')}</span>
-                    <span className="min-w-0 flex-1 font-mono text-xs break-all text-zinc-400">{turn.model || turn.cli}</span>
-                    {verdict && <span className={pill}>{statusMeta(verdict).label}</span>}
-                  </summary>
-                  <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-white/[0.07] px-3 py-2.5 font-mono text-xs text-zinc-300">
-                    <span>{turn.cli}{turn.effort ? ` · ${turn.effort}` : ''}</span>
-                    <span>{formatTokens(turn.usage?.input_tokens ?? turn.input_tokens)} in · {formatTokens(turn.usage?.output_tokens ?? turn.output_tokens)} out</span>
-                    <span>{formatUsd(turn.usage?.cost_usd ?? turn.cost_usd)}</span>
-                    {turn.duration_ms != null && <span>{formatDurationMs(turn.duration_ms)}</span>}
-                  </div>
-                </details>
-              </li>
-            );
-          })}
-        </ol>
-      ) : <p className="text-sm text-zinc-400">No agent turns yet.</p>)}
+      ) : <p className="text-sm text-zinc-400">No run events yet.</p>) : <AgentTurnRows turns={turns} />}
     </div>
+  );
+}
+
+export function AgentTurnRows({ turns }: { turns: Turn[] }) {
+  if (!turns.length) return <p className="text-sm text-zinc-400">No agent turns yet.</p>;
+  return (
+    <ol className="space-y-2">
+      {turns.map((turn) => {
+        const verdict = turn.status ?? turn.verdict;
+        return (
+          <li key={turn.turn_id}>
+            <details className={card}>
+              <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2.5 text-sm">
+                <Terminal size={15} className="shrink-0 text-zinc-500" aria-hidden />
+                <span className="capitalize text-zinc-200">{turn.role.replace(/[:_]/g, ' ')}</span>
+                <span className={pill}>Model <code className="break-all">{turn.model || 'unknown'}</code></span>
+                <span className={pill}>Effort <code className="break-all">{turn.effort || 'unknown'}</code></span>
+                {verdict && <span className={pill}>{statusMeta(verdict).label}</span>}
+              </summary>
+              <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-white/[0.07] px-3 py-2.5 font-mono text-xs text-zinc-300">
+                <span>{turn.cli}</span>
+                <span>{formatTokens(turn.usage?.input_tokens ?? turn.input_tokens)} in · {formatTokens(turn.usage?.output_tokens ?? turn.output_tokens)} out</span>
+                <span>{formatUsd(turn.usage?.cost_usd ?? turn.cost_usd)}</span>
+                {turn.duration_ms != null && <span>{formatDurationMs(turn.duration_ms)}</span>}
+              </div>
+            </details>
+          </li>
+        );
+      })}
+    </ol>
   );
 }
 
