@@ -715,13 +715,14 @@ esac"#,
         "codex",
         r#"
 test "$1" = exec
-case " $* " in *' -s read-only --ephemeral '*) ;; *) exit 23 ;; esac
+case " $* " in *' -s read-only --ephemeral --json '*) ;; *) exit 23 ;; esac
 while test "$#" -gt 0; do
   case "$1" in -o) shift; output=$1 ;; --output-schema) shift; test -f "$1" ;; esac
   shift
 done
 cat > /dev/null
 cat "$REVIEW_FIXTURE" > "$output"
+echo '{"type":"turn.completed","model":"gpt-5-fixture","usage":{"input_tokens":21,"cached_input_tokens":8,"output_tokens":5}}'
 "#,
     );
     fixture_cli(
@@ -752,10 +753,41 @@ cat "$REVIEW_FIXTURE"
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
     fs::write(&fixture, pass).unwrap();
-    let r = rt.block_on(run_review_gate(&opts)).unwrap();
+    let (r, telemetry) = rt.block_on(run_metered_review_gate(&opts)).unwrap();
     assert!(r.ok, "{:?}", r.results);
     assert_eq!(r.results.len(), 4);
+    assert_eq!(telemetry.len(), 4);
+    for entry in telemetry.values() {
+        assert_eq!(entry.model.as_deref(), Some("gpt-5-fixture"));
+        let usage = entry.usage.as_ref().unwrap();
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.cached_input_tokens,
+                usage.output_tokens
+            ),
+            (21, 8, 5)
+        );
+    }
     opts.builder_cli = Some(AgentCli::Codex);
+    fs::write(&fixture, format!(
+        r#"{{"structured_output":{pass},"usage":{{"input_tokens":7,"output_tokens":2}},"total_cost_usd":0.25,"modelUsage":{{"claude-fixture":{{"outputTokens":2}}}}}}"#
+    )).unwrap();
+    let (r, telemetry) = rt.block_on(run_metered_review_gate(&opts)).unwrap();
+    assert!(r.ok);
+    assert_eq!(telemetry.len(), 4);
+    for entry in telemetry.values() {
+        assert_eq!(entry.model.as_deref(), Some("claude-fixture"));
+        let usage = entry.usage.as_ref().unwrap();
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.total_cost_usd
+            ),
+            (7, 2, Some(0.25))
+        );
+    }
     for (response, ok, err) in [
         (pass, true, false),
         (r#"{"is_error":true,"result":"ignored"}"#, false, true),

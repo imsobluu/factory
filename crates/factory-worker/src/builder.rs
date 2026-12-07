@@ -1,6 +1,6 @@
 use crate::{Result, atomic_write};
 use factory_core::*;
-use factory_proxy::{PricingTable, ProxyServer, extract_usage};
+use factory_proxy::{PricingTable, ProxyServer};
 use factory_sandbox::sanitize_env;
 use std::{
     collections::BTreeMap,
@@ -28,6 +28,7 @@ pub struct BuilderTurnResult {
     pub status: RunStatus,
     pub last_message: String,
     pub usage: UsageMetrics,
+    pub model: String,
     pub launched: bool,
 }
 
@@ -74,22 +75,27 @@ pub(crate) fn cli_env(
     }
 }
 
-fn telemetry(stderr: &str, model: Option<&str>) -> Option<UsageMetrics> {
-    stderr
-        .lines()
-        .rev()
-        .filter_map(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-        .find_map(|v| {
-            let (input_tokens, output_tokens) = extract_usage(&v)?;
-            let cost_usd = v["total_cost_usd"].as_f64().unwrap_or_else(|| {
-                PricingTable::default().cost_usd(model.unwrap_or(""), input_tokens, output_tokens)
-            });
-            (cost_usd.is_finite() && cost_usd >= 0.).then_some(UsageMetrics {
-                input_tokens,
-                output_tokens,
-                cost_usd,
-            })
-        })
+fn claude_output(stdout: &str) -> (String, CliTelemetry, bool) {
+    match serde_json::from_str::<serde_json::Value>(stdout) {
+        Ok(envelope) => {
+            let telemetry = claude_cli_telemetry(&envelope);
+            let result = envelope["result"].as_str();
+            let valid = result.is_some()
+                && (telemetry.usage.is_some()
+                    || (envelope.get("usage").is_none()
+                        && envelope.get("total_cost_usd").is_none()))
+                && matches!(
+                    envelope.get("is_error"),
+                    None | Some(serde_json::Value::Bool(false))
+                );
+            (result.unwrap_or_default().to_owned(), telemetry, valid)
+        }
+        // Local shims can still return plain text. Reject broken JSON envelopes.
+        Err(_) if !stdout.trim_start().starts_with(['{', '[']) => {
+            (stdout.to_owned(), CliTelemetry::default(), true)
+        }
+        Err(_) => (String::new(), CliTelemetry::default(), false),
+    }
 }
 
 pub async fn run_builder_turn(
@@ -105,6 +111,7 @@ pub async fn run_builder_turn(
             status: RunStatus::BudgetExceeded,
             last_message: String::new(),
             usage: UsageMetrics::default(),
+            model: opts.model.unwrap_or_default().to_owned(),
             launched: false,
         });
     }
@@ -149,6 +156,7 @@ pub async fn run_builder_turn(
                     "--dangerously-bypass-approvals-and-sandbox"
                 },
                 "--ephemeral",
+                "--json",
                 "--color",
                 "never",
             ],
@@ -165,7 +173,7 @@ pub async fn run_builder_turn(
                 "--allowedTools",
                 "Read,Edit,Write,MultiEdit,Glob,Grep,Bash",
                 "--output-format",
-                "text",
+                "json",
             ],
         ),
     };
@@ -228,6 +236,7 @@ pub async fn run_builder_turn(
         }
     });
     let mut message = String::new();
+    let mut model = opts.model.unwrap_or_default().to_owned();
     let (status, usage) = match output {
         Err(e) => {
             log.push_str(&e.to_string());
@@ -236,27 +245,45 @@ pub async fn run_builder_turn(
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
-            log.push_str(&format!("stdout:\n{stdout}\nstderr:\n{stderr}\n"));
-            if opts.cli == AgentCli::Codex {
-                last.as_file_mut().rewind()?;
-                let mut bytes = Vec::new();
-                last.as_file().take(65536).read_to_end(&mut bytes)?;
-                message = String::from_utf8_lossy(&bytes).into_owned();
+            let (telemetry, valid) = match opts.cli {
+                AgentCli::Codex => {
+                    last.as_file_mut().rewind()?;
+                    let mut bytes = Vec::new();
+                    last.as_file().take(65536).read_to_end(&mut bytes)?;
+                    message = String::from_utf8_lossy(&bytes).into_owned();
+                    if message.is_empty()
+                        && !stdout
+                            .lines()
+                            .any(|line| line.trim_start().starts_with('{'))
+                    {
+                        message.push_str(&stdout);
+                    }
+                    (codex_cli_telemetry(&stdout, &stderr), true)
+                }
+                AgentCli::Claude => {
+                    let (result, mut telemetry, valid) = claude_output(&stdout);
+                    message = result;
+                    if valid && telemetry.usage.is_none() {
+                        let legacy = cli_stderr_telemetry(&stderr);
+                        telemetry.model = telemetry.model.or(legacy.model);
+                        telemetry.usage = legacy.usage;
+                    }
+                    (telemetry, valid)
+                }
+            };
+            log.push_str(&format!("stdout:\n{message}\nstderr:\n{stderr}\n"));
+            if let Some(resolved) = telemetry.model {
+                model = resolved;
             }
-            if message.is_empty() {
-                message = stdout
-                    .chars()
-                    .rev()
-                    .take(16384)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-            }
-            let usage = usage.or_else(|| telemetry(&stderr, opts.model));
+            let usage = usage.or_else(|| {
+                telemetry
+                    .usage
+                    .as_ref()
+                    .map(|tokens| PricingTable::default().cli_usage(&model, tokens))
+            });
             let status = if usage.is_none() && opts.budget.max_budget_usd.is_some() {
                 RunStatus::BudgetExceeded
-            } else if out.status.success() {
+            } else if out.status.success() && valid {
                 RunStatus::Pass
             } else if !opts
                 .budget
@@ -273,12 +300,14 @@ pub async fn run_builder_turn(
         if let Some(secret) = env.get(k).filter(|s| !s.is_empty()) {
             log = log.replace(secret, "[redacted]");
             message = message.replace(secret, "[redacted]");
+            model = model.replace(secret, "[redacted]");
         }
     }
     atomic_write(opts.log_path, log.as_bytes())?;
     Ok(BuilderTurnResult {
         status,
         usage,
+        model,
         last_message: message.trim().chars().take(16384).collect(),
         launched: true,
     })
@@ -333,4 +362,36 @@ pub fn build_review_fix_prompt(findings: &[StructuredFinding]) -> String {
         ));
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_builder_envelope_and_plain_text() {
+        let (message, telemetry, valid) = claude_output(
+            r#"{"type":"result","is_error":false,"result":"done","total_cost_usd":0.25,
+                "usage":{"input_tokens":12,"output_tokens":3},
+                "modelUsage":{"claude-sonnet-5-fixture":{"outputTokens":3}}}"#,
+        );
+        assert!(valid);
+        assert_eq!(message, "done");
+        assert_eq!(telemetry.model.as_deref(), Some("claude-sonnet-5-fixture"));
+        let usage = telemetry.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (12, 3));
+        assert_eq!(usage.total_cost_usd, Some(0.25));
+        for output in [
+            r#"{"result":"unfinished""#,
+            r#"{"result":"error","is_error":true}"#,
+            r#"{"result":"done","usage":{"input_tokens":"12","output_tokens":3}}"#,
+            r#"{"result":"done","total_cost_usd":-1,"usage":{"input_tokens":12,"output_tokens":3}}"#,
+        ] {
+            assert!(!claude_output(output).2);
+        }
+        let (message, telemetry, valid) = claude_output("plain text fixture");
+        assert!(valid);
+        assert_eq!(message, "plain text fixture");
+        assert!(telemetry.usage.is_none());
+    }
 }

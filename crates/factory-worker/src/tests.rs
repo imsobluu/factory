@@ -74,6 +74,7 @@ cases!(
     security,
     slow_scanner,
     claude,
+    oauth_telemetry,
     tamper,
     compact,
     ignored_repro
@@ -196,14 +197,32 @@ async fn fixture_process() {
     if case == "claude" {
         script(
             &bin.join("claude"),
-            r#"case "$*" in *'--permission-mode acceptEdits'*'--output-format text'*) ;; *) exit 1;; esac
+            r#"case "$*" in *'--permission-mode acceptEdits'*'--output-format json'*) ;; *) exit 1;; esac
 cat >/dev/null; echo patched > value"#,
         );
         script(
             &bin.join("codex"),
             r#"cat >/dev/null
 while [ "$1" != -o ]; do shift; done
-echo '{"verdict":"PASS","summary":"ok","findings":[]}' > "$2" "#,
+echo '{"verdict":"PASS","summary":"ok","findings":[]}' > "$2"
+echo '{"type":"turn.completed","model":"gpt-5-mini-review","usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":20}}'"#,
+        );
+    }
+    if case == "oauth_telemetry" {
+        script(
+            &bin.join("codex"),
+            r#"case " $* " in *' --json '*) ;; *) exit 24 ;; esac
+cat >/dev/null
+while [ "$1" != -o ]; do shift; done
+echo 'patched' > value
+echo 'implementation complete' > "$2"
+echo '{"type":"thread.started","model":"gpt-5-mini-fixture"}'
+echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":20}}'"#,
+        );
+        script(
+            &bin.join("claude"),
+            r#"cat >/dev/null
+echo '{"type":"result","is_error":false,"structured_output":{"verdict":"PASS","summary":"ok","findings":[]},"total_cost_usd":0.125,"usage":{"input_tokens":70,"output_tokens":10},"modelUsage":{"claude-sonnet-5-fixture":{"outputTokens":10}}}'"#,
         );
     }
     let kind = if matches!(
@@ -356,6 +375,32 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}' > "$2" "#,
     let p = &result.proof;
     let turns = store.turns(run.run_id).unwrap();
     let builders = turns.iter().filter(|t| t.role == TurnRole::Builder).count();
+    if case == "oauth_telemetry" {
+        assert_eq!(turns.len(), 2);
+        let builder = turns.iter().find(|t| t.role == TurnRole::Builder).unwrap();
+        let reviewer = turns
+            .iter()
+            .find(|t| matches!(t.role, TurnRole::Reviewer(_)))
+            .unwrap();
+        assert_eq!(builder.model, "gpt-5-mini-fixture");
+        assert_eq!(reviewer.model, "claude-sonnet-5-fixture");
+        assert_eq!((p.cost.input_tokens, p.cost.output_tokens), (170, 30));
+        assert!((p.cost.total_usd - 0.125047).abs() < 1e-12);
+        let stats = store.get_stats(Some("factory"), 1).unwrap();
+        assert_eq!(stats.total_usage.input_tokens, 170);
+        assert_eq!(stats.total_usage.output_tokens, 30);
+        assert!((stats.builder_cost_usd - 0.000047).abs() < 1e-12);
+        assert_eq!(stats.reviewer_cost_usd, 0.125);
+    }
+    if case == "claude" {
+        let reviewer = turns
+            .iter()
+            .find(|t| matches!(t.role, TurnRole::Reviewer(_)))
+            .unwrap();
+        assert_eq!(reviewer.model, "gpt-5-mini-review");
+        assert_eq!((p.cost.input_tokens, p.cost.output_tokens), (100, 20));
+        assert!((p.cost.total_usd - 0.000047).abs() < 1e-12);
+    }
     if case == "gitlab_draft" {
         assert!(p.pr_url.as_ref().unwrap().contains("merge_requests"));
         assert_eq!(
@@ -786,9 +831,11 @@ async fn builder_records_incremental_proxy_usage() {
                     .error_for_status()
                     .unwrap();
                 response.bytes().await.unwrap();
+                let last = cmd.args.iter().position(|arg| arg == "-o").unwrap() + 1;
+                fs::write(&cmd.args[last], &cmd.env["FACTORY_PROXY_NONCE"]).unwrap();
                 Ok(Output {
                     status: std::process::ExitStatus::from_raw(0),
-                    stdout: cmd.env["FACTORY_PROXY_NONCE"].as_bytes().to_vec(),
+                    stdout: br#"{"type":"turn.completed","model":"gpt-5","usage":{"input_tokens":900,"output_tokens":800}}"#.to_vec(),
                     stderr: vec![],
                 })
             })

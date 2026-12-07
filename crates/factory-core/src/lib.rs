@@ -1,4 +1,5 @@
 //! Shared contracts for local and fleet execution.
+mod cli_usage;
 mod config;
 mod domain;
 mod release;
@@ -7,6 +8,7 @@ mod runtime;
 mod state;
 mod util;
 
+pub use cli_usage::*;
 pub use config::*;
 pub use domain::*;
 pub use release::*;
