@@ -67,6 +67,68 @@
 
   --shadow-pop: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 14px 32px -12px rgba(0, 0, 0, 0.8),
     0 4px 12px -4px rgba(0, 0, 0, 0.6);
+
+  /* Scrollbar (T3 Code dark) */
+  --scrollbar-track-color: rgb(255 255 255 / 24%);
+  --scrollbar-thumb: rgb(255 255 255 / 36%);
+  --scrollbar-thumb-hover: rgb(255 255 255 / 45%);
+}
+
+/* T3 Code light theme tokens (adapted from pingdotgg/t3code, MIT) */
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-canvas: oklch(99.2% 0 0);
+  --bg-sidebar: #fafafa;
+  --bg-surface: #ffffff;
+  --bg-elevated: #f4f4f5;
+  --bg-hover: rgb(0 0 0 / 4%);
+  --bg-active: rgb(0 0 0 / 6.5%);
+  --bg-input: rgb(0 0 0 / 2.5%);
+  --bg-overlay: rgb(0 0 0 / 28%);
+
+  --border-subtle: rgb(0 0 0 / 7%);
+  --border-default: #e4e4e7;
+  --border-strong: #d4d4d8;
+
+  --text-primary: #18181b;
+  --text-secondary: #52525b;
+  --text-muted: #71717a;
+  --text-faint: #a1a1aa;
+
+  --accent: #18181b;
+  --accent-fg: #ffffff;
+  --focus-ring: rgb(24 24 27 / 32%);
+
+  --status-pass: #15803d;
+  --status-pass-bg: rgba(21, 128, 61, 0.09);
+  --status-pass-border: rgba(21, 128, 61, 0.24);
+
+  --status-block: #be123c;
+  --status-block-bg: rgba(190, 18, 60, 0.08);
+  --status-block-border: rgba(190, 18, 60, 0.24);
+
+  --status-fail: #dc2626;
+  --status-fail-bg: rgba(220, 38, 38, 0.08);
+  --status-fail-border: rgba(220, 38, 38, 0.24);
+
+  --status-running: #0369a1;
+  --status-running-bg: rgba(3, 105, 161, 0.09);
+  --status-running-border: rgba(3, 105, 161, 0.24);
+
+  --status-queued: #b45309;
+  --status-queued-bg: rgba(180, 83, 9, 0.09);
+  --status-queued-border: rgba(180, 83, 9, 0.24);
+
+  --status-neutral: #52525b;
+  --status-neutral-bg: rgb(0 0 0 / 4%);
+  --status-neutral-border: rgb(0 0 0 / 10%);
+
+  --shadow-pop: 0 20px 50px rgba(0, 0, 0, 0.14), 0 0 0 1px rgba(0, 0, 0, 0.08);
+
+  --scrollbar-track-color: rgb(217 217 217);
+  --scrollbar-thumb: rgb(217 217 217);
+  --scrollbar-thumb-hover: rgb(191 191 191);
 }
 
 @theme inline {
@@ -175,10 +237,10 @@
     outline-offset: 0;
   }
 
-  /* Slim, unobtrusive scrollbars (T3 Code dark proportions) */
+  /* Slim, unobtrusive scrollbars (T3 Code proportions) */
   * {
     scrollbar-width: thin;
-    scrollbar-color: rgb(255 255 255 / 24%) transparent;
+    scrollbar-color: var(--scrollbar-track-color) transparent;
   }
 
   *::-webkit-scrollbar {
@@ -191,12 +253,12 @@
   }
 
   *::-webkit-scrollbar-thumb {
-    background-color: rgb(255 255 255 / 36%);
+    background-color: var(--scrollbar-thumb);
     border-radius: 999px;
   }
 
   *::-webkit-scrollbar-thumb:hover {
-    background-color: rgb(255 255 255 / 45%);
+    background-color: var(--scrollbar-thumb-hover);
   }
 
   *::-webkit-scrollbar-corner {

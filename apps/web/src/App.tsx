@@ -24,6 +24,8 @@ import {
   setSavedToken,
   updateTrayStatus,
 } from './lib/desktop';
+import { applyTheme, loadThemePreference, saveThemePreference } from './lib/theme';
+import type { ThemePreference } from './lib/theme';
 import { FactoryProvider, useFactory } from './store/FactoryContext';
 import type { ActiveView, BlueprintKind, RiskTier, UsageTab } from './types/factory';
 
@@ -97,6 +99,22 @@ function WorkspaceShell({
   const [composerOpen, setComposerOpen] = useState(false);
   const [composerDraft, setComposerDraft] = useState<ComposerDraft | null>(null);
   const [compactionRepo, setCompactionRepo] = useState<string | undefined>(undefined);
+  const [theme, setThemeState] = useState<ThemePreference>(() => loadThemePreference());
+
+  const setTheme = useCallback((next: ThemePreference) => {
+    setThemeState(next);
+    saveThemePreference(next);
+    applyTheme(next);
+  }, []);
+
+  useEffect(() => {
+    applyTheme(theme);
+    if (theme !== 'system' || typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const media = window.matchMedia('(prefers-color-scheme: light)');
+    const onChange = () => applyTheme('system');
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
+  }, [theme]);
 
   const active = demoMode ? 0 : status?.active_runs ?? 0;
   const queued = demoMode ? 0 : status?.queued_runs ?? 0;
@@ -336,6 +354,8 @@ function WorkspaceShell({
         onChangeView={setActiveView}
         onOpenNewRun={() => openNewRun(null)}
         onOpenSettings={() => setSettingsOpen(true)}
+        theme={theme}
+        onChangeTheme={setTheme}
       />
 
       <NewRunComposer
@@ -351,6 +371,8 @@ function WorkspaceShell({
         isDesktop={isDesktop}
         coordinatorUrl={coordinatorUrl}
         onSaveCoordinatorUrl={onSaveCoordinatorUrl}
+        theme={theme}
+        onChangeTheme={setTheme}
       />
     </div>
   );

@@ -5,6 +5,7 @@ import {
   Command,
   FileCode2,
   FolderGit2,
+  GitBranch,
   Layers,
   ListFilter,
   PanelLeftClose,
@@ -15,10 +16,10 @@ import {
   SquarePen,
   X,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { SseStatus } from '../api/sse';
-import { formatRelativeTime, normalizeKey, parseTimestampMs, statusMeta } from '../lib/format';
+import { formatRelativeTime, formatUsd, normalizeKey, parseTimestampMs, shortId, statusMeta } from '../lib/format';
 import { useFactory } from '../store/FactoryContext';
 import type { ActiveView, RunSummary } from '../types/factory';
 import { ResizablePane } from './ResizablePane';
@@ -110,6 +111,24 @@ export function Sidebar({
   const [collapsedRepos, setCollapsedRepos] = useState<ReadonlySet<string>>(() => new Set());
   const [expandedRepos, setExpandedRepos] = useState<ReadonlySet<string>>(() => new Set());
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [hoveredRun, setHoveredRun] = useState<{ run: RunSummary; top: number; left: number } | null>(null);
+  const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => () => clearTimeout(hoverTimer.current), []);
+
+  function scheduleHover(run: RunSummary, element: HTMLElement) {
+    clearTimeout(hoverTimer.current);
+    const rect = element.getBoundingClientRect();
+    hoverTimer.current = setTimeout(() => {
+      const top = Math.min(Math.max(12, rect.top - 6), Math.max(12, window.innerHeight - 180));
+      setHoveredRun({ run, top, left: rect.right + 10 });
+    }, 220);
+  }
+
+  function clearHover() {
+    clearTimeout(hoverTimer.current);
+    setHoveredRun(null);
+  }
 
   const filtering = Boolean(filters.search.trim() || filters.status);
   const showFilterRow = filtersOpen || Boolean(filters.status);
@@ -272,7 +291,12 @@ export function Sidebar({
         </div>
 
         {/* Repos → Runs tree */}
-        <nav aria-label="Runs by repository" className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+        <nav
+          aria-label="Runs by repository"
+          onScroll={clearHover}
+          onMouseLeave={clearHover}
+          className="min-h-0 flex-1 overflow-y-auto px-2 pb-2"
+        >
           {groups.length === 0 ? (
             <EmptyTree filtering={filtering} onOpenNewRun={onOpenNewRun} />
           ) : (
@@ -333,6 +357,8 @@ export function Sidebar({
                               run={run}
                               selected={activeView === 'runs' && run.run_id === selectedRunId}
                               onSelect={openRun}
+                              onHoverStart={scheduleHover}
+                              onHoverEnd={clearHover}
                             />
                           </li>
                         ))}
@@ -438,20 +464,80 @@ export function Sidebar({
           </div>
         </div>
       </div>
+      {hoveredRun && !collapsed && (
+        <RunHoverCard run={hoveredRun.run} top={hoveredRun.top} left={hoveredRun.left} />
+      )}
     </ResizablePane>
   );
 }
 
-function RunRow({ run, selected, onSelect }: { run: RunSummary; selected: boolean; onSelect: (id: string) => void }) {
+function RunHoverCard({ run, top, left }: { run: RunSummary; top: number; left: number }) {
   const meta = statusMeta(run.status);
   const title = runTitle(run);
-  const tooltip = [title, run.branch, `${meta.label} · ${run.run_id}`].filter(Boolean).join('\n');
+  const branch = run.branch ?? run.proof_packet?.branch;
+  const cost = Number.isFinite(Number(run.cost_usd)) ? run.cost_usd : run.usage?.cost_usd;
+  return (
+    <div
+      role="tooltip"
+      style={{ top, left }}
+      className="surface-glass animate-fade-in pointer-events-none fixed z-50 w-72 rounded-xl border border-line p-3 text-xs shadow-[var(--shadow-pop)]"
+    >
+      <div className="flex items-start justify-between gap-2">
+        <p className="line-clamp-2 font-medium leading-snug text-fg">{title}</p>
+        <span className={`badge ${meta.cls} shrink-0`}>{meta.label}</span>
+      </div>
+      <div className="mt-2.5 space-y-1.5 text-[11.5px] text-fg-muted">
+        <div className="flex items-center gap-1.5">
+          <FolderGit2 size={12} className="shrink-0" aria-hidden="true" />
+          <span className="truncate text-fg-secondary">{run.repo}</span>
+          {run.blueprint && <span className="ml-auto capitalize text-fg-faint">{run.blueprint}</span>}
+        </div>
+        {branch && (
+          <div className="flex items-center gap-1.5">
+            <GitBranch size={12} className="shrink-0" aria-hidden="true" />
+            <span className="truncate font-mono text-[11px] text-fg-secondary">{branch}</span>
+          </div>
+        )}
+      </div>
+      <div className="mt-2.5 flex items-center justify-between border-t border-line-subtle pt-2 text-[11px] text-fg-faint">
+        <span className="metric">
+          {shortId(run.run_id)}
+          {cost != null && Number.isFinite(cost) ? ` · ${formatUsd(cost)}` : ''}
+        </span>
+        <span className="flex items-center gap-1">
+          <span className="kbd">J</span>
+          <span className="kbd">K</span>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function RunRow({
+  run,
+  selected,
+  onSelect,
+  onHoverStart,
+  onHoverEnd,
+}: {
+  run: RunSummary;
+  selected: boolean;
+  onSelect: (id: string) => void;
+  onHoverStart: (run: RunSummary, element: HTMLElement) => void;
+  onHoverEnd: () => void;
+}) {
+  const meta = statusMeta(run.status);
+  const title = runTitle(run);
   return (
     <button
       type="button"
-      onClick={() => onSelect(run.run_id)}
+      onClick={() => {
+        onHoverEnd();
+        onSelect(run.run_id);
+      }}
+      onMouseEnter={(event) => onHoverStart(run, event.currentTarget)}
+      onMouseLeave={onHoverEnd}
       aria-current={selected ? 'true' : undefined}
-      title={tooltip}
       className={`group relative flex h-8 w-full items-center gap-2 rounded-md pl-7 pr-2 text-left transition-colors ${
         selected ? 'bg-active text-fg' : 'text-fg-secondary hover:bg-hover hover:text-fg'
       }`}

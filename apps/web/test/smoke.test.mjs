@@ -440,3 +440,29 @@ test('worker resource meters show pressure and handle absent samples or CPU usag
   assert.equal(render(resources, 'stale'), '');
   assert.equal(render(resources, 'offline'), '');
 });
+
+test('theme preference persists and resolves dark, light, and system modes', async () => {
+  const { loadThemePreference, saveThemePreference, resolveTheme } = await vite.ssrLoadModule('/src/lib/theme.ts');
+  const values = new Map();
+  globalThis.window = {
+    localStorage: {
+      getItem: (key) => values.get(key) ?? null,
+      setItem: (key, value) => values.set(key, value),
+    },
+  };
+  try {
+    assert.equal(loadThemePreference(), 'dark');
+    saveThemePreference('light');
+    assert.equal(loadThemePreference(), 'light');
+    saveThemePreference('system');
+    assert.equal(loadThemePreference(), 'system');
+    values.set('factory_theme', 'invalid');
+    assert.equal(loadThemePreference(), 'dark');
+    assert.equal(resolveTheme('light', false), 'light');
+    assert.equal(resolveTheme('dark', true), 'dark');
+    assert.equal(resolveTheme('system', true), 'light');
+    assert.equal(resolveTheme('system', false), 'dark');
+  } finally {
+    delete globalThis.window;
+  }
+});

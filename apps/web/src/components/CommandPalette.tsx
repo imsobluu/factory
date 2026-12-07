@@ -1,9 +1,10 @@
 import {
-  ChartNoAxesColumn, CornerDownLeft, FlaskConical, Layers, Plus, RotateCw, Search, Server, Settings,
+  ChartNoAxesColumn, CornerDownLeft, FlaskConical, Layers, Monitor, Moon, Plus, RotateCw, Search, Server, Settings, Sun,
 } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { formatRelativeTime, shortId, statusMeta } from '../lib/format';
+import type { ThemePreference } from '../lib/theme';
 import { useFactory } from '../store/FactoryContext';
 import type { ActiveView, RunSummary } from '../types/factory';
 
@@ -14,6 +15,8 @@ export interface CommandPaletteProps {
   onChangeView: (v: ActiveView) => void;
   onOpenNewRun: () => void;
   onOpenSettings: () => void;
+  theme: ThemePreference;
+  onChangeTheme: (theme: ThemePreference) => void;
 }
 
 interface PaletteItem {
@@ -56,7 +59,15 @@ export function CommandPalette(props: CommandPaletteProps) {
   return <PaletteDialog {...props} />;
 }
 
-function PaletteDialog({ onClose, onSelectRun, onChangeView, onOpenNewRun, onOpenSettings }: CommandPaletteProps) {
+function PaletteDialog({
+  onClose,
+  onSelectRun,
+  onChangeView,
+  onOpenNewRun,
+  onOpenSettings,
+  theme,
+  onChangeTheme,
+}: CommandPaletteProps) {
   const { runs, demoMode, setDemoMode, refresh } = useFactory();
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -80,26 +91,46 @@ function PaletteDialog({ onClose, onSelectRun, onChangeView, onOpenNewRun, onOpe
     const actions: PaletteItem[] = [
       {
         id: 'new-run', group: 'Actions', label: 'New Run', hint: 'Start a blueprint run',
-        keywords: 'new run create start enqueue task', icon: <Plus size={14} />, run: act(onOpenNewRun),
+        keywords: 'new run create start enqueue task', icon: <Plus size={14} />,
+        trailing: <span className="kbd">⌘N</span>, run: act(onOpenNewRun),
       },
       {
         id: 'view-fleet', group: 'Actions', label: 'Go to Fleet', hint: 'Workers & capacity',
-        keywords: 'fleet workers nodes capacity go view', icon: <Server size={14} />, run: act(() => onChangeView('fleet')),
+        keywords: 'fleet workers nodes capacity go view', icon: <Server size={14} />,
+        trailing: <span className="kbd">2</span>, run: act(() => onChangeView('fleet')),
       },
       {
         id: 'view-compaction', group: 'Actions', label: 'Go to Compaction', hint: 'Recurring BLOCK findings',
         keywords: 'compaction compact findings recurring block go view', icon: <Layers size={14} />,
-        run: act(() => onChangeView('compaction')),
+        trailing: <span className="kbd">3</span>, run: act(() => onChangeView('compaction')),
       },
       {
         id: 'view-usage', group: 'Actions', label: 'Go to Usage', hint: 'Fleet spend & tokens',
         keywords: 'usage spend cost cache tokens go view', icon: <ChartNoAxesColumn size={14} />,
-        run: act(() => onChangeView('usage')),
+        trailing: <span className="kbd">4</span>, run: act(() => onChangeView('usage')),
       },
       {
         id: 'view-config', group: 'Actions', label: 'Go to Coordinator Config', hint: 'Edit factory.toml',
         keywords: 'config toml coordinator settings', icon: <Settings size={14} />,
         run: act(() => onChangeView('config')),
+      },
+      {
+        id: 'theme-light', group: 'Actions', label: 'Theme: Light',
+        hint: theme === 'light' ? 'Current' : 'Switch to light mode',
+        keywords: 'theme appearance light mode bright', icon: <Sun size={14} />,
+        run: act(() => onChangeTheme('light')),
+      },
+      {
+        id: 'theme-dark', group: 'Actions', label: 'Theme: Dark',
+        hint: theme === 'dark' ? 'Current' : 'Switch to dark mode',
+        keywords: 'theme appearance dark mode black', icon: <Moon size={14} />,
+        run: act(() => onChangeTheme('dark')),
+      },
+      {
+        id: 'theme-system', group: 'Actions', label: 'Theme: System',
+        hint: theme === 'system' ? 'Current' : 'Follow OS appearance',
+        keywords: 'theme appearance system auto os', icon: <Monitor size={14} />,
+        run: act(() => onChangeTheme('system')),
       },
       {
         id: 'toggle-demo', group: 'Actions', label: demoMode ? 'Exit Demo Mode' : 'Enter Demo Mode',
@@ -108,13 +139,14 @@ function PaletteDialog({ onClose, onSelectRun, onChangeView, onOpenNewRun, onOpe
         run: act(() => setDemoMode(!demoMode)),
       },
       {
-        id: 'settings', group: 'Actions', label: 'Settings', hint: 'Token & coordinator',
-        keywords: 'settings preferences token auth coordinator url', icon: <Settings size={14} />,
+        id: 'settings', group: 'Actions', label: 'Settings', hint: 'Token, theme & coordinator',
+        keywords: 'settings preferences token auth coordinator url theme', icon: <Settings size={14} />,
         run: act(onOpenSettings),
       },
       {
         id: 'refresh', group: 'Actions', label: 'Refresh', hint: 'Reload coordinator data',
-        keywords: 'refresh reload sync', icon: <RotateCw size={14} />, run: act(refresh),
+        keywords: 'refresh reload sync', icon: <RotateCw size={14} />,
+        trailing: <span className="kbd">R</span>, run: act(refresh),
       },
     ];
     const runItems: PaletteItem[] = runs.map((run) => {
@@ -138,7 +170,7 @@ function PaletteDialog({ onClose, onSelectRun, onChangeView, onOpenNewRun, onOpe
       };
     });
     return [...actions, ...runItems];
-  }, [runs, demoMode, setDemoMode, refresh, onClose, onSelectRun, onChangeView, onOpenNewRun, onOpenSettings]);
+  }, [runs, demoMode, setDemoMode, refresh, onClose, onSelectRun, onChangeView, onOpenNewRun, onOpenSettings, theme, onChangeTheme]);
 
   const filtered = useMemo(() => {
     const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);

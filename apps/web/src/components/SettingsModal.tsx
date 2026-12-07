@@ -1,8 +1,9 @@
-import { Check, Eye, EyeOff, KeyRound, Monitor, Server, X } from 'lucide-react';
+import { Check, Eye, EyeOff, KeyRound, Monitor, Moon, Server, Sun, X } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react';
 import { DEFAULT_COORDINATOR_URL, getDesktopEnv, isMacPlatform, normalizeCoordinatorUrl } from '../lib/desktop';
 import type { DesktopEnv } from '../lib/desktop';
+import type { ThemePreference } from '../lib/theme';
 import { useFactory } from '../store/FactoryContext';
 
 export interface SettingsModalProps {
@@ -11,6 +12,8 @@ export interface SettingsModalProps {
   isDesktop: boolean;
   coordinatorUrl: string;
   onSaveCoordinatorUrl: (url: string) => Promise<void>;
+  theme: ThemePreference;
+  onChangeTheme: (theme: ThemePreference) => void;
 }
 
 type SaveState = { kind: 'idle' } | { kind: 'saving' } | { kind: 'saved' } | { kind: 'error'; message: string };
@@ -21,7 +24,14 @@ export function SettingsModal(props: SettingsModalProps) {
   return <SettingsDialog {...props} />;
 }
 
-function SettingsDialog({ onClose, isDesktop, coordinatorUrl, onSaveCoordinatorUrl }: SettingsModalProps) {
+function SettingsDialog({
+  onClose,
+  isDesktop,
+  coordinatorUrl,
+  onSaveCoordinatorUrl,
+  theme,
+  onChangeTheme,
+}: SettingsModalProps) {
   const { authToken, setAuthToken, runtimeToken, demoMode, setDemoMode, authRequired } = useFactory();
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -303,12 +313,50 @@ function SettingsDialog({ onClose, isDesktop, coordinatorUrl, onSaveCoordinatorU
 
           {/* Workspace */}
           <Section icon={<Monitor size={14} />} title="Workspace">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <p className="text-[12.5px] text-fg">Demo mode</p>
-                <p className="text-[11.5px] text-fg-muted">Explore the console with sample runs and workers.</p>
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-[12.5px] text-fg">Appearance</p>
+                  <p className="text-[11.5px] text-fg-muted">Switch between dark, light, or system theme.</p>
+                </div>
+                <div
+                  role="radiogroup"
+                  aria-label="Theme preference"
+                  className="inline-flex items-center gap-0.5 rounded-lg border border-line-subtle bg-canvas p-0.5"
+                >
+                  {(
+                    [
+                      { value: 'system', label: 'System', icon: Monitor },
+                      { value: 'light', label: 'Light', icon: Sun },
+                      { value: 'dark', label: 'Dark', icon: Moon },
+                    ] as const
+                  ).map(({ value, label, icon: Icon }) => {
+                    const selected = theme === value;
+                    return (
+                      <button
+                        key={value}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        onClick={() => onChangeTheme(value)}
+                        className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-colors ${
+                          selected ? 'bg-active text-fg' : 'text-fg-muted hover:text-fg-secondary'
+                        }`}
+                      >
+                        <Icon size={12} aria-hidden="true" />
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-              <Switch checked={demoMode} onChange={setDemoMode} label="Demo mode" />
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-[12.5px] text-fg">Demo mode</p>
+                  <p className="text-[11.5px] text-fg-muted">Explore the console with sample runs and workers.</p>
+                </div>
+                <Switch checked={demoMode} onChange={setDemoMode} label="Demo mode" />
+              </div>
             </div>
             {isDesktop && env && (
               <p className="metric mt-3 text-[11px] text-fg-faint">
