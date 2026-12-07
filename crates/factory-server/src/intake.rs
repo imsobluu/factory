@@ -392,6 +392,7 @@ pub(crate) async fn intake(
             "fingerprint": event.fingerprint(),
             "title": event.title,
         }));
+        config.route_builder(&mut run, None);
         // RunOptions::default(): draft_pr=false, sandbox on, no config edits.
         run
     });

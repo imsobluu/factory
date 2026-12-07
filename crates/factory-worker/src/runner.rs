@@ -52,20 +52,25 @@ impl RunTaskOptions {
         }
     }
 
-    fn builder_settings(&self) -> (Option<&str>, Option<&str>) {
-        let exec = &self.request.options.execution;
-        let defaults = self.config.builder.get(&self.request.builder);
-        let model = exec
-            .model
-            .as_deref()
-            .or(self.model.as_deref())
-            .or_else(|| defaults.and_then(|d| d.model.as_deref()));
-        let effort = exec
-            .effort
-            .as_deref()
-            .or(self.effort.as_deref())
-            .or_else(|| defaults.and_then(|d| d.effort.as_deref()));
-        (model, effort)
+    fn builder_routing(&self, installed: impl FnOnce(AgentCli) -> bool) -> BuilderRouting {
+        let run = &self.request;
+        let default_cli = self.config.factory.default_builder;
+        let mut cli = run.builder;
+        if cli != default_cli
+            && run.options.builder_route.as_ref().and_then(|rule| rule.cli) == Some(cli)
+            && !installed(cli)
+        {
+            cli = default_cli;
+        }
+        let mut routing = self.config.resolve_builder(run, cli);
+        if run.options.execution.model.is_none() && self.model.is_some() {
+            routing.model.clone_from(&self.model);
+        }
+        if run.options.execution.effort.is_none() && self.effort.is_some() {
+            routing.effort.clone_from(&self.effort);
+            routing.repair_effort = None;
+        }
+        routing
     }
 }
 
@@ -84,20 +89,87 @@ fn builder_settings_resolve_each_field_for_the_selected_cli() {
         AgentCli::Codex,
     );
     let mut opts = RunTaskOptions::new(PathBuf::new(), Arc::new(config), request);
-    assert_eq!(opts.builder_settings(), (Some("gpt-fixture"), Some("high")));
+    fn settings(opts: &RunTaskOptions) -> (Option<String>, Option<String>) {
+        let routing = opts.builder_routing(|_| true);
+        (routing.model, routing.effort)
+    }
+    assert_eq!(
+        settings(&opts),
+        (Some("gpt-fixture".into()), Some("high".into()))
+    );
     opts.request.options.execution.effort = Some("low".into());
-    assert_eq!(opts.builder_settings(), (Some("gpt-fixture"), Some("low")));
+    assert_eq!(
+        settings(&opts),
+        (Some("gpt-fixture".into()), Some("low".into()))
+    );
     opts.request.options.execution.model = Some("run-fixture".into());
     opts.effort = Some("medium".into());
-    assert_eq!(opts.builder_settings(), (Some("run-fixture"), Some("low")));
+    assert_eq!(
+        settings(&opts),
+        (Some("run-fixture".into()), Some("low".into()))
+    );
     opts.request.options.execution = ExecutionOptions::default();
     assert_eq!(
-        opts.builder_settings(),
-        (Some("gpt-fixture"), Some("medium"))
+        settings(&opts),
+        (Some("gpt-fixture".into()), Some("medium".into()))
     );
     opts.effort = None;
     opts.request.builder = AgentCli::Claude;
-    assert_eq!(opts.builder_settings(), (None, None));
+    assert_eq!(settings(&opts), (None, None));
+}
+
+#[test]
+fn unavailable_routed_builder_falls_back_without_reusing_its_settings() {
+    let config = FactoryConfig::parse(
+        include_str!("../../../factory.toml"),
+        Some(
+            r#"
+            [builder.codex]
+            model = 'codex-default'
+            effort = 'medium'
+            [[builder.routes]]
+            name = 'design'
+            cli = 'agy'
+            model = 'gemini-design'
+            effort = 'low'
+            repair_effort = 'high'
+        "#,
+        ),
+    )
+    .unwrap();
+    let mut run = NewRun::new(
+        "factory",
+        "fixture",
+        BlueprintKind::Feature,
+        RiskTier::T1,
+        AgentCli::Codex,
+    );
+    config.route_builder(&mut run, None);
+    let mut opts = RunTaskOptions::new(PathBuf::new(), Arc::new(config), run);
+    let routed = opts.builder_routing(|cli| cli == AgentCli::Antigravity);
+    assert_eq!(routed.cli, AgentCli::Antigravity);
+    assert_eq!(routed.model.as_deref(), Some("gemini-design"));
+    assert_eq!(routed.fallback_from, None);
+    let fallback = opts.builder_routing(|_| false);
+    assert_eq!(fallback.cli, AgentCli::Codex);
+    assert_eq!(fallback.rule.as_deref(), Some("design"));
+    assert_eq!(fallback.fallback_from, Some(AgentCli::Antigravity));
+    assert_eq!(fallback.model.as_deref(), Some("codex-default"));
+    assert_eq!(fallback.effort_for(RunPhase::ReviewFixing), Some("medium"));
+    assert!(
+        fallback
+            .summary()
+            .contains("Antigravity unavailable on worker")
+    );
+
+    opts.request.options.execution.effort = Some("high".into());
+    assert_eq!(
+        opts.builder_routing(|_| false).effort.as_deref(),
+        Some("high")
+    );
+    opts.config
+        .route_builder(&mut opts.request, Some(AgentCli::Antigravity));
+    assert_eq!(opts.builder_routing(|_| false).cli, AgentCli::Antigravity);
 }
 
 pub struct ResumeTaskOptions {
@@ -271,6 +343,7 @@ pub(crate) fn initial_proof(run: &NewRun) -> ProofPacket {
         },
         diff_stat: String::new(),
         account_events: Vec::new(),
+        builder_routing: None,
     }
 }
 
@@ -307,12 +380,8 @@ pub(crate) async fn execute(
     lookup(&opts)?;
     opts.factory_root = opts.factory_root.canonicalize()?;
     let exec = &opts.request.options.execution;
-    exec.validate(
-        opts.request.options.draft_pr,
-        opts.request.builder,
-        opts.config.review.cross_model_diversity,
-    )
-    .map_err(|s| WorkerError::Invalid(s.into()))?;
+    exec.validate(opts.request.options.draft_pr, opts.request.builder, false)
+        .map_err(|s| WorkerError::Invalid(s.into()))?;
     let cfg = Arc::make_mut(&mut opts.config);
     cfg.proxy.enabled &= !exec.no_proxy;
     if opts.request.options.budget.max_budget_usd.is_some() && !exec.no_gate && !cfg.proxy.enabled {
@@ -500,6 +569,7 @@ struct Task<'a> {
     spec: SandboxSpec,
     proxy: Option<ProxyServer>,
     accounts: Option<AccountPolicy>,
+    routing: BuilderRouting,
 }
 fn spent_usd(store: &WorkerStore, id: Uuid, remote: Option<&RemoteAttempt>) -> Result<f64> {
     let run = store
@@ -558,7 +628,9 @@ impl Task<'_> {
     }
     async fn turn(&self, phase: RunPhase, prompt: String) -> Result<String> {
         let run = &self.opts.request;
-        let (model, effort) = self.opts.builder_settings();
+        let cli = self.routing.cli;
+        let model = self.routing.model.as_deref();
+        let effort = self.routing.effort_for(phase);
         let pricing = PricingTable::from_config(&self.opts.config.pricing);
         let mut tried = BTreeSet::new();
         loop {
@@ -566,13 +638,19 @@ impl Task<'_> {
             if !run.options.budget.allows_turn(spent) {
                 return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
             }
-            self.event(phase, "builder turn")?;
+            if effort != self.routing.effort.as_deref()
+                && let Some(effort) = effort
+            {
+                self.event(phase, &format!("builder turn (repair effort {effort:?})"))?;
+            } else {
+                self.event(phase, "builder turn")?;
+            }
             let auth = if let Some(accounts) = &self.accounts
-                && run.builder != AgentCli::Antigravity
+                && cli != AgentCli::Antigravity
             {
                 let Some(auth) = accounts.prepare(
                     &self.opts.account_state,
-                    run.builder,
+                    cli,
                     &mut tried,
                     &self.spec,
                     self.proxy.as_ref(),
@@ -582,18 +660,16 @@ impl Task<'_> {
                     },
                 )?
                 else {
-                    let message = format!(
-                        "{ACCOUNT_EVENT_PREFIX}{:?} builder has no eligible account",
-                        run.builder
-                    );
+                    let message =
+                        format!("{ACCOUNT_EVENT_PREFIX}{cli:?} builder has no eligible account");
                     self.account_event(phase, &message)?;
                     return Err(WorkerError::Invalid(message));
                 };
                 self.account_event(
                     phase,
                     &format!(
-                        "{ACCOUNT_EVENT_PREFIX}{:?}/{} active for builder",
-                        run.builder, auth.id
+                        "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for builder",
+                        auth.id
                     ),
                 )?;
                 Some(auth)
@@ -603,7 +679,7 @@ impl Task<'_> {
             let id = Uuid::new_v4();
             let result = run_builder_turn_with_auth(
                 &BuilderTurnOptions {
-                    cli: run.builder,
+                    cli,
                     prompt: &prompt,
                     model,
                     effort,
@@ -625,7 +701,7 @@ impl Task<'_> {
                     &Turn {
                         turn_id: id,
                         role: TurnRole::Builder,
-                        cli: run.builder,
+                        cli,
                         model: result.model,
                         effort: result.effort,
                         verdict: None,
@@ -638,12 +714,12 @@ impl Task<'_> {
             if result.quota_limited
                 && let (Some(accounts), Some(auth)) = (&self.accounts, auth)
             {
-                let seconds = accounts.cooldown(&self.opts.account_state, run.builder, &auth.id);
+                let seconds = accounts.cooldown(&self.opts.account_state, cli, &auth.id);
                 self.account_event(
                     phase,
                     &format!(
-                        "{ACCOUNT_EVENT_PREFIX}{:?}/{} cooldown for {seconds}s (builder)",
-                        run.builder, auth.id
+                        "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} cooldown for {seconds}s (builder)",
+                        auth.id
                     ),
                 )?;
                 self.check_branch()?;
@@ -708,6 +784,16 @@ async fn pipeline(
     let repo = lookup(opts)?;
     let run = &opts.request;
     let defaults = &opts.config.factory;
+    let routing = opts.builder_routing(|cli| factory_sandbox::find_on_path(cli.binary()).is_some());
+    proof.builder_routing = Some(routing.clone());
+    run.options
+        .execution
+        .validate(
+            run.options.draft_pr,
+            routing.cli,
+            opts.config.review.cross_model_diversity,
+        )
+        .map_err(|s| WorkerError::Invalid(s.into()))?;
     let root = opts.factory_root.join("worktrees");
     let existing = if resume {
         list_worktrees(&root, Some(&run.repo))?
@@ -739,6 +825,9 @@ async fn pipeline(
     proof.branch = Some(meta.branch.clone());
     proof.base_sha = Some(meta.base_sha.clone());
     store.append_event(lease, RunPhase::WorktreeReady, "worktree ready")?;
+    let message = routing.summary();
+    tracing::info!(run_id = %run.run_id, "{message}");
+    store.append_event(lease, RunPhase::WorktreeReady, &message)?;
     let wt = meta.worktree_dir.canonicalize()?;
     let mode = defaults
         .sandbox_mode
@@ -837,6 +926,7 @@ async fn pipeline(
         spec,
         proxy,
         accounts,
+        routing,
     };
     let result = phases(&task, proof, map.as_ref(), resume).await;
     if let Some(proxy) = task.proxy {
@@ -1282,6 +1372,7 @@ async fn holdout_check(t: &Task<'_>) -> Result<HoldoutSummary> {
 
 async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
     let run = &t.opts.request;
+    let builder = t.routing.cli;
     let spent = t.spent()?;
     if !run.options.budget.allows_turn(spent) {
         return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
@@ -1310,7 +1401,7 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                     repo_config: t.repo,
                     review_config: &config.review,
                     diff,
-                    builder_cli: Some(run.builder),
+                    builder_cli: Some(builder),
                     override_cli: execution.reviewer_cli,
                     full,
                     ui,
@@ -1345,7 +1436,7 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                 config.roles.get(&item.role),
                 config,
                 execution.reviewer_cli,
-                Some(run.builder),
+                Some(builder),
                 &available,
             );
             (item.role, cli)
@@ -1358,7 +1449,7 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
     {
         return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
     }
-    if config.cross_model_diversity && reviewers.iter().any(|(_, cli)| *cli == run.builder) {
+    if config.cross_model_diversity && reviewers.iter().any(|(_, cli)| *cli == builder) {
         return Err(WorkerError::Invalid(
             "no different reviewer CLI available".into(),
         ));
@@ -1371,7 +1462,6 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
         let diff = diff.clone();
         let images = images.clone();
         let evidence = evidence.clone();
-        let builder = run.builder;
         let upstream = t
             .proxy
             .as_ref()
@@ -1822,6 +1912,7 @@ pub(crate) async fn exercise_account_failover(
         spec,
         accounts,
         proxy: Some(ProxyServer::start(ProxyConfigRuntime::new(opts.config.proxy.bind)).await?),
+        routing: opts.builder_routing(|_| true),
     };
     assert_eq!(
         task.turn(RunPhase::Building, "fixture".into()).await?,

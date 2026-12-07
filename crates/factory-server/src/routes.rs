@@ -745,14 +745,16 @@ fn new_run(config: &FactoryConfig, req: CreateRun) -> Result<NewRun, ApiError> {
         .collect();
     run.max_attempts = max_attempts;
     run.issue = issue;
-    req.execution
+    run.options.execution = req.execution;
+    config.route_builder(&mut run, req.builder);
+    run.options
+        .execution
         .validate(
             req.draft_pr,
             run.builder,
             config.review.cross_model_diversity,
         )
         .map_err(ApiError::bad_request)?;
-    run.options.execution = req.execution;
     run.options.draft_pr = req.draft_pr;
     run.options.budget.max_budget_usd = req.max_budget_usd;
     Ok(run)
@@ -875,6 +877,7 @@ fn live_proof(run: &RunRecord) -> ProofPacket {
         },
         diff_stat: String::new(),
         account_events: vec![],
+        builder_routing: None,
     }
 }
 

@@ -138,6 +138,17 @@ async fn execute(cli: Cli) -> Result<()> {
             } else {
                 let run = api.call(&route, &[], None).await?;
                 format::proof(&serde_json::from_value(v.clone())?, v["finalized"] == true);
+                if v["finalized"] != true
+                    && let Some(message) = run["events"].as_array().and_then(|events| {
+                        events
+                            .iter()
+                            .rev()
+                            .filter_map(|event| event["message"].as_str())
+                            .find(|message| message.starts_with(BUILDER_ROUTING_EVENT_PREFIX))
+                    })
+                {
+                    println!("{}", message.escape_debug());
+                }
                 format::proof_turns(&run["turns"])?;
             }
         }

@@ -351,6 +351,7 @@ function SelectedThread({ run, onJumpToCompaction }: { run: RunSummary } & Pick<
     : status.key === 'queued' ? 'text-amber-200' : status.cls === 'badge-neutral' ? muted : failTone;
   const branch = proof?.branch ?? run.branch ?? run.options.execution.branch;
   const pr = safeUrl(proof?.pr_url);
+  const routing = proof?.builder_routing;
   const command = status.key === 'pass' && /^[a-z0-9][a-z0-9_-]*$/i.test(run.run_id) ? `factory land ${run.run_id}` : null;
   const events = [...(detail?.events ?? [])].sort((a, b) => a.sequence - b.sequence);
   const [tab, setTab] = useState<'Timeline' | 'Review Findings'>('Timeline');
@@ -399,6 +400,18 @@ function SelectedThread({ run, onJumpToCompaction }: { run: RunSummary } & Pick<
             </a>
           )}
         </div>
+        {routing ? (
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs break-all text-zinc-400">
+            <span>Builder {routing.cli}</span>
+            {routing.rule && <span>Route {routing.rule}</span>}
+            {routing.model && <span>Model {routing.model}</span>}
+            {routing.effort && <span>Effort {routing.effort}</span>}
+            {routing.repair_effort && <span>Repair effort {routing.repair_effort}</span>}
+            {routing.fallback_from && <span>{routing.fallback_from} unavailable on worker</span>}
+          </div>
+        ) : run.status === 'queued' && run.options.builder_route?.name && (
+          <p className="text-xs break-all text-zinc-400">Planned builder {run.builder} · Route {run.options.builder_route.name}</p>
+        )}
         {command && (
           <div className="inline-flex max-w-full items-center gap-2 rounded-md border border-white/[0.07] bg-[#111215] pl-2.5 text-xs text-zinc-300">
             <Terminal size={13} className="shrink-0 text-zinc-500" aria-hidden />
