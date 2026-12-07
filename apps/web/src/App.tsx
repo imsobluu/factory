@@ -242,6 +242,7 @@ function WorkspaceShell({
         activeView={activeView}
         onChangeView={setActiveView}
         onOpenNewRun={() => openNewRun(null)}
+        onOpenNewRunForRepo={(repo) => openNewRun({ repo })}
         onOpenCommandPalette={() => setCommandPaletteOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
         isDesktop={isDesktop}

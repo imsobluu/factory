@@ -1,5 +1,19 @@
 import {
-  ChartNoAxesColumn, ChevronRight, Command, Factory, FolderGit2, Layers, PanelLeftClose, Plus, Search, Server, Settings, X,
+  ArrowLeft,
+  ChartNoAxesColumn,
+  ChevronRight,
+  Command,
+  FileCode2,
+  FolderGit2,
+  Layers,
+  ListFilter,
+  PanelLeftClose,
+  Plus,
+  Search,
+  Server,
+  Settings,
+  SquarePen,
+  X,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -13,6 +27,7 @@ export interface SidebarProps {
   activeView: ActiveView;
   onChangeView: (v: ActiveView) => void;
   onOpenNewRun: () => void;
+  onOpenNewRunForRepo?: (repo: string) => void;
   onOpenCommandPalette: () => void;
   onOpenSettings: () => void;
   isDesktop: boolean;
@@ -66,17 +81,38 @@ interface RepoGroup {
 }
 
 export function Sidebar({
-  activeView, onChangeView, onOpenNewRun, onOpenCommandPalette, onOpenSettings,
-  isDesktop, collapsed, onToggleCollapse,
+  activeView,
+  onChangeView,
+  onOpenNewRun,
+  onOpenNewRunForRepo,
+  onOpenCommandPalette,
+  onOpenSettings,
+  isDesktop,
+  collapsed,
+  onToggleCollapse,
 }: SidebarProps) {
   const {
-    filters, setFilters, filteredRuns, status, workers, compactStats, globalStats,
-    selectedRunId, selectRun, sseStatus, demoMode, setDemoMode, connectionError, authRequired,
+    filters,
+    setFilters,
+    filteredRuns,
+    status,
+    workers,
+    compactStats,
+    globalStats,
+    selectedRunId,
+    selectRun,
+    sseStatus,
+    demoMode,
+    setDemoMode,
+    connectionError,
+    authRequired,
   } = useFactory();
   const [collapsedRepos, setCollapsedRepos] = useState<ReadonlySet<string>>(() => new Set());
   const [expandedRepos, setExpandedRepos] = useState<ReadonlySet<string>>(() => new Set());
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
   const filtering = Boolean(filters.search.trim() || filters.status);
+  const showFilterRow = filtersOpen || Boolean(filters.status);
 
   const groups = useMemo<RepoGroup[]>(() => {
     const byRepo = new Map<string, RunSummary[]>();
@@ -136,115 +172,111 @@ export function Sidebar({
       className="flex h-full shrink-0 flex-col overflow-hidden bg-sidebar transition-[width] duration-200 ease-out"
     >
       <div className="flex h-full w-[var(--pane-width)] flex-col">
-        {/* Header / drag region */}
+        {/* Top chrome header (T3 Code proportions) */}
         <div
           data-tauri-drag-region
-          className={`flex h-[var(--topbar-height)] shrink-0 items-center gap-2 pr-2 ${isDesktop ? 'pl-[var(--traffic-light-inset)]' : 'pl-3.5'}`}
+          className={`flex h-[var(--topbar-height)] shrink-0 items-center gap-2 pr-2 ${isDesktop ? 'pl-[var(--traffic-light-inset)]' : 'pl-3'}`}
         >
-          <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2">
-            <span
-              data-tauri-drag-region
-              className="grid size-5 place-items-center rounded-[5px] bg-fg text-canvas"
-              aria-hidden="true"
-            >
-              <Factory size={12} strokeWidth={2.4} />
-            </span>
-            <span data-tauri-drag-region className="truncate text-[13px] font-semibold tracking-tight text-fg">
+          <button
+            type="button"
+            data-tauri-drag-region
+            onClick={() => onChangeView('runs')}
+            className="flex min-w-0 flex-1 items-baseline gap-1.5 rounded-md py-1 text-left focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-line-strong"
+          >
+            <span data-tauri-drag-region className="truncate text-[14px] font-semibold tracking-tight text-fg">
               Factory
             </span>
+            <span data-tauri-drag-region className="truncate text-[13px] font-normal tracking-tight text-fg-muted">
+              Console
+            </span>
             {demoMode && (
-              <span data-tauri-drag-region className="badge badge-running h-4! px-1.5! text-[9.5px]!">DEMO</span>
+              <span data-tauri-drag-region className="badge badge-running ml-0.5 h-4! px-1.5! text-[9.5px]!">DEMO</span>
             )}
-          </div>
+          </button>
           <IconButton label="Collapse sidebar" onClick={onToggleCollapse}>
             <PanelLeftClose size={15} />
           </IconButton>
         </div>
 
-        {/* Primary actions */}
-        <div className="flex shrink-0 items-center gap-1.5 px-2.5 pb-2">
-          <button
-            type="button"
-            onClick={onOpenNewRun}
-            className="flex h-8 flex-1 items-center gap-2 rounded-md border border-line-subtle bg-surface px-2.5 text-[13px] font-medium text-fg transition-colors hover:border-line hover:bg-elevated"
-          >
-            <Plus size={14} className="text-fg-secondary" />
-            New Run
-          </button>
-          <button
-            type="button"
-            onClick={onOpenCommandPalette}
-            aria-label="Open command palette"
-            title="Command palette (⌘K)"
-            className="flex h-8 items-center gap-1 rounded-md border border-line-subtle bg-surface px-2 text-fg-muted transition-colors hover:border-line hover:bg-elevated hover:text-fg-secondary"
-          >
-            <Command size={12} />
-            <span className="text-[11px] font-medium">K</span>
-          </button>
-        </div>
-
-        {/* Filter row */}
-        <div className="shrink-0 space-y-2 px-2.5 pb-2">
-          <label className="relative block">
-            <span className="sr-only">Filter runs</span>
-            <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-fg-muted" />
-            <input
-              type="search"
-              value={filters.search}
-              onChange={(event) => setFilters({ ...filters, search: event.target.value })}
-              onKeyDown={(event) => {
-                if (event.key === 'Escape' && filters.search) {
-                  event.stopPropagation();
-                  setFilters({ ...filters, search: '' });
-                }
-              }}
-              placeholder="Filter runs…"
-              spellCheck={false}
-              autoComplete="off"
-              className="h-7 w-full rounded-md border border-line-subtle bg-input pl-7 pr-7 text-[12.5px] transition-colors [&::-webkit-search-cancel-button]:hidden hover:border-line focus:border-line-strong"
-            />
-            {filters.search && (
-              <button
-                type="button"
-                aria-label="Clear filter"
-                onClick={() => setFilters({ ...filters, search: '' })}
-                className="absolute right-1.5 top-1/2 grid size-4 -translate-y-1/2 place-items-center rounded text-fg-muted hover:text-fg"
-              >
-                <X size={11} />
-              </button>
-            )}
-          </label>
-          <div role="radiogroup" aria-label="Status filter" className="flex items-center gap-1">
-            {STATUS_FILTERS.map((chip) => {
-              const active = filters.status === chip.value;
-              return (
+        {/* Unified search + compose header (T3 Code SidebarThreadHeader) */}
+        <div className="shrink-0 space-y-1.5 px-2 pb-2">
+          <div className="flex items-center gap-0.5">
+            <label className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-sm text-fg-muted transition-colors hover:bg-hover hover:text-fg focus-within:bg-hover focus-within:text-fg focus-within:ring-1 focus-within:ring-inset focus-within:ring-line-strong">
+              <span className="sr-only">Search runs</span>
+              <Search size={14} className="shrink-0 text-fg-muted" aria-hidden="true" />
+              <input
+                type="search"
+                value={filters.search}
+                onChange={(event) => setFilters({ ...filters, search: event.target.value })}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape' && filters.search) {
+                    event.stopPropagation();
+                    setFilters({ ...filters, search: '' });
+                  }
+                }}
+                placeholder="Search"
+                spellCheck={false}
+                autoComplete="off"
+                className="min-w-0 flex-1 bg-transparent text-[13px] text-fg outline-none placeholder:text-fg-muted focus-visible:outline-none [&::-webkit-search-cancel-button]:hidden"
+              />
+              {filters.search && (
                 <button
-                  key={chip.label}
                   type="button"
-                  role="radio"
-                  aria-checked={active}
-                  onClick={() => setFilters({ ...filters, status: chip.value })}
-                  className={`h-6 rounded-md px-2 text-[11.5px] font-medium transition-colors ${
-                    active
-                      ? 'bg-active text-fg shadow-[inset_0_0_0_1px_var(--border-default)]'
-                      : 'text-fg-muted hover:bg-hover hover:text-fg-secondary'
-                  }`}
+                  aria-label="Clear filter"
+                  onClick={() => setFilters({ ...filters, search: '' })}
+                  className="grid size-4 shrink-0 place-items-center rounded text-fg-muted hover:text-fg"
                 >
-                  {chip.label}
+                  <X size={12} />
                 </button>
-              );
-            })}
+              )}
+            </label>
+            <IconButton
+              label="Filter runs by status"
+              active={showFilterRow}
+              dot={Boolean(filters.status)}
+              onClick={() => setFiltersOpen((open) => !open)}
+            >
+              <ListFilter size={15} />
+            </IconButton>
+            <IconButton label="Command palette (⌘K)" onClick={onOpenCommandPalette}>
+              <Command size={14} />
+            </IconButton>
+            <IconButton label="New run (⌘N)" onClick={onOpenNewRun}>
+              <SquarePen size={15} />
+            </IconButton>
           </div>
-        </div>
 
-        <div className="mx-2.5 h-px shrink-0 bg-line-subtle" />
+          {showFilterRow && (
+            <div role="radiogroup" aria-label="Status filter" className="flex items-center gap-0.5 px-0.5">
+              {STATUS_FILTERS.map((chip) => {
+                const active = filters.status === chip.value;
+                return (
+                  <button
+                    key={chip.label}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => setFilters({ ...filters, status: chip.value })}
+                    className={`h-6 rounded-md px-2 text-[11.5px] font-medium transition-colors ${
+                      active
+                        ? 'bg-active text-fg'
+                        : 'text-fg-muted hover:bg-hover hover:text-fg-secondary'
+                    }`}
+                  >
+                    {chip.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
 
         {/* Repos → Runs tree */}
-        <nav aria-label="Runs by repository" className="mr-2 min-h-0 flex-1 overflow-y-auto py-2 pl-1.5">
+        <nav aria-label="Runs by repository" className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
           {groups.length === 0 ? (
             <EmptyTree filtering={filtering} onOpenNewRun={onOpenNewRun} />
           ) : (
-            <ul className="space-y-1.5">
+            <ul className="space-y-1">
               {groups.map((group) => {
                 const isCollapsed = collapsedRepos.has(group.repo);
                 const showAll = expandedRepos.has(group.repo) || filtering;
@@ -252,33 +284,56 @@ export function Sidebar({
                 const hidden = group.runs.length - visible.length;
                 const sectionId = `repo-${group.repo.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
                 return (
-                  <li key={group.repo}>
-                    <button
-                      type="button"
-                      aria-expanded={!isCollapsed}
-                      aria-controls={sectionId}
-                      onClick={() => toggleSet(setCollapsedRepos, group.repo)}
-                      className="group flex h-7 w-full items-center gap-1.5 rounded-md px-1.5 text-left text-fg-secondary transition-colors hover:bg-hover hover:text-fg"
-                    >
-                      <ChevronRight
-                        size={12}
-                        className={`shrink-0 text-fg-faint transition-transform duration-150 group-hover:text-fg-muted ${isCollapsed ? '' : 'rotate-90'}`}
-                      />
-                      <FolderGit2 size={13} className="shrink-0 text-fg-muted" />
-                      <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">{group.repo}</span>
-                      {group.activeCount > 0 && (
-                        <span className="dot dot-running" title={`${group.activeCount} active`} />
-                      )}
-                      <span className="tnum min-w-4 text-right text-[11px] text-fg-faint">{group.runs.length}</span>
-                    </button>
+                  <li key={group.repo} className="group/project-folder mt-1.5 first:mt-0">
+                    <div className="relative flex items-center">
+                      <button
+                        type="button"
+                        aria-expanded={!isCollapsed}
+                        aria-controls={sectionId}
+                        onClick={() => toggleSet(setCollapsedRepos, group.repo)}
+                        className="flex h-8 w-full items-center gap-2 rounded-md px-2 pr-8 text-left text-fg/90 transition-colors hover:bg-hover hover:text-fg"
+                      >
+                        <ChevronRight
+                          size={12}
+                          className={`shrink-0 text-fg-faint transition-transform duration-150 group-hover/project-folder:text-fg-muted ${isCollapsed ? '' : 'rotate-90'}`}
+                        />
+                        <FolderGit2 size={14} className="shrink-0 text-fg-muted" />
+                        <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{group.repo}</span>
+                        {group.activeCount > 0 && (
+                          <span className="dot dot-running" title={`${group.activeCount} active`} />
+                        )}
+                        {isCollapsed && group.runs.length > 0 && (
+                          <span className="tnum text-[11.5px] text-fg-muted group-hover/project-folder:invisible">
+                            {group.runs.length}
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`New run in ${group.repo}`}
+                        title={`New run in ${group.repo}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          if (onOpenNewRunForRepo) onOpenNewRunForRepo(group.repo);
+                          else onOpenNewRun();
+                        }}
+                        className="absolute right-1 grid size-6 place-items-center rounded-md text-fg-muted opacity-0 transition-opacity hover:bg-active hover:text-fg focus-visible:opacity-100 group-hover/project-folder:opacity-100"
+                      >
+                        <SquarePen size={13} />
+                      </button>
+                    </div>
                     {!isCollapsed && (
                       <ul id={sectionId} className="mt-0.5 space-y-px">
                         {group.runs.length === 0 && (
-                          <li className="py-1 pl-[30px] text-[11.5px] text-fg-faint">No runs yet</li>
+                          <li className="py-1.5 pl-7 text-[12px] text-fg-faint">No runs yet</li>
                         )}
                         {visible.map((run) => (
                           <li key={run.run_id}>
-                            <RunRow run={run} selected={activeView === 'runs' && run.run_id === selectedRunId} onSelect={openRun} />
+                            <RunRow
+                              run={run}
+                              selected={activeView === 'runs' && run.run_id === selectedRunId}
+                              onSelect={openRun}
+                            />
                           </li>
                         ))}
                         {hidden > 0 && (
@@ -286,7 +341,7 @@ export function Sidebar({
                             <button
                               type="button"
                               onClick={() => toggleSet(setExpandedRepos, group.repo)}
-                              className="h-6 w-full rounded-md pl-[30px] text-left text-[11.5px] text-fg-muted hover:bg-hover hover:text-fg-secondary"
+                              className="h-7 w-full rounded-md pl-7 text-left text-[12px] text-fg-muted transition-colors hover:bg-hover hover:text-fg-secondary"
                             >
                               Show {hidden} more
                             </button>
@@ -297,7 +352,7 @@ export function Sidebar({
                             <button
                               type="button"
                               onClick={() => toggleSet(setExpandedRepos, group.repo)}
-                              className="h-6 w-full rounded-md pl-[30px] text-left text-[11.5px] text-fg-muted hover:bg-hover hover:text-fg-secondary"
+                              className="h-7 w-full rounded-md pl-7 text-left text-[12px] text-fg-muted transition-colors hover:bg-hover hover:text-fg-secondary"
                             >
                               Show less
                             </button>
@@ -312,84 +367,74 @@ export function Sidebar({
           )}
         </nav>
 
-        {/* Footer */}
-        <div className="shrink-0 border-t border-line-subtle px-1.5 pb-2 pt-1.5">
-          <NavItem
-            icon={<Server size={14} />}
-            label="Fleet"
-            active={activeView === 'fleet'}
-            onClick={() => onChangeView('fleet')}
-            trailing={
-              <span className="flex items-center gap-1.5 text-[11px] text-fg-muted">
-                <span className={`dot ${onlineWorkers > 0 ? 'dot-pass' : 'dot-muted'}`} />
-                <span className="tnum">{onlineWorkers} online</span>
-              </span>
-            }
-          />
-          <NavItem
-            icon={<Layers size={14} />}
-            label="Compaction"
-            active={activeView === 'compaction'}
-            onClick={() => onChangeView('compaction')}
-            trailing={
-              recurringBlocks > 0 ? (
-                <span
-                  className="badge badge-block tnum h-[18px]! px-1.5!"
-                  title={`${recurringBlocks} recurring BLOCK finding${recurringBlocks === 1 ? '' : 's'}`}
-                >
-                  {recurringBlocks}
-                </span>
-              ) : null
-            }
-          />
-          <NavItem
-            icon={<ChartNoAxesColumn size={14} />}
-            label="Usage"
-            active={activeView === 'usage'}
-            onClick={() => onChangeView('usage')}
-          />
-          <NavItem
-            icon={<Settings size={14} />}
-            label="Coordinator Config"
-            active={activeView === 'config'}
-            onClick={() => onChangeView('config')}
-          />
-          <div className="mt-1.5 flex items-center gap-1.5 px-1.5 pt-1">
-            <span
-              role="status"
-              className="flex min-w-0 flex-1 items-center gap-1.5 text-[11.5px] text-fg-muted"
-              title={connectionError ?? sse.label}
-            >
-              <span className={`dot ${sse.dot}`} />
-              <span className="truncate">{sse.label}</span>
-            </span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={demoMode}
-              onClick={() => setDemoMode(!demoMode)}
-              title={demoMode ? 'Exit demo mode' : 'Explore with demo data'}
-              className={`flex h-6 items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium transition-colors ${
-                demoMode
-                  ? 'border-[var(--status-running-border)] bg-[var(--status-running-bg)] text-running'
-                  : 'border-line-subtle text-fg-muted hover:border-line hover:text-fg-secondary'
-              }`}
-            >
+        {/* Compact horizontal utility footer (T3 Code SidebarChromeFooter) */}
+        <div className="shrink-0 border-t border-line-subtle px-2 py-1.5">
+          <div className="flex items-center gap-0.5">
+            {activeView !== 'runs' && (
+              <UtilityIcon
+                icon={<ArrowLeft size={15} />}
+                label="Back to Runs"
+                active={false}
+                onClick={() => onChangeView('runs')}
+              />
+            )}
+            <UtilityIcon
+              icon={<Settings size={15} />}
+              label="Connection Settings"
+              active={false}
+              onClick={onOpenSettings}
+            />
+            <UtilityIcon
+              icon={<Server size={15} />}
+              label={`Fleet (${onlineWorkers} online)`}
+              active={activeView === 'fleet'}
+              dotClass={onlineWorkers > 0 ? 'dot-pass' : undefined}
+              onClick={() => onChangeView('fleet')}
+            />
+            <UtilityIcon
+              icon={<Layers size={15} />}
+              label={recurringBlocks > 0 ? `Compaction (${recurringBlocks} recurring BLOCKs)` : 'Compaction'}
+              active={activeView === 'compaction'}
+              dotClass={recurringBlocks > 0 ? 'dot-block' : undefined}
+              onClick={() => onChangeView('compaction')}
+            />
+            <UtilityIcon
+              icon={<ChartNoAxesColumn size={15} />}
+              label="Usage"
+              active={activeView === 'usage'}
+              onClick={() => onChangeView('usage')}
+            />
+            <UtilityIcon
+              icon={<FileCode2 size={15} />}
+              label="Coordinator Config"
+              active={activeView === 'config'}
+              onClick={() => onChangeView('config')}
+            />
+
+            <div className="ml-auto flex items-center gap-1.5">
               <span
-                aria-hidden="true"
-                className={`relative h-2.5 w-[18px] rounded-full transition-colors ${demoMode ? 'bg-running/40' : 'bg-white/10'}`}
+                role="status"
+                className="flex items-center gap-1.5 px-1 text-[11px] text-fg-muted"
+                title={connectionError ?? sse.label}
               >
-                <span
-                  className={`absolute top-1/2 size-2 -translate-y-1/2 rounded-full transition-all ${
-                    demoMode ? 'left-[9px] bg-running' : 'left-px bg-fg-muted'
-                  }`}
-                />
+                <span className={`dot ${sse.dot}`} />
+                <span className="sr-only">{sse.label}</span>
               </span>
-              Demo
-            </button>
-            <IconButton label="Connection Settings" onClick={onOpenSettings}>
-              <Settings size={14} />
-            </IconButton>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={demoMode}
+                onClick={() => setDemoMode(!demoMode)}
+                title={demoMode ? 'Exit demo mode' : 'Explore with demo data'}
+                className={`flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors ${
+                  demoMode
+                    ? 'bg-[var(--status-running-bg)] text-running'
+                    : 'text-fg-muted hover:bg-hover hover:text-fg-secondary'
+                }`}
+              >
+                Demo
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -407,24 +452,15 @@ function RunRow({ run, selected, onSelect }: { run: RunSummary; selected: boolea
       onClick={() => onSelect(run.run_id)}
       aria-current={selected ? 'true' : undefined}
       title={tooltip}
-      className={`group relative flex h-7 w-full items-center gap-2 rounded-md pl-[22px] pr-1.5 text-left transition-colors ${
+      className={`group relative flex h-8 w-full items-center gap-2 rounded-md pl-7 pr-2 text-left transition-colors ${
         selected ? 'bg-active text-fg' : 'text-fg-secondary hover:bg-hover hover:text-fg'
       }`}
     >
       <span className="grid w-2 shrink-0 place-items-center">
         <span className={`dot ${runDotClass(run.status)}`} aria-label={meta.label} role="img" />
       </span>
-      <span className="min-w-0 flex-1 truncate text-[12.5px]">{title}</span>
-      {run.blueprint && (
-        <span
-          className={`shrink-0 rounded px-1 text-[10px] font-medium leading-4 ${
-            selected ? 'bg-white/[0.06] text-fg-secondary' : 'text-fg-faint group-hover:text-fg-muted'
-          }`}
-        >
-          {run.blueprint}
-        </span>
-      )}
-      <span className="tnum w-[42px] shrink-0 text-right text-[10.5px] text-fg-faint">
+      <span className={`min-w-0 flex-1 truncate text-[13px] ${selected ? 'font-medium' : ''}`}>{title}</span>
+      <span className="tnum shrink-0 text-right text-[11px] text-fg-faint">
         {compactRelative(run)}
       </span>
     </button>
@@ -437,35 +473,73 @@ function compactRelative(run: RunSummary) {
   return label.replace(' ago', '');
 }
 
-function NavItem({
-  icon, label, active, onClick, trailing,
-}: { icon: ReactNode; label: string; active: boolean; onClick: () => void; trailing?: ReactNode }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-current={active ? 'page' : undefined}
-      className={`flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[12.5px] transition-colors ${
-        active ? 'bg-active text-fg' : 'text-fg-secondary hover:bg-hover hover:text-fg'
-      }`}
-    >
-      <span className={active ? 'text-fg' : 'text-fg-muted'}>{icon}</span>
-      <span className="flex-1 font-medium">{label}</span>
-      {trailing}
-    </button>
-  );
-}
-
-function IconButton({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
+function UtilityIcon({
+  icon,
+  label,
+  active,
+  dotClass,
+  onClick,
+}: {
+  icon: ReactNode;
+  label: string;
+  active: boolean;
+  dotClass?: string;
+  onClick: () => void;
+}) {
   return (
     <button
       type="button"
       onClick={onClick}
       aria-label={label}
+      aria-current={active ? 'page' : undefined}
       title={label}
-      className="grid size-7 shrink-0 place-items-center rounded-md text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+      className={`relative grid size-8 shrink-0 place-items-center rounded-md transition-colors ${
+        active ? 'bg-active text-fg' : 'text-fg-muted hover:bg-hover hover:text-fg'
+      }`}
+    >
+      {icon}
+      <span className="sr-only">{label}</span>
+      {dotClass && (
+        <span
+          aria-hidden="true"
+          className={`dot ${dotClass} absolute right-1.5 top-1.5 size-1.5!`}
+        />
+      )}
+    </button>
+  );
+}
+
+function IconButton({
+  label,
+  onClick,
+  active,
+  dot,
+  children,
+}: {
+  label: string;
+  onClick: () => void;
+  active?: boolean;
+  dot?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={label}
+      aria-pressed={active}
+      title={label}
+      className={`relative grid size-8 shrink-0 place-items-center rounded-md transition-colors ${
+        active ? 'bg-active text-fg' : 'text-fg-muted hover:bg-hover hover:text-fg'
+      }`}
     >
       {children}
+      {dot && (
+        <span
+          aria-hidden="true"
+          className="dot dot-running absolute right-1.5 top-1.5 size-1.5!"
+        />
+      )}
     </button>
   );
 }
@@ -473,15 +547,15 @@ function IconButton({ label, onClick, children }: { label: string; onClick: () =
 function EmptyTree({ filtering, onOpenNewRun }: { filtering: boolean; onOpenNewRun: () => void }) {
   return (
     <div className="px-3 py-8 text-center">
-      <p className="text-[12.5px] text-fg-secondary">{filtering ? 'No matching runs' : 'No runs yet'}</p>
-      <p className="mt-1 text-[11.5px] text-fg-muted">
+      <p className="text-[13px] text-fg-secondary">{filtering ? 'No matching runs' : 'No runs yet'}</p>
+      <p className="mt-1 text-[12px] text-fg-muted">
         {filtering ? 'Try a different filter.' : 'Start a run to see it here.'}
       </p>
       {!filtering && (
         <button
           type="button"
           onClick={onOpenNewRun}
-          className="mt-3 inline-flex h-7 items-center gap-1.5 rounded-md border border-line-subtle px-2.5 text-[12px] text-fg-secondary hover:border-line hover:bg-hover hover:text-fg"
+          className="mt-3 inline-flex h-7 items-center gap-1.5 rounded-md border border-line-subtle px-2.5 text-[12px] text-fg-secondary transition-colors hover:border-line hover:bg-hover hover:text-fg"
         >
           <Plus size={12} /> New Run
         </button>
