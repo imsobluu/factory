@@ -34,6 +34,8 @@ export interface ConfigCatalog {
 }
 
 export interface Status {
+  coordinator_build_id?: string;
+  target_version?: string | null;
   repos: RepoStatus[];
   active_runs: number;
   queued_runs: number;
@@ -63,6 +65,7 @@ export interface RepoStatus {
 
 export interface Worker {
   worker_id: string;
+  build_id?: string | null;
   label: string;
   os: string;
   arch: string;

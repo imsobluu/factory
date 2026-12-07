@@ -2,7 +2,8 @@ CREATE TABLE IF NOT EXISTS workers (
     worker_id TEXT PRIMARY KEY, label TEXT NOT NULL, t3_environment_id TEXT,
     os TEXT NOT NULL, arch TEXT NOT NULL, tags_json TEXT NOT NULL,
     max_concurrency INTEGER NOT NULL CHECK(max_concurrency > 0),
-    active_run_id TEXT REFERENCES runs(run_id), last_heartbeat_at INTEGER NOT NULL
+    active_run_id TEXT REFERENCES runs(run_id), last_heartbeat_at INTEGER NOT NULL,
+    build_id TEXT
 ) STRICT;
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY, repo TEXT NOT NULL, task TEXT NOT NULL,

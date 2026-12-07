@@ -160,6 +160,14 @@ export function shortId(id: unknown) {
   return s.length > 14 ? s.slice(0, 14) : s;
 }
 
+export function workerRollout(buildId: string | null | undefined, targetVersion: string | null | undefined) {
+  if (!buildId) return { label: 'Build unknown', badge: 'badge-neutral' };
+  if (!targetVersion) return { label: 'No rollout target', badge: 'badge-neutral' };
+  return buildId === targetVersion
+    ? { label: 'Up to date', badge: 'badge-pass' }
+    : { label: 'Pending self-update', badge: 'badge-queued' };
+}
+
 export function formatBytes(bytes: unknown) {
   const n = Number(bytes);
   if (!Number.isFinite(n) || n <= 0) return '';

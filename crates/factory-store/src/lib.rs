@@ -246,12 +246,12 @@ impl StateStore for SqliteStore {
         }
         self.connection()?.execute(
             "INSERT INTO workers(worker_id, label, t3_environment_id, os, arch, tags_json,
-                max_concurrency, last_heartbeat_at)
-                VALUES(?,?,?,?,?,?,?, unixepoch())
+                max_concurrency, last_heartbeat_at, build_id)
+                VALUES(?,?,?,?,?,?,?, unixepoch(),?)
                 ON CONFLICT(worker_id) DO UPDATE
                 SET label=excluded.label, t3_environment_id=excluded.t3_environment_id, os=excluded.os,
                 arch=excluded.arch, tags_json=excluded.tags_json, max_concurrency=excluded.max_concurrency,
-                last_heartbeat_at=excluded.last_heartbeat_at",
+                last_heartbeat_at=excluded.last_heartbeat_at, build_id=excluded.build_id",
             params![
                 w.worker_id,
                 w.label,
@@ -259,7 +259,8 @@ impl StateStore for SqliteStore {
                 w.os,
                 w.arch,
                 serde_json::to_string(&w.tags)?,
-                w.max_concurrency
+                w.max_concurrency,
+                w.build_id
             ],
         )?;
         Ok(())
@@ -283,7 +284,7 @@ impl StateStore for SqliteStore {
         list(
             &*self.connection()?,
             "SELECT worker_id, label, t3_environment_id, os, arch, tags_json, max_concurrency,
-            active_run_id, last_heartbeat_at, unixepoch()-last_heartbeat_at
+            active_run_id, last_heartbeat_at, unixepoch()-last_heartbeat_at, build_id
             FROM workers
             ORDER BY worker_id",
             [],
@@ -305,6 +306,7 @@ impl StateStore for SqliteStore {
                         arch: r.get(4)?,
                         tags: json(r, 5)?,
                         max_concurrency: r.get(6)?,
+                        build_id: r.get(10)?,
                     },
                     active_run_id: optional_name(r, 7)?,
                     last_heartbeat_at: r.get(8)?,

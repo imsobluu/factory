@@ -1,5 +1,5 @@
 import { Activity, CircleDollarSign, Gauge, Layers3, Monitor, Plus, Server, Target } from 'lucide-react';
-import { formatPercent, formatRelativeTime, formatUsd } from '../lib/format';
+import { formatPercent, formatRelativeTime, formatUsd, workerRollout } from '../lib/format';
 import { useFactory } from '../store/FactoryContext';
 
 export interface FleetViewProps {
@@ -10,6 +10,7 @@ const dotColors = { online: 'bg-emerald-400', stale: 'bg-amber-400', offline: 'b
 
 export function FleetView({ onOpenNewRun }: FleetViewProps) {
   const { health, status, workers, globalStats, sseStatus } = useFactory();
+  const targetVersion = status?.target_version;
   const metrics = [
     { label: 'Pass rate', value: globalStats && formatPercent(globalStats.pass_rate), icon: Gauge },
     { label: 'Pass@1', value: globalStats && formatPercent(globalStats.pass_at_1), icon: Target },
@@ -47,7 +48,12 @@ export function FleetView({ onOpenNewRun }: FleetViewProps) {
         </dl>
       </section>
       <section>
-        <h2 className="mb-3 text-sm font-semibold">Worker devices</h2>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold">Worker devices</h2>
+          {targetVersion && <span className="text-xs text-zinc-400" title={targetVersion}>
+            Rollout target <code>{targetVersion.slice(0, 7)}</code>
+          </span>}
+        </div>
         {workers.length === 0 && <p className="rounded-lg border border-dashed border-white/10 p-5 text-sm text-zinc-400">{status ? 'No worker devices reported.' : 'Worker data unavailable.'}</p>}
         <div className="grid gap-3 sm:grid-cols-2">
           {workers.map(worker => <article key={worker.worker_id} className="min-w-0 space-y-4 rounded-lg border border-white/[0.07] bg-[#111215] p-4">
@@ -63,6 +69,7 @@ export function FleetView({ onOpenNewRun }: FleetViewProps) {
                 <span className={`size-1.5 rounded-full ${dotColors[worker.status]}`} />{worker.status}
               </span>
             </header>
+            <WorkerBuild buildId={worker.build_id} targetVersion={targetVersion} />
             <dl className="grid grid-cols-2 gap-3 text-xs">
               <div><dt className="text-zinc-400">Platform</dt><dd className="mt-1">{worker.os} / {worker.arch}</dd></div>
               <div><dt className="text-zinc-400">Max concurrency</dt><dd className="mt-1 tabular-nums">{worker.max_concurrency}</dd></div>
@@ -78,5 +85,18 @@ export function FleetView({ onOpenNewRun }: FleetViewProps) {
         </div>
       </section>
     </div>
+  );
+}
+
+function WorkerBuild({ buildId, targetVersion }: {
+  buildId: string | null | undefined;
+  targetVersion: string | null | undefined;
+}) {
+  const { label, badge } = workerRollout(buildId, targetVersion);
+  return (
+    <span className={`badge ${badge}`} title={buildId ?? undefined}>
+      {buildId && <code>{buildId.slice(0, 7)}</code>}
+      {label}
+    </span>
   );
 }

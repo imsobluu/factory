@@ -67,6 +67,7 @@ pub(crate) fn registration(id: &str, cfg: &FactoryConfig) -> WorkerRegistration 
     }
     WorkerRegistration {
         worker_id: id.into(),
+        build_id: Some(BUILD_ID.into()),
         label: device.map_or(id, |d| &d.label).into(),
         os,
         arch,

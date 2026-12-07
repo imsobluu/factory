@@ -153,6 +153,7 @@ pub struct ClaimedRun {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerRegistration {
     pub worker_id: String,
+    pub build_id: Option<String>,
     pub label: String,
     pub t3_environment_id: Option<String>,
     pub os: String,

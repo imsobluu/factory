@@ -22,6 +22,12 @@ fn time(v: &Value) -> String {
         .unwrap_or_else(|| "-".into())
 }
 pub fn status(repos: &Value, workers: &Value) -> Result<()> {
+    let coordinator_build = repos["coordinator_build_id"].as_str().unwrap_or("-");
+    let target = repos["target_version"].as_str();
+    println!(
+        "Coordinator build {coordinator_build:.7}\tRollout target {}\n",
+        target.unwrap_or("-")
+    );
     println!(
         "REPO\tHOST\tVISIBILITY\tBRANCH\tCHECKS\tHOLDOUT\tWORKTREES\tTIER\tREQUIRED TAGS\tLAST VERDICT\tUPDATED"
     );
@@ -51,17 +57,26 @@ pub fn status(repos: &Value, workers: &Value) -> Result<()> {
             time(&r["latest_updated_at"])
         );
     }
-    println!("\nWORKER\tLABEL\tOS/ARCH\tSTATUS\tTAGS\tACTIVE RUN");
+    println!("\nWORKER\tLABEL\tOS/ARCH\tSTATUS\tTAGS\tACTIVE RUN\tBUILD ID\tROLLOUT");
     for w in rows(workers)? {
+        let build_id = w["build_id"].as_str();
+        let rollout = match (build_id, target) {
+            (None, _) => "build unknown",
+            (Some(_), None) => "no rollout target",
+            (Some(build), Some(target)) if build == target => "up-to-date",
+            (Some(_), Some(_)) => "outdated",
+        };
         println!(
-            "{}\t{}\t{}/{}\t{}\t{}\t{}",
+            "{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}",
             cell(&w["worker_id"]),
             cell(&w["label"]),
             cell(&w["os"]),
             cell(&w["arch"]),
             cell(&w["status"]),
             cell(&w["tags"]),
-            cell(&w["active_run_id"])
+            cell(&w["active_run_id"]),
+            build_id.unwrap_or("-"),
+            rollout
         );
     }
     Ok(())
