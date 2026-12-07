@@ -13,7 +13,7 @@ struct DesktopEnv {
     is_desktop: bool,
     os: &'static str,
     arch: &'static str,
-    version: &'static str,
+    version: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -66,12 +66,12 @@ impl DesktopConfig {
 }
 
 #[tauri::command]
-fn get_desktop_env() -> DesktopEnv {
+fn get_desktop_env(app: AppHandle) -> DesktopEnv {
     DesktopEnv {
         is_desktop: true,
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
-        version: env!("CARGO_PKG_VERSION"),
+        version: app.package_info().version.to_string(),
     }
 }
 
@@ -174,6 +174,7 @@ async fn clear_saved_token() -> Result<bool, String> {
 
 #[cfg(target_os = "macos")]
 mod macos;
+mod updates;
 
 pub fn run() -> tauri::Result<()> {
     let builder = tauri::Builder::default()
@@ -188,9 +189,21 @@ pub fn run() -> tauri::Result<()> {
             set_saved_token,
             clear_saved_token,
         ]);
-    #[cfg(target_os = "macos")]
-    let builder = builder
-        .setup(|app| {
+    let context = tauri::generate_context!();
+    let updates_enabled = updates::enabled(context.config());
+    let builder = if updates_enabled {
+        builder
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .plugin(tauri_plugin_dialog::init())
+    } else {
+        builder
+    };
+    let builder = builder.setup(move |app| {
+        if updates_enabled {
+            updates::check_on_startup(app.handle());
+        }
+        #[cfg(target_os = "macos")]
+        {
             use tauri::{image::Image, menu::MenuItem, tray::TrayIconBuilder};
 
             let show = MenuItem::with_id(app, "tray-show", "Show", true, None::<&str>)?;
@@ -212,17 +225,19 @@ pub fn run() -> tauri::Result<()> {
                     _ => {}
                 })
                 .build(app)?;
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            if window.label() == "main"
-                && let tauri::WindowEvent::CloseRequested { api, .. } = event
-                && window.hide().is_ok()
-            {
-                api.prevent_close();
-            }
-        });
-    builder.run(tauri::generate_context!())
+        }
+        Ok(())
+    });
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_window_event(|window, event| {
+        if window.label() == "main"
+            && let tauri::WindowEvent::CloseRequested { api, .. } = event
+            && window.hide().is_ok()
+        {
+            api.prevent_close();
+        }
+    });
+    builder.run(context)
 }
 
 #[cfg(test)]
