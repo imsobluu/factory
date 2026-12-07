@@ -130,13 +130,15 @@ async fn execute(cli: Cli) -> Result<()> {
             format::stats(&api()?.call("stats", &q, None).await?)?;
         }
         Proof { run_id, json } => {
-            let v = api()?
-                .call(&format!("runs/{run_id}/proof"), &[], None)
-                .await?;
+            let api = api()?;
+            let route = format!("runs/{run_id}");
+            let v = api.call(&format!("{route}/proof"), &[], None).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
+                let run = api.call(&route, &[], None).await?;
                 format::proof(&serde_json::from_value(v.clone())?, v["finalized"] == true);
+                format::proof_turns(&run["turns"])?;
             }
         }
         Init {

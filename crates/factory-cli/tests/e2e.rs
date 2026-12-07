@@ -82,12 +82,15 @@ impl Fixture {
         git(&repo, &["remote", "add", "origin", repo.to_str().unwrap()]);
         script(
             &bin.join("codex"),
-            "cat >/dev/null\nsleep 2\nprintf 'feature\\n' > value",
+            r#"cat >/dev/null
+sleep 2
+printf 'feature\n' > value
+printf '%s\n' '{"type":"thread.started","model":"gpt-fixture","reasoning_effort":"high"}'"#,
         );
         script(
             &bin.join("claude"),
             r#"cat >/dev/null
-printf '%s\n' '{"verdict":"PASS","summary":"Fixture change verified","findings":[]}'"#,
+printf '%s\n' '{"structured_output":{"verdict":"PASS","summary":"Fixture change verified","findings":[]},"model":"claude-fixture","effort":"medium"}'"#,
         );
         script(
             &holdouts.join("factory/run.sh"),
@@ -420,6 +423,8 @@ async fn real_coordinator_worker_feature() {
             .unwrap(),
     );
     assert!(human.contains(tree));
+    assert!(human.contains("Turn  builder (codex)  [Model gpt-fixture] [Effort high]"));
+    assert!(human.contains("Turn  change (claude)  [Model claude-fixture] [Effort medium]"));
     assert_eq!(git(&f.repo, &["show", "HEAD:value"]), "base");
     checked(
         Command::new("kill")

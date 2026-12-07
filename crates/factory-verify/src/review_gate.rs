@@ -8,7 +8,7 @@ use factory_core::{
     AgentCli, CliTelemetry, REVIEW_OUTPUT_SCHEMA_JSON, RepoConfig, ReviewConfig, ReviewRole,
     ReviewVerdict, ReviewerRoleConfig, ReviewerSummary, SandboxBackend, SandboxMode,
     SandboxPlatform, SandboxSpec, SandboxedCommand, claude_cli_telemetry, cli_quota_error,
-    codex_cli_telemetry, compile_globs, parse_structured_review,
+    codex_cli_telemetry, codex_config_telemetry, compile_globs, parse_structured_review,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -162,6 +162,41 @@ pub struct ReviewGateOptions<'a> {
 }
 pub type ReviewGateOutput = factory_core::ReviewSummary;
 
+/// Read only settings from the profile this invocation uses.
+pub fn cli_profile_settings(cli: AgentCli, env: &BTreeMap<String, String>) -> CliTelemetry {
+    let (default_dir, filename) = match cli {
+        AgentCli::Codex => (".codex", "config.toml"),
+        AgentCli::Claude => (".claude", "settings.json"),
+    };
+    let file = if let Some(root) = env.get(cli.profile_env()).filter(|root| !root.is_empty()) {
+        let root = Path::new(root);
+        if !root.is_absolute() {
+            return CliTelemetry::default();
+        }
+        open_regular(root, Path::new(filename))
+    } else if let Some(home) = env.get("HOME").or_else(|| env.get("USERPROFILE")) {
+        open_regular(Path::new(home), &Path::new(default_dir).join(filename))
+    } else {
+        return CliTelemetry::default();
+    };
+    const LIMIT: u64 = 1024 * 1024;
+    let Some(bytes) = file
+        .ok()
+        .and_then(|file| read_prefix(file, LIMIT + 1).ok())
+        .filter(|bytes| bytes.len() as u64 <= LIMIT)
+    else {
+        return CliTelemetry::default();
+    };
+    match cli {
+        AgentCli::Codex => std::str::from_utf8(&bytes)
+            .map(codex_config_telemetry)
+            .unwrap_or_default(),
+        AgentCli::Claude => serde_json::from_slice(&bytes)
+            .map(|value| claude_cli_telemetry(&value))
+            .unwrap_or_default(),
+    }
+}
+
 async fn review(
     dir: PathBuf,
     cli: AgentCli,
@@ -171,6 +206,13 @@ async fn review(
     telemetry: &mut CliTelemetry,
     sandbox: Option<(&dyn SandboxBackend, &SandboxSpec)>,
 ) -> Result<factory_core::StructuredReview> {
+    let mut env = if sandbox.is_none() {
+        clean_env()
+    } else {
+        BTreeMap::new()
+    };
+    env.extend(limits.env);
+    let defaults = cli_profile_settings(cli, &env);
     let tmp = tempfile::tempdir()?;
     let output = tmp.path().join("review.json");
     let mut prompt = format!(
@@ -213,10 +255,10 @@ async fn review(
                 .arg(&output)
                 .arg("--output-schema")
                 .arg(schema);
-            if let Some(effort) = config.effort {
+            if let Some(effort) = &config.effort {
                 c.arg("-c").arg(format!(
                     "model_reasoning_effort={}",
-                    serde_json::to_string(&effort)?
+                    serde_json::to_string(effort)?
                 ));
             }
             for img in &images {
@@ -249,8 +291,8 @@ async fn review(
                     serde_json::to_string(&images)?
                 ));
             }
-            if let Some(effort) = config.effort {
-                c.args(["--effort", &effort]);
+            if let Some(effort) = &config.effort {
+                c.args(["--effort", effort]);
             }
             c
         }
@@ -292,37 +334,47 @@ async fn review(
                     program: cmd.get_program().into(),
                     args,
                     cwd: dir,
-                    env: limits.env.clone(),
+                    env: env.clone(),
                     stdin: Some(prompt.into_bytes()),
                     timeout: limits.timeout,
                 },
             )
-            .await?
+            .await
+            .map_err(VerifyError::from)
     } else {
-        cmd.current_dir(dir)
-            .env_clear()
-            .envs(clean_env())
-            .envs(&limits.env);
-        run(&mut cmd, Some(prompt.as_bytes()), limits.timeout, LIMIT + 1).await?
+        cmd.current_dir(dir).env_clear().envs(&env);
+        run(&mut cmd, Some(prompt.as_bytes()), limits.timeout, LIMIT + 1).await
     };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    *telemetry = match cli {
-        AgentCli::Codex => codex_cli_telemetry(&stdout, &stderr),
-        AgentCli::Claude if out.stdout.len() <= LIMIT => serde_json::from_slice(&out.stdout)
-            .ok()
-            .map(|value| claude_cli_telemetry(&value))
-            .unwrap_or_default(),
-        AgentCli::Claude => CliTelemetry::default(),
-    };
-    telemetry.model = telemetry.model.take().or(config.model);
-    if let Some(model) = &mut telemetry.model {
+    if let Ok(out) = &out {
+        *telemetry = match cli {
+            AgentCli::Codex => codex_cli_telemetry(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            ),
+            AgentCli::Claude if out.stdout.len() <= LIMIT => serde_json::from_slice(&out.stdout)
+                .map(|value| claude_cli_telemetry(&value))
+                .unwrap_or_default(),
+            AgentCli::Claude => CliTelemetry::default(),
+        };
+    }
+    // Proxied turns can resolve defaults from the inference request before these fallbacks.
+    if !env.contains_key("FACTORY_PROXY_NONCE") {
+        telemetry.fill_settings(config.model.as_deref(), config.effort.as_deref());
+        telemetry.fill_settings(defaults.model.as_deref(), defaults.effort.as_deref());
+    }
+    for value in [&mut telemetry.model, &mut telemetry.effort]
+        .into_iter()
+        .flatten()
+    {
         for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "FACTORY_PROXY_NONCE"] {
-            if let Some(secret) = limits.env.get(key).filter(|secret| !secret.is_empty()) {
-                *model = model.replace(secret, "[redacted]");
+            if let Some(secret) = env.get(key).filter(|secret| !secret.is_empty()) {
+                *value = value.replace(secret, "[redacted]");
             }
         }
     }
+    let out = out?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
         if cli_quota_error(cli, &stdout, &stderr) {
             return Err(VerifyError::QuotaLimited);

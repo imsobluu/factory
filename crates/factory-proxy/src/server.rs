@@ -13,7 +13,7 @@ use axum::{
 };
 use factory_core::{
     AgentCli, BudgetPolicy, CliTokenUsage, FactoryConfig, ProxyHandle, SandboxNetwork,
-    UsageMetrics, Uuid, provider_quota_error,
+    UsageMetrics, Uuid, cli_reasoning_effort, provider_quota_error,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -132,16 +132,18 @@ struct Ledger {
     settled: UsageMetrics,
     reserved: f64,
     last_model: Option<String>,
+    last_effort: Option<String>,
 }
 
 impl Ledger {
-    fn record(&mut self, model: &str, usage: UsageMetrics) {
+    fn record(&mut self, model: &str, effort: Option<&str>, usage: UsageMetrics) {
         self.settled.cost_usd += usage.cost_usd;
         self.settled.input_tokens += usage.input_tokens;
         self.settled.cached_input_tokens += usage.cached_input_tokens;
         self.settled.output_tokens += usage.output_tokens;
-        if !matches!(model, "" | "unmetered" | "unknown") {
-            self.last_model = Some(model.to_owned());
+        if model != "unmetered" {
+            self.last_model = (!matches!(model, "" | "unknown")).then(|| model.to_owned());
+            self.last_effort = effort.map(str::to_owned);
         }
     }
 }
@@ -158,23 +160,37 @@ struct Reservation {
 
 impl Reservation {
     /// Replace the hold with the metered cost (at least the hold when `floor`).
-    fn settle(mut self, model: &str, tokens: &CliTokenUsage, floor: bool) {
+    fn settle(
+        mut self,
+        model: &str,
+        resolved_model: Option<&str>,
+        effort: Option<&str>,
+        tokens: &CliTokenUsage,
+        floor: bool,
+    ) {
         self.done = true;
         let mut usage = self.state.pricing.cli_usage(model, tokens);
         if floor {
             usage.cost_usd = usage.cost_usd.max(self.amount);
         }
-        self.apply(model, usage);
+        self.apply(model, resolved_model.unwrap_or(model), effort, usage);
     }
-    fn apply(&self, model: &str, usage: UsageMetrics) {
+    fn apply(&self, model: &str, resolved_model: &str, effort: Option<&str>, usage: UsageMetrics) {
         if let Some(session) = &self.session {
             session
                 .meter
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .record(model, usage);
+                .record(resolved_model, effort, usage);
         }
-        self.state.apply(self.provider, model, usage, self.amount);
+        self.state.apply(
+            self.provider,
+            model,
+            resolved_model,
+            effort,
+            usage,
+            self.amount,
+        );
     }
     fn mark_quota_limit(&self) {
         if let Some(session) = &self.session {
@@ -197,6 +213,8 @@ impl Drop for Reservation {
             );
             self.apply(
                 "unmetered",
+                "unmetered",
+                None,
                 UsageMetrics {
                     cost_usd: self.amount,
                     ..Default::default()
@@ -248,11 +266,19 @@ impl ProxyState {
         l.reserved = (l.reserved - amount).max(0.0);
     }
 
-    fn apply(&self, provider: Provider, model: &str, turn: UsageMetrics, held: f64) {
+    fn apply(
+        &self,
+        provider: Provider,
+        model: &str,
+        resolved_model: &str,
+        effort: Option<&str>,
+        turn: UsageMetrics,
+        held: f64,
+    ) {
         {
             let mut l = self.ledger();
             l.reserved = (l.reserved - held).max(0.0);
-            l.record(model, turn);
+            l.record(resolved_model, effort, turn);
         }
         if let Some(hook) = &self.usage_hook {
             hook(&TurnUsage {
@@ -321,6 +347,8 @@ fn forwardable(name: &HeaderName) -> bool {
 struct SseMeter {
     reservation: Option<Reservation>,
     model: Option<String>,
+    resolved_model: Option<String>,
+    effort: Option<String>,
     line: Vec<u8>,
     usage: Option<CliTokenUsage>,
     /// Saw the provider's end-of-stream event, so `usage` is final.
@@ -364,8 +392,12 @@ impl SseMeter {
             ) {
                 self.complete = true;
             }
-            if self.model.is_none() {
-                self.model = extract_model(&v);
+            if let Some(model) = extract_model(&v) {
+                self.model.get_or_insert_with(|| model.clone());
+                self.resolved_model = Some(model);
+            }
+            if let Some(effort) = cli_reasoning_effort(&v["response"]) {
+                self.effort = Some(effort);
             }
             if let Some(tokens) = extract_usage(&v) {
                 // Anthropic reports input at message_start and cumulative output at message_delta.
@@ -395,6 +427,8 @@ impl Drop for SseMeter {
         if let (Some(r), Some(tokens)) = (self.reservation.take(), self.usage) {
             r.settle(
                 self.model.as_deref().unwrap_or("unknown"),
+                self.resolved_model.as_deref(),
+                self.effort.as_deref(),
                 &tokens,
                 !self.complete,
             );
@@ -537,9 +571,9 @@ async fn forward(
     auth_value.set_sensitive(true);
     out_headers.insert(auth.0, auth_value);
 
-    let request_model = serde_json::from_slice::<Value>(&body)
-        .ok()
-        .and_then(|v| extract_model(&v));
+    let (request_model, request_effort) = serde_json::from_slice::<Value>(&body)
+        .map(|request| (extract_model(&request), cli_reasoning_effort(&request)))
+        .unwrap_or_default();
     let upstream_resp = match state
         .client
         .request(method, &url)
@@ -579,6 +613,8 @@ async fn forward(
         let mut meter = SseMeter {
             reservation: Some(reservation),
             model: request_model,
+            resolved_model: None,
+            effort: request_effort,
             line: Vec::new(),
             usage: None,
             complete: false,
@@ -611,8 +647,21 @@ async fn forward(
         }
         match parsed.as_ref().and_then(extract_usage) {
             Some(tokens) => {
-                let model = request_model.or_else(|| parsed.as_ref().and_then(extract_model));
-                reservation.settle(model.as_deref().unwrap_or("unknown"), &tokens, false);
+                let resolved_model = parsed.as_ref().and_then(extract_model);
+                let effort = parsed
+                    .as_ref()
+                    .and_then(cli_reasoning_effort)
+                    .or(request_effort);
+                reservation.settle(
+                    request_model
+                        .as_deref()
+                        .or(resolved_model.as_deref())
+                        .unwrap_or("unknown"),
+                    resolved_model.as_deref(),
+                    effort.as_deref(),
+                    &tokens,
+                    false,
+                );
             }
             // Complete non-streaming bodies without usage (errors, model lists) are not billed.
             None => reservation.release(),
@@ -720,6 +769,11 @@ impl ProxySession {
             .last_model
             .clone()
     }
+
+    pub fn last_settings(&self) -> (Option<String>, Option<String>) {
+        let ledger = self.state.meter.lock().unwrap_or_else(|e| e.into_inner());
+        (ledger.last_model.clone(), ledger.last_effort.clone())
+    }
 }
 
 impl Drop for ProxySession {
@@ -795,6 +849,11 @@ impl ProxyServer {
 
     pub fn last_model(&self) -> Option<String> {
         self.state.ledger().last_model.clone()
+    }
+
+    pub fn last_settings(&self) -> (Option<String>, Option<String>) {
+        let ledger = self.state.ledger();
+        (ledger.last_model.clone(), ledger.last_effort.clone())
     }
 
     pub fn open_session(
