@@ -74,6 +74,9 @@ pub struct FactoryDefaults {
 pub struct SchedulingConfig {
     pub max_mem_usage_pct: u8,
     pub min_free_disk_pct: u8,
+    /// Shared lease limits keyed by host group. Defaults to the largest member's configured limit.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_groups: BTreeMap<String, std::num::NonZeroU32>,
 }
 
 impl Default for SchedulingConfig {
@@ -81,6 +84,7 @@ impl Default for SchedulingConfig {
         Self {
             max_mem_usage_pct: 85,
             min_free_disk_pct: 10,
+            host_groups: BTreeMap::new(),
         }
     }
 }
@@ -200,6 +204,9 @@ pub struct FleetDeviceConfig {
     pub role: String,
     pub tags: Vec<String>,
     pub max_concurrency: u32,
+    /// Groups devices by physical host, using the fleet device key as the worker ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_group: Option<String>,
     #[serde(default = "default_weight", skip_serializing_if = "is_default_weight")]
     pub weight: std::num::NonZeroU32,
 }
@@ -395,7 +402,23 @@ impl FactoryConfig {
                 "worker concurrency and build jobs must be positive".into(),
             ));
         }
+        for group in f.scheduling.host_groups.keys() {
+            if !valid_host_group(group) {
+                return Err(ConfigError::Invalid(format!(
+                    "invalid host group {group:?}"
+                )));
+            }
+        }
         for (name, device) in &cfg.fleet.devices {
+            if device
+                .host_group
+                .as_deref()
+                .is_some_and(|group| !valid_host_group(group))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "invalid host_group for {name}"
+                )));
+            }
             if !valid_capability_tags(&device.tags) {
                 return Err(ConfigError::Invalid(format!(
                     "invalid capability tags for {name}"
@@ -417,6 +440,13 @@ impl FactoryConfig {
         }
         Ok(cfg)
     }
+}
+
+fn valid_host_group(group: &str) -> bool {
+    (1..=64).contains(&group.len())
+        && group
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 pub fn valid_capability_tags(tags: &[String]) -> bool {

@@ -70,7 +70,14 @@ export function FleetView({ onOpenNewRun }: FleetViewProps) {
                 <span className={`size-1.5 rounded-full ${dotColors[worker.status]}`} />{worker.status}
               </span>
             </header>
-            <WorkerBuild buildId={worker.build_id} targetVersion={targetVersion} />
+            <div className="flex flex-wrap gap-2">
+              <WorkerBuild buildId={worker.build_id} targetVersion={targetVersion} />
+              {worker.host_group && <span className="badge h-auto min-h-5 max-w-full whitespace-normal break-all py-0.5">Host group {worker.host_group}</span>}
+            </div>
+            {worker.resource_pressure && <p className="break-words text-xs text-amber-300">
+              New runs paused · {worker.resource_pressure.resource} pressure
+              {worker.resource_pressure.worker_id !== worker.worker_id && ` from ${worker.resource_pressure.worker_id}`}
+            </p>}
             <dl className="grid grid-cols-2 gap-3 text-xs">
               <div><dt className="text-zinc-400">Platform</dt><dd className="mt-1">{worker.os} / {worker.arch}</dd></div>
               <div><dt className="text-zinc-400">Max concurrency</dt><dd className="mt-1 tabular-nums">{worker.max_concurrency}</dd></div>

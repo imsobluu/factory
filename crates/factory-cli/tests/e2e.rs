@@ -631,7 +631,7 @@ touch inside"#,
 }
 
 #[tokio::test]
-async fn status_displays_worker_build_ids_rollout_and_online_resources() {
+async fn status_displays_worker_rollout_resources_and_host_pressure() {
     use axum::{Json, Router, routing::get};
 
     let target = "1234567abc";
@@ -651,7 +651,11 @@ async fn status_displays_worker_build_ids_rollout_and_online_resources() {
                     "disk_free_bytes": 5u64 << 30, "disk_total_bytes": 100u64 << 30,
                 });
                 Json(json!([
-                    {"worker_id": "current", "build_id": target, "status": "online", "resources": resources},
+                    {
+                        "worker_id": "current", "build_id": target, "status": "online", "resources": resources,
+                        "host_group": "desktop",
+                        "resource_pressure": {"worker_id": "windows-host", "resource": "disk"}
+                    },
                     {"worker_id": "older", "build_id": "1234567def", "status": "offline", "resources": resources},
                     {"worker_id": "legacy", "status": "online"}
                 ]))
@@ -669,6 +673,15 @@ async fn status_displays_worker_build_ids_rollout_and_online_resources() {
     server.abort();
     let stdout = checked(output);
     assert!(stdout.contains("Coordinator build abcdef0\tRollout target 1234567abc"));
+    assert!(
+        stdout.lines().any(|line| {
+            line.starts_with("current\t")
+                && line.contains(
+                    "\tdesktop\tonline (new runs paused: disk pressure from windows-host)\t",
+                )
+        }),
+        "{stdout}"
+    );
     for (id, suffix) in [
         (
             "current\t",

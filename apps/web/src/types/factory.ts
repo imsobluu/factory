@@ -85,6 +85,8 @@ export interface Worker {
   active_run_id: string | null;
   last_heartbeat_at: number | null;
   resources?: WorkerResources | null;
+  host_group?: string | null;
+  resource_pressure?: { worker_id: string; resource: 'memory' | 'disk' } | null;
   device_id: string | null;
   role: string | null;
   configured: boolean;

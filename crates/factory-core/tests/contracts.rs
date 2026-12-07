@@ -89,6 +89,7 @@ fn scheduling_config_defaults_overrides_and_catalog_round_trip() {
     let catalog = defaults.catalog_toml().unwrap();
     assert!(!catalog.contains("[factory.scheduling]"));
     assert!(!catalog.contains("weight ="));
+    assert!(!catalog.contains("host_group"));
 
     let overlay =
         "[factory.scheduling]\nmax_mem_usage_pct=72\n[fleet.devices.macbook-pro]\nweight=3";
@@ -105,6 +106,53 @@ fn scheduling_config_defaults_overrides_and_catalog_round_trip() {
         "[factory.scheduling]\nmin_free_disk_pct=101",
         "[fleet.devices.macbook-pro]\nweight=0",
         "[fleet.devices.macbook-pro]\nweight=-1",
+    ] {
+        assert!(
+            FactoryConfig::parse(BASE, Some(overlay)).is_err(),
+            "{overlay}"
+        );
+    }
+}
+
+#[test]
+fn host_groups_round_trip_through_catalog_and_local_overlay() {
+    let config = FactoryConfig::parse(
+        BASE,
+        Some(
+            "[factory.scheduling.host_groups]\ndesktop=2\n\
+             [fleet.devices.windows-laptop]\nhost_group='desktop'\n\
+             [fleet.devices.linux-workstation]\nhost_group='desktop'",
+        ),
+    )
+    .unwrap();
+    let catalog = config.catalog_toml().unwrap();
+    let shared = FactoryConfig::parse(&catalog, None).unwrap();
+    assert_eq!(shared.factory.scheduling.host_groups["desktop"].get(), 2);
+    for id in ["windows-laptop", "linux-workstation"] {
+        assert_eq!(
+            shared.fleet.devices[id].host_group.as_deref(),
+            Some("desktop")
+        );
+    }
+    assert_eq!(shared.fleet.devices["macbook-pro"].host_group, None);
+    let local = FactoryConfig::parse(
+        &catalog,
+        Some("[factory.scheduling.host_groups]\ndesktop=1"),
+    )
+    .unwrap();
+    assert_eq!(local.factory.scheduling.host_groups["desktop"].get(), 1);
+    assert_eq!(
+        local.fleet.devices["windows-laptop"].host_group.as_deref(),
+        Some("desktop")
+    );
+
+    for overlay in [
+        "[fleet.devices.windows-laptop]\nhost_group=''",
+        "[fleet.devices.windows-laptop]\nhost_group=' desktop'",
+        "[fleet.devices.windows-laptop]\nhost_group=3",
+        "[factory.scheduling.host_groups]\ndesktop=0",
+        "[factory.scheduling.host_groups]\ndesktop=-1",
+        "[factory.scheduling.host_groups]\n'bad/name'=2",
     ] {
         assert!(
             FactoryConfig::parse(BASE, Some(overlay)).is_err(),

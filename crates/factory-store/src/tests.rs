@@ -571,6 +571,131 @@ fn pull_claims_stop_deferring_to_a_peer_that_only_heartbeats() {
     assert_eq!(claim().unwrap().run.request, run);
 }
 
+const GROUPED_DEVICES: &str = "
+[fleet.devices.windows-laptop]
+host_group='desktop'
+max_concurrency=1
+[fleet.devices.linux-workstation]
+host_group='desktop'
+";
+
+#[test]
+fn concurrent_siblings_share_one_cap_across_store_connections() {
+    let f = Fixture::new();
+    let overlay = format!("{GROUPED_DEVICES}\n[factory.scheduling.host_groups]\ndesktop=1");
+    let config =
+        FactoryConfig::parse(include_str!("../../../factory.toml"), Some(&overlay)).unwrap();
+    let ids = ["windows-laptop", "linux-workstation"];
+    for (id, repo) in ids.into_iter().zip(["first", "second"]) {
+        f.store.register_worker(&worker(id, 2)).unwrap();
+        f.store.enqueue(&new_run(repo)).unwrap();
+    }
+    let gate = Barrier::new(2);
+    let claims = thread::scope(|scope| {
+        let handles = ids.map(|id| {
+            let db = SqliteStore::open(&f.path).unwrap();
+            let (gate, config) = (&gate, &config);
+            scope.spawn(move || {
+                gate.wait();
+                db.claim_scheduled_run(id, None, config).unwrap()
+            })
+        });
+        handles.map(|handle| handle.join().unwrap())
+    });
+    let winners: Vec<_> = claims.into_iter().flatten().collect();
+    assert_eq!(winners.len(), 1);
+    let lease = &winners[0].lease;
+    let sibling = ids.into_iter().find(|id| *id != lease.worker_id).unwrap();
+    f.store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE workers SET last_heartbeat_at=unixepoch()-? WHERE worker_id=?",
+            params![config.factory.lease_ttl_sec, lease.worker_id],
+        )
+        .unwrap();
+    let claim = || f.store.claim_scheduled_run(sibling, None, &config).unwrap();
+    assert!(
+        claim().is_none(),
+        "stale workers still occupy slots while their leases are live"
+    );
+    f.expire(lease);
+    assert!(claim().is_some());
+}
+
+#[test]
+fn default_host_capacity_is_the_largest_member_limit() {
+    let f = Fixture::new();
+    let config =
+        FactoryConfig::parse(include_str!("../../../factory.toml"), Some(GROUPED_DEVICES)).unwrap();
+    for (id, cap) in [
+        ("windows-laptop", 1),
+        ("linux-workstation", 2),
+        ("outside", 1),
+    ] {
+        f.store.register_worker(&worker(id, cap)).unwrap();
+    }
+    for repo in ["first", "second", "third"] {
+        f.store.enqueue(&new_run(repo)).unwrap();
+    }
+    let claim = |id| f.store.claim_scheduled_run(id, None, &config).unwrap();
+    assert!(claim("windows-laptop").is_some());
+    assert!(claim("linux-workstation").is_some());
+    assert!(claim("linux-workstation").is_none());
+    assert!(claim("outside").is_some());
+}
+
+#[test]
+fn headroom_uses_both_worst_case_metrics_from_online_siblings() {
+    let f = Fixture::new();
+    let config =
+        FactoryConfig::parse(include_str!("../../../factory.toml"), Some(GROUPED_DEVICES)).unwrap();
+    let linux = "linux-workstation";
+    let windows = "windows-laptop";
+    let outside = "outside";
+    let sample = |cpu, mem| WorkerResources {
+        cpu_cores: 4,
+        cpu_usage_pct: Some(cpu),
+        mem_used_bytes: mem,
+        mem_total_bytes: 100,
+        disk_free_bytes: 50,
+        disk_total_bytes: 100,
+    };
+    for (id, resources) in [
+        (linux, sample(50.0, 0)),
+        (windows, sample(0.0, 50)),
+        (outside, sample(40.0, 40)),
+    ] {
+        if id == windows {
+            f.store.register_local_worker(&worker(id, 1)).unwrap();
+        } else {
+            f.store.register_worker(&worker(id, 2)).unwrap();
+        }
+        f.store.heartbeat(id, Some(&resources)).unwrap();
+    }
+    let claim = |id| f.store.claim_scheduled_run(id, None, &config).unwrap();
+    let fresh = new_run("first");
+    f.store.enqueue(&fresh).unwrap();
+    // Each sibling scores 75% alone, but the shared score is 50%, behind the outside worker's 60%.
+    assert!(claim(linux).is_none());
+    assert_eq!(claim(outside).unwrap().run.request, fresh);
+    f.store.cancel_run(fresh.run_id).unwrap();
+
+    f.store.heartbeat(windows, Some(&sample(0.0, 90))).unwrap();
+    let next = new_run("second");
+    f.store.enqueue(&next).unwrap();
+    assert!(claim(linux).is_none());
+    f.store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE workers SET last_heartbeat_at=unixepoch()-? WHERE worker_id=?",
+            params![config.factory.lease_ttl_sec, windows],
+        )
+        .unwrap();
+    assert_eq!(claim(linux).unwrap().run.request, next);
+}
+
 #[test]
 fn concurrent_connections_cannot_claim_the_same_job() {
     let f = Fixture::new();
