@@ -1,5 +1,5 @@
 //! Token usage extraction and USD pricing.
-use factory_core::UsageMetrics;
+use factory_core::{CliTokenUsage, UsageMetrics};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -105,6 +105,36 @@ impl PricingTable {
         let p = self.price(model);
         (input_tokens as f64 * p.input_per_mtok + output_tokens as f64 * p.output_per_mtok) / 1e6
     }
+
+    /// Price CLI usage while preserving total input tokens, including cache hits.
+    pub fn cli_usage(&self, model: &str, tokens: &CliTokenUsage) -> UsageMetrics {
+        let cost_usd = tokens.total_cost_usd.unwrap_or_else(|| {
+            let model_name = model.rsplit('/').next().unwrap_or(model);
+            let cached_multiplier = if model_name.starts_with("gpt-5") {
+                0.1
+            } else if ["gpt-4.1", "o3", "o4-mini"]
+                .iter()
+                .any(|prefix| model_name.starts_with(prefix))
+            {
+                0.25
+            } else if model_name.starts_with("gpt-4o") {
+                0.5
+            } else {
+                1.0
+            };
+            let price = self.price(model);
+            let cached = tokens.cached_input_tokens.min(tokens.input_tokens);
+            let input_usd_per_mtok = (tokens.input_tokens - cached) as f64 * price.input_per_mtok;
+            let cached_usd_per_mtok = cached as f64 * price.input_per_mtok * cached_multiplier;
+            let output_usd_per_mtok = tokens.output_tokens as f64 * price.output_per_mtok;
+            (input_usd_per_mtok + cached_usd_per_mtok + output_usd_per_mtok) / 1e6
+        });
+        UsageMetrics {
+            input_tokens: tokens.input_tokens,
+            output_tokens: tokens.output_tokens,
+            cost_usd,
+        }
+    }
 }
 
 /// `(input, output)` tokens from an OpenAI (chat/responses) or Anthropic JSON body or SSE event.
@@ -144,6 +174,28 @@ mod tests {
         assert_eq!(t.price("mystery-model").output_per_mtok, 75.0);
         let cost = t.cost_usd("claude-sonnet-5-5", 1_000_000, 100_000);
         assert!((cost - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn prices_codex_cli_cache_and_prefers_turn_totals() {
+        let events = r#"
+truncated line
+{"type":"thread.started","model":"gpt-5-mini-fixture"}
+{"type":"item.completed","usage":{"input_tokens":900,"output_tokens":800}}
+{"type":"response.completed","response":{"usage":{"input_tokens":50,"output_tokens":10}}}
+{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":20}}
+"#;
+        let telemetry = factory_core::codex_cli_telemetry(events, "");
+        let model = telemetry.model.unwrap();
+        assert_eq!(model, "gpt-5-mini-fixture");
+        let tokens = telemetry.usage.unwrap();
+        assert_eq!(tokens.cached_input_tokens, 80);
+        let usage = PricingTable::default().cli_usage(&model, &tokens);
+        assert_eq!((usage.input_tokens, usage.output_tokens), (100, 20));
+        assert!((usage.cost_usd - 0.000047).abs() < 1e-12);
+        assert!(factory_core::codex_cli_telemetry(
+            r#"{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":2,"output_tokens":0}}"#, "",
+        ).usage.is_none());
     }
 
     #[test]

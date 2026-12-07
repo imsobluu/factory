@@ -503,7 +503,7 @@ impl Task<'_> {
                     turn_id: id,
                     role: TurnRole::Builder,
                     cli: run.builder,
-                    model: self.opts.model.clone().unwrap_or_default(),
+                    model: result.model,
                     effort: self.opts.effort.clone(),
                     verdict: None,
                     usage: result.usage,
@@ -1177,7 +1177,7 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                 None
             };
             let scratch = tempfile::tempdir()?;
-            let review = run_review_gate(&ReviewGateOptions {
+            let (review, mut telemetry) = run_metered_review_gate(&ReviewGateOptions {
                 worktree_dir: &dir,
                 repo_config: &repo,
                 review_config: &config,
@@ -1197,16 +1197,27 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                 .into_iter()
                 .find(|r| r.role == role)
                 .ok_or_else(|| WorkerError::Invalid("missing review role".into()))?;
-            let usage = meter.as_ref().map(ProxyServer::usage).unwrap_or_default();
+            let rc = config.roles.get(&role);
+            let telemetry = telemetry.remove(&role).unwrap_or_default();
+            let model = telemetry
+                .model
+                .or_else(|| rc.and_then(|c| c.model.clone()))
+                .unwrap_or_default();
+            let usage = meter.as_ref().map(ProxyServer::usage).unwrap_or_else(|| {
+                telemetry
+                    .usage
+                    .as_ref()
+                    .map(|tokens| factory_proxy::PricingTable::default().cli_usage(&model, tokens))
+                    .unwrap_or_default()
+            });
             if let Some(meter) = meter {
                 meter.shutdown().await;
             }
-            let rc = config.roles.get(&role);
             let turn = Turn {
                 turn_id: Uuid::new_v4(),
                 role: TurnRole::Reviewer(role),
                 cli,
-                model: rc.and_then(|c| c.model.clone()).unwrap_or_default(),
+                model,
                 effort: rc.and_then(|c| c.effort.clone()),
                 verdict: result.review.as_ref().map(|r| r.verdict),
                 usage,

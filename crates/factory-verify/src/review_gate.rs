@@ -5,8 +5,9 @@ use crate::{
     process::{available, clean_env, run},
 };
 use factory_core::{
-    AgentCli, REVIEW_OUTPUT_SCHEMA_JSON, RepoConfig, ReviewConfig, ReviewRole, ReviewVerdict,
-    ReviewerRoleConfig, ReviewerSummary, compile_globs, parse_structured_review,
+    AgentCli, CliTelemetry, REVIEW_OUTPUT_SCHEMA_JSON, RepoConfig, ReviewConfig, ReviewRole,
+    ReviewVerdict, ReviewerRoleConfig, ReviewerSummary, claude_cli_telemetry, codex_cli_telemetry,
+    compile_globs, parse_structured_review,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -166,6 +167,7 @@ async fn review(
     role: ReviewRole,
     config: ReviewerRoleConfig,
     limits: ReviewerInput,
+    telemetry: &mut CliTelemetry,
 ) -> Result<factory_core::StructuredReview> {
     let tmp = tempfile::tempdir()?;
     let output = tmp.path().join("review.json");
@@ -200,6 +202,7 @@ async fn review(
                     "-s",
                     "read-only",
                     "--ephemeral",
+                    "--json",
                     "--ignore-rules",
                     "--color",
                     "never",
@@ -250,8 +253,8 @@ async fn review(
             c
         }
     };
-    if let Some(model) = config.model {
-        cmd.args(["--model", &model]);
+    if let Some(model) = &config.model {
+        cmd.args(["--model", model]);
     }
     if cli == AgentCli::Codex {
         cmd.arg("-");
@@ -259,9 +262,28 @@ async fn review(
     cmd.current_dir(dir)
         .env_clear()
         .envs(clean_env())
-        .envs(limits.env);
+        .envs(&limits.env);
     const LIMIT: usize = 1024 * 1024;
     let out = run(&mut cmd, Some(prompt.as_bytes()), limits.timeout, LIMIT + 1).await?;
+    *telemetry = match cli {
+        AgentCli::Codex => codex_cli_telemetry(
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        ),
+        AgentCli::Claude if out.stdout.len() <= LIMIT => serde_json::from_slice(&out.stdout)
+            .ok()
+            .map(|value| claude_cli_telemetry(&value))
+            .unwrap_or_default(),
+        AgentCli::Claude => CliTelemetry::default(),
+    };
+    telemetry.model = telemetry.model.take().or(config.model);
+    if let Some(model) = &mut telemetry.model {
+        for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "FACTORY_PROXY_NONCE"] {
+            if let Some(secret) = limits.env.get(key).filter(|secret| !secret.is_empty()) {
+                *model = model.replace(secret, "[redacted]");
+            }
+        }
+    }
     if !out.status.success() {
         return Err(VerifyError::Command {
             program: format!("{cli:?}"),
@@ -293,6 +315,14 @@ struct ReviewerInput {
 }
 
 pub async fn run_review_gate(opts: &ReviewGateOptions<'_>) -> Result<ReviewGateOutput> {
+    run_metered_review_gate(opts)
+        .await
+        .map(|(summary, _)| summary)
+}
+
+pub async fn run_metered_review_gate(
+    opts: &ReviewGateOptions<'_>,
+) -> Result<(ReviewGateOutput, BTreeMap<ReviewRole, CliTelemetry>)> {
     let mut jobs = JoinSet::new();
     let mut results = Vec::new();
     let root = opts.evidence_root.map(Path::canonicalize).transpose()?;
@@ -337,8 +367,9 @@ pub async fn run_review_gate(opts: &ReviewGateOptions<'_>) -> Result<ReviewGateO
         };
         let dir = dir.clone();
         jobs.spawn(async move {
-            let result = review(dir, cli, role, config, limits).await;
-            match result {
+            let mut telemetry = CliTelemetry::default();
+            let result = review(dir, cli, role, config, limits, &mut telemetry).await;
+            let summary = match result {
                 Ok(review) => ReviewerSummary {
                     role,
                     cli,
@@ -351,20 +382,27 @@ pub async fn run_review_gate(opts: &ReviewGateOptions<'_>) -> Result<ReviewGateO
                     review: None,
                     error: Some(e.to_string()),
                 },
-            }
+            };
+            (summary, telemetry)
         });
     }
+    let mut telemetry = BTreeMap::new();
     while let Some(job) = jobs.join_next().await {
-        results.push(job.map_err(|e| VerifyError::Invalid(e.to_string()))?);
+        let (summary, usage) = job.map_err(|e| VerifyError::Invalid(e.to_string()))?;
+        telemetry.insert(summary.role, usage);
+        results.push(summary);
     }
     results.sort_by_key(|r| r.role);
-    Ok(ReviewGateOutput {
-        ok: !results.is_empty()
-            && results.iter().all(|r| {
-                r.review
-                    .as_ref()
-                    .is_some_and(|v| v.verdict == ReviewVerdict::Pass)
-            }),
-        results,
-    })
+    Ok((
+        ReviewGateOutput {
+            ok: !results.is_empty()
+                && results.iter().all(|r| {
+                    r.review
+                        .as_ref()
+                        .is_some_and(|v| v.verdict == ReviewVerdict::Pass)
+                }),
+            results,
+        },
+        telemetry,
+    ))
 }
