@@ -293,11 +293,16 @@ test('worker resource meters show pressure and handle absent samples or CPU usag
   const pressure = render(resources);
   assert.match(pressure, /0\.5% · 8 cores/);
   assert.match(pressure, /90\.0% · 90\.0 \/ 100\.0 GiB · High usage/);
-  assert.match(pressure, /5\.0% · 5\.0 \/ 100\.0 GiB · Low space/);
+  assert.match(pressure, /95\.0% · 95\.0 \/ 100\.0 GiB · Low space/);
+  assert.match(pressure, /<meter aria-label="Disk used" min="0" max="100" value="95"/);
   assert.equal(pressure.match(/<meter/g)?.length, 3);
   const normal = render({ ...resources, cpu_usage_pct: null, mem_used_bytes: 85 * 1024 ** 3, disk_free_bytes: 10 * 1024 ** 3 });
   assert.match(normal, /8 cores/);
+  assert.match(normal, /90\.0% · 90\.0 \/ 100\.0 GiB/);
   assert.doesNotMatch(normal, /aria-label="CPU"|High usage|Low space/);
+  const excessFree = render({ ...resources, disk_free_bytes: resources.disk_total_bytes + 1 });
+  assert.match(excessFree, /0\.0% · 0\.0 \/ 100\.0 GiB/);
+  assert.match(excessFree, /<meter aria-label="Disk used" min="0" max="100" value="0"/);
   assert.equal(render(undefined), '');
   assert.equal(render(resources, 'stale'), '');
   assert.equal(render(resources, 'offline'), '');

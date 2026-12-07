@@ -39,11 +39,14 @@ fn worker_resources(worker: &Value) -> String {
         None => format!("{cores}c"),
     };
     let gib = |bytes: u64| bytes as f64 / 1024_f64.powi(3);
+    let disk_used_bytes = resources
+        .disk_total_bytes
+        .saturating_sub(resources.disk_free_bytes);
     format!(
-        "CPU {cpu} · RAM {:.1}/{:.1} GiB · Disk {:.1}/{:.1} GiB free",
+        "CPU {cpu} · RAM {:.1}/{:.1} GiB · Disk {:.1}/{:.1} GiB used",
         gib(resources.mem_used_bytes),
         gib(resources.mem_total_bytes),
-        gib(resources.disk_free_bytes),
+        gib(disk_used_bytes),
         gib(resources.disk_total_bytes),
     )
 }
