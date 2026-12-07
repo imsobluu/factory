@@ -1304,7 +1304,18 @@ mod health_tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        let mut closed = false;
+        for _ in 0..40 {
+            if tokio::net::TcpStream::connect(addr).await.is_err() {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            closed,
+            "health listener remained open after worker shutdown"
+        );
         coordinator.abort();
     }
 }

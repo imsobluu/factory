@@ -48,6 +48,8 @@ pub fn cli_quota_error(cli: AgentCli, stdout: &str, stderr: &str) -> bool {
         message.starts_with("you've hit your usage limit")
             || message.starts_with("you've reached your usage limit")
             || message.starts_with("you've hit your limit")
+            || message.starts_with("you've hit your individual spend limit")
+            || message.starts_with("you've hit your spend limit")
             || message.starts_with("rate limit reached")
             || message.starts_with("rate limit exceeded")
             || message.starts_with("quota exceeded")
@@ -68,8 +70,24 @@ pub fn cli_quota_error(cli: AgentCli, stdout: &str, stderr: &str) -> bool {
                 _ => false,
             }),
         AgentCli::Claude => serde_json::from_str::<Value>(stdout).is_ok_and(|event| {
+            let api_quota = event["api_error_status"].as_u64() == Some(429)
+                || matches!(
+                    event["api_error_type"].as_str(),
+                    Some("rate_limit_error" | "rate_limit_exceeded")
+                )
+                || matches!(
+                    event["api_error"].as_str(),
+                    Some(
+                        "usage_limit_reached"
+                            | "usage_limit_exceeded"
+                            | "rate_limit_exceeded"
+                            | "insufficient_quota"
+                    )
+                );
             event["is_error"].as_bool() == Some(true)
-                && (error(&event["error"]) || event["result"].as_str().is_some_and(quota_message))
+                && (api_quota
+                    || error(&event["error"])
+                    || event["result"].as_str().is_some_and(quota_message))
         }),
         AgentCli::Antigravity => {
             serde_json::from_str::<AntigravityEnvelope>(stdout).is_ok_and(|event| {
@@ -90,6 +108,11 @@ fn quota_detection_ignores_agent_text_and_other_cli_failures() {
     assert!(cli_quota_error(
         AgentCli::Claude,
         r#"{"type":"result","is_error":true,"result":"You've hit your limit · resets later"}"#,
+        ""
+    ));
+    assert!(cli_quota_error(
+        AgentCli::Claude,
+        r#"{"type":"result","is_error":true,"api_error_status":429,"api_error_type":"rate_limit_error","api_error":"usage_limit_reached","result":"You've hit your individual spend limit · run /usage-credits"}"#,
         ""
     ));
     assert!(cli_quota_error(

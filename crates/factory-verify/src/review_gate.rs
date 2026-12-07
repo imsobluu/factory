@@ -492,6 +492,30 @@ pub async fn run_sandboxed_review_role(
     spec: &SandboxSpec,
     env: BTreeMap<String, String>,
 ) -> Result<(ReviewerSummary, CliTelemetry, bool)> {
+    run_review_role_inner(opts, item, cli, Some((backend, spec)), env).await
+}
+
+pub async fn run_review_role_with_optional_sandbox(
+    opts: &ReviewGateOptions<'_>,
+    item: &ReviewPlanItem,
+    cli: AgentCli,
+    spec: Option<&SandboxSpec>,
+    env: BTreeMap<String, String>,
+) -> Result<(ReviewerSummary, CliTelemetry, bool)> {
+    let spec = spec.filter(|_| cli == AgentCli::Antigravity);
+    let backend = spec
+        .map(|spec| factory_sandbox::default_backend(spec.policy.mode))
+        .transpose()?;
+    run_review_role_inner(opts, item, cli, backend.as_deref().zip(spec), env).await
+}
+
+async fn run_review_role_inner(
+    opts: &ReviewGateOptions<'_>,
+    item: &ReviewPlanItem,
+    cli: AgentCli,
+    sandbox: Option<(&dyn SandboxBackend, &SandboxSpec)>,
+    env: BTreeMap<String, String>,
+) -> Result<(ReviewerSummary, CliTelemetry, bool)> {
     let role = item.role;
     let config = opts.review_config.roles.get(&role).cloned();
     let Some(config) = config else {
@@ -525,7 +549,7 @@ pub async fn run_sandboxed_review_role(
         config,
         input,
         &mut telemetry,
-        Some((backend, spec)),
+        sandbox,
     )
     .await;
     let quota = matches!(result, Err(VerifyError::QuotaLimited));

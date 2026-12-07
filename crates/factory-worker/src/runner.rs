@@ -1384,6 +1384,24 @@ async fn holdout_check(t: &Task<'_>) -> Result<HoldoutSummary> {
     .into())
 }
 
+fn reviewer_fallback_clis(
+    primary: AgentCli,
+    builder: AgentCli,
+    override_cli: Option<AgentCli>,
+    cross_model_diversity: bool,
+    available: &[AgentCli],
+) -> Vec<AgentCli> {
+    let mut clis = vec![primary];
+    if override_cli.is_none() {
+        for &candidate in available {
+            if candidate != primary && (!cross_model_diversity || candidate != builder) {
+                clis.push(candidate);
+            }
+        }
+    }
+    clis
+}
+
 async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
     let run = &t.opts.request;
     let builder = t.routing.cli;
@@ -1453,7 +1471,7 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                 Some(builder),
                 &available,
             );
-            (item.role, cli)
+            (item, cli)
         })
         .collect::<Vec<_>>();
     if capped
@@ -1468,42 +1486,60 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
             "no different reviewer CLI available".into(),
         ));
     }
-    for (role, cli) in reviewers {
-        let mut config = config.clone();
-        config.roles.retain(|r, _| *r == role);
+    for (item, primary_cli) in reviewers {
+        let role = item.role;
+        let candidates = reviewer_fallback_clis(
+            primary_cli,
+            builder,
+            execution.reviewer_cli,
+            config.cross_model_diversity,
+            &available,
+        );
+        let mut role_review_cfg = config.clone();
+        role_review_cfg.roles.retain(|r, _| *r == role);
         let repo = t.repo.clone();
         let dir = t.meta.worktree_dir.clone();
         let diff = diff.clone();
         let images = images.clone();
         let evidence = evidence.clone();
-        let upstream = t
-            .proxy
-            .as_ref()
-            .filter(|_| cli != AgentCli::Antigravity)
-            .map(ProxyServer::handle);
+        let proxy_parent = t.proxy.as_ref().map(ProxyServer::handle);
         let spec = t.spec.clone();
         let pricing = PricingTable::from_config(&t.opts.config.pricing);
         let account_state = t.opts.account_state.clone();
         jobs.spawn(async move {
-            let _account = account_state.activate_default(cli, upstream.is_some());
-            // Per-role meters forward to the run-wide proxy so concurrent requests share its cap.
-            let meter = if let Some(parent) = upstream {
-                let mut config = ProxyConfigRuntime::new((std::net::Ipv4Addr::LOCALHOST, 0).into());
-                config.openai_upstream = format!("http://{}/openai", parent.listen_addr);
-                config.anthropic_upstream = format!("http://{}/anthropic", parent.listen_addr);
-                config.openai_api_key = Some(parent.nonce.clone());
-                config.anthropic_api_key = Some(parent.nonce);
-                config.pricing = pricing.clone();
-                Some(ProxyServer::start(config).await?)
-            } else {
-                None
-            };
-            let scratch = tempfile::tempdir()?;
-            let (review, mut telemetry) = run_metered_review_gate_with_sandbox(
-                &ReviewGateOptions {
+            let mut recorded_turns = Vec::new();
+            let mut failover_notes = Vec::new();
+            let mut final_result = None;
+            for (idx, &cli) in candidates.iter().enumerate() {
+                let upstream = proxy_parent
+                    .as_ref()
+                    .filter(|_| cli != AgentCli::Antigravity);
+                let _account = account_state.activate_default(cli, upstream.is_some());
+                let mut attempt_cfg = role_review_cfg.clone();
+                if idx > 0
+                    && let Some(rc) = attempt_cfg.roles.get_mut(&role)
+                {
+                    // Avoid forwarding a model ID pinned for a different provider CLI.
+                    rc.model = None;
+                }
+                // Per-role meters forward to the run-wide proxy so concurrent requests share its cap.
+                let meter = if let Some(parent) = upstream {
+                    let mut cfg =
+                        ProxyConfigRuntime::new((std::net::Ipv4Addr::LOCALHOST, 0).into());
+                    cfg.openai_upstream = format!("http://{}/openai", parent.listen_addr);
+                    cfg.anthropic_upstream = format!("http://{}/anthropic", parent.listen_addr);
+                    cfg.openai_api_key = Some(parent.nonce.clone());
+                    cfg.anthropic_api_key = Some(parent.nonce.clone());
+                    cfg.pricing = pricing.clone();
+                    Some(ProxyServer::start(cfg).await?)
+                } else {
+                    None
+                };
+                let scratch = tempfile::tempdir()?;
+                let review_opts = ReviewGateOptions {
                     worktree_dir: &dir,
                     repo_config: &repo,
-                    review_config: &config,
+                    review_config: &attempt_cfg,
                     diff: &diff,
                     builder_cli: Some(builder),
                     override_cli: Some(cli),
@@ -1512,61 +1548,77 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                     no_ui,
                     evidence_root: evidence.is_dir().then_some(evidence.as_path()),
                     evidence_images: &images,
-                    env: crate::builder::cli_env(cli, meter.as_ref(), scratch.path()),
-                },
-                Some(&spec),
-            )
-            .await?;
-            let result = review
-                .results
-                .into_iter()
-                .find(|r| r.role == role)
-                .ok_or_else(|| WorkerError::Invalid("missing review role".into()))?;
-            let rc = config.roles.get(&role);
-            let mut telemetry = telemetry.remove(&role).unwrap_or_default();
-            let (model, effort) = meter
-                .as_ref()
-                .map(ProxyServer::last_settings)
-                .unwrap_or_default();
-            telemetry.fill_settings(model.as_deref(), effort.as_deref());
-            telemetry.fill_settings(
-                rc.and_then(|c| c.model.as_deref()),
-                rc.and_then(|c| c.effort.as_deref()),
-            );
-            let model = telemetry.model.unwrap_or_else(|| "unknown".into());
-            let usage = meter.as_ref().map(ProxyServer::usage).unwrap_or_else(|| {
-                telemetry
-                    .usage
+                    env: BTreeMap::new(),
+                };
+                let (result, mut telemetry, quota_limited) =
+                    factory_verify::run_review_role_with_optional_sandbox(
+                        &review_opts,
+                        &item,
+                        cli,
+                        Some(&spec),
+                        crate::builder::cli_env(cli, meter.as_ref(), scratch.path()),
+                    )
+                    .await?;
+                let rc = attempt_cfg.roles.get(&role);
+                let (model, effort) = meter
                     .as_ref()
-                    .map(|tokens| pricing.cli_usage(&model, tokens))
-                    .unwrap_or_default()
-            });
-            if let Some(meter) = meter {
-                meter.shutdown().await;
+                    .map(ProxyServer::last_settings)
+                    .unwrap_or_default();
+                telemetry.fill_settings(model.as_deref(), effort.as_deref());
+                telemetry.fill_settings(
+                    rc.and_then(|c| c.model.as_deref()),
+                    rc.and_then(|c| c.effort.as_deref()),
+                );
+                let model = telemetry.model.unwrap_or_else(|| "unknown".into());
+                let usage = meter.as_ref().map(ProxyServer::usage).unwrap_or_else(|| {
+                    telemetry
+                        .usage
+                        .as_ref()
+                        .map(|tokens| pricing.cli_usage(&model, tokens))
+                        .unwrap_or_default()
+                });
+                if let Some(meter) = meter {
+                    meter.shutdown().await;
+                }
+                let findings = result
+                    .review
+                    .as_ref()
+                    .map(|s| s.findings.clone())
+                    .unwrap_or_default();
+                let turn = Turn {
+                    turn_id: Uuid::new_v4(),
+                    role: TurnRole::Reviewer(role),
+                    cli,
+                    model,
+                    effort: telemetry.effort,
+                    verdict: result.review.as_ref().map(|r| r.verdict),
+                    usage,
+                };
+                recorded_turns.push((turn, findings));
+                let next_cli = candidates.get(idx + 1).copied();
+                final_result = Some(result);
+                if quota_limited && let Some(fallback) = next_cli {
+                    failover_notes.push(format!(
+                        "Reviewer {role:?} hit quota on {cli:?}; failing over to {fallback:?}"
+                    ));
+                    continue;
+                }
+                break;
             }
-            let turn = Turn {
-                turn_id: Uuid::new_v4(),
-                role: TurnRole::Reviewer(role),
-                cli,
-                model,
-                effort: telemetry.effort,
-                verdict: result.review.as_ref().map(|r| r.verdict),
-                usage,
-            };
-            Ok::<_, WorkerError>((result, turn))
+            let result =
+                final_result.ok_or_else(|| WorkerError::Invalid("missing review role".into()))?;
+            Ok::<_, WorkerError>((result, recorded_turns, failover_notes))
         });
     }
     let mut results = vec![];
     while let Some(job) = jobs.join_next().await {
-        let (r, turn) = job??;
-        t.record_turn(
-            &turn,
-            r.review
-                .as_ref()
-                .map(|s| s.findings.as_slice())
-                .unwrap_or_default(),
-        )
-        .await?;
+        let (r, turns, notes) = job??;
+        for note in notes {
+            t.event(RunPhase::Reviewing, &note)?;
+        }
+        for (turn, findings) in turns {
+            t.record_turn(&turn, &findings).await?;
+        }
         results.push(r);
     }
     results.sort_by_key(|r| r.role);
@@ -2242,4 +2294,43 @@ fn seal(t: &Task<'_>, p: &mut ProofPacket, tree: &str) -> Result<RunStatus> {
         t.event(RunPhase::PrOpened, "opened draft request")?;
     }
     Ok(RunStatus::Pass)
+}
+
+#[cfg(test)]
+mod reviewer_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn cross_model_reviewer_fallback_uses_other_providers_unless_overridden() {
+        assert_eq!(
+            reviewer_fallback_clis(
+                AgentCli::Claude,
+                AgentCli::Codex,
+                None,
+                true,
+                &AgentCli::ALL
+            ),
+            vec![AgentCli::Claude, AgentCli::Antigravity]
+        );
+        assert_eq!(
+            reviewer_fallback_clis(
+                AgentCli::Claude,
+                AgentCli::Codex,
+                Some(AgentCli::Claude),
+                true,
+                &AgentCli::ALL
+            ),
+            vec![AgentCli::Claude]
+        );
+        assert_eq!(
+            reviewer_fallback_clis(
+                AgentCli::Codex,
+                AgentCli::Antigravity,
+                None,
+                true,
+                &AgentCli::ALL
+            ),
+            vec![AgentCli::Codex, AgentCli::Claude]
+        );
+    }
 }
