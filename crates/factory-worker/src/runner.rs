@@ -676,6 +676,11 @@ impl Task<'_> {
             } else {
                 None
             };
+            let _default_account = auth.is_none().then(|| {
+                self.opts
+                    .account_state
+                    .activate_default(cli, self.proxy.is_some())
+            });
             let id = Uuid::new_v4();
             let result = run_builder_turn_with_auth(
                 &BuilderTurnOptions {
@@ -711,10 +716,15 @@ impl Task<'_> {
                 )
                 .await?;
             }
+            if result.quota_limited && auth.is_none() {
+                self.opts
+                    .account_state
+                    .note_default_quota(cli, self.proxy.is_some());
+            }
             if result.quota_limited
                 && let (Some(accounts), Some(auth)) = (&self.accounts, auth)
             {
-                let seconds = accounts.cooldown(&self.opts.account_state, cli, &auth.id);
+                let seconds = accounts.cooldown(&auth);
                 self.account_event(
                     phase,
                     &format!(
@@ -899,6 +909,10 @@ async fn pipeline(
             .budget
             .remaining(spent_usd(store, run.run_id, remote)?);
         let mut cfg = ProxyConfigRuntime::from_config(&opts.config, budget);
+        let accounts = opts.account_state.clone();
+        cfg.rate_limit_hook = Some(Arc::new(move |provider, id, limits, quota| {
+            accounts.record_proxy_limits(provider, id, limits, quota);
+        }));
         cfg.tool_scope = ToolScope::for_blueprint(run.blueprint, &opts.config.proxy)?;
         cfg.tools.push(Arc::new(RepoInfoTool::new(&run.repo, repo)));
         if let Some(map) = &map {
@@ -1469,7 +1483,9 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
             .map(ProxyServer::handle);
         let spec = t.spec.clone();
         let pricing = PricingTable::from_config(&t.opts.config.pricing);
+        let account_state = t.opts.account_state.clone();
         jobs.spawn(async move {
+            let _account = account_state.activate_default(cli, upstream.is_some());
             // Per-role meters forward to the run-wide proxy so concurrent requests share its cap.
             let meter = if let Some(parent) = upstream {
                 let mut config = ProxyConfigRuntime::new((std::net::Ipv4Addr::LOCALHOST, 0).into());
@@ -1699,6 +1715,9 @@ impl PooledReview<'_> {
                     ))?;
                     Some(auth)
                 };
+                let _default_account = auth
+                    .is_none()
+                    .then(|| self.state.activate_default(cli, false));
                 let session = auth.as_ref().and_then(|auth| auth.session.as_ref());
                 let (result, mut telemetry, quota) = run_sandboxed_review_role(
                     opts,
@@ -1743,10 +1762,13 @@ impl PooledReview<'_> {
                         .unwrap_or_default();
                     task.record_turn(&turn, findings).await?;
                 }
+                if auth.is_none() && quota {
+                    self.state.note_default_quota(cli, false);
+                }
                 if let Some(auth) = auth.as_ref()
                     && session.map_or(quota, |p| result.review.is_none() && p.quota_limited())
                 {
-                    let seconds = self.accounts.cooldown(self.state, cli, &auth.id);
+                    let seconds = self.accounts.cooldown(auth);
                     self.event(&format!("{ACCOUNT_EVENT_PREFIX}{cli:?}/{} cooldown for {seconds}s (reviewer {role:?})", auth.id))?;
                     continue;
                 }

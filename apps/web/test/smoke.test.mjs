@@ -224,49 +224,108 @@ test('demo keeps run, proof, fleet and findings coherent across actions', async 
   assert.match(await blob.text(), /<svg/);
 });
 
-test('usage client requests the selected window and carries auth and cancellation', async (t) => {
+test('usage and limits requests carry filtering, authentication and cancellation', async (t) => {
   const { createFactoryClient } = await vite.ssrLoadModule('/src/api/client.ts');
   const fixture = { window: '24h', totals: { total_usd: 0.25, cached_input_tokens: 80 } };
   const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(fixture));
   const controller = new AbortController();
   const client = createFactoryClient({ baseUrl: 'http://127.0.0.1:8787/', token: 'fixture-token' });
-  assert.deepEqual(await client.usage('24h', controller.signal), fixture);
-  const [[url, init]] = fetch.mock.calls.map((call) => call.arguments);
-  assert.equal(url, 'http://127.0.0.1:8787/api/v1/usage?window=24h');
-  assert.equal(init.headers.get('authorization'), 'Bearer fixture-token');
-  assert.equal(init.signal, controller.signal);
+  assert.deepEqual(await client.usage('24h', controller.signal, 'claude'), fixture);
+  await client.usage('7d', controller.signal);
+  await client.limits(controller.signal);
+  const requests = fetch.mock.calls.map((call) => call.arguments);
+  assert.deepEqual(requests.map(([url]) => new URL(url).pathname + new URL(url).search), [
+    '/api/v1/usage?window=24h&provider=claude', '/api/v1/usage?window=7d', '/api/v1/limits',
+  ]);
+  for (const [, init] of requests) {
+    assert.equal(init.headers.get('authorization'), 'Bearer fixture-token');
+    assert.equal(init.signal, controller.signal);
+  }
 });
 
-test('usage dashboard renders controls, estimates, stacked tokens and fleet breakdowns', async () => {
+test('usage tabs switch between cost, tokens and limits with active shortcuts', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { UsageTabs, UsageView } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
+  const { FactoryProvider } = await vite.ssrLoadModule('/src/store/FactoryContext.tsx');
+  let tab = 'cost';
+  const onTab = (next) => { tab = next; };
+  const buttons = UsageTabs({ tab, onTab }).props.children;
+
+  for (const [index, name, shortcut] of [[0, 'cost', 'C'], [1, 'tokens', 'T'], [2, 'limits', 'L'], [0, 'cost', 'C']]) {
+    buttons[index].props.onClick();
+    assert.equal(tab, name);
+    const controls = renderToStaticMarkup(createElement(FactoryProvider, null, createElement(UsageView, { tab, onTab })));
+    assert.match(controls, /Usage &amp; Spend/);
+    assert.match(controls, new RegExp(`aria-keyshortcuts="${shortcut}" aria-pressed="true"`));
+    assert.doesNotMatch(controls, /disabled/);
+    if (tab === 'limits') {
+      assert.match(controls, /Loading limits/);
+      assert.doesNotMatch(controls, /aria-label="Time window"/);
+    } else {
+      assert.match(controls, /aria-pressed="true">7d/);
+      assert.match(controls, /24h.*30d.*90d/);
+      assert.match(controls, /aria-label="Provider".*>All<.*Codex.*Claude.*Antigravity/);
+    }
+  }
+});
+
+test('usage renders ranked breakdowns and provider-filtered charts, including empty selections', async () => {
   const { createElement } = await import('react');
   const { renderToStaticMarkup } = await import('react-dom/server');
   const { createDemoStore } = await vite.ssrLoadModule('/src/demo/demoStore.ts');
-  const { UsageDashboard, UsageView } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
-  const { FactoryProvider } = await vite.ssrLoadModule('/src/store/FactoryContext.tsx');
-  const report = createDemoStore().usage('24h');
+  const { UsageDashboard } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
+  const demo = createDemoStore();
+  const report = demo.usage('24h');
+  const render = (metric, provider = '') => renderToStaticMarkup(createElement(UsageDashboard, {
+    report: provider ? demo.usage('24h', provider) : report, metric, provider,
+  }));
   assert.equal(report.totals.cached_input_tokens, 27000);
   assert.equal(report.totals.run_count, 3);
   assert.equal(report.buckets.reduce((total, row) => total + row.turn_count, 0), report.totals.turn_count);
-  const controls = renderToStaticMarkup(createElement(FactoryProvider, null,
-    createElement(UsageView, { metric: 'cost', onMetric() {} }),
-  ));
-  assert.match(controls, /Usage &amp; Spend/);
-  assert.match(controls, /aria-pressed="true">7d/);
-  assert.match(controls, /24h.*30d.*90d/);
-  assert.match(controls, /aria-keyshortcuts="C".*aria-keyshortcuts="T".*disabled=""[^>]*>Limits/);
-  const render = (metric) => renderToStaticMarkup(createElement(UsageDashboard, { report, metric }));
   const cost = render('cost');
   assert.match(cost, /Estimated API-Equivalent Cost/);
   assert.match(cost, /\$1\.27/);
   assert.match(cost, /Estimated cost over time/);
+  assert.match(cost, /<svg.*<line.*<rect/);
+  const filtered = demo.usage('24h', 'claude');
+  assert.ok(filtered.totals.turn_count > 0 && filtered.totals.turn_count < report.totals.turn_count);
+  assert.deepEqual(filtered.breakdowns.provider.map(({ name }) => name), ['claude']);
+  assert.ok(filtered.buckets.every(({ cost_by_provider }) => Object.keys(cost_by_provider).every((id) => id === 'claude')));
+  assert.doesNotMatch(render('cost', 'claude'), />Codex<|>Antigravity</);
+
   const tokens = render('tokens');
   assert.match(tokens, /Tokens over time/);
   assert.ok(tokens.includes(`Cached input ${new Intl.NumberFormat().format(27000)}`));
   assert.match(tokens, /Cache Hit Rate/);
   for (const label of ['Provider', 'Model', 'Repository', 'Worker']) {
-    assert.match(tokens, new RegExp(`<caption[^>]*>${label}</caption>`));
+    assert.match(tokens, new RegExp(`<h2[^>]*>${label}</h2>`));
   }
-  assert.match(tokens, /aria-label="[^"]+ UTC, [^"]+ tokens"/);
+  assert.match(tokens, /% share.*% cache hit/);
+  assert.match(tokens, /aria-label="[^"]+ GMT, [^"]+ tokens"/);
+  assert.match(render('tokens', 'antigravity'), /No turns were recorded for this selection/);
+});
+
+test('limits dashboard renders live-account and budget states and handles an empty fleet', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { createDemoStore } = await vite.ssrLoadModule('/src/demo/demoStore.ts');
+  const { LimitsDashboard } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
+  const demo = createDemoStore();
+  const report = demo.limits();
+  report.active_runs[0].cap_usd = 2;
+  const render = (props) => renderToStaticMarkup(createElement(LimitsDashboard, props));
+  const limits = render({ report });
+  assert.match(limits, /24 hours.*7 days/);
+  for (const provider of ['Codex', 'Claude', 'Antigravity']) assert.match(limits, new RegExp(`${provider} accounts`));
+  assert.match(limits, /Proxy API Key.*Active.*Requests remaining/);
+  assert.match(limits, /OAuth.*Cooldown · 4m 30s/);
+  assert.match(limits, /Standby/);
+  assert.match(limits, /Active run budgets.*<progress aria-label="Recorded spend/);
+  assert.doesNotMatch(render({ report, receivedAt: Date.now() - 280_000 }), />Cooldown ·/);
+  const empty = render({ report: { ...report, workers: [], active_runs: [] } });
+  assert.match(empty, /No accounts reported by online workers/);
+  assert.match(empty, /No active runs/);
 });
 
 test('worker rollout compares full build IDs and handles missing versions', async () => {

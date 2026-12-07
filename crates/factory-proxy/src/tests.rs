@@ -125,11 +125,52 @@ fn constant_time_compare() {
 }
 
 #[tokio::test]
+async fn quota_headers_are_delivered_to_the_labelled_account() {
+    let upstream = serve_mock(Router::new().fallback(any(|| async {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            [
+                ("x-ratelimit-remaining-requests", "0"),
+                ("x-ratelimit-limit-requests", "10"),
+                ("x-ratelimit-reset-requests", "1s"),
+            ],
+        )
+    })))
+    .await;
+    let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let mut config = ProxyConfigRuntime::new(proxy_cfg(15).bind);
+    config.openai_upstream = upstream;
+    config.rate_limit_hook = Some(Arc::new(move |provider, id, limits, quota| {
+        send.send((provider, id.map(str::to_owned), limits, quota))
+            .unwrap();
+    }));
+    let proxy = ProxyServer::start(config).await.unwrap();
+    let session = proxy.session(
+        Provider::OpenAi,
+        "fixture".into(),
+        false,
+        Some("primary".into()),
+    );
+    let result = reqwest::Client::new()
+        .post(url(&proxy, "/openai/v1/chat/completions"))
+        .bearer_auth(&session.sandbox_env_overrides()["OPENAI_API_KEY"])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.status(), StatusCode::TOO_MANY_REQUESTS);
+    let (provider, id, limits, quota) = received.try_recv().unwrap();
+    assert_eq!(provider, Provider::OpenAi);
+    assert_eq!(id.as_deref(), Some("primary"));
+    assert_eq!(limits.unwrap().requests.unwrap().remaining, 0);
+    assert!(quota);
+}
+
+#[tokio::test]
 async fn account_sessions_isolate_keys_and_share_one_budget() {
     let seen = Seen::default();
     let (proxy, _) = start(&mock_upstream(seen.clone()).await, Some(0.4)).await;
-    let primary = proxy.session(Provider::OpenAi, "fixture-primary".into(), true);
-    let backup = proxy.session(Provider::OpenAi, "fixture-backup".into(), false);
+    let primary = proxy.session(Provider::OpenAi, "fixture-primary".into(), true, None);
+    let backup = proxy.session(Provider::OpenAi, "fixture-backup".into(), false, None);
     let primary_env = primary.sandbox_env_overrides();
     let backup_env = backup.sandbox_env_overrides();
     assert_ne!(primary_env["OPENAI_API_KEY"], backup_env["OPENAI_API_KEY"]);

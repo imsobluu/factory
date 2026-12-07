@@ -493,6 +493,7 @@ struct HeartbeatBody {
     leases: Vec<Lease>,
     /// Decode telemetry separately so incompatible samples cannot block lease renewal.
     resources: Option<Value>,
+    accounts: Option<Value>,
 }
 
 pub(crate) async fn heartbeat(
@@ -501,7 +502,11 @@ pub(crate) async fn heartbeat(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     valid_id(&worker_id)?;
-    let HeartbeatBody { leases, resources } = optional_body(&body)?;
+    let HeartbeatBody {
+        leases,
+        resources,
+        accounts,
+    } = optional_body(&body)?;
     if leases.len() > 64 {
         return Err(ApiError::bad_request("too many leases"));
     }
@@ -518,13 +523,32 @@ pub(crate) async fn heartbeat(
     let check_idle = release.is_some() && leases.is_empty();
     let resources =
         resources.and_then(|sample| serde_json::from_value::<WorkerResources>(sample).ok());
+    let accounts = accounts
+        .and_then(|sample| serde_json::from_value::<Vec<AccountTelemetry>>(sample).ok())
+        .filter(|accounts| {
+            let mut ids = BTreeSet::new();
+            accounts.len() <= AgentCli::ALL.len() * 32
+                && accounts.iter().all(|account| {
+                    let id = &account.account_id;
+                    !id.is_empty()
+                        && id.len() <= 64
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                        && ids.insert((account.provider, id))
+                        && (1..=32).contains(&account.priority)
+                        && (account.status == AccountStatus::Cooldown)
+                            == (account.cooldown_remaining_sec > 0)
+                        && (account.kind == AccountKind::ApiKey || account.rate_limits.is_none())
+                })
+        });
     let mut event = json!({ "worker_id": worker_id });
     if let Some(sample) = resources.as_ref().filter(|sample| sample.is_valid()) {
         event["resources"] = json!(sample);
     }
     let (renewed, lost, idle) = s
         .db(move |st| {
-            st.heartbeat(&id, resources.as_ref())?;
+            st.report_heartbeat(&id, resources.as_ref(), accounts.as_deref())?;
             let (mut renewed, mut lost) = (Vec::new(), Vec::new());
             for lease in &leases {
                 match st.renew_lease(lease, ttl) {
@@ -543,6 +567,7 @@ pub(crate) async fn heartbeat(
         "ok": true,
         "worker_id": worker_id,
         "leases": renewed,
+        "account_telemetry": true,
         "lost_run_ids": lost,
         "lease_ttl_sec": ttl,
         "update": release.filter(|_| idle && !s.is_draining()),
@@ -1382,6 +1407,7 @@ fn recurring_view(r: &RecurringFinding, repo: Option<&str>) -> Value {
 pub(crate) struct UsageQuery {
     #[serde(default)]
     window: factory_store::UsageWindow,
+    provider: Option<AgentCli>,
 }
 
 pub(crate) async fn usage(
@@ -1389,8 +1415,16 @@ pub(crate) async fn usage(
     Query(query): Query<UsageQuery>,
 ) -> Result<Json<factory_store::UsageReport>, ApiError> {
     Ok(Json(
-        s.db(move |store| store.get_usage(query.window)).await?,
+        s.db(move |store| store.get_filtered_usage(query.window, query.provider))
+            .await?,
     ))
+}
+
+pub(crate) async fn limits(
+    State(s): State<AppState>,
+) -> Result<Json<factory_store::LimitsReport>, ApiError> {
+    let (stale, _) = worker_thresholds(s.lease_ttl_sec());
+    Ok(Json(s.db(move |store| store.get_limits(stale)).await?))
 }
 
 pub(crate) async fn stats(

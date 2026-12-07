@@ -12,8 +12,8 @@ use axum::{
     routing::{any, post},
 };
 use factory_core::{
-    AgentCli, BudgetPolicy, CliTokenUsage, FactoryConfig, ProxyHandle, SandboxNetwork,
-    UsageMetrics, Uuid, cli_reasoning_effort, provider_quota_error,
+    AgentCli, BudgetPolicy, CliTokenUsage, FactoryConfig, ProxyHandle, RateLimitSnapshot,
+    SandboxNetwork, UsageMetrics, Uuid, cli_reasoning_effort, provider_quota_error,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -35,6 +35,8 @@ pub const DEFAULT_MIN_REQUEST_RESERVE_USD: f64 = 0.05;
 const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SSE_LINE: usize = 4 * 1024 * 1024;
 
+pub type RateLimitHook =
+    Arc<dyn Fn(Provider, Option<&str>, Option<RateLimitSnapshot>, bool) + Send + Sync>;
 pub type UsageHook = Arc<dyn Fn(&TurnUsage) + Send + Sync>;
 
 #[derive(Debug, thiserror::Error)]
@@ -62,6 +64,7 @@ pub struct ProxyConfigRuntime {
     pub tool_scope: ToolScope,
     pub tools: Vec<Arc<dyn McpToolHandler>>,
     pub usage_hook: Option<UsageHook>,
+    pub rate_limit_hook: Option<RateLimitHook>,
 }
 
 impl ProxyConfigRuntime {
@@ -79,6 +82,7 @@ impl ProxyConfigRuntime {
             tool_scope: ToolScope::deny_all(),
             tools: Vec::new(),
             usage_hook: None,
+            rate_limit_hook: None,
         }
     }
 
@@ -114,11 +118,13 @@ struct ProxyState {
     tool_scope: ToolScope,
     tools: Vec<Arc<dyn McpToolHandler>>,
     usage_hook: Option<UsageHook>,
+    rate_limit_hook: Option<RateLimitHook>,
     ledger: Mutex<Ledger>,
     sessions: Mutex<BTreeMap<String, Arc<SessionState>>>,
 }
 
 struct SessionState {
+    account_id: Option<String>,
     provider: Provider,
     allow_mcp: bool,
     api_key: String,
@@ -595,7 +601,19 @@ async fn forward(
     };
 
     let status = upstream_resp.status();
-    if status == StatusCode::TOO_MANY_REQUESTS {
+    let quota_limited = status == StatusCode::TOO_MANY_REQUESTS;
+    if let Some(hook) = &state.rate_limit_hook {
+        let limits = crate::rate_limits::snapshot(provider, upstream_resp.headers());
+        if limits.is_some() || quota_limited {
+            hook(
+                provider,
+                session.as_ref().and_then(|s| s.account_id.as_deref()),
+                limits,
+                quota_limited,
+            );
+        }
+    }
+    if quota_limited {
         reservation.mark_quota_limit();
     }
     let mut resp_headers = HeaderMap::new();
@@ -811,6 +829,7 @@ impl ProxyServer {
             tool_scope: config.tool_scope,
             tools: config.tools,
             usage_hook: config.usage_hook,
+            rate_limit_hook: config.rate_limit_hook,
             ledger: Mutex::new(Ledger::default()),
             sessions: Mutex::default(),
         });
@@ -862,6 +881,16 @@ impl ProxyServer {
         key_env: Option<&str>,
         allow_mcp: bool,
     ) -> Option<ProxySession> {
+        self.open_account_session(cli, key_env, allow_mcp, None)
+    }
+
+    pub fn open_account_session(
+        &self,
+        cli: AgentCli,
+        key_env: Option<&str>,
+        allow_mcp: bool,
+        account_id: Option<String>,
+    ) -> Option<ProxySession> {
         let prefix = cli.api_key_env()?;
         let key = key_env.unwrap_or(prefix);
         if key != prefix && !key.strip_prefix(prefix).is_some_and(|s| s.starts_with('_')) {
@@ -876,6 +905,7 @@ impl ProxyServer {
             provider,
             std::env::var(key).ok().filter(|s| !s.is_empty())?,
             allow_mcp,
+            account_id,
         ))
     }
 
@@ -884,12 +914,14 @@ impl ProxyServer {
         provider: Provider,
         api_key: String,
         allow_mcp: bool,
+        account_id: Option<String>,
     ) -> ProxySession {
         let handle = ProxyHandle {
             listen_addr: self.handle.listen_addr,
             nonce: new_nonce(),
         };
         let state = Arc::new(SessionState {
+            account_id,
             provider,
             allow_mcp,
             api_key,

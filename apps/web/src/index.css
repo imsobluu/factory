@@ -492,3 +492,27 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+.usage-meter {
+  appearance: none;
+  accent-color: var(--status-running);
+  border: 0;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.usage-meter::-webkit-progress-bar {
+  border-radius: inherit;
+  background: var(--bg-elevated);
+}
+
+.usage-meter::-webkit-progress-value {
+  border-radius: inherit;
+  background: var(--usage-meter-fill, var(--status-running));
+}
+
+.usage-meter::-moz-progress-bar {
+  border-radius: inherit;
+  background: var(--usage-meter-fill, var(--status-running));
+}

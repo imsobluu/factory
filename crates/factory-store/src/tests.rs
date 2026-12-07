@@ -172,6 +172,65 @@ fn worker_build_id_migrates_existing_rows_and_persists_registration_updates() {
 }
 
 #[test]
+fn limits_migrates_telemetry_ages_out_samples_and_counts_burn_by_turn_time() {
+    let f = Fixture::new();
+    let (run, lease) = f.claimed();
+    f.store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE workers DROP COLUMN accounts_json;
+         ALTER TABLE workers DROP COLUMN accounts_sampled_at;",
+        )
+        .unwrap();
+    let store = SqliteStore::open(&f.path).unwrap();
+    let account = AccountTelemetry {
+        provider: AgentCli::Codex,
+        account_id: "fixture".into(),
+        kind: AccountKind::OAuth,
+        priority: 1,
+        strategy: AccountStrategy::Priority,
+        status: AccountStatus::Cooldown,
+        cooldown_remaining_sec: 5,
+        last_quota_limit_at: Some(1),
+        rate_limits: None,
+    };
+    store.report_heartbeat("w", None, Some(&[account])).unwrap();
+    let mut turn = turn(TurnRole::Builder);
+    turn.usage.cost_usd = 2.0;
+    store.record_turn(&lease, &turn, &[]).unwrap();
+    store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "UPDATE workers SET accounts_sampled_at=unixepoch()-10;
+         UPDATE turns SET created_at=unixepoch()-2*86400;",
+        )
+        .unwrap();
+    store.heartbeat("w", None).unwrap();
+    let aged = serde_json::to_value(store.get_limits(90).unwrap()).unwrap();
+    assert_eq!(aged["providers"]["codex"]["standby"], 1);
+    assert_eq!(
+        aged["workers"][0]["accounts"][0]["cooldown_remaining_sec"],
+        0
+    );
+    assert_eq!(aged["active_runs"][0]["run_id"], run.run_id.to_string());
+    assert_eq!(aged["active_runs"][0]["spent_usd"], 2.0);
+    assert!(aged["active_runs"][0]["cap_usd"].is_null());
+    assert_eq!(aged["burn"]["cost_24h_usd"], 0.0);
+    assert_eq!(aged["burn"]["cost_7d_usd"], 2.0);
+    assert!(store.get_limits(10).unwrap().workers.is_empty());
+    f.expire(&lease);
+    assert!(store.get_limits(90).unwrap().active_runs.is_empty());
+    store
+        .connection()
+        .unwrap()
+        .execute("UPDATE workers SET last_heartbeat_at=0", [])
+        .unwrap();
+    assert!(store.get_limits(90).unwrap().workers.is_empty());
+}
+
+#[test]
 fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
     let f = Fixture::new();
     let mut run = new_run("fixture");

@@ -173,6 +173,8 @@ export interface Usage {
 
 export type UsageWindow = '24h' | '7d' | '30d' | '90d';
 export type UsageMetric = 'cost' | 'tokens';
+export type UsageTab = UsageMetric | 'limits';
+export type UsageProvider = AgentCli | '';
 
 export interface UsageTotals {
   total_usd: number;
@@ -184,7 +186,10 @@ export interface UsageTotals {
   turn_count: number;
 }
 
-export type UsageBucket = UsageTotals & { start_at: number };
+export type UsageBucket = UsageTotals & {
+  start_at: number;
+  cost_by_provider?: Partial<Record<AgentCli, number>>;
+};
 export type UsageGroup = UsageTotals & { name: string | null; provider?: AgentCli };
 
 export interface UsageReport {
@@ -195,6 +200,32 @@ export interface UsageReport {
   totals: UsageTotals;
   buckets: UsageBucket[];
   breakdowns: Record<'provider' | 'model' | 'repo' | 'worker', UsageGroup[]>;
+}
+
+export interface RateLimit {
+  remaining: number;
+  limit: number | null;
+  reset_at: number | null;
+}
+
+export interface AccountTelemetry {
+  provider: AgentCli;
+  account_id: string;
+  kind: 'oauth' | 'api_key';
+  priority: number;
+  strategy: 'priority' | 'round_robin';
+  status: 'active' | 'standby' | 'cooldown';
+  cooldown_remaining_sec: number;
+  last_quota_limit_at: number | null;
+  rate_limits: { observed_at: number; requests: RateLimit | null; tokens: RateLimit | null } | null;
+}
+
+export interface LimitsReport {
+  sampled_at: number;
+  providers: Record<AgentCli, Record<AccountTelemetry['status'], number>>;
+  workers: { worker_id: string; label: string; accounts: AccountTelemetry[] }[];
+  active_runs: { run_id: string; repo: string; worker_id: string; spent_usd: number; cap_usd: number | null }[];
+  burn: { cost_24h_usd: number; cost_7d_usd: number };
 }
 
 export interface RunSummary extends PlanResponse, Usage {

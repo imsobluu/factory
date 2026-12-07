@@ -9,7 +9,7 @@ import { RunThreadView } from './components/RunThreadView';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
-import { UsageView } from './components/UsageView';
+import { UsageView, usageTabs } from './components/UsageView';
 import {
   clearSavedToken,
   DEFAULT_COORDINATOR_URL,
@@ -24,7 +24,7 @@ import {
   updateTrayStatus,
 } from './lib/desktop';
 import { FactoryProvider, useFactory } from './store/FactoryContext';
-import type { BlueprintKind, RiskTier, UsageMetric } from './types/factory';
+import type { BlueprintKind, RiskTier, UsageTab } from './types/factory';
 
 type ActiveView = 'runs' | 'fleet' | 'compaction' | 'usage';
 
@@ -88,7 +88,7 @@ function WorkspaceShell({
   } = useFactory();
 
   const [activeView, setActiveView] = useState<ActiveView>('runs');
-  const [usageMetric, setUsageMetric] = useState<UsageMetric>('cost');
+  const [usageTab, setUsageTab] = useState<UsageTab>('cost');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1180 : true,
@@ -193,9 +193,13 @@ function WorkspaceShell({
         setActiveView('usage');
         return;
       }
-      if (activeView === 'usage' && (key === 'c' || key === 't')) {
-        setUsageMetric(key === 'c' ? 'cost' : 'tokens');
-        return;
+      if (activeView === 'usage') {
+        const tab = usageTabs.find((item) => item.key.toLowerCase() === key);
+        if (tab) {
+          event.preventDefault();
+          setUsageTab(tab.id);
+          return;
+        }
       }
 
       if ((key === 'j' || key === 'k') && filteredRuns.length > 0) {
@@ -306,7 +310,7 @@ function WorkspaceShell({
             {activeView === 'fleet' && (
               <FleetView onOpenNewRun={() => openNewRun(null)} />
             )}
-            {activeView === 'usage' && <UsageView metric={usageMetric} onMetric={setUsageMetric} />}
+            {activeView === 'usage' && <UsageView tab={usageTab} onTab={setUsageTab} />}
             {activeView === 'compaction' && (
               <CompactionView
                 initialRepo={compactionRepo}

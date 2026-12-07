@@ -222,6 +222,8 @@ struct Heartbeat {
     lost_run_ids: Vec<Uuid>,
     lease_ttl_sec: u32,
     config_sha256: Option<String>,
+    #[serde(default)]
+    account_telemetry: bool,
     update: Option<ReleaseManifest>,
 }
 
@@ -303,12 +305,15 @@ impl Coordinator {
         &self,
         lease: Option<&Lease>,
         resources: Option<WorkerResources>,
+        accounts: Option<Vec<AccountTelemetry>>,
     ) -> Result<Heartbeat> {
         #[derive(Serialize)]
         struct Body<'a> {
             leases: &'a [&'a Lease],
             #[serde(skip_serializing_if = "Option::is_none")]
             resources: Option<WorkerResources>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            accounts: Option<Vec<AccountTelemetry>>,
         }
         let reply: Heartbeat = self
             .post(
@@ -316,6 +321,7 @@ impl Coordinator {
                 &Body {
                     leases: lease.as_slice(),
                     resources,
+                    accounts,
                 },
             )
             .await?
@@ -615,7 +621,7 @@ async fn handle_claim(
     };
     // Renew before starting local work. The coordinator's TTL avoids client wall-clock skew.
     let start = tokio::time::Instant::now();
-    let ttl = Duration::from_secs(c.beat(Some(lease), None).await?.lease_ttl_sec.into());
+    let ttl = Duration::from_secs(c.beat(Some(lease), None, None).await?.lease_ttl_sec.into());
     let mut deadline = start + ttl;
     let interval = Duration::from_secs(c.cfg.config.factory.heartbeat_interval_sec.max(1).into());
     let mut heartbeat = interval.min(ttl / 3);
@@ -640,7 +646,7 @@ async fn handle_claim(
         let renew = async {
             tokio::time::sleep(delay).await;
             let sent = tokio::time::Instant::now();
-            c.beat(Some(lease), None)
+            c.beat(Some(lease), None, None)
                 .await
                 .map(|reply| (sent, Duration::from_secs(reply.lease_ttl_sec.into())))
         };
@@ -779,6 +785,11 @@ async fn run_daemon(
     };
     let mut config = cfg.config.clone();
     let mut reg = worker_registration(cfg, &config);
+    let installed = AgentCli::ALL
+        .map(|cli| (cli, find_on_path(cli.binary()).is_some()))
+        .into_iter()
+        .filter_map(|(cli, found)| found.then_some(cli))
+        .collect::<Vec<_>>();
     let shutdown_rx = shutdown_tx.subscribe();
     let mut jobs = tokio::task::JoinSet::new();
     let mut sweep: Option<tokio::task::JoinHandle<Result<()>>> = None;
@@ -786,6 +797,7 @@ async fn run_daemon(
         let mut sampler = ResourceSampler::default();
         let mut next_sample = tokio::time::Instant::now();
         let mut registered = false;
+        let mut account_telemetry = false;
         let mut fetched = None;
         let mut applied = None;
         let mut catalog_seen = false;
@@ -812,12 +824,21 @@ async fn run_daemon(
                 } else {
                     None
                 };
-                let beat = c.beat(None, resources).await;
+                let accounts =
+                    account_telemetry.then(|| c.account_state.snapshot(&config, &installed));
+                let mut beat = c.beat(None, resources.clone(), accounts).await;
+                if account_telemetry
+                    && matches!(&beat, Err(WorkerError::Http(e)) if e.status() == Some(StatusCode::BAD_REQUEST))
+                {
+                    // A Coordinator rollback can restore the strict legacy heartbeat body.
+                    beat = c.beat(None, resources, None).await;
+                }
                 health_tx.send_modify(|health| match &beat {
                     Ok(reply) => health.record_heartbeat(reply.lease_ttl_sec),
                     Err(_) => health.disconnect(),
                 });
                 let beat = beat?;
+                account_telemetry = beat.account_telemetry;
                 if sweep.as_ref().is_some_and(|job| !job.is_finished()) {
                     return Ok(false);
                 }
@@ -1012,6 +1033,73 @@ mod health_tests {
     use serde_json::Value;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::{net::TcpListener, sync::oneshot};
+
+    #[tokio::test]
+    async fn daemon_reports_accounts_after_coordinator_advertises_telemetry() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap();
+        config.factory.worktree_gc_enabled = false;
+        config.accounts.insert(
+            AgentCli::Codex,
+            AccountPoolConfig {
+                strategy: AccountStrategy::Priority,
+                cooldown_sec: 30,
+                entries: vec![ProviderAccount::OAuth {
+                    id: "fixture".into(),
+                    profile: temp.path().join("fixture-profile"),
+                }],
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let routes = Router::new()
+            .route("/api/v1/workers/register", post(|| async { StatusCode::OK }))
+            .route("/api/v1/workers/fixture/claim", post(|| async { StatusCode::NO_CONTENT }))
+            .route("/api/v1/workers/fixture/heartbeat", post(move |Json(body): Json<Value>| {
+                let send = send.clone();
+                async move {
+                    send.send(body).unwrap();
+                    Json(json!({"leases":[],"lost_run_ids":[],"lease_ttl_sec":90,"account_telemetry":true}))
+                }
+            }));
+        let server_task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let (stop, stopped) = oneshot::channel();
+        let worker = tokio::spawn(run_remote_worker(
+            RemoteWorkerConfig {
+                server,
+                token: None,
+                worker_id: "fixture".into(),
+                factory_root: temp.path().to_owned(),
+                config: Arc::new(config),
+                poll_interval: Duration::from_millis(20),
+                upgrade_executable: None,
+                extra_tags: vec![],
+                health_bind: None,
+            },
+            Arc::new(SqliteStore::open(temp.path().join("state.sqlite")).unwrap()),
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+            (
+                received.recv().await.unwrap(),
+                received.recv().await.unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(first.get("accounts").is_none());
+        let account = &second["accounts"][0];
+        assert_eq!(account["account_id"], "fixture");
+        assert_eq!(account["kind"], "oauth");
+        assert_eq!(account["status"], "standby");
+        assert!(!second["accounts"].to_string().contains("fixture-profile"));
+        stop.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        server_task.abort();
+    }
 
     #[cfg(unix)]
     #[tokio::test]
