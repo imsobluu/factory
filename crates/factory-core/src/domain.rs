@@ -1,3 +1,4 @@
+use crate::BuilderRouting;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -248,6 +249,8 @@ pub struct ProofPacket {
     pub diff_stat: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub account_events: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder_routing: Option<BuilderRouting>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

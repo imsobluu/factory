@@ -1,7 +1,7 @@
 use crate::{
-    AgentCli, BlueprintKind, BudgetPolicy, FindingSeverity, IntakeSourceKind, ProofPacket,
-    ReviewRole, ReviewVerdict, RiskTier, RunPhase, RunStatus, SchedulingConfig, StructuredFinding,
-    UsageMetrics, WorkerStatus,
+    AgentCli, BlueprintKind, BudgetPolicy, BuilderRoute, FindingSeverity, IntakeSourceKind,
+    ProofPacket, ReviewRole, ReviewVerdict, RiskTier, RunPhase, RunStatus, SchedulingConfig,
+    StructuredFinding, UsageMetrics, WorkerStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -15,6 +15,8 @@ pub struct RunOptions {
     pub unsafe_no_sandbox: bool,
     pub budget: BudgetPolicy,
     pub execution: ExecutionOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builder_route: Option<Box<BuilderRoute>>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]

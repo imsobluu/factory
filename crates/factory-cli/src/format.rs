@@ -187,6 +187,9 @@ pub fn proof(p: &ProofPacket, finalized: bool) {
         p.status,
         if finalized { "final" } else { "in progress" }
     );
+    if let Some(routing) = &p.builder_routing {
+        println!("{}", routing.summary());
+    }
     println!(
         "Branch {} | base {}\nSealed tree {} | commit {}",
         p.branch.as_deref().unwrap_or("-"),

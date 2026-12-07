@@ -32,11 +32,6 @@ impl Run {
         let cfg = &local.config.factory;
         let builder = self.builder.unwrap_or(cfg.default_builder);
         let execution = self.execution();
-        execution.validate(
-            self.draft_pr,
-            builder,
-            local.config.review.cross_model_diversity,
-        )?;
         cfg.sandbox_mode.for_run(self.unsafe_no_sandbox)?;
         if self
             .max_budget_usd
@@ -70,7 +65,14 @@ impl Run {
                 max_budget_usd: self.max_budget_usd,
             },
             execution,
+            builder_route: None,
         };
+        local.config.route_builder(&mut run, self.builder);
+        run.options.execution.validate(
+            self.draft_pr,
+            run.builder,
+            local.config.review.cross_model_diversity,
+        )?;
         run.issue = issue;
         Ok(run)
     }

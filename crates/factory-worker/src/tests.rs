@@ -111,12 +111,31 @@ async fn fixture_process() {
     fs::write(repo.join(".gitignore"), ".local-state\n").unwrap();
     script(
         &repo.join("scripts/verify.sh"),
-        "test -n \"$FACTORY_PORT_BASE\"; if [ -f assigned-port ]; then grep -qx \"$FACTORY_PORT_BASE\" assigned-port || exit 1; fi; if [ -f tests/value.sh ]; then sh tests/value.sh; fi",
+        "test -n \"$FACTORY_PORT_BASE\"; test ! -f needs-repair; if [ -f assigned-port ]; then grep -qx \"$FACTORY_PORT_BASE\" assigned-port || exit 1; fi; if [ -f tests/value.sh ]; then sh tests/value.sh; fi",
     );
     g(&["add", "-A"]);
     g(&["commit", "-qm", "base"]);
     g(&["remote", "add", "origin", repo.to_str().unwrap()]);
     let mut cfg = FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap();
+    if case == "review_fix" {
+        cfg = FactoryConfig::parse(
+            include_str!("../../../factory.toml"),
+            Some(
+                r#"
+                [factory]
+                default_builder = 'claude'
+                [[builder.routes]]
+                name = 'routed-review-fix'
+                blueprint = 'feature'
+                cli = 'codex'
+                model = 'codex-fixture'
+                effort = 'medium'
+                repair_effort = 'high'
+            "#,
+            ),
+        )
+        .unwrap();
+    }
     let rc = cfg.repos.get_mut("factory").unwrap();
     rc.path = repo.clone();
     rc.required_tags.clear();
@@ -214,7 +233,12 @@ async fn fixture_process() {
             *'Write a minimal failing'*) mkdir -p tests; echo 'grep -qx patched value' > tests/value.sh ;;
             *) echo patched > value ;;
             esac"#,
-        "review_fix"=>r#"case "$prompt" in *'Address these concrete BLOCK'*) echo done > reviewed ;; *) echo patched > value ;; esac"#,
+        "review_fix"=>r#"case "$prompt" in
+            *'Address these concrete BLOCK'*) effort=high; echo done > reviewed ;;
+            *'Repair the following'*) effort=high; rm needs-repair ;;
+            *) effort=medium; echo patched > value; touch needs-repair ;;
+            esac
+            case " $* " in *" -m codex-fixture -c model_reasoning_effort=\"$effort\" "*) ;; *) exit 24 ;; esac"#,
         "symptom"=>r#"case "$prompt" in
             *private-diagnostic*) exit 41 ;;
             *'Repair the following'*) case "$prompt" in *user-visible-symptom*) touch repaired ;; *) exit 42 ;; esac ;;
@@ -271,7 +295,7 @@ echo '{"type":"turn.completed","model":"gpt-5-mini-review","usage":{"input_token
             .unwrap()
             .effort = None;
         let (model, effort, reported_model) = if case == "builder_defaults" {
-            cfg.builder.insert(
+            cfg.builder.defaults.insert(
                 AgentCli::Codex,
                 BuilderDefaults {
                     model: Some("gpt-5-mini-fixture".into()),
@@ -362,6 +386,9 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
     );
     if case == "claude" {
         run.builder = AgentCli::Claude;
+    }
+    if case == "review_fix" {
+        cfg.route_builder(&mut run, None);
     }
     if case == "builder_defaults" {
         run.options.execution.effort = Some("high".into());
@@ -583,7 +610,7 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
             assert_eq!(p.repro.patched_passed, Some(false));
             RunStatus::FailVerify
         }
-        "symptom" | "absent_symptom" | "review_fix" => {
+        "symptom" | "absent_symptom" => {
             assert_eq!(builders, 2);
             RunStatus::Pass
         }
@@ -626,6 +653,33 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
         );
     }
     if case == "review_fix" {
+        let routing = p.builder_routing.as_ref().unwrap();
+        assert_eq!(routing.rule.as_deref(), Some("routed-review-fix"));
+        assert_eq!(routing.cli, AgentCli::Codex);
+        let efforts = turns
+            .iter()
+            .filter(|turn| turn.role == TurnRole::Builder)
+            .map(|turn| turn.effort.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(efforts, [Some("medium"), Some("high"), Some("high")]);
+        assert!(
+            p.review
+                .results
+                .iter()
+                .any(|review| review.cli == AgentCli::Claude)
+        );
+        let events = store.events(run.run_id).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.message.contains("routed-review-fix"))
+        );
+        for phase in [RunPhase::Repairing, RunPhase::ReviewFixing] {
+            assert!(
+                events.iter().any(|event| event.phase == phase
+                    && event.message.contains("repair effort \"high\""))
+            );
+        }
         assert_eq!(
             store
                 .findings(None, Some(run.run_id), Some(FindingSeverity::Block), 100)

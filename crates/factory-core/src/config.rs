@@ -1,5 +1,6 @@
 use crate::{
-    AgentCli, BlueprintKind, BuildClass, GitHost, ReviewRole, RiskTier, SandboxMode, expand_home,
+    AgentCli, BlueprintKind, BuildClass, GitHost, NewRun, ReviewRole, RiskTier, RunPhase,
+    SandboxMode, expand_home,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,8 +18,8 @@ pub const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 pub struct FactoryConfig {
     pub version: u32,
     pub factory: FactoryDefaults,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub builder: BTreeMap<AgentCli, BuilderDefaults>,
+    #[serde(default, skip_serializing_if = "BuilderConfig::is_empty")]
+    pub builder: BuilderConfig,
     pub proxy: ProxyConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub accounts: BTreeMap<AgentCli, AccountPoolConfig>,
@@ -35,6 +36,77 @@ pub struct FactoryConfig {
 pub struct BuilderDefaults {
     pub model: Option<String>,
     pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuilderConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<BuilderRoute>,
+    #[serde(flatten)]
+    pub defaults: BTreeMap<AgentCli, BuilderDefaults>,
+}
+
+impl BuilderConfig {
+    fn is_empty(&self) -> bool {
+        self.routes.is_empty() && self.defaults.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuilderRoute {
+    pub name: Option<String>,
+    pub repo: Option<String>,
+    pub blueprint: Option<BlueprintKind>,
+    pub risk_tier: Option<RiskTier>,
+    pub ui: Option<bool>,
+    pub cli: Option<AgentCli>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub repair_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BuilderRouting {
+    pub rule: Option<String>,
+    pub cli: AgentCli,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub repair_effort: Option<String>,
+    pub fallback_from: Option<AgentCli>,
+}
+
+pub const BUILDER_ROUTING_EVENT_PREFIX: &str = "Builder routing ";
+
+impl BuilderRouting {
+    pub fn effort_for(&self, phase: RunPhase) -> Option<&str> {
+        match phase {
+            RunPhase::Repairing | RunPhase::ReviewFixing => {
+                self.repair_effort.as_deref().or(self.effort.as_deref())
+            }
+            _ => self.effort.as_deref(),
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        let mut text = format!("{BUILDER_ROUTING_EVENT_PREFIX}{:?}", self.cli);
+        if let Some(rule) = &self.rule {
+            text.push_str(&format!(" via {rule:?}"));
+        }
+        if let Some(cli) = self.fallback_from {
+            text.push_str(&format!(" (routed CLI {cli:?} unavailable on worker)"));
+        }
+        for (label, value) in [
+            ("model", &self.model),
+            ("effort", &self.effort),
+            ("repair effort", &self.repair_effort),
+        ] {
+            if let Some(value) = value {
+                text.push_str(&format!(" · {label} {value:?}"));
+            }
+        }
+        text
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -352,12 +424,92 @@ impl FactoryConfig {
         Ok(toml::to_string(&catalog)?)
     }
 
+    /// Resolve the winning rule once, before persisting the run request.
+    pub fn route_builder(&self, run: &mut NewRun, explicit_cli: Option<AgentCli>) {
+        let exec = &run.options.execution;
+        let matched = self.builder.routes.iter().enumerate().find(|(_, rule)| {
+            rule.repo.as_ref().is_none_or(|repo| repo == &run.repo)
+                && rule.blueprint.is_none_or(|kind| kind == run.blueprint)
+                && rule.risk_tier.is_none_or(|tier| tier == run.risk_tier)
+                && rule.ui.is_none_or(|ui| ui == (exec.ui && !exec.no_ui))
+        });
+        run.options.builder_route = matched.map(|(index, rule)| {
+            let mut rule = rule.clone();
+            rule.name.get_or_insert_with(|| format!("#{}", index + 1));
+            if let Some(cli) = explicit_cli {
+                if rule.cli.is_some_and(|routed_cli| routed_cli != cli) {
+                    rule.model = None;
+                    rule.effort = None;
+                    rule.repair_effort = None;
+                }
+                rule.cli = None;
+            }
+            Box::new(rule)
+        });
+        run.builder = explicit_cli
+            .or_else(|| run.options.builder_route.as_ref().and_then(|rule| rule.cli))
+            .unwrap_or(self.factory.default_builder);
+    }
+
+    pub fn resolve_builder(&self, run: &NewRun, cli: AgentCli) -> BuilderRouting {
+        let exec = &run.options.execution;
+        let matched = run.options.builder_route.as_ref();
+        let fallback_from = (cli != run.builder).then_some(run.builder);
+        let rule = matched.filter(|_| fallback_from.is_none());
+        let defaults = self.builder.defaults.get(&cli);
+        BuilderRouting {
+            rule: matched.and_then(|rule| rule.name.clone()),
+            cli,
+            model: exec
+                .model
+                .clone()
+                .or_else(|| rule.and_then(|rule| rule.model.clone()))
+                .or_else(|| defaults.and_then(|defaults| defaults.model.clone())),
+            effort: exec
+                .effort
+                .clone()
+                .or_else(|| rule.and_then(|rule| rule.effort.clone()))
+                .or_else(|| defaults.and_then(|defaults| defaults.effort.clone())),
+            repair_effort: rule
+                .filter(|_| exec.effort.is_none())
+                .and_then(|rule| rule.repair_effort.clone()),
+            fallback_from,
+        }
+    }
+
     pub fn parse(base: &str, local: Option<&str>) -> Result<Self, ConfigError> {
         let mut value = parse_config_layer(base)?;
         if let Some(local) = local {
             merge(&mut value, parse_config_layer(local)?);
         }
         let cfg: Self = value.try_into()?;
+        let mut names = BTreeSet::new();
+        for (index, rule) in cfg.builder.routes.iter().enumerate() {
+            let invalid = |field| {
+                ConfigError::Invalid(format!("builder route #{} has invalid {field}", index + 1))
+            };
+            if let Some(name) = &rule.name
+                && (!valid_host_group(name) || !names.insert(name))
+            {
+                return Err(invalid("or duplicate name"));
+            }
+            for (field, value) in [
+                ("repo", &rule.repo),
+                ("model", &rule.model),
+                ("effort", &rule.effort),
+                ("repair_effort", &rule.repair_effort),
+            ] {
+                if value.as_ref().is_some_and(|value| {
+                    value.is_empty()
+                        || value.len() > 256
+                        || value.trim() != value
+                        || value.starts_with('-')
+                        || value.chars().any(char::is_control)
+                }) {
+                    return Err(invalid(field));
+                }
+            }
+        }
         for (&cli, pool) in &cfg.accounts {
             let prefix = cli.api_key_env().ok_or_else(|| {
                 ConfigError::Invalid("Antigravity uses its own cached CLI login".into())
@@ -682,10 +834,10 @@ mod tests {
         let base = format!("{base}\n[builder.codex]\nmodel = 'gpt-fixture'\neffort = 'medium'\n");
         let local = "[builder.codex]\neffort = 'high'\n[builder.claude]\nmodel = 'claude-fixture'";
         let cfg = FactoryConfig::parse(&base, Some(local)).unwrap();
-        let codex = &cfg.builder[&AgentCli::Codex];
+        let codex = &cfg.builder.defaults[&AgentCli::Codex];
         assert_eq!(codex.model.as_deref(), Some("gpt-fixture"));
         assert_eq!(codex.effort.as_deref(), Some("high"));
-        let claude = &cfg.builder[&AgentCli::Claude];
+        let claude = &cfg.builder.defaults[&AgentCli::Claude];
         assert_eq!(claude.model.as_deref(), Some("claude-fixture"));
         assert_eq!(claude.effort, None);
     }
@@ -714,16 +866,16 @@ mod tests {
         assert_eq!(role.cli, Some(cli));
         assert_eq!(role.model.as_deref(), Some("gemini-review-fixture"));
         assert_eq!(role.effort.as_deref(), Some("low"));
-        let builder = &config.builder[&cli];
+        let builder = &config.builder.defaults[&cli];
         assert_eq!(builder.model.as_deref(), Some("gemini-fixture"));
         assert_eq!(builder.effort.as_deref(), Some("high"));
         let shared = config.catalog_toml().unwrap();
         let config = FactoryConfig::parse(&shared, Some("[builder.agy]\neffort = 'low'")).unwrap();
         assert_eq!(
-            config.builder[&cli].model.as_deref(),
+            config.builder.defaults[&cli].model.as_deref(),
             Some("gemini-fixture")
         );
-        assert_eq!(config.builder[&cli].effort.as_deref(), Some("low"));
+        assert_eq!(config.builder.defaults[&cli].effort.as_deref(), Some("low"));
         let ambiguous = format!("{shared}\n[builder.agy]\neffort = 'low'");
         assert!(FactoryConfig::parse(&ambiguous, None).is_err());
         assert_eq!(serde_json::to_string(&cli).unwrap(), r#""antigravity""#);
@@ -754,12 +906,166 @@ mod tests {
 
         let (shared, effective) = FactoryConfig::load_catalog(root.path()).unwrap();
         let round_trip = FactoryConfig::parse(&shared.catalog_toml().unwrap(), None).unwrap();
-        let codex = &round_trip.builder[&AgentCli::Codex];
+        let codex = &round_trip.builder.defaults[&AgentCli::Codex];
         assert_eq!(codex.model.as_deref(), Some("gpt-fixture"));
         assert_eq!(codex.effort.as_deref(), Some("medium"));
         assert_eq!(
-            effective.builder[&AgentCli::Codex].model.as_deref(),
+            effective.builder.defaults[&AgentCli::Codex]
+                .model
+                .as_deref(),
             Some("local-fixture")
         );
+    }
+
+    #[test]
+    fn builder_routes_match_all_fields_and_resolve_each_setting_in_order() {
+        let config = FactoryConfig::parse(
+            include_str!("../../../factory.toml"),
+            Some(
+                r#"
+                [builder.claude]
+                model = 'claude-default'
+                effort = 'medium'
+                [builder.antigravity]
+                model = 'gemini-default'
+                effort = 'medium'
+                [[builder.routes]]
+                name = 'design'
+                repo = 'fixture'
+                blueprint = 'feature'
+                risk_tier = 't1'
+                ui = true
+                cli = 'claude'
+                model = 'claude-design'
+                effort = 'low'
+                repair_effort = 'high'
+                [[builder.routes]]
+                cli = 'codex'
+                effort = 'low'
+            "#,
+            ),
+        )
+        .unwrap();
+        let mut run = NewRun::new(
+            "fixture",
+            "task",
+            BlueprintKind::Feature,
+            RiskTier::T1,
+            AgentCli::Codex,
+        );
+        run.options.execution.ui = true;
+        config.route_builder(&mut run, None);
+        let routing = config.resolve_builder(&run, run.builder);
+        assert_eq!(routing.rule.as_deref(), Some("design"));
+        assert_eq!(routing.cli, AgentCli::Claude);
+        assert_eq!(routing.model.as_deref(), Some("claude-design"));
+        assert_eq!(routing.effort.as_deref(), Some("low"));
+        assert_eq!(routing.repair_effort.as_deref(), Some("high"));
+
+        config.route_builder(&mut run, Some(AgentCli::Claude));
+        assert_eq!(config.resolve_builder(&run, run.builder), routing);
+
+        config.route_builder(&mut run, Some(AgentCli::Antigravity));
+        let routing = config.resolve_builder(&run, run.builder);
+        assert_eq!(routing.rule.as_deref(), Some("design"));
+        assert_eq!(routing.cli, AgentCli::Antigravity);
+        assert_eq!(routing.model.as_deref(), Some("gemini-default"));
+        assert_eq!(routing.effort.as_deref(), Some("medium"));
+        assert_eq!(routing.repair_effort, None);
+
+        run.options.execution.model = Some("explicit-model".into());
+        run.options.execution.effort = Some("low".into());
+        config.route_builder(&mut run, Some(AgentCli::Antigravity));
+        let routing = config.resolve_builder(&run, run.builder);
+        assert_eq!(routing.cli, AgentCli::Antigravity);
+        assert_eq!(routing.model.as_deref(), Some("explicit-model"));
+        assert_eq!(routing.effort_for(RunPhase::Repairing), Some("low"));
+        assert_eq!(routing.repair_effort, None);
+
+        run.options.execution.model = None;
+        run.options.execution.effort = None;
+        for mismatch in [
+            NewRun {
+                repo: "other".into(),
+                ..run.clone()
+            },
+            NewRun {
+                blueprint: BlueprintKind::Compact,
+                ..run.clone()
+            },
+            NewRun {
+                risk_tier: RiskTier::T2,
+                ..run.clone()
+            },
+            {
+                let mut no_ui = run.clone();
+                no_ui.options.execution.ui = false;
+                no_ui
+            },
+        ] {
+            let mut run = mismatch;
+            config.route_builder(&mut run, None);
+            let routing = config.resolve_builder(&run, run.builder);
+            assert_eq!(routing.rule.as_deref(), Some("#2"));
+            assert_eq!(routing.cli, AgentCli::Codex);
+            assert_eq!(routing.model, None);
+            assert_eq!(routing.effort.as_deref(), Some("low"));
+        }
+    }
+
+    #[test]
+    fn builder_routes_round_trip_as_an_ordered_array_with_local_replacement() {
+        let base = concat!(
+            include_str!("../../../factory.toml"),
+            r#"
+            [builder.codex]
+            model = 'codex-default'
+            [[builder.routes]]
+            name = 'specific'
+            blueprint = 'compact'
+            cli = 'agy'
+            [[builder.routes]]
+            name = 'general'
+            effort = 'medium'
+        "#
+        );
+        let shared = FactoryConfig::parse(base, None).unwrap();
+        let catalog = shared.catalog_toml().unwrap();
+        let round_trip = FactoryConfig::parse(&catalog, None).unwrap();
+        assert_eq!(round_trip.builder.routes, shared.builder.routes);
+        assert_eq!(
+            round_trip.builder.routes[0].cli,
+            Some(AgentCli::Antigravity)
+        );
+        assert_eq!(
+            round_trip.builder.routes[1].name.as_deref(),
+            Some("general")
+        );
+        let local = FactoryConfig::parse(&catalog, Some("[builder]\nroutes = []")).unwrap();
+        assert!(local.builder.routes.is_empty());
+        assert_eq!(
+            local.builder.defaults[&AgentCli::Codex].model.as_deref(),
+            Some("codex-default")
+        );
+    }
+
+    #[test]
+    fn builder_routes_reject_invalid_fields_and_duplicate_names() {
+        let base = include_str!("../../../factory.toml");
+        for local in [
+            "[[builder.routes]]\ncli = 'unknown'",
+            "[[builder.routes]]\nblueprint = 'unknown'",
+            "[[builder.routes]]\nrisk_tier = 't3'",
+            "[[builder.routes]]\nui = 'true'",
+            "[[builder.routes]]\nrpeo = 'fixture'",
+            "[[builder.routes]]\nmodel = ' '",
+            "[[builder.routes]]\neffort = '--invalid'",
+            "[[builder.routes]]\nrepair_effort = \"high\\nlow\"",
+            "[[builder.routes]]\nname = ''",
+            "[[builder.routes]]\nname = 'fixture'\n[[builder.routes]]\nname = 'fixture'",
+            "[builder.unknown]\nmodel = 'fixture'",
+        ] {
+            assert!(FactoryConfig::parse(base, Some(local)).is_err(), "{local}");
+        }
     }
 }

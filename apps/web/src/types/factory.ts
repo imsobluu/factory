@@ -159,6 +159,7 @@ export interface PlanResponse {
     unsafe_no_sandbox: boolean;
     budget: { max_budget_usd: number | null };
     execution: ExecutionOptions;
+    builder_route?: { name: string | null };
   };
   issue: string | number | null;
 }
@@ -327,6 +328,14 @@ export interface ProofPacketBody {
   review: { ok: boolean; results: ReviewerSummary[] };
   cost: { total_usd: number; input_tokens: number; output_tokens: number; budget_usd: number | null };
   diff_stat: string;
+  builder_routing?: {
+    rule: string | null;
+    cli: AgentCli;
+    model: string | null;
+    effort: string | null;
+    repair_effort: string | null;
+    fallback_from: AgentCli | null;
+  };
 }
 
 export interface ProofPacket extends ProofPacketBody {

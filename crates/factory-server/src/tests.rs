@@ -698,6 +698,7 @@ async fn fleet_worker_lifecycle_end_to_end() {
         },
         diff_stat: "1 file changed".into(),
         account_events: vec![],
+        builder_routing: None,
     };
     let complete = json!({
         "lease": lease,
@@ -1455,7 +1456,8 @@ async fn catalog_reload_keeps_leases_and_rejects_invalid_files() {
     let store = Arc::new(SqliteStore::open(dir.path().join("state.db")).unwrap());
     let base = concat!(
         include_str!("../../../factory.toml"),
-        "\n[builder.codex]\nmodel = 'gpt-catalog-fixture'\neffort = 'high'\n"
+        "\n[builder.codex]\nmodel = 'gpt-catalog-fixture'\neffort = 'high'\n",
+        "[[builder.routes]]\nname = 'ui-fixture'\nrepo = 'factory'\nui = true\nrisk_tier = 't2'\ncli = 'claude'\n"
     );
     fs::write(dir.path().join("factory.toml"), base).unwrap();
     fs::write(
@@ -1493,9 +1495,17 @@ async fn catalog_reload_keeps_leases_and_rejects_invalid_files() {
     assert_eq!(etag, format!("\"{digest}\""));
     assert!(!body.contains("coordinator-checkout"));
     let shared = FactoryConfig::parse(&body, None).unwrap();
-    let builder = &shared.builder[&AgentCli::Codex];
+    let builder = &shared.builder.defaults[&AgentCli::Codex];
     assert_eq!(builder.model.as_deref(), Some("gpt-catalog-fixture"));
     assert_eq!(builder.effort.as_deref(), Some("high"));
+    assert_eq!(shared.builder.routes[0].name.as_deref(), Some("ui-fixture"));
+    let preview: Value = http.post(format!("{base_url}/runs/plan"))
+        .bearer_auth("catalog-fixture")
+        .json(&json!({"repo": "factory", "task": "Style fixture", "risk_tier": "t0", "execution": {"ui": true}}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(preview["risk_tier"], "t2");
+    assert_eq!(preview["builder"], "claude");
+    assert_eq!(preview["options"]["builder_route"]["name"], "ui-fixture");
     assert_eq!(
         catalog()
             .header("if-none-match", &etag)

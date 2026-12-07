@@ -1253,7 +1253,7 @@ mod config_tests {
             .unwrap()
             .model = Some("fixture-model".into());
         shared.factory.default_builder = AgentCli::Claude;
-        shared.builder.insert(
+        shared.builder.defaults.insert(
             AgentCli::Codex,
             BuilderDefaults {
                 model: Some("gpt-catalog-fixture".into()),
@@ -1279,7 +1279,7 @@ mod config_tests {
         )
         .unwrap();
         let config = load().unwrap();
-        let builder = &config.builder[&AgentCli::Codex];
+        let builder = &config.builder.defaults[&AgentCli::Codex];
         assert_eq!(builder.model.as_deref(), Some("gpt-catalog-fixture"));
         assert_eq!(builder.effort.as_deref(), Some("high"));
         assert_eq!(
