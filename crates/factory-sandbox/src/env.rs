@@ -28,6 +28,8 @@ const SENSITIVE_EXACT: &[&str] = &[
 pub fn is_sensitive_env_key(key: &str) -> bool {
     let k = key.to_ascii_uppercase();
     SENSITIVE_EXACT.contains(&k.as_str())
+        || k.starts_with("OPENAI_API_KEY_")
+        || k.starts_with("ANTHROPIC_API_KEY_")
         || k.contains("_SECRET")
         || k.starts_with("AWS_SECRET")
         || ["_PRIVATE_KEY", "_PASSWORD", "_API_KEY", "_TOKEN", "_COOKIE"]
@@ -231,6 +233,8 @@ mod tests {
             ("DEPLOY_PRIVATE_KEY", "x"),
             ("db_password", "x"),
             ("OPENAI_API_KEY", "x"),
+            ("OPENAI_API_KEY_BACKUP", "x"),
+            ("ANTHROPIC_API_KEY_BACKUP", "x"),
             ("ANYTHING_TOKEN", "x"),
             ("AWS_SECRETKEY", "x"),
             ("APP_SESSION_COOKIE", "x"),

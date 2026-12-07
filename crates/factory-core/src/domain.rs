@@ -212,6 +212,8 @@ impl RunStatus {
         !matches!(self, Self::Queued | Self::Running)
     }
 }
+pub const ACCOUNT_EVENT_PREFIX: &str = "provider account ";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProofPacket {
     pub run_id: Uuid,
@@ -230,6 +232,8 @@ pub struct ProofPacket {
     pub review: ReviewSummary,
     pub cost: CostSummary,
     pub diff_stat: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub account_events: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

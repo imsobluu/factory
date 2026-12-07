@@ -823,6 +823,7 @@ fn live_proof(run: &RunRecord) -> ProofPacket {
             budget_usd: r.options.budget.max_budget_usd,
         },
         diff_stat: String::new(),
+        account_events: vec![],
     }
 }
 
@@ -857,13 +858,33 @@ pub(crate) async fn proof(
     State(s): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
-    let run = s
-        .db(move |st| st.get_run(id))
+    let (run, account_events) = s
+        .db(move |st| {
+            let Some(run) = st.get_run(id)? else {
+                return Ok(None);
+            };
+            let account_events = if run.proof_packet.is_none() {
+                st.events(id)?
+                    .into_iter()
+                    .filter(|event| event.message.starts_with(ACCOUNT_EVENT_PREFIX))
+                    .map(|event| event.message)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Ok(Some((run, account_events)))
+        })
         .await?
         .ok_or_else(|| ApiError::not_found("run not found"))?;
     Ok(Json(match &run.proof_packet {
         Some(p) => proof_view(p, true),
-        None => proof_view(&live_proof(&run), false),
+        None => proof_view(
+            &ProofPacket {
+                account_events,
+                ..live_proof(&run)
+            },
+            false,
+        ),
     }))
 }
 

@@ -723,6 +723,7 @@ done
 cat > /dev/null
 cat "$REVIEW_FIXTURE" > "$output"
 echo '{"type":"turn.completed","model":"gpt-5-fixture","usage":{"input_tokens":21,"cached_input_tokens":8,"output_tokens":5}}'
+if test "${REVIEW_FIXTURE_QUOTA:-}" = 1; then echo 'Error: rate limit exceeded' >&2; fi
 "#,
     );
     fixture_cli(
@@ -769,6 +770,16 @@ cat "$REVIEW_FIXTURE"
             (21, 8, 5)
         );
     }
+    fs::write(&fixture, "broken").unwrap();
+    let r = rt.block_on(run_review_gate(&opts)).unwrap();
+    let quota = VerifyError::QuotaLimited.to_string();
+    assert!(r.results.iter().all(|v| {
+        v.cli == AgentCli::Codex && v.error.as_ref().is_some_and(|error| error != &quota)
+    }));
+    opts.env.insert("REVIEW_FIXTURE_QUOTA".into(), "1".into());
+    let r = rt.block_on(run_review_gate(&opts)).unwrap();
+    assert!(r.results.iter().all(|v| v.error.as_ref() == Some(&quota)));
+    opts.env.remove("REVIEW_FIXTURE_QUOTA");
     opts.builder_cli = Some(AgentCli::Codex);
     fs::write(&fixture, format!(
         r#"{{"structured_output":{pass},"usage":{{"input_tokens":7,"output_tokens":2}},"total_cost_usd":0.25,"modelUsage":{{"claude-fixture":{{"outputTokens":2}}}}}}"#

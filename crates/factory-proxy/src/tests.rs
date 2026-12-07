@@ -41,6 +41,12 @@ async fn mock_upstream(seen: Seen) -> String {
                 let to = headers["x-mock-location"].clone();
                 return (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, to)]).into_response();
             }
+            if mock == "quota" {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    axum::Json(json!({"error": {"code": "insufficient_quota"}})),
+                ).into_response();
+            }
             if mock == "sse-no-usage" {
                 let sse = concat!(
                     "event: content_block_delta\n",
@@ -116,6 +122,79 @@ fn constant_time_compare() {
     assert!(constant_time_eq(b"abc", b"abc"));
     assert!(!constant_time_eq(b"abc", b"abd"));
     assert!(!constant_time_eq(b"abc", b"abcd"));
+}
+
+#[tokio::test]
+async fn account_sessions_isolate_keys_and_share_one_budget() {
+    let seen = Seen::default();
+    let (proxy, _) = start(&mock_upstream(seen.clone()).await, Some(0.4)).await;
+    let primary = proxy.session(Provider::OpenAi, "fixture-primary".into(), true);
+    let backup = proxy.session(Provider::OpenAi, "fixture-backup".into(), false);
+    let primary_env = primary.sandbox_env_overrides();
+    let backup_env = backup.sandbox_env_overrides();
+    assert_ne!(primary_env["OPENAI_API_KEY"], backup_env["OPENAI_API_KEY"]);
+    assert!(!backup_env.contains_key("ANTHROPIC_API_KEY"));
+    assert!(!backup_env.contains_key("FACTORY_MCP_URL"));
+    assert!(!backup_env.values().any(|v| v.contains("fixture-backup")));
+    let client = reqwest::Client::new();
+    assert_eq!(
+        client
+            .post(url(&proxy, "/mcp"))
+            .bearer_auth(&backup_env["OPENAI_API_KEY"])
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let post = |env: &std::collections::BTreeMap<String, String>, mock: &str| {
+        client
+            .post(format!("{}/chat/completions", env["OPENAI_BASE_URL"]))
+            .bearer_auth(&env["OPENAI_API_KEY"])
+            .header("x-mock", mock)
+            .json(&json!({"model": "gpt-5-mini", "messages": []}))
+    };
+    let quota = post(&primary_env, "quota").send().await.unwrap();
+    assert_eq!(quota.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(primary.quota_limited());
+    assert_eq!(primary.usage().cost_usd, 0.0);
+    assert_eq!(
+        post(&backup_env, "").send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert!(!backup.quota_limited());
+    let usage = proxy.usage();
+    assert_eq!(usage.input_tokens, backup.usage().input_tokens);
+    assert_eq!(usage.cost_usd, backup.usage().cost_usd);
+    assert_eq!(
+        post(&primary_env, "").send().await.unwrap().status(),
+        StatusCode::PAYMENT_REQUIRED
+    );
+    assert_eq!(
+        client
+            .post(url(&proxy, "/anthropic/v1/messages"))
+            .header("x-api-key", &backup_env["OPENAI_API_KEY"])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(backup);
+    assert_eq!(
+        post(&backup_env, "").send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let headers: Vec<_> = seen
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, headers, _)| headers[header::AUTHORIZATION].to_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(headers, ["Bearer fixture-primary", "Bearer fixture-backup"]);
+    proxy.shutdown().await;
 }
 
 #[tokio::test]

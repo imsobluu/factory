@@ -84,6 +84,7 @@ struct Coordinator {
     client: Client,
     base: Url,
     local_start: Arc<Mutex<()>>,
+    account_state: Arc<crate::accounts::AccountState>,
 }
 #[derive(Serialize)]
 struct RecordedTurn {
@@ -278,7 +279,8 @@ impl Coordinator {
         if applied.is_some_and(|(sha, previous)| sha == digest && *previous == local) {
             return Ok(None);
         }
-        let config = shared_config(&self.cfg.factory_root, base, local.as_deref())?;
+        let mut config = shared_config(&self.cfg.factory_root, base, local.as_deref())?;
+        config.accounts.clone_from(&self.cfg.config.accounts);
         let registration = worker_registration(&self.cfg, &config);
         if !valid_capability_tags(&registration.tags) {
             return Err(WorkerError::Invalid("invalid catalog worker tags".into()));
@@ -602,6 +604,7 @@ async fn handle_claim(
     );
     let opts = RunTaskOptions {
         worker_id: c.cfg.worker_id.clone(),
+        account_state: c.account_state.clone(),
         ..opts
     };
     // Renew before starting local work. The coordinator's TTL avoids client wall-clock skew.
@@ -766,6 +769,7 @@ async fn run_daemon(
         cfg: cfg.clone(),
         base,
         local_start: Arc::new(Mutex::new(())),
+        account_state: Arc::default(),
     };
     let mut config = cfg.config.clone();
     let mut reg = worker_registration(cfg, &config);
@@ -1021,6 +1025,7 @@ mod health_tests {
                 base: Url::parse(&server).unwrap(),
                 client: Client::builder().no_proxy().build().unwrap(),
                 local_start: Arc::default(),
+                account_state: Arc::default(),
                 cfg: RemoteWorkerConfig {
                     server,
                     token: Some("fixture-bearer".into()),

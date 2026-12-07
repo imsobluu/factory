@@ -39,6 +39,8 @@ pub enum VerifyError {
     Review(#[from] factory_core::ReviewError),
     #[error("verification command timed out")]
     Timeout,
+    #[error("provider quota or rate limit exhausted")]
+    QuotaLimited,
 }
 type Result<T> = std::result::Result<T, VerifyError>;
 

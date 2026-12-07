@@ -230,6 +230,9 @@ pub fn proof(p: &ProofPacket, finalized: bool) {
                 .unwrap_or_else(|| "no verdict".into())
         );
     }
+    for event in &p.account_events {
+        println!("{event}");
+    }
     println!(
         "Cost  ${:.4} | tokens {} input / {} output\n{}",
         p.cost.total_usd, p.cost.input_tokens, p.cost.output_tokens, p.diff_stat

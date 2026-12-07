@@ -617,6 +617,7 @@ async fn fleet_worker_lifecycle_end_to_end() {
             budget_usd: None,
         },
         diff_stat: "1 file changed".into(),
+        account_events: vec![],
     };
     let complete = json!({
         "lease": lease,

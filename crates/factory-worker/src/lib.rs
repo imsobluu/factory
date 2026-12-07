@@ -1,4 +1,5 @@
 //! Local and pull-based execution of Factory blueprints.
+mod accounts;
 pub mod builder;
 mod health;
 #[cfg(unix)]
@@ -9,6 +10,7 @@ mod resources;
 pub mod runner;
 mod upgrade;
 
+pub use accounts::mask_provider_profiles;
 pub use builder::*;
 pub use remote::*;
 pub use repro::*;

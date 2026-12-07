@@ -1,7 +1,6 @@
-use crate::{Result, atomic_write};
+use crate::{Result, accounts::TurnAuth, atomic_write};
 use factory_core::*;
 use factory_proxy::{PricingTable, ProxyServer};
-use factory_sandbox::sanitize_env;
 use std::{
     collections::BTreeMap,
     io::{Read, Seek},
@@ -31,6 +30,7 @@ pub struct BuilderTurnResult {
     pub usage: UsageMetrics,
     pub model: String,
     pub launched: bool,
+    pub quota_limited: bool,
 }
 
 pub(crate) fn base_env() -> BTreeMap<String, String> {
@@ -57,23 +57,15 @@ pub(crate) fn cli_env(
     proxy: Option<&ProxyServer>,
     scratch: &Path,
 ) -> BTreeMap<String, String> {
-    let active = match cli {
-        AgentCli::Codex => ["OPENAI_API_KEY", "CODEX_HOME"],
-        AgentCli::Claude => ["ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"],
-    };
+    let profile = cli.profile_env();
     let mut env = base_env();
     if let Some(proxy) = proxy {
         env.extend(proxy.sandbox_env_overrides());
-        env.insert(active[1].into(), scratch.to_string_lossy().into_owned());
-        env
-    } else {
-        env.extend(
-            active
-                .into_iter()
-                .filter_map(|k| std::env::var(k).ok().map(|v| (k.into(), v))),
-        );
-        sanitize_env(env, &active, &BTreeMap::new())
+        env.insert(profile.into(), scratch.to_string_lossy().into_owned());
+    } else if let Ok(path) = std::env::var(profile) {
+        env.insert(profile.into(), path);
     }
+    env
 }
 
 fn claude_output(stdout: &str) -> (String, CliTelemetry, bool) {
@@ -103,6 +95,14 @@ pub async fn run_builder_turn(
     opts: &BuilderTurnOptions<'_>,
     backend: &dyn SandboxBackend,
 ) -> Result<BuilderTurnResult> {
+    run_builder_turn_with_auth(opts, backend, None).await
+}
+
+pub(crate) async fn run_builder_turn_with_auth(
+    opts: &BuilderTurnOptions<'_>,
+    backend: &dyn SandboxBackend,
+    auth: Option<&TurnAuth>,
+) -> Result<BuilderTurnResult> {
     if !opts.budget.allows_turn(opts.spent_usd)
         || opts
             .proxy_server
@@ -114,6 +114,7 @@ pub async fn run_builder_turn(
             usage: UsageMetrics::default(),
             model: opts.model.unwrap_or_default().to_owned(),
             launched: false,
+            quota_limited: false,
         });
     }
     if opts.spec.policy.mode == SandboxMode::Strict
@@ -123,9 +124,15 @@ pub async fn run_builder_turn(
             SandboxError::Policy("strict builder requires an isolated backend".into()).into(),
         );
     }
-    let mut last = tempfile::NamedTempFile::new()?;
+    let mut last = match auth {
+        Some(auth) => tempfile::NamedTempFile::new_in(auth.scratch.path())?,
+        None => tempfile::NamedTempFile::new()?,
+    };
     let scratch = tempfile::tempdir()?;
-    let mut env = cli_env(opts.cli, opts.proxy_server, scratch.path());
+    let mut env = auth.map_or_else(
+        || cli_env(opts.cli, opts.proxy_server, scratch.path()),
+        |auth| auth.env.clone(),
+    );
     // Only build settings cross this boundary. Credentials always come from cli_env.
     for key in [
         "CARGO_TERM_COLOR",
@@ -137,11 +144,13 @@ pub async fn run_builder_turn(
             env.insert(key.into(), v.clone());
         }
     }
-    let mut spec = opts.spec.clone();
-    spec.policy.network = opts
-        .proxy_server
-        .map(ProxyServer::sandbox_network)
-        .unwrap_or(SandboxNetwork::AllowOutbound);
+    let mut spec = auth.map_or(opts.spec, |auth| &auth.spec).clone();
+    if auth.is_none() {
+        spec.policy.network = opts
+            .proxy_server
+            .map(ProxyServer::sandbox_network)
+            .unwrap_or(SandboxNetwork::AllowOutbound);
+    }
     let wt = &spec.worktree;
     let (program, mut args) = match opts.cli {
         AgentCli::Codex => (
@@ -178,6 +187,9 @@ pub async fn run_builder_turn(
             ],
         ),
     };
+    if auth.is_some() && opts.cli == AgentCli::Codex {
+        args.extend(["-c", "cli_auth_credentials_store=\"file\""]);
+    }
     if let Some(model) = opts.model {
         args.extend([
             if opts.cli == AgentCli::Codex {
@@ -228,21 +240,31 @@ pub async fn run_builder_turn(
             },
         )
         .await;
-    let usage = opts.proxy_server.map(|p| {
-        let after = p.usage();
-        UsageMetrics {
-            cost_usd: after.cost_usd - before.cost_usd,
-            input_tokens: after.input_tokens.saturating_sub(before.input_tokens),
-            cached_input_tokens: after
-                .cached_input_tokens
-                .saturating_sub(before.cached_input_tokens),
-            output_tokens: after.output_tokens.saturating_sub(before.output_tokens),
-        }
-    });
+    let usage = if let Some(auth) = auth {
+        auth.session.as_ref().map(|session| session.usage())
+    } else {
+        opts.proxy_server.map(|p| {
+            let after = p.usage();
+            UsageMetrics {
+                cost_usd: after.cost_usd - before.cost_usd,
+                input_tokens: after.input_tokens.saturating_sub(before.input_tokens),
+                cached_input_tokens: after
+                    .cached_input_tokens
+                    .saturating_sub(before.cached_input_tokens),
+                output_tokens: after.output_tokens.saturating_sub(before.output_tokens),
+            }
+        })
+    };
     let mut message = String::new();
     let mut model = opts.model.unwrap_or_default().to_owned();
+    let quota_limited;
+    let proxy_quota = || {
+        auth.and_then(|auth| auth.session.as_ref())
+            .is_some_and(|session| session.quota_limited())
+    };
     let (status, usage) = match output {
         Err(e) => {
+            quota_limited = proxy_quota();
             log.push_str(&e.to_string());
             (RunStatus::InfraError, usage.unwrap_or_default())
         }
@@ -275,7 +297,22 @@ pub async fn run_builder_turn(
                     (telemetry, valid)
                 }
             };
-            log.push_str(&format!("stdout:\n{message}\nstderr:\n{stderr}\n"));
+            quota_limited = (!out.status.success() || !valid)
+                && auth.is_some_and(|auth| {
+                    if auth.session.is_some() {
+                        proxy_quota()
+                    } else {
+                        cli_quota_error(opts.cli, &stdout, &stderr)
+                    }
+                });
+            if auth.is_some() {
+                log.push_str(&format!(
+                    "exit={:?} quota_limited={quota_limited}\n",
+                    out.status.code()
+                ));
+            } else {
+                log.push_str(&format!("stdout:\n{message}\nstderr:\n{stderr}\n"));
+            }
             if let Some(resolved) = telemetry.model {
                 model = resolved;
             }
@@ -285,7 +322,9 @@ pub async fn run_builder_turn(
                     .as_ref()
                     .map(|tokens| opts.pricing.cli_usage(&model, tokens))
             });
-            let status = if usage.is_none() && opts.budget.max_budget_usd.is_some() {
+            let status = if quota_limited {
+                RunStatus::Error
+            } else if usage.is_none() && opts.budget.max_budget_usd.is_some() {
                 RunStatus::BudgetExceeded
             } else if out.status.success() && valid {
                 RunStatus::Pass
@@ -310,7 +349,13 @@ pub async fn run_builder_turn(
     atomic_write(opts.log_path, log.as_bytes())?;
     if (usage.input_tokens > 0 || usage.output_tokens > 0)
         && model.is_empty()
-        && let Some(resolved) = opts.proxy_server.and_then(ProxyServer::last_model)
+        && let Some(resolved) = auth
+            .and_then(|auth| auth.session.as_ref()?.last_model())
+            .or_else(|| {
+                auth.is_none()
+                    .then(|| opts.proxy_server.and_then(ProxyServer::last_model))
+                    .flatten()
+            })
     {
         model = resolved;
     }
@@ -320,6 +365,7 @@ pub async fn run_builder_turn(
         model,
         last_message: message.trim().chars().take(16384).collect(),
         launched: true,
+        quota_limited,
     })
 }
 

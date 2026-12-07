@@ -1,4 +1,5 @@
 //! Structured usage reported by agent CLI processes.
+use crate::AgentCli;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -6,6 +7,89 @@ use serde_json::Value;
 pub struct CliTelemetry {
     pub model: Option<String>,
     pub usage: Option<CliTokenUsage>,
+}
+
+pub fn provider_quota_error(error: &Value) -> bool {
+    ["code", "type"].into_iter().any(|field| {
+        matches!(
+            error[field].as_str(),
+            Some(
+                "rate_limit_error"
+                    | "rate_limit_exceeded"
+                    | "insufficient_quota"
+                    | "usage_limit_reached"
+                    | "usage_limit_exceeded"
+            )
+        )
+    }) || error["status"].as_u64() == Some(429)
+        || error["message"].as_str().is_some_and(|message| {
+            message
+                .to_ascii_lowercase()
+                .starts_with("your credit balance is too low")
+        })
+}
+
+pub fn cli_quota_error(cli: AgentCli, stdout: &str, stderr: &str) -> bool {
+    fn quota_message(message: &str) -> bool {
+        let message = message.trim().to_ascii_lowercase();
+        let message = message.strip_prefix("error: ").unwrap_or(&message);
+        message.starts_with("you've hit your usage limit")
+            || message.starts_with("you've reached your usage limit")
+            || message.starts_with("you've hit your limit")
+            || message.starts_with("rate limit reached")
+            || message.starts_with("rate limit exceeded")
+            || message.starts_with("quota exceeded")
+            || message.starts_with("insufficient quota")
+            || message.starts_with("unexpected status 429")
+            || message.starts_with("api error: 429")
+            || message.starts_with("credit balance is too low")
+            || message.starts_with("your credit balance is too low")
+    }
+    let error =
+        |e: &Value| provider_quota_error(e) || e["message"].as_str().is_some_and(quota_message);
+    let structured = match cli {
+        AgentCli::Codex => stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|event| match event["type"].as_str() {
+                Some("error" | "turn.failed") => error(&event) || error(&event["error"]),
+                _ => false,
+            }),
+        AgentCli::Claude => serde_json::from_str::<Value>(stdout).is_ok_and(|event| {
+            event["is_error"].as_bool() == Some(true)
+                && (error(&event["error"]) || event["result"].as_str().is_some_and(quota_message))
+        }),
+    };
+    structured || stderr.lines().any(quota_message)
+}
+
+#[test]
+fn quota_detection_ignores_agent_text_and_other_cli_failures() {
+    assert!(cli_quota_error(
+        AgentCli::Codex,
+        r#"{"type":"turn.failed","error":{"code":"usage_limit_reached"}}"#,
+        ""
+    ));
+    assert!(cli_quota_error(
+        AgentCli::Claude,
+        r#"{"type":"result","is_error":true,"result":"You've hit your limit · resets later"}"#,
+        ""
+    ));
+    assert!(cli_quota_error(
+        AgentCli::Codex,
+        "",
+        "Error: unexpected status 429 Too Many Requests"
+    ));
+    assert!(!cli_quota_error(
+        AgentCli::Codex,
+        r#"{"type":"item.completed","item":{"text":"Rate limit exceeded."}}"#,
+        "exit due to auth failure"
+    ));
+    assert!(!cli_quota_error(
+        AgentCli::Claude,
+        r#"{"is_error":false,"result":"Rate limit exceeded."}"#,
+        "API Error: 402 run budget exhausted"
+    ));
 }
 
 #[derive(Debug, Default, Copy, Clone, PartialEq, Deserialize)]
