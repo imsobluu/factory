@@ -51,7 +51,55 @@ impl RunTaskOptions {
             account_state: Arc::default(),
         }
     }
+
+    fn builder_settings(&self) -> (Option<&str>, Option<&str>) {
+        let exec = &self.request.options.execution;
+        let defaults = self.config.builder.get(&self.request.builder);
+        let model = exec
+            .model
+            .as_deref()
+            .or(self.model.as_deref())
+            .or_else(|| defaults.and_then(|d| d.model.as_deref()));
+        let effort = exec
+            .effort
+            .as_deref()
+            .or(self.effort.as_deref())
+            .or_else(|| defaults.and_then(|d| d.effort.as_deref()));
+        (model, effort)
+    }
 }
+
+#[test]
+fn builder_settings_resolve_each_field_for_the_selected_cli() {
+    let config = FactoryConfig::parse(
+        include_str!("../../../factory.toml"),
+        Some("[builder.codex]\nmodel = 'gpt-fixture'\neffort = 'high'"),
+    )
+    .unwrap();
+    let request = NewRun::new(
+        "factory",
+        "fixture",
+        BlueprintKind::Feature,
+        RiskTier::T1,
+        AgentCli::Codex,
+    );
+    let mut opts = RunTaskOptions::new(PathBuf::new(), Arc::new(config), request);
+    assert_eq!(opts.builder_settings(), (Some("gpt-fixture"), Some("high")));
+    opts.request.options.execution.effort = Some("low".into());
+    assert_eq!(opts.builder_settings(), (Some("gpt-fixture"), Some("low")));
+    opts.request.options.execution.model = Some("run-fixture".into());
+    opts.effort = Some("medium".into());
+    assert_eq!(opts.builder_settings(), (Some("run-fixture"), Some("low")));
+    opts.request.options.execution = ExecutionOptions::default();
+    assert_eq!(
+        opts.builder_settings(),
+        (Some("gpt-fixture"), Some("medium"))
+    );
+    opts.effort = None;
+    opts.request.builder = AgentCli::Claude;
+    assert_eq!(opts.builder_settings(), (None, None));
+}
+
 pub struct ResumeTaskOptions {
     pub options: RunTaskOptions,
 }
@@ -284,12 +332,6 @@ pub(crate) async fn execute(
         cfg.review.default_timeout_sec = n;
     }
     opts.skip_holdout |= exec.skip_holdout;
-    if exec.model.is_some() {
-        opts.model.clone_from(&exec.model);
-    }
-    if exec.effort.is_some() {
-        opts.effort.clone_from(&exec.effort);
-    }
     let run = &opts.request;
     let id = run.run_id;
     let defaults = &opts.config.factory;
@@ -516,6 +558,7 @@ impl Task<'_> {
     }
     async fn turn(&self, phase: RunPhase, prompt: String) -> Result<String> {
         let run = &self.opts.request;
+        let (model, effort) = self.opts.builder_settings();
         let pricing = PricingTable::from_config(&self.opts.config.pricing);
         let mut tried = BTreeSet::new();
         loop {
@@ -560,8 +603,8 @@ impl Task<'_> {
                 &BuilderTurnOptions {
                     cli: run.builder,
                     prompt: &prompt,
-                    model: self.opts.model.as_deref(),
-                    effort: self.opts.effort.as_deref(),
+                    model,
+                    effort,
                     budget: run.options.budget,
                     spent_usd: spent,
                     spec: &self.spec,
@@ -1776,16 +1819,25 @@ fn commit_message(title: &str, turns: &[Turn], review: &ReviewSummary) -> String
                 .all(|b| b.is_ascii_alphanumeric() || b"-._/:".contains(&b))
     };
     let mut builders = BTreeSet::new();
+    let mut unknown_builders = BTreeSet::new();
     let mut latest = BTreeMap::new();
     for turn in turns {
         match turn.role {
             TurnRole::Builder if model_id(&turn.model) => {
-                builders.insert((turn.cli, turn.model.as_str()));
+                builders.insert((turn.cli, Some(turn.model.as_str())));
+            }
+            TurnRole::Builder if turn.model == "unknown" => {
+                unknown_builders.insert(turn.cli);
             }
             TurnRole::Builder => {}
             TurnRole::Reviewer(role) => {
                 latest.insert(role, turn);
             }
+        }
+    }
+    for cli in unknown_builders {
+        if !builders.iter().any(|&(builder, _)| builder == cli) {
+            builders.insert((cli, None));
         }
     }
     let mut reviewers = BTreeMap::<_, Vec<_>>::new();
@@ -1819,7 +1871,10 @@ fn commit_message(title: &str, turns: &[Turn], review: &ReviewSummary) -> String
     let mut trailers = Vec::new();
     for (cli, model) in builders {
         let (name, email) = identity(cli);
-        trailers.push(format!("Co-Authored-By: {name} ({model}) <{email}>"));
+        trailers.push(match model {
+            Some(model) => format!("Co-Authored-By: {name} ({model}) <{email}>"),
+            None => format!("Co-Authored-By: {name} <{email}>"),
+        });
     }
     for ((cli, model), roles) in reviewers {
         let (name, email) = identity(cli);
@@ -1852,6 +1907,7 @@ fn commit_trailers_credit_only_recorded_builders_and_current_passing_reviewers()
         usage: UsageMetrics::default(),
     };
     let turns = [
+        turn(Builder, Codex, "unknown", None),
         turn(Builder, Codex, "gpt-fixture", None),
         turn(Builder, Codex, "gpt-fixture", None),
         turn(Builder, Codex, "unknown", None),
@@ -1888,6 +1944,28 @@ fn commit_trailers_credit_only_recorded_builders_and_current_passing_reviewers()
          Co-Authored-By: Claude (claude-fixture) <noreply@anthropic.com>\n\
          Reviewed-by: Codex (gpt-design, design) <noreply@openai.com>\n\
          Reviewed-by: Claude (claude-fixture, change, security) <noreply@anthropic.com>"
+    );
+}
+
+#[test]
+fn commit_trailers_fall_back_to_the_builder_cli_for_unknown_models() {
+    let turns = [AgentCli::Codex, AgentCli::Codex, AgentCli::Claude].map(|cli| Turn {
+        turn_id: Uuid::new_v4(),
+        role: TurnRole::Builder,
+        cli,
+        model: "unknown".into(),
+        effort: None,
+        verdict: None,
+        usage: UsageMetrics::default(),
+    });
+    let review = ReviewSummary {
+        ok: true,
+        results: vec![],
+    };
+    assert_eq!(
+        commit_message("Fixture", &turns, &review),
+        "Fixture\n\nCo-Authored-By: Codex <noreply@openai.com>\n\
+         Co-Authored-By: Claude <noreply@anthropic.com>"
     );
 }
 

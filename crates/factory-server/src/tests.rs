@@ -1453,7 +1453,10 @@ async fn upgrade_advertisement_and_drain_respect_live_leases() {
 async fn catalog_reload_keeps_leases_and_rejects_invalid_files() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(SqliteStore::open(dir.path().join("state.db")).unwrap());
-    let base = include_str!("../../../factory.toml");
+    let base = concat!(
+        include_str!("../../../factory.toml"),
+        "\n[builder.codex]\nmodel = 'gpt-catalog-fixture'\neffort = 'high'\n"
+    );
     fs::write(dir.path().join("factory.toml"), base).unwrap();
     fs::write(
         dir.path().join("factory.local.toml"),
@@ -1489,6 +1492,10 @@ async fn catalog_reload_keeps_leases_and_rejects_invalid_files() {
     let digest = sha256(body.as_bytes());
     assert_eq!(etag, format!("\"{digest}\""));
     assert!(!body.contains("coordinator-checkout"));
+    let shared = FactoryConfig::parse(&body, None).unwrap();
+    let builder = &shared.builder[&AgentCli::Codex];
+    assert_eq!(builder.model.as_deref(), Some("gpt-catalog-fixture"));
+    assert_eq!(builder.effort.as_deref(), Some("high"));
     assert_eq!(
         catalog()
             .header("if-none-match", &etag)

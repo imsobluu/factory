@@ -17,6 +17,8 @@ pub const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 pub struct FactoryConfig {
     pub version: u32,
     pub factory: FactoryDefaults,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub builder: BTreeMap<AgentCli, BuilderDefaults>,
     pub proxy: ProxyConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub accounts: BTreeMap<AgentCli, AccountPoolConfig>,
@@ -26,6 +28,13 @@ pub struct FactoryConfig {
     pub review: ReviewConfig,
     pub fleet: FleetConfig,
     pub repos: BTreeMap<String, RepoConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuilderDefaults {
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -635,4 +644,58 @@ pub fn resolve_target<'a>(
         config,
         repo_dir: probe.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builder_defaults_are_optional_and_overlay_by_field() {
+        let base = include_str!("../../../factory.toml");
+        assert!(FactoryConfig::parse(base, None).unwrap().builder.is_empty());
+        let empty = format!("{base}\n[builder]\n");
+        assert!(
+            FactoryConfig::parse(&empty, None)
+                .unwrap()
+                .builder
+                .is_empty()
+        );
+
+        let base = format!("{base}\n[builder.codex]\nmodel = 'gpt-fixture'\neffort = 'medium'\n");
+        let local = "[builder.codex]\neffort = 'high'\n[builder.claude]\nmodel = 'claude-fixture'";
+        let cfg = FactoryConfig::parse(&base, Some(local)).unwrap();
+        let codex = &cfg.builder[&AgentCli::Codex];
+        assert_eq!(codex.model.as_deref(), Some("gpt-fixture"));
+        assert_eq!(codex.effort.as_deref(), Some("high"));
+        let claude = &cfg.builder[&AgentCli::Claude];
+        assert_eq!(claude.model.as_deref(), Some("claude-fixture"));
+        assert_eq!(claude.effort, None);
+    }
+
+    #[test]
+    fn builder_defaults_round_trip_through_shared_catalog() {
+        let root = tempfile::tempdir().unwrap();
+        let base = include_str!("../../../factory.toml");
+        fs::write(
+            root.path().join("factory.toml"),
+            format!("{base}\n[builder.codex]\nmodel = 'gpt-fixture'\neffort = 'medium'\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("factory.local.toml"),
+            "[builder.codex]\nmodel = 'local-fixture'",
+        )
+        .unwrap();
+
+        let (shared, effective) = FactoryConfig::load_catalog(root.path()).unwrap();
+        let round_trip = FactoryConfig::parse(&shared.catalog_toml().unwrap(), None).unwrap();
+        let codex = &round_trip.builder[&AgentCli::Codex];
+        assert_eq!(codex.model.as_deref(), Some("gpt-fixture"));
+        assert_eq!(codex.effort.as_deref(), Some("medium"));
+        assert_eq!(
+            effective.builder[&AgentCli::Codex].model.as_deref(),
+            Some("local-fixture")
+        );
+    }
 }

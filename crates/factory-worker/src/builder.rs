@@ -146,7 +146,13 @@ pub(crate) async fn run_builder_turn_with_auth(
             env.insert(key.into(), v.clone());
         }
     }
-    let defaults = factory_verify::cli_profile_settings(opts.cli, &env);
+    let defaults = if opts.model.is_none() || opts.effort.is_none() {
+        factory_verify::cli_profile_settings(opts.cli, &env)
+    } else {
+        CliTelemetry::default()
+    };
+    let model = opts.model.or(defaults.model.as_deref());
+    let effort = opts.effort.or(defaults.effort.as_deref());
     let mut spec = auth.map_or(opts.spec, |auth| &auth.spec).clone();
     if auth.is_none() {
         spec.policy.network = opts
@@ -193,7 +199,7 @@ pub(crate) async fn run_builder_turn_with_auth(
     if auth.is_some() && opts.cli == AgentCli::Codex {
         args.extend(["-c", "cli_auth_credentials_store=\"file\""]);
     }
-    if let Some(model) = opts.model {
+    if let Some(model) = model {
         args.extend([
             if opts.cli == AgentCli::Codex {
                 "-m"
@@ -204,7 +210,7 @@ pub(crate) async fn run_builder_turn_with_auth(
         ]);
     }
     let effort_setting;
-    if let Some(effort) = opts.effort {
+    if let Some(effort) = effort {
         if opts.cli == AgentCli::Codex {
             effort_setting = format!("model_reasoning_effort={}", serde_json::to_string(effort)?);
             args.extend(["-c", &effort_setting]);
@@ -273,9 +279,11 @@ pub(crate) async fn run_builder_turn_with_auth(
     let mut message = String::new();
     let mut settings = CliTelemetry::default();
     let resolve = |settings: &mut CliTelemetry| {
+        if settings.model.as_deref() == Some("unknown") {
+            settings.model = None;
+        }
         settings.fill_settings(proxy_model.as_deref(), proxy_effort.as_deref());
-        settings.fill_settings(opts.model, opts.effort);
-        settings.fill_settings(defaults.model.as_deref(), defaults.effort.as_deref());
+        settings.fill_settings(model, effort);
     };
     let quota_limited;
     let proxy_quota = || {

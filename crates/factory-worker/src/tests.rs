@@ -78,6 +78,7 @@ cases!(
     slow_scanner,
     claude,
     oauth_telemetry,
+    builder_defaults,
     account_failover_mock,
     tamper,
     compact,
@@ -257,7 +258,7 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}' > "$2"
 echo '{"type":"turn.completed","model":"gpt-5-mini-review","usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":20}}'"#,
         );
     }
-    if case == "oauth_telemetry" {
+    if matches!(case.as_str(), "oauth_telemetry" | "builder_defaults") {
         fs::create_dir(root.join(".codex")).unwrap();
         fs::write(
             root.join(".codex/config.toml"),
@@ -269,15 +270,31 @@ echo '{"type":"turn.completed","model":"gpt-5-mini-review","usage":{"input_token
             .get_mut(&ReviewRole::Change)
             .unwrap()
             .effort = None;
-        script(
-            &bin.join("codex"),
-            r#"case " $* " in *' --json '*) ;; *) exit 24 ;; esac
+        let (model, effort, reported_model) = if case == "builder_defaults" {
+            cfg.builder.insert(
+                AgentCli::Codex,
+                BuilderDefaults {
+                    model: Some("gpt-5-mini-fixture".into()),
+                    effort: Some("medium".into()),
+                },
+            );
+            ("gpt-5-mini-fixture", "high", "unknown")
+        } else {
+            ("gpt-configured-fixture", "xhigh", "gpt-5-mini-fixture")
+        };
+        let implementation = r#"case " $* " in *' --json '*) ;; *) exit 24 ;; esac
 cat >/dev/null
 while [ "$1" != -o ]; do shift; done
 echo 'patched' > value
 echo 'implementation complete' > "$2"
-echo '{"type":"thread.started","model":"gpt-5-mini-fixture"}'
-echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":20}}'"#,
+echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":20}}'"#;
+        script(
+            &bin.join("codex"),
+            &format!(
+                r#"case " $* " in *' -m {model} -c model_reasoning_effort="{effort}" '*) ;; *) exit 24 ;; esac
+echo '{{"type":"thread.started","model":"{reported_model}"}}'
+{implementation}"#,
+            ),
         );
         script(
             &bin.join("claude"),
@@ -345,6 +362,9 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
     );
     if case == "claude" {
         run.builder = AgentCli::Claude;
+    }
+    if case == "builder_defaults" {
+        run.options.execution.effort = Some("high".into());
     }
     run.options.unsafe_no_sandbox = case != "remote"
         && (case != "feature" || !cfg!(target_os = "macos") || seatbelt::seatbelt_blocked());
@@ -489,7 +509,7 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
         assert_eq!((builders, turns.len()), (2, 4));
         assert_account_events(&p.account_events);
     }
-    if case == "oauth_telemetry" {
+    if matches!(case.as_str(), "oauth_telemetry" | "builder_defaults") {
         assert_eq!(turns.len(), 2);
         let builder = turns.iter().find(|t| t.role == TurnRole::Builder).unwrap();
         let reviewer = turns
@@ -497,7 +517,12 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
             .find(|t| matches!(t.role, TurnRole::Reviewer(_)))
             .unwrap();
         assert_eq!(builder.model, "gpt-5-mini-fixture");
-        assert_eq!(builder.effort.as_deref(), Some("xhigh"));
+        let effort = if case == "builder_defaults" {
+            "high"
+        } else {
+            "xhigh"
+        };
+        assert_eq!(builder.effort.as_deref(), Some(effort));
         assert_eq!(reviewer.model, "claude-sonnet-5-fixture");
         assert_eq!(reviewer.effort.as_deref(), Some("medium"));
         assert_eq!(builder.usage.cached_input_tokens, 80);
@@ -582,7 +607,7 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
             Some(runner::git(&wt, &["rev-parse", "HEAD"]).unwrap()),
             p.commit_sha
         );
-        if case == "oauth_telemetry" {
+        if matches!(case.as_str(), "oauth_telemetry" | "builder_defaults") {
             assert_eq!(
                 runner::git(&wt, &["log", "-1", "--format=%B"]).unwrap(),
                 "fixture change\n\nCo-Authored-By: Codex (gpt-5-mini-fixture) <noreply@openai.com>\n\
