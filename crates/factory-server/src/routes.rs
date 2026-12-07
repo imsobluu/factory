@@ -284,6 +284,8 @@ pub(crate) async fn status(
         "active_runs": active,
         "queued_runs": queued,
         "workers_online": online,
+        "coordinator_build_id": BUILD_ID,
+        "target_version": s.advertised_release().map(|release| &release.target_version),
     })))
 }
 
@@ -291,6 +293,7 @@ fn live_worker_json(w: &WorkerInfo, device: Option<(&String, &FleetDeviceConfig)
     let r = &w.registration;
     json!({
         "worker_id": r.worker_id,
+        "build_id": r.build_id,
         "label": r.label,
         "os": r.os,
         "arch": r.arch,
@@ -328,6 +331,7 @@ pub(crate) fn merge_workers(config: &FactoryConfig, live: Vec<WorkerInfo>) -> Ve
             Some(w) => live_worker_json(&w, Some((id, d))),
             None => json!({
                 "worker_id": id,
+                "build_id": null,
                 "label": d.label,
                 "os": d.os,
                 "arch": d.arch,
@@ -364,6 +368,12 @@ pub(crate) async fn register_worker(
 ) -> Result<Json<Value>, ApiError> {
     valid_id(&w.worker_id)?;
     valid_tags(&w.tags)?;
+    if w.build_id
+        .as_deref()
+        .is_some_and(|id| !valid_release_version(id))
+    {
+        return Err(ApiError::bad_request("invalid worker build_id"));
+    }
     let worker_id = w.worker_id.clone();
     s.db(move |st| st.register_worker(&w)).await?;
     s.emit(

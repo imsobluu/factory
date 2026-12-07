@@ -247,6 +247,13 @@ async fn fleet_worker_lifecycle_end_to_end() {
 
     // Configured fleet devices appear offline until they register.
     let (_, workers) = fx.get("/api/v1/workers").await;
+    assert!(
+        workers
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w.get("build_id") == Some(&Value::Null))
+    );
     let labels: Vec<_> = workers
         .as_array()
         .expect("array")
@@ -282,6 +289,7 @@ async fn fleet_worker_lifecycle_end_to_end() {
     assert_eq!(mac["status"], "online");
     assert_eq!(mac["label"], "macbook-pro");
     assert_eq!(mac["configured"], true);
+    assert_eq!(mac.get("build_id"), Some(&Value::Null));
     assert_eq!(
         workers.as_array().map(Vec::len),
         Some(fx.configured_devices)
@@ -561,6 +569,8 @@ async fn fleet_worker_lifecycle_end_to_end() {
     assert_eq!(c["cancelled"], true);
 
     let (_, st) = fx.get("/api/v1/status").await;
+    assert_eq!(st["coordinator_build_id"], BUILD_ID);
+    assert_eq!(st.get("target_version"), Some(&Value::Null));
     assert_eq!(
         st["repos"].as_array().map(Vec::len),
         Some(fx.configured_repos)
@@ -1027,6 +1037,7 @@ fn merge_matches_configured_devices_by_label() {
     let live = vec![WorkerInfo {
         registration: WorkerRegistration {
             worker_id: "win-box".into(),
+            build_id: Some(BUILD_ID.into()),
             label: "Laptop-Windows".into(),
             t3_environment_id: None,
             os: "windows".into(),
@@ -1045,6 +1056,7 @@ fn merge_matches_configured_devices_by_label() {
         .find(|w| w["device_id"] == "windows-laptop")
         .expect("laptop");
     assert_eq!(laptop["worker_id"], "win-box");
+    assert_eq!(laptop["build_id"], BUILD_ID);
     assert_eq!(laptop["status"], "stale");
     assert_eq!(
         routes::parse_name::<RunStatus>("FailVerify"),
@@ -1072,6 +1084,10 @@ async fn upgrade_advertisement_and_drain_respect_live_leases() {
     assert_eq!(status, Status::OK);
     assert_eq!(manifest["target_version"], BUILD_ID);
     assert_eq!(manifest["sha256"].as_object().unwrap().len(), 4);
+    let (status, fleet) = fx.get("/api/v1/status").await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(fleet["coordinator_build_id"], BUILD_ID);
+    assert_eq!(fleet["target_version"], manifest["target_version"]);
     let response = fx.req(reqwest::Method::GET, &asset).send().await.unwrap();
     assert_eq!(response.status(), Status::OK);
     assert_eq!(response.text().await.unwrap(), RELEASE_ASSETS[0]);
@@ -1086,7 +1102,26 @@ async fn upgrade_advertisement_and_drain_respect_live_leases() {
         Status::NOT_FOUND
     );
 
-    fx.register("worker-a", &["rust"]).await;
+    let mut registration = json!({
+        "worker_id": "worker-a", "label": "Worker A", "os": "linux", "arch": "arm64",
+        "tags": ["rust"], "max_concurrency": 1, "build_id": "a".repeat(65),
+    });
+    let register = "/api/v1/workers/register";
+    assert_eq!(
+        fx.post(register, registration.clone()).await.0,
+        Status::BAD_REQUEST
+    );
+    registration["build_id"] = json!(BUILD_ID);
+    assert_eq!(fx.post(register, registration).await.0, Status::OK);
+    let (status, workers) = fx.get("/api/v1/workers").await;
+    assert_eq!(status, Status::OK);
+    let worker = workers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker_id"] == "worker-a")
+        .unwrap();
+    assert_eq!(worker["build_id"], BUILD_ID);
     assert_eq!(fx.post(heartbeat, json!({})).await.1["update"], manifest);
     fx.enqueue(json!({"repo":"factory","task":"fixture A"}))
         .await;
@@ -1106,6 +1141,10 @@ async fn upgrade_advertisement_and_drain_respect_live_leases() {
     assert_eq!(state["drained"], false);
     assert_eq!(fx.post(claim, json!({})).await.0, Status::NO_CONTENT);
     assert!(fx.get(release).await.1.is_null());
+    assert_eq!(
+        fx.get("/api/v1/status").await.1.get("target_version"),
+        Some(&Value::Null)
+    );
     assert_eq!(fx.get(&asset).await.0, Status::NOT_FOUND);
     let (_, beat) = fx.post(heartbeat, json!({"leases":[lease]})).await;
     assert_eq!(beat["leases"][0]["token"], lease["token"]);
@@ -1180,6 +1219,7 @@ async fn catalog_reload_keeps_leases_and_rejects_invalid_files() {
 
     let registration = WorkerRegistration {
         worker_id: "catalog-worker".into(),
+        build_id: None,
         label: "Catalog worker".into(),
         t3_environment_id: None,
         os: "linux".into(),

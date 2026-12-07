@@ -37,7 +37,7 @@ export function TopBar({
   onOpenNewRun, onOpenCommandPalette, isDesktop,
 }: TopBarProps) {
   const {
-    selectedRun, selectedRunLoading, refresh, cancel, workers, status, compactStats, globalStats, compactFilters,
+    selectedRun, selectedRunLoading, refresh, cancel, workers, health, status, compactStats, globalStats, compactFilters,
   } = useFactory();
   const [refreshing, setRefreshing] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
@@ -103,6 +103,7 @@ export function TopBar({
     ? workers.filter((worker) => normalizeKey(worker.status) === 'online').length
     : status?.workers_online ?? 0;
   const recurring = (compactStats ?? globalStats)?.top_recurring_findings?.length ?? 0;
+  const coordinatorBuild = status?.coordinator_build_id ?? health?.build_id;
 
   const insetLeft = isDesktop && sidebarCollapsed;
 
@@ -198,6 +199,12 @@ export function TopBar({
 
       {/* Actions */}
       <div className="flex shrink-0 items-center gap-0.5">
+        {coordinatorBuild && (
+          <span className="badge badge-neutral mr-1" title={`Coordinator build ${coordinatorBuild}`}>
+            <span className="sr-only sm:not-sr-only">Coordinator</span>
+            <code>{coordinatorBuild.slice(0, 7)}</code>
+          </span>
+        )}
         {cancelError && (
           <span role="alert" className="mr-1 max-w-56 truncate text-[11.5px] text-block" title={cancelError}>
             {cancelError}

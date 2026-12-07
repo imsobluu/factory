@@ -14,7 +14,7 @@ const repositories = {
 
 type DemoWorker = Pick<Worker,
   'worker_id' | 'label' | 'os' | 'arch' | 'tags' | 'status' | 'active_run_id' |
-  'last_heartbeat_at' | 't3_environment_id'>;
+  'last_heartbeat_at' | 't3_environment_id' | 'build_id'>;
 type DemoRun = Pick<RunSummary,
   'run_id' | 'repo' | 'blueprint' | 'risk_tier' | 'status' | 'phase' | 'branch' |
   'task' | 'issue' | 'worker_id' | 'cost_usd' | 'created_at' | 'updated_at'>;
@@ -67,6 +67,8 @@ function buildDemoSvgDataUrl(title: string, subtitle: string, accentHex: string)
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
+const demoBuildId = '83e7a42bd214f04926389ea145eb23c65881a500';
+
 function createDemoFixtures() {
   const now = Date.now();
   const ago = (sec: number) => Math.floor(now / 1000) - sec;
@@ -74,6 +76,7 @@ function createDemoFixtures() {
   const workers: DemoWorker[] = [
     {
       worker_id: 'macbook-pro',
+      build_id: demoBuildId,
       label: 'Workstation-macOS',
       os: 'macos',
       arch: 'arm64',
@@ -85,6 +88,7 @@ function createDemoFixtures() {
     },
     {
       worker_id: 'linux-workstation',
+      build_id: '5a31c70db421043f8a26fe133145482d92c1b600',
       label: 'Workstation-Linux',
       os: 'linux',
       arch: 'x86_64',
@@ -96,6 +100,7 @@ function createDemoFixtures() {
     },
     {
       worker_id: 'windows-laptop',
+      build_id: null,
       label: 'Laptop-Windows',
       os: 'windows',
       arch: 'x86_64',
@@ -623,7 +628,7 @@ export function createDemoStore() {
   }));
   const health: Health = {
     ok: true, version: '2.0.0-demo', mode: 'demo', uptime_sec: 51720, db_backend: 'sqlite-wal',
-    build_id: 'demo', drain_supported: false, draining: false, drained: false,
+    build_id: demoBuildId, drain_supported: false, draining: false, drained: false,
   };
   const config: ConfigCatalog = {
     toml: Object.entries(repositories).map(([name, repo]) => [
@@ -671,6 +676,8 @@ export function createDemoStore() {
   function status(): Status {
     const allRuns = runs();
     return {
+      coordinator_build_id: demoBuildId,
+      target_version: demoBuildId,
       active_runs: allRuns.filter((run) => run.status === 'running').length,
       queued_runs: allRuns.filter((run) => run.status === 'queued').length,
       workers_online: workers.filter((worker) => worker.status === 'online').length,

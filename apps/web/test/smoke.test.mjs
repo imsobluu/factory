@@ -205,3 +205,14 @@ test('demo keeps run, proof, fleet and findings coherent across actions', async 
   assert.equal(blob.type, 'image/svg+xml');
   assert.match(await blob.text(), /<svg/);
 });
+
+test('worker rollout compares full build IDs and handles missing versions', async () => {
+  const { workerRollout } = await vite.ssrLoadModule('/src/lib/format.ts');
+  const target = '1234567abc';
+  assert.equal(workerRollout(target, target).label, 'Up to date');
+  assert.equal(workerRollout('1234567def', target).label, 'Pending self-update');
+  assert.equal(workerRollout(null, target).label, 'Build unknown');
+  assert.equal(workerRollout(undefined, target).label, 'Build unknown');
+  assert.equal(workerRollout(target, null).label, 'No rollout target');
+  assert.equal(workerRollout(target, undefined).label, 'No rollout target');
+});

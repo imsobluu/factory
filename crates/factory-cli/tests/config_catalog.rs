@@ -4,7 +4,7 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
-use factory_core::{FactoryConfig, WorkerRegistration, sha256};
+use factory_core::{BUILD_ID, FactoryConfig, WorkerRegistration, sha256};
 use factory_store::SqliteStore;
 use factory_worker::{RemoteWorkerConfig, run_remote_worker};
 use serde_json::{Value, json};
@@ -137,6 +137,12 @@ async fn worker_updates_registration_and_rejects_malformed_remote_catalog() {
     {
         let state = fixture.lock().unwrap();
         assert_eq!(state.registrations.len(), 3);
+        assert!(
+            state
+                .registrations
+                .iter()
+                .all(|reg| reg.build_id.as_deref() == Some(BUILD_ID))
+        );
         let reg = state.registrations.last().unwrap();
         assert_eq!(reg.label, "Local label");
         assert_eq!(reg.max_concurrency, 1);

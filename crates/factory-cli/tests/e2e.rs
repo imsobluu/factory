@@ -599,6 +599,54 @@ touch inside"#,
     );
 }
 
+#[tokio::test]
+async fn status_displays_worker_build_ids_and_rollout_matches() {
+    use axum::{Json, Router, routing::get};
+
+    let target = "1234567abc";
+    let routes = Router::new()
+        .route(
+            "/api/v1/status",
+            get(move || async move {
+                Json(json!({"repos": [], "coordinator_build_id": "abcdef0123", "target_version": target}))
+            }),
+        )
+        .route(
+            "/api/v1/workers",
+            get(move || async move {
+                Json(json!([
+                    {"worker_id": "current", "build_id": target},
+                    {"worker_id": "older", "build_id": "1234567def"},
+                    {"worker_id": "legacy"}
+                ]))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_factory"))
+        .args(["--server", &url, "status"])
+        .env_remove("FACTORY_SERVER_TOKEN")
+        .output()
+        .await
+        .unwrap();
+    server.abort();
+    let stdout = checked(output);
+    assert!(stdout.contains("Coordinator build abcdef0\tRollout target 1234567abc"));
+    for (id, suffix) in [
+        ("current\t", "\t1234567abc\tup-to-date"),
+        ("older\t", "\t1234567def\toutdated"),
+        ("legacy\t", "\t-\tbuild unknown"),
+    ] {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.starts_with(id) && line.ends_with(suffix)),
+            "{stdout}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn reassigned_worker_inherits_acknowledged_turn_spend() {
     use factory_core::{
@@ -613,6 +661,7 @@ async fn reassigned_worker_inherits_acknowledged_turn_spend() {
     let client = Client::new();
     db.register_worker(&WorkerRegistration {
         worker_id: "first".into(),
+        build_id: None,
         label: "first".into(),
         os: "fixture".into(),
         arch: "fixture".into(),

@@ -60,6 +60,7 @@ fn new_run(repo: &str) -> NewRun {
 fn worker(id: &str, capacity: u32) -> WorkerRegistration {
     WorkerRegistration {
         worker_id: id.into(),
+        build_id: None,
         label: id.into(),
         os: "linux".into(),
         arch: "arm64".into(),
@@ -139,6 +140,34 @@ fn pragmas_persistence_and_rejection_of_unrecognized_databases() {
         .unwrap(),
         1
     );
+}
+
+#[test]
+fn worker_build_id_migrates_existing_rows_and_persists_registration_updates() {
+    let f = Fixture::new();
+    f.store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE workers DROP COLUMN build_id;
+             INSERT INTO workers(worker_id, label, os, arch, tags_json, max_concurrency, last_heartbeat_at)
+             VALUES('w', 'legacy worker', 'linux', 'arm64', '[]', 1, unixepoch());",
+        )
+        .unwrap();
+    let migrated = SqliteStore::open(&f.path).unwrap();
+    let workers = migrated.workers(90, 270).unwrap();
+    assert_eq!(workers[0].registration.label, "legacy worker");
+    assert_eq!(workers[0].registration.build_id, None);
+
+    let mut registration = worker("w", 1);
+    for build_id in [Some("0123456789"), Some("0123456abc"), None] {
+        registration.build_id = build_id.map(str::to_owned);
+        migrated.register_worker(&registration).unwrap();
+        let reopened = SqliteStore::open(&f.path).unwrap();
+        let workers = reopened.workers(90, 270).unwrap();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].registration, registration);
+    }
 }
 
 #[test]

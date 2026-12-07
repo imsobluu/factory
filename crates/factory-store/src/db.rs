@@ -40,7 +40,17 @@ impl SqliteStore {
                 tx.pragma_update(None, "application_id", FACTORY_APP_ID)?;
                 tx.pragma_update(None, "user_version", 1)?;
             }
-            1 if app_id == FACTORY_APP_ID => (),
+            1 if app_id == FACTORY_APP_ID => {
+                // Keep the schema version readable by older binaries during a rollback.
+                let has_build_id: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workers') WHERE name='build_id')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if !has_build_id {
+                    tx.execute("ALTER TABLE workers ADD COLUMN build_id TEXT", [])?;
+                }
+            }
             _ => return Err(StoreError::Invalid("unsupported database version")),
         }
         tx.commit()?;
