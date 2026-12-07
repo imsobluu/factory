@@ -86,7 +86,8 @@ async fn execute(cli: Cli) -> Result<()> {
                 .as_deref()
                 .ok_or("upgrade requires --server or FACTORY_SERVER")?;
             let executable = std::env::current_exe()?.canonicalize()?;
-            match factory_worker::upgrade(server, cli.token.as_deref(), &executable).await? {
+            let token = cli.token.as_deref();
+            match Box::pin(factory_worker::upgrade(server, token, &executable)).await? {
                 Some(version) => println!("Installed Factory {version}"),
                 None => println!("No Factory upgrade available"),
             }
@@ -171,11 +172,11 @@ async fn execute(cli: Cli) -> Result<()> {
             }
         }
         Run(run) => {
-            tasks::dispatch(
+            Box::pin(tasks::dispatch(
                 *run,
                 local.as_ref(),
                 if remote { Some(api()?) } else { None }.as_ref(),
-            )
+            ))
             .await?
         }
         Hunt {
@@ -185,11 +186,11 @@ async fn execute(cli: Cli) -> Result<()> {
             draft_pr,
             dry_run,
         } => {
-            tasks::dispatch(
+            Box::pin(tasks::dispatch(
                 tasks::hunt(repo, kind, task, draft_pr, dry_run),
                 local.as_ref(),
                 if remote { Some(api()?) } else { None }.as_ref(),
-            )
+            ))
             .await?
         }
         Compact {
@@ -212,7 +213,7 @@ async fn execute(cli: Cli) -> Result<()> {
                 )
                 .await?;
             if let Some(run) = tasks::compact(repo, &v, min_count, draft_pr, dry_run)? {
-                tasks::dispatch(run, local.as_ref(), Some(&api)).await?;
+                Box::pin(tasks::dispatch(run, local.as_ref(), Some(&api))).await?;
             }
         }
         Resume { run_id } => {
@@ -220,7 +221,7 @@ async fn execute(cli: Cli) -> Result<()> {
             let db = l.store(false)?;
             let r = db.get_run(run_id)?.ok_or("unknown run")?;
             tasks::outcome(
-                factory_worker::resume_factory_task(
+                Box::pin(factory_worker::resume_factory_task(
                     ResumeTaskOptions {
                         options: RunTaskOptions::new(
                             l.root.clone(),
@@ -229,7 +230,7 @@ async fn execute(cli: Cli) -> Result<()> {
                         ),
                     },
                     db.as_ref(),
-                )
+                ))
                 .await?,
             )?;
         }
@@ -238,7 +239,10 @@ async fn execute(cli: Cli) -> Result<()> {
             concurrency,
             draft_pr,
             dry_run,
-        } => tasks::fleet(local_ref()?, &tasks, concurrency, draft_pr, dry_run).await?,
+        } => {
+            let local = local_ref()?;
+            Box::pin(tasks::fleet(local, &tasks, concurrency, draft_pr, dry_run)).await?
+        }
         Land {
             repo,
             number,
@@ -279,13 +283,13 @@ async fn execute(cli: Cli) -> Result<()> {
             unsafe_no_sandbox,
         } => {
             let l = local_ref()?;
-            l.verify(
+            Box::pin(l.verify(
                 &l.target(target.repo.as_deref(), target.cwd.as_deref())?,
                 skip_repo_hook,
                 unsafe_no_sandbox,
                 "HEAD",
                 Duration::from_secs(300),
-            )
+            ))
             .await?;
         }
         Holdout {
@@ -305,8 +309,7 @@ async fn execute(cli: Cli) -> Result<()> {
             unsafe_no_sandbox,
             dry_run,
         } => {
-            local_ref()?
-                .gate(target, base, review, evidence, dry_run, unsafe_no_sandbox)
+            Box::pin(local_ref()?.gate(target, base, review, evidence, dry_run, unsafe_no_sandbox))
                 .await?
         }
         Server {
@@ -327,7 +330,7 @@ async fn execute(cli: Cli) -> Result<()> {
             o.release_dir = release_dir;
             o.drain_file = drain_file;
             o.config_root = Some(l.root.clone());
-            let handle = factory_server::start_server(o).await?;
+            let handle = Box::pin(factory_server::start_server(o)).await?;
             println!("Proof-Packet Operator UI  http://{}/", handle.addr);
             factory_worker::shutdown_signal().await?;
             handle.shutdown().await?;
@@ -354,7 +357,7 @@ async fn execute(cli: Cli) -> Result<()> {
                         .map(|s| s.trim().into())
                 })
                 .ok_or("specify --worker-id")?;
-            factory_worker::run_remote_worker(
+            Box::pin(factory_worker::run_remote_worker(
                 RemoteWorkerConfig {
                     server,
                     token: cli.token,
@@ -368,7 +371,7 @@ async fn execute(cli: Cli) -> Result<()> {
                 },
                 l.store(true)?,
                 std::future::pending(),
-            )
+            ))
             .await?;
         }
         Watch {
@@ -418,4 +421,16 @@ async fn execute(cli: Cli) -> Result<()> {
         } => tasks::clean(local_ref()?, repo.as_deref(), all, force, delete_branch)?,
     }
     Ok(())
+}
+
+#[test]
+fn execute_future_fits_stack_budget() {
+    let future = execute(Cli {
+        root: None,
+        server: None,
+        token: None,
+        command: Command::Status,
+    });
+    let size = std::mem::size_of_val(&future);
+    assert!(size <= 16 * 1024, "CLI execute future is {size} bytes");
 }
