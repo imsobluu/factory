@@ -93,11 +93,92 @@ struct RecordedTurn {
 pub(crate) struct RemoteAttempt {
     coordinator: Coordinator,
     lease: Lease,
+    holdout_digest: Option<String>,
     pub(crate) cancel: watch::Receiver<bool>,
     pub(crate) spent_elsewhere: f64,
 }
 
 impl RemoteAttempt {
+    #[cfg(not(unix))]
+    pub(crate) fn check_local_holdout_allowed(&self) -> Result<()> {
+        match self.holdout_digest.as_deref() {
+            None => Ok(()),
+            Some(factory_core::holdout_bundle::UNAVAILABLE) => Err(WorkerError::Invalid(
+                "coordinator holdout bundle unavailable".into(),
+            )),
+            Some(_) => Err(WorkerError::Invalid(
+                "coordinator holdout bundle synchronization requires Unix".into(),
+            )),
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn sync_holdout(
+        &self,
+        root: &std::path::Path,
+        repo: &str,
+    ) -> Result<crate::holdouts::Cache> {
+        use factory_core::holdout_bundle::{DIGEST_HEADER, MAX_WIRE_BYTES};
+
+        let digest = self.holdout_digest.as_deref();
+        if digest.is_some_and(|d| d.len() != 64 || !d.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err(WorkerError::Invalid(
+                "coordinator holdout bundle unavailable".into(),
+            ));
+        }
+        let cache = {
+            let root = root.to_owned();
+            let repo = repo.to_owned();
+            tokio::task::spawn_blocking(move || crate::holdouts::Cache::lock(&root, &repo))
+                .await??
+        };
+        let local = cache.read(repo)?;
+        if let Some(digest) = digest {
+            if let Some(local) = local.filter(|bundle| bundle.has_script())
+                && sha256(&local.encode()?) == digest
+            {
+                return Ok(cache);
+            }
+            let c = &self.coordinator;
+            if !trusted_transport(&c.base) {
+                return Err(WorkerError::Invalid(
+                    "holdout downloads require HTTPS or a loopback coordinator".into(),
+                ));
+            }
+            let mut response = c
+                .authenticate(c.client.get(c.url(&["holdouts", repo])?))
+                .send()
+                .await?
+                .error_for_status()?;
+            if response.status() != StatusCode::OK
+                || response
+                    .headers()
+                    .get(DIGEST_HEADER)
+                    .and_then(|h| h.to_str().ok())
+                    != Some(digest)
+            {
+                return Err(WorkerError::Invalid(
+                    "coordinator holdout digest mismatch".into(),
+                ));
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                if chunk.len() > MAX_WIRE_BYTES - body.len() {
+                    return Err(WorkerError::Invalid(
+                        "oversized coordinator holdout bundle".into(),
+                    ));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            cache.install(root, repo, &body, digest)?;
+        } else if !local.is_some_and(|bundle| bundle.has_script()) {
+            return Err(WorkerError::Invalid(
+                "configured holdout unavailable; use skip_holdout to skip".into(),
+            ));
+        }
+        Ok(cache)
+    }
+
     pub(crate) fn start_local(
         &self,
         store: &WorkerStore,
@@ -436,6 +517,7 @@ fn retryable(e: &WorkerError) -> bool {
 async fn handle_claim(
     c: &Coordinator,
     claim: ClaimedRun,
+    holdout_digest: Option<String>,
     store: Arc<WorkerStore>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -495,6 +577,7 @@ async fn handle_claim(
     let attempt = RemoteAttempt {
         coordinator: c.clone(),
         lease: lease.clone(),
+        holdout_digest,
         cancel: rx,
         spent_elsewhere: (spent - previous.as_ref().map_or(0., |r| r.usage.cost_usd)).max(0.),
     };
@@ -770,14 +853,23 @@ async fn run_daemon(
                         .post(&["workers", &cfg.worker_id, "claim"], &request)
                         .await?;
                     if r.status() != StatusCode::NO_CONTENT {
+                        let holdout_digest = r
+                            .headers()
+                            .get(factory_core::holdout_bundle::DIGEST_HEADER)
+                            .map(|value| {
+                                value
+                                    .to_str()
+                                    .unwrap_or(factory_core::holdout_bundle::UNAVAILABLE)
+                                    .to_owned()
+                            });
                         let claim = r.json::<ClaimedRun>().await?;
                         let mut attempt = c.clone();
                         attempt.cfg.config = config.clone();
                         let store = store.clone();
                         let shutdown = shutdown_rx.clone();
-                        jobs.spawn(
-                            async move { handle_claim(&attempt, claim, store, shutdown).await },
-                        );
+                        jobs.spawn(async move {
+                            handle_claim(&attempt, claim, holdout_digest, store, shutdown).await
+                        });
                         health_tx.send_modify(|health| health.active_runs = jobs.len());
                     }
                 }
@@ -858,6 +950,93 @@ mod health_tests {
     use serde_json::Value;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::{net::TcpListener, sync::oneshot};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn holdout_sync_checks_bytes_and_reuses_the_verified_cache() {
+        use axum::http::HeaderMap;
+        use factory_core::holdout_bundle::{self, DIGEST_HEADER};
+        use std::{fs, sync::atomic::AtomicUsize};
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let source = base.join("source");
+        fs::create_dir_all(source.join("example")).unwrap();
+        fs::write(source.join("example/run.sh"), "exit 0\n").unwrap();
+        let body = holdout_bundle::load(&source, "example").unwrap().unwrap();
+        let digest = sha256(&body);
+        let serve_corrupt = Arc::new(AtomicBool::new(true));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Router::new().route(
+            "/api/v1/holdouts/example",
+            axum::routing::get({
+                let digest = digest.clone();
+                let serve_corrupt = serve_corrupt.clone();
+                let requests = requests.clone();
+                move |headers: HeaderMap| {
+                    let body = if serve_corrupt.load(Ordering::Relaxed) {
+                        b"invalid fixture".to_vec()
+                    } else {
+                        body.clone()
+                    };
+                    let digest = digest.clone();
+                    requests.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        assert_eq!(headers["authorization"], "Bearer fixture-bearer");
+                        ([(DIGEST_HEADER, digest)], body)
+                    }
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let (_, cancel) = watch::channel(false);
+        let mut attempt = RemoteAttempt {
+            coordinator: Coordinator {
+                base: Url::parse(&server).unwrap(),
+                client: Client::builder().no_proxy().build().unwrap(),
+                local_start: Arc::default(),
+                cfg: RemoteWorkerConfig {
+                    server,
+                    token: Some("fixture-bearer".into()),
+                    worker_id: "fixture-worker".into(),
+                    factory_root: base.clone(),
+                    config: Arc::new(
+                        FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap(),
+                    ),
+                    poll_interval: Duration::ZERO,
+                    upgrade_executable: None,
+                    extra_tags: vec![],
+                    health_bind: None,
+                },
+            },
+            lease: Lease {
+                worktree_key: "fixture".into(),
+                run_id: Uuid::nil(),
+                worker_id: "fixture-worker".into(),
+                token: Uuid::nil(),
+                acquired_at: 0,
+                expires_at: 0,
+            },
+            holdout_digest: Some(digest),
+            cancel,
+            spent_elsewhere: 0.,
+        };
+        let root = base.join("cache");
+        assert!(attempt.sync_holdout(&root, "example").await.is_err());
+        assert!(!root.join("example").exists());
+        serve_corrupt.store(false, Ordering::Relaxed);
+        drop(attempt.sync_holdout(&root, "example").await.unwrap());
+        assert_eq!(fs::read(root.join("example/run.sh")).unwrap(), b"exit 0\n");
+        drop(attempt.sync_holdout(&root, "example").await.unwrap());
+        attempt.holdout_digest = None;
+        assert!(attempt.sync_holdout(&root, "missing").await.is_err());
+        attempt.holdout_digest = Some(holdout_bundle::UNAVAILABLE.into());
+        assert!(attempt.sync_holdout(&root, "example").await.is_err());
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        task.abort();
+    }
 
     #[tokio::test]
     async fn health_follows_worker_heartbeats_and_closes_on_shutdown() {

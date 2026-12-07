@@ -1,6 +1,7 @@
 //! Coordinator HTTP/SSE server: run queue, TTL leases, webhook intake and the embedded Proof UI.
 mod assets;
 mod auth;
+mod holdouts;
 mod intake;
 mod reaper;
 mod release;
@@ -177,6 +178,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/release", get(release::manifest))
         .route("/api/v1/release/{version}/{asset}", get(release::asset))
         .route("/api/v1/config", get(config_catalog))
+        .route("/api/v1/holdouts/{repo}", get(holdouts::get))
         .route("/api/v1/workers", get(workers))
         .route("/api/v1/workers/register", post(register_worker))
         .route("/api/v1/workers/{worker_id}/heartbeat", post(heartbeat))
