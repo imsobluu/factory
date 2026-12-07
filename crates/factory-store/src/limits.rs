@@ -1,5 +1,7 @@
 use crate::{Result, SqliteStore, db::*};
-use factory_core::{AccountStatus, AccountTelemetry, AgentCli, RunOptions, Uuid};
+use factory_core::{
+    AccountStatus, AccountTelemetry, AgentCli, ProviderPlanLimits, RunOptions, Uuid,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -24,6 +26,7 @@ pub struct WorkerAccounts {
     worker_id: String,
     label: String,
     accounts: Vec<AccountTelemetry>,
+    plan_limits: Vec<ProviderPlanLimits>,
 }
 
 #[derive(Debug, Serialize)]
@@ -47,12 +50,28 @@ impl SqliteStore {
         let sampled_at: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
         let workers = list(
             &db,
-            "SELECT worker_id, label, accounts_json, max(0, ?1 - accounts_sampled_at) FROM workers
-             WHERE ?1 - last_heartbeat_at < ?2 AND ?1 - accounts_sampled_at < ?2
+            "SELECT worker_id, label,
+                    CASE WHEN ?1 - accounts_sampled_at < ?2 THEN accounts_json ELSE NULL END,
+                    coalesce(max(0, ?1 - accounts_sampled_at), 0),
+                    CASE WHEN ?1 - plan_limits_sampled_at < ?2 THEN plan_limits_json ELSE NULL END
+             FROM workers
+             WHERE ?1 - last_heartbeat_at < ?2
+               AND (?1 - accounts_sampled_at < ?2 OR ?1 - plan_limits_sampled_at < ?2)
              ORDER BY worker_id",
             rusqlite::params![sampled_at, stale_sec],
             |r| {
-                let mut accounts: Vec<AccountTelemetry> = json(r, 2)?;
+                let mut accounts: Vec<AccountTelemetry> = r
+                    .get::<_, Option<String>>(2)?
+                    .map(|s| serde_json::from_str(&s))
+                    .transpose()
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?
+                    .unwrap_or_default();
                 let age = r.get::<_, u32>(3)?;
                 for account in &mut accounts {
                     account.cooldown_remaining_sec =
@@ -63,10 +82,23 @@ impl SqliteStore {
                         account.status = AccountStatus::Standby;
                     }
                 }
+                let plan_limits: Vec<ProviderPlanLimits> = r
+                    .get::<_, Option<String>>(4)?
+                    .map(|s| serde_json::from_str(&s))
+                    .transpose()
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            4,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?
+                    .unwrap_or_default();
                 Ok(WorkerAccounts {
                     worker_id: r.get(0)?,
                     label: r.get(1)?,
                     accounts,
+                    plan_limits,
                 })
             },
         )?;

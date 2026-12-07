@@ -2,7 +2,7 @@
 
 ## T3 Code (`pingdotgg/t3code`)
 
-Portions of the Operator Console in `apps/web/src/components/UsageView.tsx` (monotone cubic-bezier SVG area chart math, segmented share bar layout, and provider color palette), `apps/web/src/components/Sidebar.tsx` (unified search/compose header, collapsible project folder rows, and compact horizontal utility footer layout), and `apps/web/src/index.css` (dark theme CSS custom properties, scrollbar styling, and glassmorphic surface tokens) are adapted from `pingdotgg/t3code`, licensed under the MIT License:
+Portions of the Operator Console in `apps/web/src/components/UsageView.tsx` (monotone cubic-bezier SVG area chart math, segmented share bar layout, provider color palette, and plan-limit pace bars), `apps/web/src/components/Sidebar.tsx` (unified search/compose header, collapsible project folder rows, and compact horizontal utility footer layout), `apps/web/src/index.css` (dark/light theme CSS custom properties, scrollbar styling, and glassmorphic surface tokens), and `crates/factory-worker/src/plan_limits.rs` (provider usage-window mapping conventions) are adapted from `pingdotgg/t3code`, licensed under the MIT License:
 
 ```text
 MIT License

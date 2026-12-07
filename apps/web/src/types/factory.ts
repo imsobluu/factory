@@ -238,10 +238,34 @@ export interface AccountTelemetry {
   rate_limits: { observed_at: number; requests: RateLimit | null; tokens: RateLimit | null } | null;
 }
 
+export type PlanWindowKind = 'session' | 'weekly' | 'monthly' | 'other';
+
+export interface PlanUsageWindow {
+  id: string;
+  kind: PlanWindowKind;
+  label: string;
+  used_percent: number;
+  window_duration_mins: number | null;
+  resets_at: number | null;
+}
+
+export interface ProviderPlanLimits {
+  provider: AgentCli;
+  plan_type: string | null;
+  checked_at: number;
+  windows: PlanUsageWindow[];
+  error: string | null;
+}
+
 export interface LimitsReport {
   sampled_at: number;
   providers: Record<AgentCli, Record<AccountTelemetry['status'], number>>;
-  workers: { worker_id: string; label: string; accounts: AccountTelemetry[] }[];
+  workers: {
+    worker_id: string;
+    label: string;
+    accounts: AccountTelemetry[];
+    plan_limits?: ProviderPlanLimits[];
+  }[];
   active_runs: { run_id: string; repo: string; worker_id: string; spent_usd: number; cap_usd: number | null }[];
   burn: { cost_24h_usd: number; cost_7d_usd: number };
 }

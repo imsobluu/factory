@@ -195,7 +195,9 @@ fn limits_migrates_telemetry_ages_out_samples_and_counts_burn_by_turn_time() {
         last_quota_limit_at: Some(1),
         rate_limits: None,
     };
-    store.report_heartbeat("w", None, Some(&[account])).unwrap();
+    store
+        .report_heartbeat("w", None, Some(&[account]), None)
+        .unwrap();
     let mut turn = turn(TurnRole::Builder);
     turn.usage.cost_usd = 2.0;
     store.record_turn(&lease, &turn, &[]).unwrap();

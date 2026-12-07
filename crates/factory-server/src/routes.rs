@@ -490,6 +490,7 @@ struct HeartbeatBody {
     /// Decode telemetry separately so incompatible samples cannot block lease renewal.
     resources: Option<Value>,
     accounts: Option<Value>,
+    plan_limits: Option<Value>,
 }
 
 pub(crate) async fn heartbeat(
@@ -502,6 +503,7 @@ pub(crate) async fn heartbeat(
         leases,
         resources,
         accounts,
+        plan_limits,
     } = optional_body(&body)?;
     if leases.len() > 64 {
         return Err(ApiError::bad_request("too many leases"));
@@ -538,13 +540,27 @@ pub(crate) async fn heartbeat(
                         && (account.kind == AccountKind::ApiKey || account.rate_limits.is_none())
                 })
         });
+    let plan_limits = plan_limits
+        .and_then(|sample| serde_json::from_value::<Vec<ProviderPlanLimits>>(sample).ok())
+        .filter(|limits| {
+            let mut providers = BTreeSet::new();
+            limits.len() <= AgentCli::ALL.len()
+                && limits
+                    .iter()
+                    .all(|entry| entry.is_valid() && providers.insert(entry.provider))
+        });
     let mut event = json!({ "worker_id": worker_id });
     if let Some(sample) = resources.as_ref().filter(|sample| sample.is_valid()) {
         event["resources"] = json!(sample);
     }
     let (renewed, lost, idle) = s
         .db(move |st| {
-            st.report_heartbeat(&id, resources.as_ref(), accounts.as_deref())?;
+            st.report_heartbeat(
+                &id,
+                resources.as_ref(),
+                accounts.as_deref(),
+                plan_limits.as_deref(),
+            )?;
             let (mut renewed, mut lost) = (Vec::new(), Vec::new());
             for lease in &leases {
                 match st.renew_lease(lease, ttl) {
@@ -564,6 +580,7 @@ pub(crate) async fn heartbeat(
         "worker_id": worker_id,
         "leases": renewed,
         "account_telemetry": true,
+        "plan_limits_telemetry": true,
         "lost_run_ids": lost,
         "lease_ttl_sec": ttl,
         "update": release.filter(|_| idle && !s.is_draining()),

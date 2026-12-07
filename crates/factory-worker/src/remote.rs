@@ -224,6 +224,8 @@ struct Heartbeat {
     config_sha256: Option<String>,
     #[serde(default)]
     account_telemetry: bool,
+    #[serde(default)]
+    plan_limits_telemetry: bool,
     update: Option<ReleaseManifest>,
 }
 
@@ -306,6 +308,7 @@ impl Coordinator {
         lease: Option<&Lease>,
         resources: Option<WorkerResources>,
         accounts: Option<Vec<AccountTelemetry>>,
+        plan_limits: Option<Vec<ProviderPlanLimits>>,
     ) -> Result<Heartbeat> {
         #[derive(Serialize)]
         struct Body<'a> {
@@ -314,6 +317,8 @@ impl Coordinator {
             resources: Option<WorkerResources>,
             #[serde(skip_serializing_if = "Option::is_none")]
             accounts: Option<Vec<AccountTelemetry>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            plan_limits: Option<Vec<ProviderPlanLimits>>,
         }
         let reply: Heartbeat = self
             .post(
@@ -322,6 +327,7 @@ impl Coordinator {
                     leases: lease.as_slice(),
                     resources,
                     accounts,
+                    plan_limits,
                 },
             )
             .await?
@@ -621,7 +627,12 @@ async fn handle_claim(
     };
     // Renew before starting local work. The coordinator's TTL avoids client wall-clock skew.
     let start = tokio::time::Instant::now();
-    let ttl = Duration::from_secs(c.beat(Some(lease), None, None).await?.lease_ttl_sec.into());
+    let ttl = Duration::from_secs(
+        c.beat(Some(lease), None, None, None)
+            .await?
+            .lease_ttl_sec
+            .into(),
+    );
     let mut deadline = start + ttl;
     let interval = Duration::from_secs(c.cfg.config.factory.heartbeat_interval_sec.max(1).into());
     let mut heartbeat = interval.min(ttl / 3);
@@ -646,7 +657,7 @@ async fn handle_claim(
         let renew = async {
             tokio::time::sleep(delay).await;
             let sent = tokio::time::Instant::now();
-            c.beat(Some(lease), None, None)
+            c.beat(Some(lease), None, None, None)
                 .await
                 .map(|reply| (sent, Duration::from_secs(reply.lease_ttl_sec.into())))
         };
@@ -798,6 +809,10 @@ async fn run_daemon(
         let mut next_sample = tokio::time::Instant::now();
         let mut registered = false;
         let mut account_telemetry = false;
+        let mut plan_limits_telemetry = false;
+        let mut cached_plan_limits: Option<Vec<ProviderPlanLimits>> = None;
+        let mut plan_limits_job: Option<tokio::task::JoinHandle<Vec<ProviderPlanLimits>>> = None;
+        let mut next_plan_limits_probe = tokio::time::Instant::now();
         let mut fetched = None;
         let mut applied = None;
         let mut catalog_seen = false;
@@ -817,6 +832,24 @@ async fn run_daemon(
                 // Use the daemon heartbeat to track worker registration and connectivity.
                 // Per-run renewals can fail independently when the coordinator revokes a lease.
                 let now = tokio::time::Instant::now();
+                if plan_limits_job.as_ref().is_some_and(|j| j.is_finished())
+                    && let Some(job) = plan_limits_job.take()
+                {
+                    if let Ok(probed) = job.await {
+                        cached_plan_limits = Some(probed);
+                    }
+                    next_plan_limits_probe = now + Duration::from_secs(300);
+                }
+                if plan_limits_telemetry
+                    && plan_limits_job.is_none()
+                    && !installed.is_empty()
+                    && now >= next_plan_limits_probe
+                {
+                    let clis = installed.clone();
+                    plan_limits_job = Some(tokio::spawn(async move {
+                        crate::plan_limits::probe_installed_plan_limits(&clis).await
+                    }));
+                }
                 let resources = if now >= next_sample {
                     next_sample =
                         now + Duration::from_secs(config.factory.heartbeat_interval_sec.into());
@@ -826,12 +859,15 @@ async fn run_daemon(
                 };
                 let accounts =
                     account_telemetry.then(|| c.account_state.snapshot(&config, &installed));
-                let mut beat = c.beat(None, resources.clone(), accounts).await;
-                if account_telemetry
+                let plan_limits = plan_limits_telemetry
+                    .then(|| cached_plan_limits.clone())
+                    .flatten();
+                let mut beat = c.beat(None, resources.clone(), accounts, plan_limits).await;
+                if (account_telemetry || plan_limits_telemetry)
                     && matches!(&beat, Err(WorkerError::Http(e)) if e.status() == Some(StatusCode::BAD_REQUEST))
                 {
                     // A Coordinator rollback can restore the strict legacy heartbeat body.
-                    beat = c.beat(None, resources, None).await;
+                    beat = c.beat(None, resources, None, None).await;
                 }
                 health_tx.send_modify(|health| match &beat {
                     Ok(reply) => health.record_heartbeat(reply.lease_ttl_sec),
@@ -839,6 +875,7 @@ async fn run_daemon(
                 });
                 let beat = beat?;
                 account_telemetry = beat.account_telemetry;
+                plan_limits_telemetry = beat.plan_limits_telemetry;
                 if sweep.as_ref().is_some_and(|job| !job.is_finished()) {
                     return Ok(false);
                 }

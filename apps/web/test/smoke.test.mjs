@@ -390,6 +390,11 @@ test('limits dashboard renders live-account and budget states and handles an emp
   report.active_runs[0].cap_usd = 2;
   const render = (props) => renderToStaticMarkup(createElement(LimitsDashboard, props));
   const limits = render({ report });
+  assert.match(limits, /Connected Plans/);
+  assert.match(limits, /prolite/);
+  assert.match(limits, /enterprise/);
+  assert.match(limits, /74% left/);
+  assert.match(limits, /Gemini Models · Weekly/);
   assert.match(limits, /24 hours.*7 days/);
   for (const provider of ['Codex', 'Claude', 'Antigravity']) assert.match(limits, new RegExp(`${provider} accounts`));
   assert.match(limits, /Proxy API Key.*Active.*Requests remaining/);

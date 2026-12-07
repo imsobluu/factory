@@ -47,6 +47,8 @@ impl SqliteStore {
                     ("workers", "resources_json", "TEXT"),
                     ("workers", "accounts_json", "TEXT"),
                     ("workers", "accounts_sampled_at", "INTEGER"),
+                    ("workers", "plan_limits_json", "TEXT"),
+                    ("workers", "plan_limits_sampled_at", "INTEGER"),
                     ("workers", "claim_tags_json", "TEXT"),
                     (
                         "workers",

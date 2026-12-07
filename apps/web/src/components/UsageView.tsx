@@ -1,10 +1,11 @@
-import { useEffect, useId, useState } from 'react';
+import { Gauge, TrendingDown, TrendingUp } from 'lucide-react';
+import { Fragment, useEffect, useId, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { formatTokens, formatUsd } from '../lib/format';
 import { useFactory } from '../store/FactoryContext';
 import type {
-  AccountTelemetry, LimitsReport, RateLimit, UsageGroup, UsageMetric, UsageProvider,
-  UsageReport, UsageTab, UsageTotals, UsageWindow,
+  AccountTelemetry, LimitsReport, PlanUsageWindow, ProviderPlanLimits, RateLimit, UsageGroup, UsageMetric,
+  UsageProvider, UsageReport, UsageTab, UsageTotals, UsageWindow,
 } from '../types/factory';
 
 const windows: UsageWindow[] = ['24h', '7d', '30d', '90d'];
@@ -528,9 +529,198 @@ export function UsageDashboard({ report, metric, provider = '' }: { report: Usag
 }
 
 function countdown(seconds: number) {
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor(seconds % 3600 / 60);
+  if (seconds <= 0) return '0m 00s';
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h`;
   return `${hours ? `${hours}h ` : ''}${minutes}m ${String(seconds % 60).padStart(2, '0')}s`;
+}
+
+// Pace & remaining-bar helpers adapted from pingdotgg/t3code (MIT) UsageLimits.tsx & usageLimits.ts.
+type LimitPace = 'ahead' | 'on' | 'under';
+
+function remainingPercent(win: PlanUsageWindow) {
+  return Math.max(0, Math.min(100, Math.round(100 - win.used_percent)));
+}
+
+function paceRemainingPercent(win: PlanUsageWindow, nowSec: number): number | null {
+  if (!win.window_duration_mins || win.window_duration_mins <= 0 || win.resets_at == null) return null;
+  const totalSec = win.window_duration_mins * 60;
+  const leftSec = win.resets_at - nowSec;
+  if (leftSec <= 0 || leftSec >= totalSec) return null;
+  return Math.max(0, Math.min(100, Math.round((leftSec / totalSec) * 100)));
+}
+
+function paceOf(win: PlanUsageWindow, nowSec: number): LimitPace | null {
+  const timeLeft = paceRemainingPercent(win, nowSec);
+  if (timeLeft === null) return null;
+  const diff = remainingPercent(win) - timeLeft;
+  if (diff <= -8) return 'ahead';
+  if (diff >= 8) return 'under';
+  return 'on';
+}
+
+function paceMarkStyles(timeLeft: number | null) {
+  if (timeLeft === null) return null;
+  const at = `clamp(3px, ${timeLeft}%, calc(100% - 3px))`;
+  const [left, right] = [`calc(${at} - 3px)`, `calc(${at} + 3px)`];
+  const [near, far] = ['-1px', 'calc(100% + 1px)'];
+  return {
+    tick: { left: at },
+    gap: {
+      clipPath: `polygon(${near} ${near}, ${left} ${near}, ${left} ${far}, ${right} ${far}, ${right} ${near}, ${far} ${near}, ${far} ${far}, ${near} ${far})`,
+    },
+  };
+}
+
+const PACE_META: Record<LimitPace, { label: string; Icon: typeof Gauge }> = {
+  ahead: { label: 'Ahead of pace: spending faster than the window elapses', Icon: TrendingUp },
+  on: { label: 'On pace with the window', Icon: Gauge },
+  under: { label: 'Under pace: headroom left for the rest of the window', Icon: TrendingDown },
+};
+
+function PlanWindowBar({ color, win, nowSec }: { color: string; win: PlanUsageWindow; nowSec: number }) {
+  const remaining = remainingPercent(win);
+  const timeLeft = paceRemainingPercent(win, nowSec);
+  const paceMark = paceMarkStyles(timeLeft);
+  const resetSec = win.resets_at == null ? null : Math.max(0, win.resets_at - nowSec);
+  const summary = [
+    `${win.label}: ${remaining}% left`,
+    timeLeft !== null ? `${timeLeft}% of window left` : null,
+    resetSec !== null && resetSec > 0 ? `resets in ${countdown(resetSec)}` : null,
+  ].filter(Boolean).join(' · ');
+
+  return (
+    <div
+      role="img"
+      aria-label={summary}
+      title={summary}
+      className="relative h-6 cursor-default rounded-full"
+    >
+      <div className="absolute inset-0" style={paceMark?.gap}>
+        <div className="absolute inset-x-0 inset-y-1.5 rounded-full bg-elevated" />
+        {remaining > 0 && (
+          <div
+            className="absolute inset-y-1.5 left-0 rounded-full transition-[width] duration-300"
+            style={{ width: `${remaining}%`, backgroundColor: color }}
+          />
+        )}
+      </div>
+      {paceMark && (
+        <span
+          aria-hidden="true"
+          className="absolute inset-y-1 w-0.5 -translate-x-1/2 rounded-full bg-fg"
+          style={paceMark.tick}
+        />
+      )}
+    </div>
+  );
+}
+
+interface GroupedPlan {
+  plan: ProviderPlanLimits;
+  workers: string[];
+}
+
+function ConnectedPlans({ report, elapsed }: { report: LimitsReport; elapsed: number }) {
+  const nowSec = report.sampled_at + elapsed;
+  const byProvider = new Map<typeof providers[number]['id'], GroupedPlan[]>();
+  for (const worker of report.workers) {
+    for (const plan of worker.plan_limits ?? []) {
+      const list = byProvider.get(plan.provider) ?? [];
+      const key = JSON.stringify([
+        plan.plan_type,
+        plan.windows.map((w) => [w.id, Math.round(w.used_percent), w.resets_at]),
+      ]);
+      const existing = list.find((entry) =>
+        JSON.stringify([
+          entry.plan.plan_type,
+          entry.plan.windows.map((w) => [w.id, Math.round(w.used_percent), w.resets_at]),
+        ]) === key);
+      if (existing) {
+        if (!existing.workers.includes(worker.label)) existing.workers.push(worker.label);
+      } else {
+        list.push({ plan, workers: [worker.label] });
+      }
+      byProvider.set(plan.provider, list);
+    }
+  }
+
+  const hasAny = [...byProvider.values()].some((list) => list.length > 0);
+  if (!hasAny) return null;
+
+  return (
+    <section aria-label="Connected plan limits" className="flex flex-col gap-5">
+      <div className="flex items-baseline justify-between gap-2">
+        <h2 className="text-sm font-medium text-fg">Connected Plans</h2>
+        <span className="text-xs text-fg-muted">Live CLI subscription quotas · vertical tick marks even pace</span>
+      </div>
+      <div className="divide-y divide-line-subtle border-y border-line-subtle">
+        {providers.map(({ id, label, color }) => {
+          const entries = byProvider.get(id) ?? [];
+          if (entries.length === 0) return null;
+          return entries.map(({ plan, workers }, idx) => {
+            const workerSummary = workers.length > 1
+              ? `${workers[0]} + ${workers.length - 1} more`
+              : workers[0];
+            return (
+              <div key={`${id}-${idx}`} className="flex flex-col gap-2.5 py-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-2 text-sm font-medium text-fg">
+                    <Dot color={color} />
+                    {label}
+                  </span>
+                  {plan.plan_type && (
+                    <span className="rounded-md border border-line-subtle bg-input px-1.5 py-0.5 text-[11px] font-medium capitalize text-fg-secondary">
+                      {plan.plan_type}
+                    </span>
+                  )}
+                  <span className="ml-auto text-xs text-fg-muted" title={workers.join(', ')}>
+                    {workerSummary}
+                  </span>
+                </div>
+                {plan.windows.length === 0 ? (
+                  <p className="text-xs text-fg-muted">
+                    {plan.error ?? 'Connected — no active quota window reported.'}
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-[minmax(0,11.5rem)_minmax(4rem,1fr)_6.5rem] items-center gap-x-4 gap-y-1">
+                    {plan.windows.map((win) => {
+                      const pace = paceOf(win, nowSec);
+                      const PaceIcon = pace ? PACE_META[pace].Icon : null;
+                      const resetSec = win.resets_at == null ? null : Math.max(0, win.resets_at - nowSec);
+                      return (
+                        <Fragment key={win.id}>
+                          <span className="flex min-w-0 items-center gap-2 text-xs">
+                            <span className="truncate text-fg-secondary" title={win.label}>{win.label}</span>
+                            <span className="tnum ml-auto shrink-0 font-medium text-fg">
+                              {remainingPercent(win)}% left
+                            </span>
+                          </span>
+                          <PlanWindowBar color={color} win={win} nowSec={nowSec} />
+                          <span className="tnum flex items-center gap-1.5 text-xs whitespace-nowrap text-fg-muted">
+                            {pace && PaceIcon && (
+                              <span role="img" aria-label={PACE_META[pace].label} title={PACE_META[pace].label} className="inline-flex text-fg-muted">
+                                <PaceIcon size={13} aria-hidden="true" />
+                              </span>
+                            )}
+                            <span className="ml-auto shrink-0">
+                              {resetSec !== null && resetSec > 0 ? countdown(resetSec) : ''}
+                            </span>
+                          </span>
+                        </Fragment>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          });
+        })}
+      </div>
+    </section>
+  );
 }
 
 function Quota({ label, value, now }: { label: string; value: RateLimit; now: number }) {
@@ -629,6 +819,7 @@ export function LimitsDashboard({ report, receivedAt = Date.now() }: { report: L
   const elapsed = Math.max(0, Math.floor((clock - receivedAt) / 1000));
   return (
     <div className="flex flex-col gap-8">
+      <ConnectedPlans report={report} elapsed={elapsed} />
       <dl className="tnum grid grid-cols-2 gap-x-8 gap-y-4">
         <div className="flex flex-col gap-1">
           <dt className="text-xs text-fg-secondary">Estimated spend · Last 24 hours</dt>

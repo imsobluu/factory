@@ -210,6 +210,52 @@ pub struct AccountTelemetry {
     pub rate_limits: Option<RateLimitSnapshot>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanWindowKind {
+    Session,
+    Weekly,
+    Monthly,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanUsageWindow {
+    pub id: String,
+    pub kind: PlanWindowKind,
+    pub label: String,
+    pub used_percent: f64,
+    pub window_duration_mins: Option<u32>,
+    pub resets_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderPlanLimits {
+    pub provider: AgentCli,
+    pub plan_type: Option<String>,
+    pub checked_at: i64,
+    pub windows: Vec<PlanUsageWindow>,
+    pub error: Option<String>,
+}
+
+impl ProviderPlanLimits {
+    pub fn is_valid(&self) -> bool {
+        self.plan_type.as_ref().is_none_or(|p| p.len() <= 64)
+            && self.error.as_ref().is_none_or(|e| e.len() <= 256)
+            && self.windows.len() <= 16
+            && self.windows.iter().all(|w| {
+                !w.id.is_empty()
+                    && w.id.len() <= 128
+                    && !w.label.is_empty()
+                    && w.label.len() <= 128
+                    && w.used_percent.is_finite()
+                    && (0.0..=100.0).contains(&w.used_percent)
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerResources {
     pub cpu_cores: u32,

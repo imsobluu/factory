@@ -798,7 +798,7 @@ export function createDemoStore() {
         antigravity: { active: 0, standby: 0, cooldown: 0 },
       },
       workers: workers.filter((worker) => worker.status === 'online').map((worker) => ({
-        worker_id: worker.worker_id, label: worker.label, accounts: [],
+        worker_id: worker.worker_id, label: worker.label, accounts: [], plan_limits: [],
       })),
       active_runs,
       burn: { cost_24h_usd: usage('24h').totals.total_usd, cost_7d_usd: usage('7d').totals.total_usd },
@@ -816,6 +816,39 @@ export function createDemoStore() {
           last_quota_limit_at: demoStartedAt - 30 },
         { ...shared, provider: 'antigravity', account_id: 'default', kind: 'oauth', status: 'standby' },
       );
+      first.plan_limits = [
+        {
+          provider: 'codex',
+          plan_type: 'prolite',
+          checked_at: sampled_at,
+          error: null,
+          windows: [
+            { id: 'primary', kind: 'session', label: 'Session', used_percent: 18, window_duration_mins: 300, resets_at: sampled_at + 10800 },
+            { id: 'secondary', kind: 'weekly', label: 'Weekly', used_percent: 26, window_duration_mins: 10080, resets_at: sampled_at + 3 * 86400 },
+          ],
+        },
+        {
+          provider: 'claude',
+          plan_type: 'enterprise',
+          checked_at: sampled_at,
+          error: null,
+          windows: [
+            { id: 'five_hour', kind: 'session', label: 'Session', used_percent: 34, window_duration_mins: 300, resets_at: sampled_at + 9000 },
+            { id: 'seven_day', kind: 'weekly', label: 'Weekly', used_percent: 58, window_duration_mins: 10080, resets_at: sampled_at + 4 * 86400 },
+          ],
+        },
+        {
+          provider: 'antigravity',
+          plan_type: null,
+          checked_at: sampled_at,
+          error: null,
+          windows: [
+            { id: 'gemini-5h', kind: 'session', label: 'Gemini Models · 5-hour', used_percent: 0, window_duration_mins: 300, resets_at: null },
+            { id: 'gemini-weekly', kind: 'weekly', label: 'Gemini Models · Weekly', used_percent: 12.4, window_duration_mins: 10080, resets_at: sampled_at + 5 * 86400 },
+            { id: '3p-weekly', kind: 'weekly', label: 'Claude and GPT models · Weekly', used_percent: 32.8, window_duration_mins: 10080, resets_at: sampled_at + 6 * 86400 },
+          ],
+        },
+      ];
       for (const account of first.accounts) report.providers[account.provider][account.status] += 1;
     }
     return report;
