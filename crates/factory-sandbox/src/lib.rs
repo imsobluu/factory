@@ -9,7 +9,10 @@ mod windows;
 
 pub use backend::{DisabledBackend, default_backend, find_on_path, is_native_sandbox_available};
 pub use bwrap::{LinuxBwrapBackend, bwrap_args};
-pub use env::{build_default_policy, is_sensitive_env_key, sanitize_env, sanitized_host_env};
+pub use env::{
+    build_default_policy, configure_antigravity, is_sensitive_env_key, sanitize_env,
+    sanitized_host_env,
+};
 pub use hydrate::{
     BuildSemaphore, HydrateResult, HydrateSandbox, build_tool_env, hydrate_worktree,
 };

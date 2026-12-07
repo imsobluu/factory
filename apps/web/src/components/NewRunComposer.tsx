@@ -150,7 +150,7 @@ function ComposerDialog({ initialDraft, onClose, onEnqueued }: Omit<NewRunCompos
               </select>
             </label>
             <label className={labelClass}>Builder CLI
-              <select name="builder" className={inputClass}><option value="">Default</option><option>codex</option><option>claude</option></select>
+              <select name="builder" className={inputClass}><option value="">Default</option><option>codex</option><option>claude</option><option value="antigravity">Antigravity</option></select>
             </label>
             <label className={labelClass}>Issue / MR #
               <input name="issue" className={inputClass} placeholder="#123" maxLength={256} />

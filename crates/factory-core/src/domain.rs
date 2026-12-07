@@ -125,6 +125,20 @@ pub enum BuildClass {
 pub enum AgentCli {
     Codex,
     Claude,
+    #[serde(alias = "agy")]
+    Antigravity,
+}
+
+impl AgentCli {
+    pub const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::Antigravity];
+
+    pub const fn binary(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Antigravity => "agy",
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

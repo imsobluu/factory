@@ -71,6 +71,11 @@ pub fn cli_quota_error(cli: AgentCli, stdout: &str, stderr: &str) -> bool {
             event["is_error"].as_bool() == Some(true)
                 && (error(&event["error"]) || event["result"].as_str().is_some_and(quota_message))
         }),
+        AgentCli::Antigravity => {
+            serde_json::from_str::<AntigravityEnvelope>(stdout).is_ok_and(|event| {
+                !event.is_success() && event.error.as_deref().is_some_and(quota_message)
+            })
+        }
     };
     structured || stderr.lines().any(quota_message)
 }
@@ -303,6 +308,73 @@ pub fn claude_cli_telemetry(envelope: &Value) -> CliTelemetry {
         effort: cli_reasoning_effort(envelope),
         usage,
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AntigravityEnvelope {
+    status: String,
+    pub response: String,
+    pub error: Option<String>,
+    pub structured_output: Option<Box<serde_json::value::RawValue>>,
+    usage: Option<AntigravityUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AntigravityUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    thinking_tokens: u64,
+    cache_read_tokens: u64,
+    total_tokens: u64,
+}
+
+impl AntigravityEnvelope {
+    pub fn is_success(&self) -> bool {
+        self.status == "SUCCESS" && self.error.is_none()
+    }
+
+    pub fn telemetry(&self) -> CliTelemetry {
+        let usage = self.usage.as_ref().and_then(|usage| {
+            // The CLI includes thinking in output and cache reads in input.
+            (usage.cache_read_tokens <= usage.input_tokens
+                && usage.thinking_tokens <= usage.output_tokens
+                && usage.input_tokens.checked_add(usage.output_tokens) == Some(usage.total_tokens))
+            .then_some(CliTokenUsage {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                cached_input_tokens: usage.cache_read_tokens,
+                ..Default::default()
+            })
+        });
+        CliTelemetry {
+            usage,
+            ..Default::default()
+        }
+    }
+
+    pub fn has_valid_usage(&self) -> bool {
+        self.usage.is_none() || self.telemetry().usage.is_some()
+    }
+}
+
+#[test]
+fn antigravity_envelope_validates_usage_and_terminal_status() {
+    let raw = r#"{"status":"SUCCESS","response":"done","usage":{"input_tokens":10415,"output_tokens":657,"thinking_tokens":616,"cache_read_tokens":8113,"total_tokens":11072}}"#;
+    let envelope: AntigravityEnvelope = serde_json::from_str(raw).unwrap();
+    assert!(envelope.is_success());
+    assert_eq!(envelope.response, "done");
+    let usage = envelope.telemetry().usage.unwrap();
+    assert_eq!(usage.input_tokens, 10415);
+    assert_eq!(usage.cached_input_tokens, 8113);
+    assert_eq!(usage.output_tokens, 657);
+    for (old, new) in [("8113", "20000"), ("616", "800"), ("11072", "1")] {
+        let invalid: AntigravityEnvelope = serde_json::from_str(&raw.replace(old, new)).unwrap();
+        assert!(!invalid.has_valid_usage());
+    }
+    let raw = r#"{"status":"ERROR","response":"","error":"Rate limit exceeded"}"#;
+    let envelope: AntigravityEnvelope = serde_json::from_str(raw).unwrap();
+    assert!(!envelope.is_success());
+    assert!(cli_quota_error(AgentCli::Antigravity, raw, ""));
 }
 
 #[test]

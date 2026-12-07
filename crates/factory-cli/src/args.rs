@@ -13,7 +13,7 @@ fn names<T: DeserializeOwned + Clone + Send + Sync + 'static>(
         .try_map(|s| serde_json::from_value(serde_json::Value::String(s)))
 }
 fn agent() -> impl TypedValueParser<Value = AgentCli> {
-    names(&["codex", "claude"])
+    names(&["codex", "claude", "antigravity", "agy"])
 }
 fn blueprint() -> impl TypedValueParser<Value = BlueprintKind> {
     names(&["bugfix", "feature", "security", "gc", "compact"])

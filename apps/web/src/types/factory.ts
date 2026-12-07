@@ -1,6 +1,6 @@
 export type BlueprintKind = 'bugfix' | 'feature' | 'security' | 'gc' | 'compact';
 export type RiskTier = 't0' | 't1' | 't2';
-export type AgentCli = 'codex' | 'claude';
+export type AgentCli = 'codex' | 'claude' | 'antigravity';
 export type GitHost = 'github' | 'gitlab';
 export type BuildClass = 'light' | 'heavy-rust';
 export type RunStatus =

@@ -862,7 +862,7 @@ impl ProxyServer {
         key_env: Option<&str>,
         allow_mcp: bool,
     ) -> Option<ProxySession> {
-        let prefix = cli.api_key_env();
+        let prefix = cli.api_key_env()?;
         let key = key_env.unwrap_or(prefix);
         if key != prefix && !key.strip_prefix(prefix).is_some_and(|s| s.starts_with('_')) {
             return None;
@@ -870,6 +870,7 @@ impl ProxyServer {
         let provider = match cli {
             AgentCli::Codex => Provider::OpenAi,
             AgentCli::Claude => Provider::Anthropic,
+            AgentCli::Antigravity => return None,
         };
         Some(self.session(
             provider,

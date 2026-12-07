@@ -72,6 +72,7 @@ fn profile_settings(cli: AgentCli, root: &Path) -> Vec<PathBuf> {
     let names: &[&str] = match cli {
         AgentCli::Codex => &["config.toml", "rules", "hooks"],
         AgentCli::Claude => &["settings.json", "settings.local.json", "hooks", "commands"],
+        AgentCli::Antigravity => &[],
     };
     names.iter().map(|name| root.join(name)).collect()
 }
@@ -93,7 +94,11 @@ impl AccountPolicy {
         let mut ambient = Vec::new();
         for (cli, dir) in [(AgentCli::Codex, ".codex"), (AgentCli::Claude, ".claude")] {
             ambient.push((cli, normalized(&home.join(dir))?));
-            if let Some(path) = std::env::var_os(cli.profile_env()).filter(|p| !p.is_empty()) {
+            if let Some(path) = cli
+                .profile_env()
+                .and_then(std::env::var_os)
+                .filter(|p| !p.is_empty())
+            {
                 ambient.push((cli, normalized(Path::new(&path))?));
             }
         }
@@ -204,8 +209,8 @@ impl AccountPolicy {
             let scratch = tempfile::tempdir()?;
             let scratch_path = scratch.path().canonicalize()?;
             spec.policy.writable.push(scratch_path.clone());
-            for cli in [AgentCli::Codex, AgentCli::Claude] {
-                env.insert(cli.profile_env().into(), path_env(&scratch_path)?);
+            for key in AgentCli::ALL.into_iter().filter_map(AgentCli::profile_env) {
+                env.insert(key.into(), path_env(&scratch_path)?);
             }
             let session = match account {
                 // Direct OAuth traffic cannot reserve budget in the shared proxy ledger.
@@ -226,6 +231,11 @@ impl AccountPolicy {
                     let credential = profile.join(match cli {
                         AgentCli::Codex => "auth.json",
                         AgentCli::Claude => ".credentials.json",
+                        AgentCli::Antigravity => {
+                            return Err(WorkerError::Invalid(
+                                "Antigravity uses its own cached CLI login".into(),
+                            ));
+                        }
                     });
                     // shortcut: supports in-place updates, use per-turn profiles if a CLI needs atomic replacement.
                     match credential.symlink_metadata() {
@@ -244,7 +254,9 @@ impl AccountPolicy {
                         Err(error) if error.kind() == ErrorKind::NotFound => {}
                         Err(error) => return Err(error.into()),
                     }
-                    env.insert(cli.profile_env().into(), path_env(profile)?);
+                    if let Some(key) = cli.profile_env() {
+                        env.insert(key.into(), path_env(profile)?);
+                    }
                     None
                 }
                 ProviderAccount::ApiKey { key_env, .. } => {

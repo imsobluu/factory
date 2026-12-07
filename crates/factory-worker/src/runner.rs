@@ -567,7 +567,9 @@ impl Task<'_> {
                 return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
             }
             self.event(phase, "builder turn")?;
-            let auth = if let Some(accounts) = &self.accounts {
+            let auth = if let Some(accounts) = &self.accounts
+                && run.builder != AgentCli::Antigravity
+            {
                 let Some(auth) = accounts.prepare(
                     &self.opts.account_state,
                     run.builder,
@@ -1330,29 +1332,52 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
         .await
         .map(|(summary, _)| summary);
     }
-    for item in plan {
-        let role = item.role;
-        let mut config = t.opts.config.review.clone();
+    let mut available = available_reviewer_clis();
+    let capped = run.options.budget.max_budget_usd.is_some();
+    if capped {
+        available.retain(|cli| *cli != AgentCli::Antigravity);
+    }
+    let config = &t.opts.config.review;
+    let reviewers = plan
+        .into_iter()
+        .map(|item| {
+            let cli = choose_reviewer_cli(
+                config.roles.get(&item.role),
+                config,
+                execution.reviewer_cli,
+                Some(run.builder),
+                &available,
+            );
+            (item.role, cli)
+        })
+        .collect::<Vec<_>>();
+    if capped
+        && reviewers
+            .iter()
+            .any(|(_, cli)| *cli == AgentCli::Antigravity)
+    {
+        return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
+    }
+    if config.cross_model_diversity && reviewers.iter().any(|(_, cli)| *cli == run.builder) {
+        return Err(WorkerError::Invalid(
+            "no different reviewer CLI available".into(),
+        ));
+    }
+    for (role, cli) in reviewers {
+        let mut config = config.clone();
         config.roles.retain(|r, _| *r == role);
-        let opposite = match run.builder {
-            AgentCli::Claude => AgentCli::Codex,
-            AgentCli::Codex => AgentCli::Claude,
-        };
-        let cli = if config.cross_model_diversity {
-            opposite
-        } else {
-            execution
-                .reviewer_cli
-                .or_else(|| config.roles.get(&role).and_then(|r| r.cli))
-                .unwrap_or(config.default_cli)
-        };
         let repo = t.repo.clone();
         let dir = t.meta.worktree_dir.clone();
         let diff = diff.clone();
         let images = images.clone();
         let evidence = evidence.clone();
         let builder = run.builder;
-        let upstream = t.proxy.as_ref().map(ProxyServer::handle);
+        let upstream = t
+            .proxy
+            .as_ref()
+            .filter(|_| cli != AgentCli::Antigravity)
+            .map(ProxyServer::handle);
+        let spec = t.spec.clone();
         let pricing = PricingTable::from_config(&t.opts.config.pricing);
         jobs.spawn(async move {
             // Per-role meters forward to the run-wide proxy so concurrent requests share its cap.
@@ -1368,20 +1393,23 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                 None
             };
             let scratch = tempfile::tempdir()?;
-            let (review, mut telemetry) = run_metered_review_gate(&ReviewGateOptions {
-                worktree_dir: &dir,
-                repo_config: &repo,
-                review_config: &config,
-                diff: &diff,
-                builder_cli: Some(builder),
-                override_cli: Some(cli),
-                full,
-                ui,
-                no_ui,
-                evidence_root: evidence.is_dir().then_some(evidence.as_path()),
-                evidence_images: &images,
-                env: crate::builder::cli_env(cli, meter.as_ref(), scratch.path()),
-            })
+            let (review, mut telemetry) = run_metered_review_gate_with_sandbox(
+                &ReviewGateOptions {
+                    worktree_dir: &dir,
+                    repo_config: &repo,
+                    review_config: &config,
+                    diff: &diff,
+                    builder_cli: Some(builder),
+                    override_cli: Some(cli),
+                    full,
+                    ui,
+                    no_ui,
+                    evidence_root: evidence.is_dir().then_some(evidence.as_path()),
+                    evidence_images: &images,
+                    env: crate::builder::cli_env(cli, meter.as_ref(), scratch.path()),
+                },
+                Some(&spec),
+            )
             .await?;
             let result = review
                 .results
@@ -1516,6 +1544,10 @@ impl PooledReview<'_> {
         let capped = self
             .task
             .is_some_and(|t| t.opts.request.options.budget.max_budget_usd.is_some());
+        let mut available = vec![AgentCli::Codex, AgentCli::Claude];
+        if !capped && factory_sandbox::find_on_path(AgentCli::Antigravity.binary()).is_some() {
+            available.push(AgentCli::Antigravity);
+        }
         let mut cost = 0.;
         let mut results = Vec::new();
         for item in select_reviewers(
@@ -1527,18 +1559,13 @@ impl PooledReview<'_> {
         ) {
             let role = item.role;
             let role_config = opts.review_config.roles.get(&role);
-            let cli = if opts.review_config.cross_model_diversity
-                && let Some(builder) = opts.builder_cli
-            {
-                match builder {
-                    AgentCli::Codex => AgentCli::Claude,
-                    AgentCli::Claude => AgentCli::Codex,
-                }
-            } else {
-                opts.override_cli
-                    .or_else(|| role_config.and_then(|r| r.cli))
-                    .unwrap_or(opts.review_config.default_cli)
-            };
+            let cli = choose_reviewer_cli(
+                role_config,
+                opts.review_config,
+                opts.override_cli,
+                opts.builder_cli,
+                &available,
+            );
             let mut tried = BTreeSet::new();
             let context = format!("{cli:?} reviewer {role:?}");
             loop {
@@ -1547,54 +1574,61 @@ impl PooledReview<'_> {
                 {
                     return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
                 }
-                let Some(auth) = self.accounts.prepare(
-                    self.state,
-                    cli,
-                    &mut tried,
-                    self.spec,
-                    self.proxy,
-                    AccountAccess {
-                        capped,
-                        allow_mcp: false,
-                    },
-                )?
-                else {
-                    let message =
-                        format!("{ACCOUNT_EVENT_PREFIX}{context} has no eligible account");
-                    self.event(&message)?;
-                    results.push(ReviewerSummary {
-                        role,
+                let auth = if cli == AgentCli::Antigravity {
+                    if capped {
+                        return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
+                    }
+                    None
+                } else {
+                    let Some(auth) = self.accounts.prepare(
+                        self.state,
                         cli,
-                        review: None,
-                        error: Some(message),
-                    });
-                    break;
+                        &mut tried,
+                        self.spec,
+                        self.proxy,
+                        AccountAccess {
+                            capped,
+                            allow_mcp: false,
+                        },
+                    )?
+                    else {
+                        let message =
+                            format!("{ACCOUNT_EVENT_PREFIX}{context} has no eligible account");
+                        self.event(&message)?;
+                        results.push(ReviewerSummary {
+                            role,
+                            cli,
+                            review: None,
+                            error: Some(message),
+                        });
+                        break;
+                    };
+                    self.event(&format!(
+                        "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for reviewer {role:?}",
+                        auth.id
+                    ))?;
+                    Some(auth)
                 };
-                self.event(&format!(
-                    "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for reviewer {role:?}",
-                    auth.id
-                ))?;
+                let session = auth.as_ref().and_then(|auth| auth.session.as_ref());
                 let (result, mut telemetry, quota) = run_sandboxed_review_role(
                     opts,
                     &item,
                     cli,
                     self.backend,
-                    &auth.spec,
-                    auth.env.clone(),
+                    auth.as_ref().map_or(self.spec, |auth| &auth.spec),
+                    auth.as_ref()
+                        .map(|auth| auth.env.clone())
+                        .unwrap_or_default(),
                 )
                 .await?;
-                let (model, effort) = auth
-                    .session
-                    .as_ref()
-                    .map(|p| p.last_settings())
-                    .unwrap_or_default();
+                let (model, effort) = session.map(|p| p.last_settings()).unwrap_or_default();
                 telemetry.fill_settings(model.as_deref(), effort.as_deref());
                 telemetry.fill_settings(
                     role_config.and_then(|c| c.model.as_deref()),
                     role_config.and_then(|c| c.effort.as_deref()),
                 );
                 let model = telemetry.model.unwrap_or_else(|| "unknown".into());
-                let usage = auth.session.as_ref().map(|p| p.usage()).unwrap_or_else(|| {
+                let usage = session.map(|p| p.usage()).unwrap_or_else(|| {
                     telemetry
                         .usage
                         .as_ref()
@@ -1619,10 +1653,8 @@ impl PooledReview<'_> {
                         .unwrap_or_default();
                     task.record_turn(&turn, findings).await?;
                 }
-                if auth
-                    .session
-                    .as_ref()
-                    .map_or(quota, |p| result.review.is_none() && p.quota_limited())
+                if let Some(auth) = auth.as_ref()
+                    && session.map_or(quota, |p| result.review.is_none() && p.quota_limited())
                 {
                     let seconds = self.accounts.cooldown(self.state, cli, &auth.id);
                     self.event(&format!("{ACCOUNT_EVENT_PREFIX}{cli:?}/{} cooldown for {seconds}s (reviewer {role:?})", auth.id))?;
@@ -1867,6 +1899,7 @@ fn commit_message(title: &str, turns: &[Turn], review: &ReviewSummary) -> String
     let identity = |cli| match cli {
         AgentCli::Codex => ("Codex", "noreply@openai.com"),
         AgentCli::Claude => ("Claude", "noreply@anthropic.com"),
+        AgentCli::Antigravity => ("Antigravity", "noreply@google.com"),
     };
     let mut trailers = Vec::new();
     for (cli, model) in builders {
@@ -1892,7 +1925,7 @@ fn commit_message(title: &str, turns: &[Turn], review: &ReviewSummary) -> String
 
 #[test]
 fn commit_trailers_credit_only_recorded_builders_and_current_passing_reviewers() {
-    use AgentCli::{Claude, Codex};
+    use AgentCli::{Antigravity, Claude, Codex};
     use ReviewRole::{Change, Design, Qa, Security};
     use ReviewVerdict::{Block, Pass};
     use TurnRole::{Builder, Reviewer};
@@ -1913,18 +1946,19 @@ fn commit_trailers_credit_only_recorded_builders_and_current_passing_reviewers()
         turn(Builder, Codex, "unknown", None),
         turn(Builder, Codex, "gpt fixture", None),
         turn(Builder, Claude, "claude-fixture", None),
+        turn(Builder, Antigravity, "gemini-builder", None),
         turn(Reviewer(Change), Claude, "claude-old-tree", Some(Pass)),
         turn(Reviewer(Change), Claude, "claude-fixture", Some(Pass)),
         turn(Reviewer(Security), Claude, "claude-fixture", Some(Pass)),
         turn(Reviewer(Qa), Codex, "gpt-fixture", Some(Pass)),
         turn(Reviewer(Qa), Codex, "gpt-fixture", Some(Block)),
-        turn(Reviewer(Design), Codex, "gpt-design", Some(Pass)),
+        turn(Reviewer(Design), Antigravity, "gemini-design", Some(Pass)),
     ];
     let results = [
         (Change, Claude, Pass),
         (Security, Claude, Pass),
         (Qa, Codex, Block),
-        (Design, Codex, Pass),
+        (Design, Antigravity, Pass),
     ]
     .into_iter()
     .map(|(role, cli, verdict)| ReviewerSummary {
@@ -1942,8 +1976,9 @@ fn commit_trailers_credit_only_recorded_builders_and_current_passing_reviewers()
         commit_message("Fixture", &turns, &ReviewSummary { ok: false, results }),
         "Fixture\n\nCo-Authored-By: Codex (gpt-fixture) <noreply@openai.com>\n\
          Co-Authored-By: Claude (claude-fixture) <noreply@anthropic.com>\n\
-         Reviewed-by: Codex (gpt-design, design) <noreply@openai.com>\n\
-         Reviewed-by: Claude (claude-fixture, change, security) <noreply@anthropic.com>"
+         Co-Authored-By: Antigravity (gemini-builder) <noreply@google.com>\n\
+         Reviewed-by: Claude (claude-fixture, change, security) <noreply@anthropic.com>\n\
+         Reviewed-by: Antigravity (gemini-design, design) <noreply@google.com>"
     );
 }
 
