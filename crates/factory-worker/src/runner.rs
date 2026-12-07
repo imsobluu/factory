@@ -290,7 +290,7 @@ pub(crate) async fn execute(
         remote.start_local(store, run, defaults.lease_ttl_sec, resume)?
     } else {
         let registration = crate::remote::registration(&opts.worker_id, &opts.config);
-        store.register_worker(&registration)?;
+        store.register_local_worker(&registration)?;
         store.start_local_attempt(run, &opts.worker_id, defaults.lease_ttl_sec, resume)?
     };
     // Dropping a run future (including remote lease loss) abandons only our fenced attempt.

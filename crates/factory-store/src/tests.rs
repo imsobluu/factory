@@ -177,7 +177,11 @@ fn worker_resources_migrate_and_retain_the_latest_sample() {
     f.store
         .connection()
         .unwrap()
-        .execute("ALTER TABLE workers DROP COLUMN resources_json", [])
+        .execute_batch(
+            "ALTER TABLE workers DROP COLUMN resources_json;
+            ALTER TABLE workers DROP COLUMN claim_tags_json;
+            ALTER TABLE workers DROP COLUMN accepts_pull;",
+        )
         .unwrap();
     let migrated = SqliteStore::open(&f.path).unwrap();
     assert_eq!(migrated.workers(90, 270).unwrap()[0].resources, None);
@@ -270,10 +274,184 @@ fn claims_use_all_registered_and_reported_tags_capacity_and_worktree_exclusivity
 }
 
 #[test]
+fn pull_claims_balance_active_leases_relative_to_capacity() {
+    let f = Fixture::new();
+    let store = &f.store;
+    store.register_worker(&worker("wide", 3)).unwrap();
+    store.register_worker(&worker("narrow", 2)).unwrap();
+    store.register_local_worker(&worker("local", 2)).unwrap();
+    let runs = ["first", "second", "third", "fourth"].map(new_run);
+    for run in &runs {
+        store.enqueue(run).unwrap();
+    }
+    let claim = |worker| store.claim_next_run(worker, &[], 90).unwrap();
+    assert_eq!(claim("wide").unwrap().run.request, runs[0]);
+    assert!(claim("wide").is_none(), "the narrow worker is idle");
+    assert_eq!(claim("narrow").unwrap().run.request, runs[1]);
+    assert!(
+        claim("narrow").is_none(),
+        "one of three slots is less busy than one of two"
+    );
+    assert_eq!(claim("wide").unwrap().run.request, runs[2]);
+    assert!(claim("wide").is_none());
+    assert_eq!(claim("narrow").unwrap().run.request, runs[3]);
+}
+
+#[test]
+fn pull_claim_pressure_defers_new_work_without_blocking_renewal() {
+    let f = Fixture::new();
+    let (running, lease) = f.claimed();
+    let pending = new_run("pending");
+    let store = &f.store;
+    store.enqueue(&pending).unwrap();
+    let mut sample = WorkerResources {
+        cpu_cores: 4,
+        cpu_usage_pct: None,
+        mem_used_bytes: 86,
+        mem_total_bytes: 100,
+        disk_free_bytes: 10,
+        disk_total_bytes: 100,
+    };
+    store.heartbeat("w", Some(&sample)).unwrap();
+    assert!(store.claim_next_run("w", &[], 90).unwrap().is_none());
+    let renewed = store.renew_lease(&lease, 120).unwrap();
+    assert!(renewed.expires_at > lease.expires_at);
+    assert_eq!(
+        store.get_run(running.run_id).unwrap().unwrap().status,
+        RunStatus::Running
+    );
+
+    sample.mem_used_bytes = 85;
+    sample.disk_free_bytes = 9;
+    store.heartbeat("w", Some(&sample)).unwrap();
+    store.heartbeat("w", None).unwrap();
+    assert!(store.claim_next_run("w", &[], 90).unwrap().is_none());
+    assert_eq!(store.get_run(pending.run_id).unwrap().unwrap().attempts, 0);
+
+    sample.disk_free_bytes = 10;
+    store.heartbeat("w", Some(&sample)).unwrap();
+    assert_eq!(
+        store
+            .claim_next_run("w", &[], 90)
+            .unwrap()
+            .unwrap()
+            .run
+            .request,
+        pending
+    );
+}
+
+#[test]
+fn pull_claims_use_headroom_and_respect_peers_latest_live_tags() {
+    let f = Fixture::new();
+    let store = &f.store;
+    let mut caller = worker("caller", 2);
+    caller.tags.push("local".into());
+    let peer = worker("peer", 2);
+    for worker in [&caller, &peer] {
+        store.register_worker(worker).unwrap();
+    }
+    let sample = WorkerResources {
+        cpu_cores: 4,
+        cpu_usage_pct: Some(60.0),
+        mem_used_bytes: 60,
+        mem_total_bytes: 100,
+        disk_free_bytes: 50,
+        disk_total_bytes: 100,
+    };
+    store.heartbeat("caller", Some(&sample)).unwrap();
+    let mut shared = new_run("shared");
+    shared.required_tags = vec!["rust".into()];
+    store.enqueue(&shared).unwrap();
+    let claim = || store.claim_next_run("caller", &caller.tags, 90).unwrap();
+    for better in [
+        WorkerResources {
+            cpu_usage_pct: Some(20.0),
+            ..sample.clone()
+        },
+        WorkerResources {
+            mem_used_bytes: 20,
+            ..sample.clone()
+        },
+    ] {
+        store.heartbeat("peer", Some(&better)).unwrap();
+        assert!(claim().is_none());
+    }
+    let mut exclusive = new_run("exclusive");
+    exclusive.required_tags = vec!["local".into()];
+    store.enqueue(&exclusive).unwrap();
+    assert_eq!(claim().unwrap().run.request, exclusive);
+    assert!(claim().is_none(), "leave the shared run for the peer");
+    assert!(store.claim_next_run("peer", &[], 90).unwrap().is_none());
+    assert_eq!(claim().unwrap().run.request, shared);
+}
+
+#[test]
+fn pull_claim_weight_excludes_peers_at_the_heartbeat_deadline() {
+    let f = Fixture::new();
+    let store = &f.store;
+    let config = FactoryConfig::parse(
+        include_str!("../../../factory.toml"),
+        Some("[fleet.devices.macbook-pro]\nweight=3"),
+    )
+    .unwrap();
+    store.register_worker(&worker("macbook-pro", 2)).unwrap();
+    store.register_worker(&worker("oracle-arm64", 2)).unwrap();
+    let run = new_run("demo");
+    store.enqueue(&run).unwrap();
+    let claim = || {
+        store
+            .claim_scheduled_run("oracle-arm64", None, &config)
+            .unwrap()
+    };
+    assert!(claim().is_none());
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE workers SET last_heartbeat_at=unixepoch()-? WHERE worker_id='macbook-pro'",
+            [config.factory.lease_ttl_sec],
+        )
+        .unwrap();
+    assert_eq!(claim().unwrap().run.request, run);
+}
+
+#[test]
+fn pull_claims_stop_deferring_to_a_peer_that_only_heartbeats() {
+    let f = Fixture::new();
+    let store = &f.store;
+    let config = FactoryConfig::parse(
+        include_str!("../../../factory.toml"),
+        Some("[fleet.devices.macbook-pro]\nweight=3"),
+    )
+    .unwrap();
+    store.register_worker(&worker("macbook-pro", 2)).unwrap();
+    store.register_worker(&worker("caller", 2)).unwrap();
+    let run = new_run("demo");
+    store.enqueue(&run).unwrap();
+    let claim = || store.claim_scheduled_run("caller", None, &config).unwrap();
+    assert!(claim().is_none());
+
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE runs SET updated_at=unixepoch()-10 WHERE run_id=?",
+            [run.run_id.to_string()],
+        )
+        .unwrap();
+    store.heartbeat("macbook-pro", None).unwrap();
+    assert_eq!(claim().unwrap().run.request, run);
+}
+
+#[test]
 fn concurrent_connections_cannot_claim_the_same_job() {
     let f = Fixture::new();
     let run = new_run("demo");
     f.store.enqueue(&run).unwrap();
+    let mut sibling = new_run("sibling");
+    sibling.worktree_key.clone_from(&run.worktree_key);
+    f.store.enqueue(&sibling).unwrap();
     let gate = Arc::new(Barrier::new(5));
     let mut handles = Vec::new();
     for i in 0..4 {
@@ -294,6 +472,10 @@ fn concurrent_connections_cannot_claim_the_same_job() {
     assert_eq!(winners.len(), 1);
     assert_eq!(winners[0].run.request.run_id, run.run_id);
     assert_eq!(winners[0].run.attempts, 1);
+    assert_eq!(
+        f.store.get_run(sibling.run_id).unwrap().unwrap().status,
+        RunStatus::Queued
+    );
 }
 
 #[test]

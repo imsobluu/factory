@@ -15,6 +15,10 @@ sandbox_mode = "strict" # strict (fail-closed) | disabled (only via explicit CLI
 lease_ttl_sec = 90
 heartbeat_interval_sec = 20
 
+# [factory.scheduling]
+# max_mem_usage_pct = 85
+# min_free_disk_pct = 10
+
 [proxy]
 enabled = true
 bind = "127.0.0.1:0"
@@ -66,6 +70,7 @@ arch = "arm64"
 role = "worker"
 tags = ["os:macos", "arch:arm64", "rust", "node", "python", "playwright", "intermittent"]
 max_concurrency = 2
+# weight = 2 # Higher weights reduce effective lease utilization. Defaults to 1.
 
 [fleet.devices.linux-workstation]
 label = "Workstation-Linux"

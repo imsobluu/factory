@@ -310,6 +310,7 @@ mod tests {
             sandbox_mode: SandboxMode::Strict,
             lease_ttl_sec: 90,
             heartbeat_interval_sec: 20,
+            scheduling: Default::default(),
         }
     }
 

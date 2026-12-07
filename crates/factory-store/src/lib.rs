@@ -29,6 +29,36 @@ pub enum StoreError {
 }
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+impl SqliteStore {
+    fn register(&self, w: &WorkerRegistration, accepts_pull: bool) -> Result<()> {
+        if w.worker_id.trim().is_empty() || w.max_concurrency == 0 {
+            return Err(StoreError::Invalid("invalid worker registration"));
+        }
+        self.connection()?.execute(
+            "INSERT INTO workers(worker_id, label, t3_environment_id, os, arch, tags_json,
+                max_concurrency, last_heartbeat_at, build_id, accepts_pull)
+                VALUES(?,?,?,?,?,?,?, unixepoch(),?,?)
+                ON CONFLICT(worker_id) DO UPDATE
+                SET label=excluded.label, t3_environment_id=excluded.t3_environment_id, os=excluded.os,
+                arch=excluded.arch, tags_json=excluded.tags_json, max_concurrency=excluded.max_concurrency,
+                last_heartbeat_at=excluded.last_heartbeat_at, build_id=excluded.build_id,
+                claim_tags_json=NULL, accepts_pull=excluded.accepts_pull",
+            params![
+                w.worker_id,
+                w.label,
+                w.t3_environment_id,
+                w.os,
+                w.arch,
+                serde_json::to_string(&w.tags)?,
+                w.max_concurrency,
+                w.build_id,
+                accepts_pull,
+            ],
+        )?;
+        Ok(())
+    }
+}
+
 impl StateStore for SqliteStore {
     type Error = StoreError;
     fn enqueue(&self, run: &NewRun) -> Result<()> {
@@ -241,29 +271,10 @@ impl StateStore for SqliteStore {
         )?)
     }
     fn register_worker(&self, w: &WorkerRegistration) -> Result<()> {
-        if w.worker_id.trim().is_empty() || w.max_concurrency == 0 {
-            return Err(StoreError::Invalid("invalid worker registration"));
-        }
-        self.connection()?.execute(
-            "INSERT INTO workers(worker_id, label, t3_environment_id, os, arch, tags_json,
-                max_concurrency, last_heartbeat_at, build_id)
-                VALUES(?,?,?,?,?,?,?, unixepoch(),?)
-                ON CONFLICT(worker_id) DO UPDATE
-                SET label=excluded.label, t3_environment_id=excluded.t3_environment_id, os=excluded.os,
-                arch=excluded.arch, tags_json=excluded.tags_json, max_concurrency=excluded.max_concurrency,
-                last_heartbeat_at=excluded.last_heartbeat_at, build_id=excluded.build_id",
-            params![
-                w.worker_id,
-                w.label,
-                w.t3_environment_id,
-                w.os,
-                w.arch,
-                serde_json::to_string(&w.tags)?,
-                w.max_concurrency,
-                w.build_id
-            ],
-        )?;
-        Ok(())
+        self.register(w, true)
+    }
+    fn register_local_worker(&self, w: &WorkerRegistration) -> Result<()> {
+        self.register(w, false)
     }
     fn heartbeat(&self, worker_id: &str, resources: Option<&WorkerResources>) -> Result<()> {
         let resources = resources.filter(|sample| sample.is_valid());
@@ -324,10 +335,21 @@ impl StateStore for SqliteStore {
         tags: &[String],
         ttl: u32,
     ) -> Result<Option<ClaimedRun>> {
-        self.write(|db| claim(db, worker, Some(tags), ttl, None))
+        self.write(|db| {
+            claim(
+                db,
+                worker,
+                ttl,
+                ClaimRequest::Pull {
+                    tags: Some(tags),
+                    scheduling: &SchedulingConfig::default(),
+                    devices: &BTreeMap::new(),
+                },
+            )
+        })
     }
     fn acquire_lease(&self, id: Uuid, worker: &str, ttl: u32) -> Result<Option<Lease>> {
-        self.write(|db| Ok(claim(db, worker, None, ttl, Some(id))?.map(|c| c.lease)))
+        self.write(|db| Ok(claim(db, worker, ttl, ClaimRequest::Specific(id))?.map(|c| c.lease)))
     }
     fn start_local_attempt(
         &self,
@@ -357,7 +379,7 @@ impl StateStore for SqliteStore {
             } else {
                 enqueue(db, run)?;
             }
-            claim(db, worker, None, ttl, Some(id))?
+            claim(db, worker, ttl, ClaimRequest::Specific(id))?
                 .map(|c| c.lease)
                 .ok_or(StoreError::Invalid(
                     "local lease unavailable: check worker tags and capacity",

@@ -40,6 +40,30 @@ pub struct FactoryDefaults {
     pub sandbox_mode: SandboxMode,
     pub lease_ttl_sec: u32,
     pub heartbeat_interval_sec: u32,
+    #[serde(default, skip_serializing_if = "SchedulingConfig::is_default")]
+    pub scheduling: SchedulingConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SchedulingConfig {
+    pub max_mem_usage_pct: u8,
+    pub min_free_disk_pct: u8,
+}
+
+impl Default for SchedulingConfig {
+    fn default() -> Self {
+        Self {
+            max_mem_usage_pct: 85,
+            min_free_disk_pct: 10,
+        }
+    }
+}
+
+impl SchedulingConfig {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +115,16 @@ pub struct FleetDeviceConfig {
     pub role: String,
     pub tags: Vec<String>,
     pub max_concurrency: u32,
+    #[serde(default = "default_weight", skip_serializing_if = "is_default_weight")]
+    pub weight: std::num::NonZeroU32,
+}
+
+fn default_weight() -> std::num::NonZeroU32 {
+    std::num::NonZeroU32::MIN
+}
+
+fn is_default_weight(weight: &std::num::NonZeroU32) -> bool {
+    *weight == default_weight()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,6 +222,13 @@ impl FactoryConfig {
         if f.heartbeat_interval_sec == 0 || f.heartbeat_interval_sec >= f.lease_ttl_sec {
             return Err(ConfigError::Invalid(
                 "heartbeat must be positive and shorter than the lease".into(),
+            ));
+        }
+        if !(1..=100).contains(&f.scheduling.max_mem_usage_pct)
+            || f.scheduling.min_free_disk_pct > 100
+        {
+            return Err(ConfigError::Invalid(
+                "max_mem_usage_pct must be 1–100 and min_free_disk_pct must be 0–100".into(),
             ));
         }
         if f.default_concurrency == 0
