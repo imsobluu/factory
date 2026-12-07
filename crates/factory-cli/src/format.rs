@@ -84,7 +84,9 @@ pub fn status(repos: &Value, workers: &Value) -> Result<()> {
             time(&r["latest_updated_at"])
         );
     }
-    println!("\nWORKER\tLABEL\tOS/ARCH\tSTATUS\tTAGS\tACTIVE RUN\tBUILD ID\tROLLOUT\tRESOURCES");
+    println!(
+        "\nWORKER\tLABEL\tOS/ARCH\tHOST GROUP\tSTATUS\tTAGS\tACTIVE RUN\tBUILD ID\tROLLOUT\tRESOURCES"
+    );
     for w in rows(workers)? {
         let build_id = w["build_id"].as_str();
         let rollout = match (build_id, target) {
@@ -93,13 +95,22 @@ pub fn status(repos: &Value, workers: &Value) -> Result<()> {
             (Some(build), Some(target)) if build == target => "up-to-date",
             (Some(_), Some(_)) => "outdated",
         };
+        let mut status = cell(&w["status"]);
+        let pressure = &w["resource_pressure"];
+        if let (Some(resource), Some(source)) = (
+            pressure["resource"].as_str(),
+            pressure["worker_id"].as_str(),
+        ) {
+            status = format!("{status} (new runs paused: {resource} pressure from {source})");
+        }
         println!(
-            "{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             cell(&w["worker_id"]),
             cell(&w["label"]),
             cell(&w["os"]),
             cell(&w["arch"]),
-            cell(&w["status"]),
+            cell(&w["host_group"]),
+            status,
             cell(&w["tags"]),
             cell(&w["active_run_id"]),
             build_id.unwrap_or("-"),

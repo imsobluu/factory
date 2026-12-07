@@ -123,41 +123,57 @@ struct ClaimWorker {
     capacity: u32,
     active: u32,
     resources: Option<WorkerResources>,
+    online: bool,
+    accepts_pull: bool,
 }
 
 impl ClaimWorker {
-    fn pressure(&self, limits: &SchedulingConfig) -> Option<&'static str> {
-        let sample = self.resources.as_ref()?;
-        if u128::from(sample.mem_used_bytes) * 100
-            > u128::from(sample.mem_total_bytes) * u128::from(limits.max_mem_usage_pct)
-        {
-            Some("memory")
-        } else if u128::from(sample.disk_free_bytes) * 100
-            < u128::from(sample.disk_total_bytes) * u128::from(limits.min_free_disk_pct)
-        {
-            Some("disk")
-        } else {
-            None
-        }
-    }
-
     fn rank(
         &self,
         devices: &BTreeMap<String, FleetDeviceConfig>,
+        host: Option<&HostLoad>,
     ) -> (f64, Reverse<u32>, Reverse<Option<f64>>) {
         let weight = devices
             .get(&self.id)
             .map_or(1, |device| device.weight.get());
         let utilization = f64::from(self.active) / f64::from(self.capacity) / f64::from(weight);
-        let headroom = self.resources.as_ref().map(|sample| {
-            let ram = (sample.mem_total_bytes - sample.mem_used_bytes) as f64
-                / sample.mem_total_bytes as f64;
-            sample
-                .cpu_usage_pct
-                .map_or(ram, |cpu| (ram + (1.0 - f64::from(cpu) / 100.0)) / 2.0)
-        });
-        (utilization, Reverse(weight), Reverse(headroom))
+        let mut headroom = host.map_or_else(Headroom::default, |host| host.headroom);
+        if let Some(sample) = &self.resources {
+            headroom.include(sample);
+        }
+        (utilization, Reverse(weight), Reverse(headroom.score()))
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Headroom {
+    ram: Option<f64>,
+    cpu: Option<f64>,
+}
+
+impl Headroom {
+    fn include(&mut self, sample: &WorkerResources) {
+        let ram =
+            (sample.mem_total_bytes - sample.mem_used_bytes) as f64 / sample.mem_total_bytes as f64;
+        self.ram = Some(self.ram.map_or(ram, |current| current.min(ram)));
+        if let Some(cpu) = sample.cpu_usage_pct {
+            let cpu = 1.0 - f64::from(cpu) / 100.0;
+            self.cpu = Some(self.cpu.map_or(cpu, |current| current.min(cpu)));
+        }
+    }
+
+    fn score(self) -> Option<f64> {
+        self.ram
+            .map(|ram| self.cpu.map_or(ram, |cpu| (ram + cpu) / 2.0))
+    }
+}
+
+#[derive(Default)]
+struct HostLoad {
+    capacity: u32,
+    active: u64,
+    pressure: Option<&'static str>,
+    headroom: Headroom,
 }
 
 pub(crate) fn claim(
@@ -170,16 +186,23 @@ pub(crate) fn claim(
         return Err(StoreError::Invalid("lease TTL must be positive"));
     }
     reap(db)?;
-    let peer_ttl = matches!(request, ClaimRequest::Pull { .. }).then_some(ttl);
+    let (peer_ttl, grouped) = match &request {
+        ClaimRequest::Pull { devices, .. } => (
+            Some(ttl),
+            devices.values().any(|device| device.host_group.is_some()),
+        ),
+        ClaimRequest::Specific(_) => (None, false),
+    };
     let workers = list(
         db,
         "SELECT worker_id,
             CASE WHEN worker_id=?1 THEN tags_json ELSE coalesce(claim_tags_json, tags_json) END,
             max_concurrency, (SELECT count(*) FROM leases WHERE leases.worker_id=workers.worker_id) AS active,
-            resources_json
+            resources_json, coalesce(last_heartbeat_at>unixepoch()-?2, 0) AS online, accepts_pull
         FROM workers
-        WHERE worker_id=?1 OR (accepts_pull AND last_heartbeat_at>unixepoch()-?2 AND active<max_concurrency)",
-        params![worker_id, peer_ttl],
+        WHERE worker_id=?1 OR (online AND accepts_pull AND active<max_concurrency)
+            OR (?3 AND (online OR active>0))",
+        params![worker_id, peer_ttl, grouped],
         |r| {
             Ok(ClaimWorker {
                 id: r.get(0)?,
@@ -187,6 +210,8 @@ pub(crate) fn claim(
                 capacity: r.get(2)?,
                 active: r.get(3)?,
                 resources: optional_json::<WorkerResources>(r, 4)?.filter(WorkerResources::is_valid),
+                online: r.get(5)?,
+                accepts_pull: r.get(6)?,
             })
         },
     )?;
@@ -216,19 +241,70 @@ pub(crate) fn claim(
             WHERE worker_id=?1 AND (claim_tags_json IS NOT ?2 OR NOT accepts_pull)",
             params![worker_id, tags_json],
         )?;
-        if let Some(pressure) = worker.pressure(scheduling) {
-            tracing::debug!(worker_id, pressure, resources = ?worker.resources,
+        let mut hosts = BTreeMap::<&str, HostLoad>::new();
+        for device in devices.values() {
+            if let Some(group) = device.host_group.as_deref() {
+                let host = hosts.entry(group).or_default();
+                host.capacity = scheduling.host_groups.get(group).map_or_else(
+                    || host.capacity.max(device.max_concurrency),
+                    |cap| cap.get(),
+                );
+            }
+        }
+        let group_of = |id: &str| {
+            devices
+                .get(id)
+                .and_then(|device| device.host_group.as_deref())
+        };
+        for member in &workers {
+            if let Some(host) = group_of(&member.id).and_then(|group| hosts.get_mut(group)) {
+                host.active += u64::from(member.active);
+                if member.online
+                    && let Some(sample) = &member.resources
+                {
+                    host.headroom.include(sample);
+                    host.pressure = host.pressure.or_else(|| sample.pressure(scheduling));
+                }
+            }
+        }
+        let host_of = |id: &str| group_of(id).and_then(|group| hosts.get(group));
+        let pressure = |worker: &ClaimWorker, host: Option<&HostLoad>| {
+            worker
+                .resources
+                .as_ref()
+                .and_then(|sample| sample.pressure(scheduling))
+                .or_else(|| host.and_then(|host| host.pressure))
+        };
+        let host = host_of(worker_id);
+        if let Some(pressure) = pressure(worker, host) {
+            tracing::debug!(
+                worker_id,
+                pressure,
+                host_group = group_of(worker_id),
                 max_mem_usage_pct = scheduling.max_mem_usage_pct,
                 min_free_disk_pct = scheduling.min_free_disk_pct,
-                "worker claim deferred due to resource pressure");
+                "worker claim deferred due to resource pressure"
+            );
             return Ok(None);
         }
-        let rank = worker.rank(devices);
+        let full =
+            |host: Option<&HostLoad>| host.is_some_and(|h| h.active >= u64::from(h.capacity));
+        if full(host) {
+            return Ok(None);
+        }
+        let rank = worker.rank(devices, host);
         better_peers.extend(workers.iter().filter_map(|peer| {
-            if peer.id == worker_id || peer.pressure(scheduling).is_some() {
+            let host = host_of(&peer.id);
+            if peer.id == worker_id
+                || !peer.online
+                || !peer.accepts_pull
+                || peer.active >= peer.capacity
+                || full(host)
+                || pressure(peer, host).is_some()
+            {
                 return None;
             }
-            let peer_rank = peer.rank(devices);
+            let peer_rank = peer.rank(devices, host);
             (peer_rank < rank).then_some((
                 peer,
                 if peer_rank.0 != rank.0 {

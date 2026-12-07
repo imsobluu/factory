@@ -1,7 +1,7 @@
 use crate::{
     AgentCli, BlueprintKind, BudgetPolicy, FindingSeverity, IntakeSourceKind, ProofPacket,
-    ReviewRole, ReviewVerdict, RiskTier, RunPhase, RunStatus, StructuredFinding, UsageMetrics,
-    WorkerStatus,
+    ReviewRole, ReviewVerdict, RiskTier, RunPhase, RunStatus, SchedulingConfig, StructuredFinding,
+    UsageMetrics, WorkerStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -182,6 +182,23 @@ impl WorkerResources {
             && self.mem_used_bytes <= self.mem_total_bytes
             && self.disk_total_bytes > 0
             && self.disk_free_bytes <= self.disk_total_bytes
+    }
+
+    pub fn pressure(&self, limits: &SchedulingConfig) -> Option<&'static str> {
+        if !self.is_valid() {
+            return None;
+        }
+        if u128::from(self.mem_used_bytes) * 100
+            > u128::from(self.mem_total_bytes) * u128::from(limits.max_mem_usage_pct)
+        {
+            Some("memory")
+        } else if u128::from(self.disk_free_bytes) * 100
+            < u128::from(self.disk_total_bytes) * u128::from(limits.min_free_disk_pct)
+        {
+            Some("disk")
+        } else {
+            None
+        }
     }
 }
 

@@ -294,8 +294,21 @@ pub(crate) async fn status(
     })))
 }
 
-fn live_worker_json(w: &WorkerInfo, device: Option<(&String, &FleetDeviceConfig)>) -> Value {
+fn live_worker_json(
+    w: &WorkerInfo,
+    device: Option<(&String, &FleetDeviceConfig)>,
+    host_pressure: Option<(&str, &str)>,
+    scheduling: &SchedulingConfig,
+) -> Value {
     let r = &w.registration;
+    let resources = w
+        .resources
+        .as_ref()
+        .filter(|_| w.status == WorkerStatus::Online);
+    let resource_pressure = resources
+        .and_then(|sample| sample.pressure(scheduling))
+        .map(|resource| (r.worker_id.as_str(), resource))
+        .or(host_pressure.filter(|_| w.status == WorkerStatus::Online));
     json!({
         "worker_id": r.worker_id,
         "build_id": r.build_id,
@@ -308,9 +321,14 @@ fn live_worker_json(w: &WorkerInfo, device: Option<(&String, &FleetDeviceConfig)
         "status": w.status,
         "active_run_id": w.active_run_id,
         "last_heartbeat_at": w.last_heartbeat_at,
-        "resources": w.resources.as_ref().filter(|_| w.status == WorkerStatus::Online),
+        "resources": resources,
+        "resource_pressure": resource_pressure.map(|(worker_id, resource)| json!({
+            "worker_id": worker_id,
+            "resource": resource,
+        })),
         "device_id": device.map(|d| d.0),
         "role": device.map(|d| &d.1.role),
+        "host_group": device.and_then(|(_, d)| d.host_group.as_deref()),
         "configured": device.is_some(),
         "registered": true,
     })
@@ -318,6 +336,23 @@ fn live_worker_json(w: &WorkerInfo, device: Option<(&String, &FleetDeviceConfig)
 
 /// Configured fleet devices (offline until they register) merged with live worker rows.
 pub(crate) fn merge_workers(config: &FactoryConfig, live: Vec<WorkerInfo>) -> Vec<Value> {
+    let scheduling = &config.factory.scheduling;
+    let mut host_pressure = std::collections::BTreeMap::new();
+    for worker in live.iter().filter(|w| w.status == WorkerStatus::Online) {
+        let id = &worker.registration.worker_id;
+        if let Some(group) = config
+            .fleet
+            .devices
+            .get(id)
+            .and_then(|d| d.host_group.as_deref())
+            && let Some(resource) = worker
+                .resources
+                .as_ref()
+                .and_then(|r| r.pressure(scheduling))
+        {
+            host_pressure.entry(group).or_insert((id.clone(), resource));
+        }
+    }
     let mut live: Vec<Option<WorkerInfo>> = live.into_iter().map(Some).collect();
     let mut out = Vec::new();
     for (id, d) in &config.fleet.devices {
@@ -327,14 +362,27 @@ pub(crate) fn merge_workers(config: &FactoryConfig, live: Vec<WorkerInfo>) -> Ve
                 w.as_ref().is_some_and(|w| {
                     let r = &w.registration;
                     r.worker_id == *id
-                        || r.label == d.label
-                        || (d.t3_environment_id.is_some()
-                            && r.t3_environment_id == d.t3_environment_id)
+                        || (d.host_group.is_none()
+                            && !config.fleet.devices.contains_key(&r.worker_id)
+                            && (r.label == d.label
+                                || (d.t3_environment_id.is_some()
+                                    && r.t3_environment_id == d.t3_environment_id)))
                 })
             })
             .and_then(Option::take);
         out.push(match matched {
-            Some(w) => live_worker_json(&w, Some((id, d))),
+            Some(w) => {
+                let pressure = d
+                    .host_group
+                    .as_deref()
+                    .and_then(|group| host_pressure.get(group));
+                live_worker_json(
+                    &w,
+                    Some((id, d)),
+                    pressure.map(|(id, resource)| (id.as_str(), *resource)),
+                    scheduling,
+                )
+            }
             None => json!({
                 "worker_id": id,
                 "build_id": null,
@@ -348,8 +396,10 @@ pub(crate) fn merge_workers(config: &FactoryConfig, live: Vec<WorkerInfo>) -> Ve
                 "active_run_id": null,
                 "last_heartbeat_at": null,
                 "resources": null,
+                "resource_pressure": null,
                 "device_id": id,
                 "role": d.role,
+                "host_group": d.host_group,
                 "configured": true,
                 "registered": false,
             }),
@@ -358,15 +408,16 @@ pub(crate) fn merge_workers(config: &FactoryConfig, live: Vec<WorkerInfo>) -> Ve
     out.extend(
         live.into_iter()
             .flatten()
-            .map(|w| live_worker_json(&w, None)),
+            .map(|w| live_worker_json(&w, None, None, scheduling)),
     );
     out
 }
 
 pub(crate) async fn workers(State(s): State<AppState>) -> Result<Json<Vec<Value>>, ApiError> {
-    let (stale, offline) = worker_thresholds(s.lease_ttl_sec());
+    let config = s.config();
+    let (stale, offline) = worker_thresholds(config.factory.lease_ttl_sec);
     let live = s.db(move |st| st.workers(stale, offline)).await?;
-    Ok(Json(merge_workers(&s.config(), live)))
+    Ok(Json(merge_workers(&config, live)))
 }
 
 pub(crate) async fn register_worker(

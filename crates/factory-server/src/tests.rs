@@ -193,6 +193,86 @@ async fn coordinator_claims_apply_weights_load_and_heartbeat_pressure() {
 }
 
 #[tokio::test]
+async fn sibling_heartbeat_pauses_pull_claims_and_reports_the_source() {
+    let fx = Fx::start(None, |cfg| {
+        for id in ["windows-laptop", "linux-workstation"] {
+            cfg.fleet.devices.get_mut(id).unwrap().host_group = Some("desktop".into());
+        }
+        cfg.factory
+            .scheduling
+            .host_groups
+            .insert("desktop".into(), 3.try_into().unwrap());
+        cfg.factory.scheduling.max_mem_usage_pct = 75;
+        cfg.factory.scheduling.min_free_disk_pct = 20;
+    })
+    .await;
+    let windows = "windows-laptop";
+    let linux = "linux-workstation";
+    let linux_claim = "/api/v1/workers/linux-workstation/claim";
+    fx.register(windows, &["rust"]).await;
+    let mut leases = Vec::new();
+    for task in ["first Windows job", "second Windows job"] {
+        fx.enqueue(json!({"repo": "factory", "task": task})).await;
+        let (status, claim) = fx
+            .post("/api/v1/workers/windows-laptop/claim", json!({}))
+            .await;
+        assert_eq!(status, Status::OK);
+        leases.push(claim["lease"].clone());
+    }
+    fx.register(linux, &["rust"]).await;
+    let pending = fx
+        .enqueue(json!({"repo": "factory", "task": "queued sibling job"}))
+        .await;
+    let heartbeat = |used, free| {
+        fx.post(
+            "/api/v1/workers/windows-laptop/heartbeat",
+            json!({
+                "leases": leases,
+                "resources": {
+                    "cpu_cores": 8, "mem_used_bytes": used, "mem_total_bytes": 100,
+                    "disk_free_bytes": free, "disk_total_bytes": 100
+                }
+            }),
+        )
+    };
+    for (used, free, resource) in [(76, 20, "memory"), (75, 19, "disk")] {
+        let (status, beat) = heartbeat(used, free).await;
+        assert_eq!(status, Status::OK);
+        assert_eq!(beat["leases"].as_array().unwrap().len(), 2);
+        assert_eq!(fx.post(linux_claim, json!({})).await.0, Status::NO_CONTENT);
+        let (status, workers) = fx.get("/api/v1/workers").await;
+        assert_eq!(status, Status::OK);
+        let sibling = workers
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["worker_id"] == linux)
+            .unwrap();
+        assert_eq!(sibling["host_group"], "desktop");
+        assert_eq!(sibling["resources"], Value::Null);
+        assert_eq!(sibling["status"], "online");
+        assert_eq!(
+            sibling["resource_pressure"],
+            json!({"resource": resource, "worker_id": windows})
+        );
+    }
+
+    assert_eq!(heartbeat(75, 20).await.0, Status::OK);
+    let (status, claim) = fx.post(linux_claim, json!({})).await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(claim["lease"]["run_id"], pending["run_id"]);
+    let (_, workers) = fx.get("/api/v1/workers").await;
+    let sibling = workers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker_id"] == linux)
+        .unwrap();
+    assert_eq!(sibling.get("resource_pressure"), Some(&Value::Null));
+    fx.stop().await;
+}
+
+#[tokio::test]
 async fn embedded_ui_assets_have_exact_types_and_security_headers() {
     let fx = Fx::start(Some("tok"), |_| {}).await;
     for (path, ctype, body) in [
