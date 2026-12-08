@@ -261,6 +261,80 @@ impl ProviderPlanLimits {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueActor {
+    pub login: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueLabel {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedIssue {
+    pub repo: String,
+    pub tracker: String,
+    pub host: String,
+    pub scope: String,
+    pub number: u64,
+    pub display_key: String,
+    pub title: String,
+    pub state: String,
+    pub url: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub author: Option<IssueActor>,
+    #[serde(default)]
+    pub assignees: Vec<IssueActor>,
+    #[serde(default)]
+    pub labels: Vec<IssueLabel>,
+    #[serde(default)]
+    pub comment_count: u64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoIssuesSnapshot {
+    pub repo: String,
+    pub tracker: String,
+    pub host: String,
+    pub scope: String,
+    pub fetched_at: i64,
+    #[serde(default)]
+    pub issues: Vec<SyncedIssue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl RepoIssuesSnapshot {
+    pub fn is_valid(&self) -> bool {
+        !self.repo.is_empty()
+            && self.repo.len() <= 128
+            && matches!(self.tracker.as_str(), "github" | "gitlab")
+            && !self.host.is_empty()
+            && self.host.len() <= 255
+            && !self.scope.is_empty()
+            && self.scope.len() <= 255
+            && self.error.as_ref().is_none_or(|e| e.len() <= 512)
+            && self.issues.len() <= 100
+            && self.issues.iter().all(|i| {
+                i.number > 0
+                    && i.title.len() <= 512
+                    && i.body.len() <= 32 * 1024
+                    && matches!(i.state.as_str(), "open" | "closed")
+                    && i.labels.len() <= 32
+                    && i.assignees.len() <= 16
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerResources {
     pub cpu_cores: u32,

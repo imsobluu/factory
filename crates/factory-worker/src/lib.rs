@@ -5,6 +5,7 @@ mod gc;
 mod health;
 #[cfg(unix)]
 mod holdouts;
+mod issues;
 mod plan_limits;
 pub mod remote;
 pub mod repro;

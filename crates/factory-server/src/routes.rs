@@ -550,6 +550,14 @@ pub(crate) async fn heartbeat(
                     .all(|entry| entry.is_valid() && providers.insert(entry.provider))
         });
     let probe_plan_limits = s.plan_limits_heartbeat(&worker_id, plan_limits.as_deref());
+    let worker_tags = snapshot
+        .effective
+        .fleet
+        .devices
+        .get(&worker_id)
+        .map(|d| d.tags.clone())
+        .unwrap_or_default();
+    let sync_issues_repos = s.issues_heartbeat(&worker_id, &worker_tags);
     let mut event = json!({ "worker_id": worker_id });
     if let Some(sample) = resources.as_ref().filter(|sample| sample.is_valid()) {
         event["resources"] = json!(sample);
@@ -583,6 +591,7 @@ pub(crate) async fn heartbeat(
         "account_telemetry": true,
         "plan_limits_telemetry": true,
         "probe_plan_limits": probe_plan_limits,
+        "sync_issues_repos": sync_issues_repos,
         "transcript_storage": true,
         "lost_run_ids": lost,
         "lease_ttl_sec": ttl,

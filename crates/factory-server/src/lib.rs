@@ -165,7 +165,7 @@ pub struct AppState {
     drain_file: Option<Arc<PathBuf>>,
     claim_gate: Arc<RwLock<()>>,
     plan_limits_clock: Arc<Mutex<PlanLimitsClock>>,
-    issues_cache: Arc<Mutex<issues::IssuesCache>>,
+    issues_store: Arc<Mutex<issues::IssuesStore>>,
 }
 
 impl AppState {
@@ -199,8 +199,16 @@ impl AppState {
             drain_file: None,
             claim_gate: Arc::default(),
             plan_limits_clock: Arc::default(),
-            issues_cache: Arc::default(),
+            issues_store: Arc::default(),
         }
+    }
+
+    pub(crate) fn issues_heartbeat(&self, worker_id: &str, worker_tags: &[String]) -> Vec<String> {
+        let cfg = self.config();
+        let Ok(mut store) = self.issues_store.lock() else {
+            return Vec::new();
+        };
+        store.on_heartbeat(worker_id, worker_tags, &cfg.repos, Instant::now())
     }
 
     pub(crate) fn plan_limits_heartbeat(
@@ -285,6 +293,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/workers", get(workers))
         .route("/api/v1/workers/register", post(register_worker))
         .route("/api/v1/workers/{worker_id}/heartbeat", post(heartbeat))
+        .route(
+            "/api/v1/workers/{worker_id}/issues",
+            post(issues::upload_worker_issues),
+        )
         .route("/api/v1/workers/{worker_id}/claim", post(claim))
         .route("/api/v1/runs", get(list_runs).post(create_run))
         .route("/api/v1/runs/plan", post(plan_run))

@@ -161,7 +161,7 @@ export interface IssuesViewProps {
 }
 
 export function IssuesView({ onRunIssue, onSelectRun }: IssuesViewProps) {
-  const { loadIssues, loadIssueDetail, runs, status } = useFactory();
+  const { loadIssues, loadIssueDetail, runs, status, usageRevision } = useFactory();
   const [state, setState] = useState<IssueListState>('open');
   const [sort, setSort] = useState<IssueListSort>('updated');
   const [repoFilter, setRepoFilter] = useState('');
@@ -213,7 +213,7 @@ export function IssuesView({ onRunIssue, onSelectRun }: IssuesViewProps) {
       },
     );
     return () => controller.abort();
-  }, [loadIssues, state, sort, repoFilter, refreshTick, forceRefresh]);
+  }, [loadIssues, state, sort, repoFilter, refreshTick, forceRefresh, usageRevision]);
 
   useEffect(() => {
     if (!selected) {

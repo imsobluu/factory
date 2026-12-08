@@ -236,6 +236,8 @@ struct Heartbeat {
     #[serde(default)]
     probe_plan_limits: Option<Vec<AgentCli>>,
     #[serde(default)]
+    sync_issues_repos: Vec<String>,
+    #[serde(default)]
     transcript_storage: bool,
     update: Option<ReleaseManifest>,
 }
@@ -250,6 +252,18 @@ impl Coordinator {
             Some(token) => req.bearer_auth(token),
             None => req,
         }
+    }
+
+    async fn upload_issues(&self, snapshots: &[factory_core::RepoIssuesSnapshot]) -> Result<()> {
+        if snapshots.is_empty() {
+            return Ok(());
+        }
+        self.post(
+            &["workers", &self.cfg.worker_id, "issues"],
+            &json!({ "snapshots": snapshots }),
+        )
+        .await?;
+        Ok(())
     }
 
     async fn fetch_catalog(&self, digest: &str) -> Result<FactoryConfig> {
@@ -1029,6 +1043,8 @@ async fn run_daemon(
         let mut plan_limits_telemetry = false;
         let mut coordinator_plan_limits_clock = false;
         let mut pending_plan_limits_probe: Vec<AgentCli> = Vec::new();
+        let mut pending_issues_repos: Vec<String> = Vec::new();
+        let mut issues_sync_job: Option<tokio::task::JoinHandle<()>> = None;
         let mut cached_plan_limits: Option<Vec<ProviderPlanLimits>> = None;
         let mut plan_limits_job: Option<tokio::task::JoinHandle<Vec<ProviderPlanLimits>>> = None;
         let mut next_plan_limits_probe = tokio::time::Instant::now();
@@ -1092,6 +1108,36 @@ async fn run_daemon(
                         }));
                     }
                 }
+                if issues_sync_job.as_ref().is_some_and(|j| j.is_finished())
+                    && let Some(job) = issues_sync_job.take()
+                {
+                    let _ = job.await;
+                }
+                if issues_sync_job.is_none() && !pending_issues_repos.is_empty() {
+                    let repo_targets: Vec<(String, factory_core::RepoConfig)> =
+                        std::mem::take(&mut pending_issues_repos)
+                            .into_iter()
+                            .filter_map(|name| {
+                                config.repos.get(&name).cloned().map(|cfg| (name, cfg))
+                            })
+                            .collect();
+                    if !repo_targets.is_empty() {
+                        let uploader = c.clone();
+                        issues_sync_job = Some(tokio::spawn(async move {
+                            let mut snapshots = Vec::with_capacity(repo_targets.len());
+                            for (name, repo_cfg) in repo_targets {
+                                if let Some(snap) =
+                                    crate::issues::fetch_repo_issues(&name, &repo_cfg).await
+                                {
+                                    snapshots.push(snap);
+                                }
+                            }
+                            if let Err(e) = uploader.upload_issues(&snapshots).await {
+                                tracing::warn!(%e, "worker issue snapshot upload failed");
+                            }
+                        }));
+                    }
+                }
                 let resources = if now >= next_sample {
                     next_sample =
                         now + Duration::from_secs(config.factory.heartbeat_interval_sec.into());
@@ -1124,6 +1170,13 @@ async fn run_daemon(
                         if installed.contains(&cli) && !pending_plan_limits_probe.contains(&cli) {
                             pending_plan_limits_probe.push(cli);
                         }
+                    }
+                }
+                for repo_name in beat.sync_issues_repos {
+                    if config.repos.contains_key(&repo_name)
+                        && !pending_issues_repos.contains(&repo_name)
+                    {
+                        pending_issues_repos.push(repo_name);
                     }
                 }
                 c.transcript_storage.store(
