@@ -622,6 +622,7 @@ async fn stacks_fail_closed_and_select_expected_tools() {
     write(p, "backend/pyproject.toml", "");
     let (steps, _) = crate::stacks::plan(p, true).unwrap();
     assert_eq!(steps.len(), 7);
+    assert_eq!(steps[0].args, ["fmt", "--all", "--check"]);
     assert_eq!(
         steps[1].args,
         [
