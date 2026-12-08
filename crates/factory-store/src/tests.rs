@@ -254,6 +254,7 @@ fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
             "ALTER TABLE turns DROP COLUMN cached_input_tokens;
          ALTER TABLE turns DROP COLUMN worker_id;
          ALTER TABLE runs DROP COLUMN cached_input_tokens;
+         DROP TABLE transcript_usage;
          UPDATE turns SET created_at = unixepoch() - 91 * 86400;",
         )
         .unwrap();
