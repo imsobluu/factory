@@ -32,7 +32,7 @@ function SettingsDialog({
   theme,
   onChangeTheme,
 }: SettingsModalProps) {
-  const { authToken, setAuthToken, runtimeToken, demoMode, setDemoMode, authRequired } = useFactory();
+  const { authToken, setAuthToken, runtimeToken, authRequired } = useFactory();
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
   const firstFieldRef = useRef<HTMLInputElement>(null);
@@ -350,13 +350,6 @@ function SettingsDialog({
                   })}
                 </div>
               </div>
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <p className="text-[12.5px] text-fg">Demo mode</p>
-                  <p className="text-[11.5px] text-fg-muted">Explore the console with sample runs and workers.</p>
-                </div>
-                <Switch checked={demoMode} onChange={setDemoMode} label="Demo mode" />
-              </div>
             </div>
             {isDesktop && env && (
               <p className="metric mt-3 text-[11px] text-fg-faint">
@@ -417,27 +410,6 @@ function SecondaryButton({ children, onClick, disabled }: { children: ReactNode;
       className="h-8 shrink-0 rounded-md border border-line-subtle px-3 text-[12.5px] font-medium text-fg-secondary transition-colors hover:border-line hover:bg-hover hover:text-fg disabled:opacity-35"
     >
       {children}
-    </button>
-  );
-}
-
-function Switch({ checked, onChange, label }: { checked: boolean; onChange: (value: boolean) => void; label: string }) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      onClick={() => onChange(!checked)}
-      className={`relative h-5 w-9 shrink-0 rounded-full border transition-colors ${
-        checked ? 'border-transparent bg-fg' : 'border-line bg-white/[0.06]'
-      }`}
-    >
-      <span
-        className={`absolute top-1/2 size-3.5 -translate-y-1/2 rounded-full transition-all ${
-          checked ? 'left-[18px] bg-canvas' : 'left-[2px] bg-fg-muted'
-        }`}
-      />
     </button>
   );
 }

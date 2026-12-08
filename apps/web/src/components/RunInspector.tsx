@@ -212,7 +212,7 @@ type ArtifactData = {
 };
 
 function Artifact({ runId, item }: { runId: string; item: EvidenceItem }) {
-  const { evidence, demoMode, authToken } = useFactory();
+  const { evidence, authToken } = useFactory();
   const fetchEvidence = useEffectEvent((signal: AbortSignal) => evidence(runId, item.filename, signal));
   const dialog = useRef<HTMLDialogElement>(null);
   const title = useId();
@@ -221,7 +221,7 @@ function Artifact({ runId, item }: { runId: string; item: EvidenceItem }) {
   const [error, setError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
   const media = (item.mime_type || item.media_type || '').toLowerCase();
-  const image = rasterImages.has(media) || (demoMode && media === 'image/svg+xml');
+  const image = rasterImages.has(media);
   const text = media.startsWith('text/') || media === 'application/json' || /\.(?:txt|log|json)$/i.test(item.filename);
   const shouldLoad = image || requested;
 
@@ -236,7 +236,7 @@ function Artifact({ runId, item }: { runId: string; item: EvidenceItem }) {
     async function load() {
       try {
         const blob = await fetchEvidence(signal);
-        const renderImage = rasterImages.has(blob.type) || (demoMode && blob.type === 'image/svg+xml');
+        const renderImage = rasterImages.has(blob.type);
         const preview = !renderImage && text ? await blob.slice(0, previewLimit).text() : null;
         if (signal.aborted) return;
         objectUrl = URL.createObjectURL(
@@ -259,7 +259,7 @@ function Artifact({ runId, item }: { runId: string; item: EvidenceItem }) {
       controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [shouldLoad, authToken, demoMode, text, retry]);
+  }, [shouldLoad, authToken, text, retry]);
 
   function openPreview() {
     setRequested(true);

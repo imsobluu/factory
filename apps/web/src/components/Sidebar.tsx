@@ -2,6 +2,7 @@ import {
   ArrowLeft,
   ChartNoAxesColumn,
   ChevronRight,
+  CircleDot,
   Command,
   FileCode2,
   FolderGit2,
@@ -50,7 +51,6 @@ const SSE_META: Record<SseStatus, { label: string; dot: string }> = {
   connecting: { label: 'Connecting', dot: 'dot-queued' },
   reconnecting: { label: 'Reconnecting', dot: 'dot-queued' },
   disconnected: { label: 'Offline', dot: 'dot-block' },
-  demo: { label: 'Demo data', dot: 'dot-running' },
 };
 
 function runDotClass(status: unknown) {
@@ -103,8 +103,6 @@ export function Sidebar({
     selectedRunId,
     selectRun,
     sseStatus,
-    demoMode,
-    setDemoMode,
     connectionError,
     authRequired,
   } = useFactory();
@@ -165,7 +163,7 @@ export function Sidebar({
   const recurringBlocks = (compactStats ?? globalStats)?.top_recurring_findings?.length ?? 0;
   const sse = authRequired
     ? { label: 'Auth required', dot: 'dot-queued' }
-    : connectionError && sseStatus !== 'demo'
+    : connectionError
       ? { label: 'Unreachable', dot: 'dot-block' }
       : SSE_META[sseStatus];
 
@@ -208,9 +206,6 @@ export function Sidebar({
             <span data-tauri-drag-region className="truncate text-[13px] font-normal tracking-tight text-fg-muted">
               Console
             </span>
-            {demoMode && (
-              <span data-tauri-drag-region className="badge badge-running ml-0.5 h-4! px-1.5! text-[9.5px]!">DEMO</span>
-            )}
           </button>
           <IconButton label="Collapse sidebar" onClick={onToggleCollapse}>
             <PanelLeftClose size={15} />
@@ -411,6 +406,12 @@ export function Sidebar({
               onClick={onOpenSettings}
             />
             <UtilityIcon
+              icon={<CircleDot size={15} />}
+              label="Issues"
+              active={activeView === 'issues'}
+              onClick={() => onChangeView('issues')}
+            />
+            <UtilityIcon
               icon={<Server size={15} />}
               label={`Fleet (${onlineWorkers} online)`}
               active={activeView === 'fleet'}
@@ -446,20 +447,6 @@ export function Sidebar({
                 <span className={`dot ${sse.dot}`} />
                 <span className="sr-only">{sse.label}</span>
               </span>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={demoMode}
-                onClick={() => setDemoMode(!demoMode)}
-                title={demoMode ? 'Exit demo mode' : 'Explore with demo data'}
-                className={`flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors ${
-                  demoMode
-                    ? 'bg-[var(--status-running-bg)] text-running'
-                    : 'text-fg-muted hover:bg-hover hover:text-fg-secondary'
-                }`}
-              >
-                Demo
-              </button>
             </div>
           </div>
         </div>

@@ -1,6 +1,6 @@
 import type {
   CancelResponse, ConfigCatalog, ConfigDiagnostic, ConfigValidation, EditableConfig, EnqueuePayload,
-  FindingsQuery, FindingsResponse, Health,
+  FindingsQuery, FindingsResponse, Health, IssueDetail, IssueListSort, IssueListState, IssuesResponse,
   PlanResponse, ProofPacket, RunDetail, RunsQuery, RunSummary, Stats, StatsQuery, Status, Worker,
   LimitsReport, UsageProvider, UsageReport, UsageWindow,
 } from '../types/factory';
@@ -136,6 +136,12 @@ export function createFactoryClient({ baseUrl = '', token }: FactoryClientOption
     limits: (signal?: AbortSignal) => json<LimitsReport>('/limits', { signal }),
     refreshLimits: (signal?: AbortSignal) =>
       json<{ ok: boolean; queued: number }>('/limits/refresh', { method: 'POST', signal }),
+    issues: (
+      filters: { state?: IssueListState; sort?: IssueListSort; repo?: string; refresh?: boolean } = {},
+      signal?: AbortSignal,
+    ) => json<IssuesResponse>(query('/issues', filters), { signal }),
+    issueDetail: (repo: string, number: number, signal?: AbortSignal) =>
+      json<IssueDetail>(`/issues/${encodeURIComponent(repo)}/${number}`, { signal }),
     findings: (filters: FindingsQuery = {}, signal?: AbortSignal) =>
       json<FindingsResponse>(query('/findings', filters), { signal }),
     events: (signal: AbortSignal) => request('/events/stream', { signal }, 'text/event-stream'),

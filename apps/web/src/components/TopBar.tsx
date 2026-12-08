@@ -173,6 +173,9 @@ export function TopBar({
             </span>
           )
         )}
+        {activeView === 'issues' && (
+          <span data-tauri-drag-region className="text-[13px] font-medium text-fg">Issues</span>
+        )}
         {activeView === 'fleet' && (
           <>
             <span data-tauri-drag-region className="text-[13px] font-medium text-fg">Fleet</span>

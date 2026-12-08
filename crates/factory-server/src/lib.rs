@@ -4,6 +4,7 @@ mod auth;
 mod config;
 mod holdouts;
 mod intake;
+mod issues;
 mod reaper;
 mod release;
 mod routes;
@@ -164,6 +165,7 @@ pub struct AppState {
     drain_file: Option<Arc<PathBuf>>,
     claim_gate: Arc<RwLock<()>>,
     plan_limits_clock: Arc<Mutex<PlanLimitsClock>>,
+    issues_cache: Arc<Mutex<issues::IssuesCache>>,
 }
 
 impl AppState {
@@ -197,6 +199,7 @@ impl AppState {
             drain_file: None,
             claim_gate: Arc::default(),
             plan_limits_clock: Arc::default(),
+            issues_cache: Arc::default(),
         }
     }
 
@@ -310,6 +313,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/limits", get(limits))
         .route("/api/v1/limits/refresh", post(refresh_limits))
         .route("/api/v1/findings", get(findings))
+        .route("/api/v1/issues", get(issues::list))
+        .route("/api/v1/issues/{repo}/{number}", get(issues::detail))
         .route("/api/v1/intake/{source}", post(intake::intake))
         .route("/api/v1/events/stream", get(event_stream))
         .layer(middleware::from_fn_with_state(state.clone(), auth::guard))

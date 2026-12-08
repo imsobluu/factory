@@ -6,13 +6,13 @@ import { ApiError, createFactoryClient, loadSessionToken, saveSessionToken } fro
 import type { FactoryClient, FactoryClientOptions } from '../api/client';
 import { connectEvents } from '../api/sse';
 import type { SseStatus } from '../api/sse';
-import { createDemoStore } from '../demo/demoStore';
 import { createRunCompletionTracker } from '../lib/desktop';
 import type { RunNotification } from '../lib/desktop';
 import { normalizeKey, statusMeta } from '../lib/format';
 import type {
-  ConfigCatalog, EnqueuePayload, Finding, Health, PlanResponse, ProofPacket,
-  RunDetail, RunSummary, Stats, Status, LimitsReport, UsageProvider, UsageReport, UsageWindow, Worker,
+  ConfigCatalog, EnqueuePayload, Finding, Health, IssueDetail, IssueListSort, IssueListState,
+  IssuesResponse, LimitsReport, PlanResponse, ProofPacket, RunDetail, RunSummary, Stats, Status,
+  UsageProvider, UsageReport, UsageWindow, Worker,
 } from '../types/factory';
 
 interface Filters {
@@ -48,9 +48,7 @@ const emptyDetail = { run: null, proof: null, error: null };
 type Detail = { run: RunDetail | null; proof: ProofPacket | null; error: string | null };
 
 interface FactoryState extends Dashboard {
-  demoMode: boolean;
   configEditorClient: FactoryClient | null;
-  setDemoMode: (value: boolean) => void;
   sseStatus: SseStatus;
   authToken: string;
   runtimeToken: boolean;
@@ -73,6 +71,11 @@ interface FactoryState extends Dashboard {
   loadLimits: (signal: AbortSignal) => Promise<LimitsReport>;
   refreshLimits: () => Promise<void>;
   limitsRevision: number;
+  loadIssues: (
+    filters: { state?: IssueListState; sort?: IssueListSort; repo?: string; refresh?: boolean },
+    signal: AbortSignal,
+  ) => Promise<IssuesResponse>;
+  loadIssueDetail: (repo: string, number: number, signal: AbortSignal) => Promise<IssueDetail>;
   plan: (payload: EnqueuePayload) => Promise<PlanResponse>;
   enqueue: (payload: EnqueuePayload) => Promise<RunSummary>;
   cancel: (id: string) => Promise<void>;
@@ -98,22 +101,30 @@ interface FactoryProviderProps extends FactoryClientOptions {
 
 export function FactoryProvider({ children, baseUrl, token, initialAuthToken, persistAuthToken, onRunComplete }: FactoryProviderProps) {
   const [authToken, setStoredToken] = useState(() => initialAuthToken ?? loadSessionToken());
-  const [demoMode, setDemo] = useState(false);
-  const demoRef = useRef<ReturnType<typeof createDemoStore> | null>(null);
   const client = useMemo(() => createFactoryClient({ baseUrl, token: token ?? authToken }), [baseUrl, token, authToken]);
   const completions = useMemo(
-    () => !demoMode && onRunComplete ? createRunCompletionTracker(onRunComplete) : null,
-    [client, demoMode, onRunComplete],
+    () => onRunComplete ? createRunCompletionTracker(onRunComplete) : null,
+    [client, onRunComplete],
   );
-  const demo = demoMode ? demoRef.current : null;
   const loadUsage = useCallback(async (window: UsageWindow, provider: UsageProvider, signal: AbortSignal) =>
-    demo ? demo.usage(window, provider) : client.usage(window, signal, provider), [client, demo]);
+    client.usage(window, signal, provider), [client]);
   const loadLimits = useCallback(async (signal: AbortSignal) =>
-    demo ? demo.limits() : client.limits(signal), [client, demo]);
+    client.limits(signal), [client]);
   const refreshLimits = useCallback(async () => {
-    if (!demo) await client.refreshLimits();
+    await client.refreshLimits();
     setFleetRevision((n) => n + 1);
-  }, [client, demo]);
+  }, [client]);
+  const loadIssues = useCallback(
+    async (
+      filters: { state?: IssueListState; sort?: IssueListSort; repo?: string; refresh?: boolean },
+      signal: AbortSignal,
+    ) => client.issues(filters, signal),
+    [client],
+  );
+  const loadIssueDetail = useCallback(
+    async (repo: string, number: number, signal: AbortSignal) => client.issueDetail(repo, number, signal),
+    [client],
+  );
   const [filters, setFilters] = useState<Filters>({ repo: '', status: '', search: '' });
   const [compactFilters, setCompactFilters] = useState<CompactFilters>({ repo: '', days: 30 });
   const [live, setLive] = useState({ client, data: emptyDashboard });
@@ -123,9 +134,9 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
   const [revision, setRevision] = useState(0);
   const [fleetRevision, setFleetRevision] = useState(0);
   const [detailRevision, setDetailRevision] = useState(0);
-  const [selection, setSelection] = useState<{ live: string | null; demo: string | null }>(() => ({
-    live: new URLSearchParams(globalThis.location?.hash.slice(1)).get('run'), demo: null,
-  }));
+  const [selection, setSelection] = useState<string | null>(() =>
+    new URLSearchParams(globalThis.location?.hash.slice(1)).get('run'),
+  );
   const [detail, setDetail] = useState<{ client: FactoryClient; id: string; value: Detail }>();
   const [loadingDetail, setLoadingDetail] = useState(false);
   const scope = useRef<AbortController | null>(null);
@@ -134,7 +145,7 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
     const controller = new AbortController();
     scope.current = controller;
     return () => controller.abort();
-  }, [client, demoMode]);
+  }, [client]);
 
   const refresh = useCallback(() => {
     setRevision((value) => value + 1);
@@ -142,8 +153,6 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
   }, []);
 
   useEffect(() => {
-    if (demoMode) return;
-
     let timer: ReturnType<typeof setTimeout> | undefined;
     let fullRefresh = false;
     let syncAfterOpening = false;
@@ -177,12 +186,11 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
       clearInterval(poll);
       clearTimeout(timer);
     };
-  }, [client, completions, demoMode, refresh]);
+  }, [client, completions, refresh]);
 
   const { repo } = filters;
   const { repo: compactRepo, days } = compactFilters;
   useEffect(() => {
-    if (demoMode) return;
     const controller = new AbortController();
     const { signal } = controller;
     const scopedStats = Boolean(compactRepo) || days !== 30;
@@ -222,10 +230,9 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
       });
     });
     return () => controller.abort();
-  }, [client, completions, demoMode, repo, compactRepo, days, revision]);
+  }, [client, completions, repo, compactRepo, days, revision]);
 
   useEffect(() => {
-    if (demoMode) return;
     const controller = new AbortController();
     const { signal } = controller;
     void Promise.allSettled([client.status(false, signal), client.workers(signal)]).then(([status, workers]) => {
@@ -243,22 +250,13 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
       });
     });
     return () => controller.abort();
-  }, [client, demoMode, revision, fleetRevision]);
+  }, [client, revision, fleetRevision]);
 
-  let dashboard = live.client === client ? live.data : emptyDashboard;
-  if (demo) {
-    const globalStats = demo.stats();
-    dashboard = {
-      ...emptyDashboard,
-      health: demo.health, config: demo.config, status: demo.status(), workers: demo.workers(),
-      runs: demo.runs(), globalStats, compactStats: demo.stats(compactFilters),
-      findings: demo.findings({ ...compactFilters, severity: 'BLOCK' }).findings,
-    };
-  }
-  const selectedRunId = selection[demoMode ? 'demo' : 'live'] ?? dashboard.runs[0]?.run_id ?? null;
+  const dashboard = live.client === client ? live.data : emptyDashboard;
+  const selectedRunId = selection ?? dashboard.runs[0]?.run_id ?? null;
 
   useEffect(() => {
-    if (!selectedRunId || demoMode) return;
+    if (!selectedRunId) return;
     if (globalThis.location && globalThis.history) {
       const hash = `#run=${encodeURIComponent(selectedRunId)}`;
       if (globalThis.location.hash !== hash) globalThis.history.replaceState(null, '', hash);
@@ -280,13 +278,9 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
         setLoadingDetail(false);
       });
     return () => controller.abort();
-  }, [client, demoMode, selectedRunId, detailRevision]);
+  }, [client, selectedRunId, detailRevision]);
 
-  const demoRun = demo && selectedRunId && dashboard.runs.some((run) => run.run_id === selectedRunId)
-    ? demo.run(selectedRunId) : null;
-  const selected = demo
-    ? { run: demoRun, proof: demoRun ? demo.proof(demoRun.run_id) : null, error: selectedRunId && !demoRun ? 'Demo run not found' : null }
-    : detail?.client === client && detail.id === selectedRunId ? detail.value : emptyDetail;
+  const selected = detail?.client === client && detail.id === selectedRunId ? detail.value : emptyDetail;
   const selectedRun = selected.run ?? dashboard.runs.find((run) => run.run_id === selectedRunId) ?? null;
   const search = filters.search.trim().toLowerCase();
   const filteredRuns = dashboard.runs.filter((run) => {
@@ -297,19 +291,13 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
         .join(' ').toLowerCase().includes(search));
   });
 
-  const selectRun = (id: string | null) =>
-    setSelection((previous) => ({ ...previous, [demoMode ? 'demo' : 'live']: id }));
+  const selectRun = (id: string | null) => setSelection(id);
 
   return (
     <FactoryContext.Provider value={{
       ...dashboard,
-      demoMode,
-      configEditorClient: demoMode ? null : client,
-      setDemoMode(value) {
-        if (value) demoRef.current ??= createDemoStore();
-        setDemo(value);
-      },
-      sseStatus: demoMode ? 'demo' : connection.client === client ? connection.status : 'connecting',
+      configEditorClient: client,
+      sseStatus: connection.client === client ? connection.status : 'connecting',
       authToken: token ?? authToken,
       runtimeToken: token !== undefined,
       async setAuthToken(value) {
@@ -322,7 +310,7 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
       selectedRunId, selectRun, selectedRun, selectedDetail: selected.run,
       selectedProof: selected.proof ?? (selectedRun?.proof_packet ? { ...selectedRun.proof_packet, finalized: true } : null),
       selectedRunError: selected.error,
-      selectedRunLoading: !demoMode && Boolean(selectedRunId &&
+      selectedRunLoading: Boolean(selectedRunId &&
         (loadingDetail || detail?.client !== client || detail.id !== selectedRunId)),
       refresh,
       usageRevision: revision,
@@ -330,12 +318,14 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
       loadLimits,
       refreshLimits,
       limitsRevision: revision + fleetRevision,
+      loadIssues,
+      loadIssueDetail,
       async plan(payload) {
-        return demo ? demo.plan(payload) : client.plan(payload, scope.current?.signal);
+        return client.plan(payload, scope.current?.signal);
       },
       async enqueue(payload) {
         const signal = scope.current?.signal;
-        const run = demo ? demo.enqueue(payload) : await client.enqueue(payload, signal);
+        const run = await client.enqueue(payload, signal);
         if (!signal?.aborted) {
           selectRun(run.run_id);
           refresh();
@@ -344,13 +334,11 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
       },
       async cancel(id) {
         const signal = scope.current?.signal;
-        if (demo) demo.cancel(id);
-        else await client.cancel(id, signal);
+        await client.cancel(id, signal);
         if (!signal?.aborted) refresh();
       },
-      evidence: (id, filename, signal) => demo
-        ? demo.evidence(id, filename)
-        : client.evidence(id, filename, signal ?? scope.current?.signal),
+      evidence: (id, filename, signal) =>
+        client.evidence(id, filename, signal ?? scope.current?.signal),
     }}>
       {children}
     </FactoryContext.Provider>

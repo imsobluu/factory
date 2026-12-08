@@ -192,36 +192,36 @@ test('authenticated SSE handles split CRLF and UTF-8 and aborts cleanly', { time
   }
 });
 
-test('demo keeps run, proof, fleet and findings coherent across actions', async () => {
-  const { createDemoStore } = await vite.ssrLoadModule('/src/demo/demoStore.ts');
-  const demo = createDemoStore();
-  assert.equal(demo.runs().length, 4);
-  assert.equal(demo.status().active_runs, 1);
-  assert.equal(demo.findings({ severity: 'BLOCK' }).findings.length, 2);
+test('issues client carries state, sort and repo filters and renders IssuesView', async (t) => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { createFactoryClient } = await vite.ssrLoadModule('/src/api/client.ts');
+  const { FactoryProvider } = await vite.ssrLoadModule('/src/store/FactoryContext.tsx');
+  const { IssuesView } = await vite.ssrLoadModule('/src/components/IssuesView.tsx');
+  const fixture = {
+    fetched_at: 1_796_700_000,
+    trackers: [{ tracker: 'github', host: 'github.com', repo_count: 1, configured: true }],
+    issues: [],
+    errors: [],
+  };
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(fixture));
+  const controller = new AbortController();
+  const client = createFactoryClient({ baseUrl: 'http://127.0.0.1:8787/', token: 'fixture-token' });
+  assert.deepEqual(
+    await client.issues({ state: 'open', sort: 'updated', repo: 'factory' }, controller.signal),
+    fixture,
+  );
+  assert.match(String(fetch.mock.calls[0].arguments[0]), /\/api\/v1\/issues\?state=open&sort=updated&repo=factory$/);
 
-  const active = demo.runs().find((run) => run.status === 'running');
-  demo.cancel(active.run_id);
-  assert.equal(demo.status().active_runs, 0);
-  assert.equal(demo.workers().some((worker) => worker.active_run_id === active.run_id), false);
-  assert.equal(demo.proof(active.run_id).status, 'interrupted');
-
-  const payload = { repo: 'factory', blueprint: 'feature', issue: 19 };
-  const plan = demo.plan(payload);
-  assert.equal(plan.task, 'Resolve issue #19');
-  assert.equal(demo.runs().length, 4);
-  const created = demo.enqueue(payload);
-  assert.equal(demo.runs()[0].run_id, created.run_id);
-  assert.equal(demo.status().queued_runs, 2);
-  assert.equal(demo.proof(created.run_id).finalized, false);
-  demo.cancel(created.run_id);
-  assert.equal(demo.run(created.run_id).events.at(-1).kind, 'cancelled');
-  assert.equal(demo.status().queued_runs, 1);
-  assert.throws(() => demo.cancel(created.run_id), { status: 409 });
-
-  const artifact = demo.proof('run_01jfd8factory01').holdout.evidence[0];
-  const blob = await demo.evidence('run_01jfd8factory01', artifact.filename);
-  assert.equal(blob.type, 'image/svg+xml');
-  assert.match(await blob.text(), /<svg/);
+  const html = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    { baseUrl: 'http://127.0.0.1:8787/', token: 'fixture-token' },
+    createElement(IssuesView, { onRunIssue: () => {}, onSelectRun: () => {} }),
+  ));
+  assert.match(html, />Issues</);
+  assert.match(html, /Search issues/);
+  assert.match(html, />Open</);
+  assert.match(html, />Closed</);
 });
 
 test('usage and limits requests carry filtering, authentication and cancellation', async (t) => {
@@ -347,46 +347,146 @@ test('usage tabs switch between cost, tokens and limits with active shortcuts', 
 test('usage renders ranked breakdowns and provider-filtered charts, including empty selections', async () => {
   const { createElement } = await import('react');
   const { renderToStaticMarkup } = await import('react-dom/server');
-  const { createDemoStore } = await vite.ssrLoadModule('/src/demo/demoStore.ts');
   const { UsageDashboard } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
-  const demo = createDemoStore();
-  const report = demo.usage('24h');
-  const render = (metric, provider = '') => renderToStaticMarkup(createElement(UsageDashboard, {
-    report: provider ? demo.usage('24h', provider) : report, metric, provider,
+  const baseTs = 1_796_700_000;
+  const report = {
+    window: '24h',
+    bucket_seconds: 3600,
+    totals: {
+      total_usd: 1.27,
+      cache_savings_usd: 0.14,
+      fast_usd: 0,
+      ultrafast_usd: 0,
+      input_tokens: 40000,
+      cached_input_tokens: 27000,
+      cache_write_tokens: 1000,
+      output_tokens: 6000,
+      cache_hit_rate_pct: 67.5,
+      run_count: 3,
+      turn_count: 5,
+    },
+    buckets: [
+      {
+        start_at: baseTs - 3600,
+        total_usd: 0.52,
+        input_tokens: 18000,
+        cached_input_tokens: 12000,
+        output_tokens: 2500,
+        turn_count: 2,
+        cost_by_provider: { codex: 0.52 },
+        tokens_by_provider: { codex: 20500 },
+      },
+      {
+        start_at: baseTs,
+        total_usd: 0.75,
+        input_tokens: 22000,
+        cached_input_tokens: 15000,
+        output_tokens: 3500,
+        turn_count: 3,
+        cost_by_provider: { claude: 0.75 },
+        tokens_by_provider: { claude: 25500 },
+      },
+    ],
+    breakdowns: {
+      provider: [
+        { name: 'claude', total_usd: 0.75, cache_savings_usd: 0.09, input_tokens: 22000, cached_input_tokens: 15000, cache_write_tokens: 1000, output_tokens: 3500, turn_count: 3, run_count: 2 },
+        { name: 'codex', total_usd: 0.52, cache_savings_usd: 0.05, input_tokens: 18000, cached_input_tokens: 12000, cache_write_tokens: 0, output_tokens: 2500, turn_count: 2, run_count: 1 },
+      ],
+      model: [
+        { name: 'claude-sonnet-4-6', provider: 'claude', total_usd: 0.75, cache_savings_usd: 0.09, input_tokens: 22000, cached_input_tokens: 15000, cache_write_tokens: 1000, output_tokens: 3500, turn_count: 3, run_count: 2 },
+        { name: 'gpt-5.4', provider: 'codex', total_usd: 0.52, cache_savings_usd: 0.05, input_tokens: 18000, cached_input_tokens: 12000, cache_write_tokens: 0, output_tokens: 2500, turn_count: 2, run_count: 1 },
+      ],
+      repo: [{ name: 'factory', total_usd: 1.27, input_tokens: 40000, cached_input_tokens: 27000, output_tokens: 6000, turn_count: 5, run_count: 3 }],
+      worker: [{ name: 'macbook-pro', total_usd: 1.27, input_tokens: 40000, cached_input_tokens: 27000, output_tokens: 6000, turn_count: 5, run_count: 3 }],
+    },
+  };
+  const claudeOnly = {
+    ...report,
+    totals: { ...report.totals, total_usd: 0.75, turn_count: 3, run_count: 2 },
+    buckets: report.buckets.map((b) => ({
+      ...b,
+      total_usd: b.cost_by_provider.claude ?? 0,
+      cost_by_provider: b.cost_by_provider.claude ? { claude: b.cost_by_provider.claude } : {},
+      tokens_by_provider: b.tokens_by_provider.claude ? { claude: b.tokens_by_provider.claude } : {},
+    })),
+    breakdowns: { ...report.breakdowns, provider: [report.breakdowns.provider[0]], model: [report.breakdowns.model[0]] },
+  };
+  const emptyReport = {
+    ...report,
+    totals: { ...report.totals, total_usd: 0, input_tokens: 0, cached_input_tokens: 0, cache_write_tokens: 0, output_tokens: 0, turn_count: 0, run_count: 0 },
+    buckets: [],
+    breakdowns: { provider: [], model: [], repo: [], worker: [] },
+  };
+  const render = (r, metric, provider = '') => renderToStaticMarkup(createElement(UsageDashboard, {
+    report: r, metric, provider,
   }));
-  assert.equal(report.totals.cached_input_tokens, 27000);
-  assert.equal(report.totals.run_count, 3);
-  assert.equal(report.buckets.reduce((total, row) => total + row.turn_count, 0), report.totals.turn_count);
-  const cost = render('cost');
+  const cost = render(report, 'cost');
   assert.match(cost, /API estimate/);
   assert.match(cost, /\$1\.27/);
   assert.match(cost, /Hourly cost/);
   assert.match(cost, /<svg.*<line.*<path/);
-  const filtered = demo.usage('24h', 'claude');
-  assert.ok(filtered.totals.turn_count > 0 && filtered.totals.turn_count < report.totals.turn_count);
-  assert.deepEqual(filtered.breakdowns.provider.map(({ name }) => name), ['claude']);
-  assert.ok(filtered.buckets.every(({ cost_by_provider }) => Object.keys(cost_by_provider).every((id) => id === 'claude')));
-  assert.doesNotMatch(render('cost', 'claude'), />Codex<|>Antigravity</);
+  assert.doesNotMatch(render(claudeOnly, 'cost', 'claude'), />Codex<|>Antigravity</);
 
-  const tokens = render('tokens');
+  const tokens = render(report, 'tokens');
   assert.match(tokens, /Hourly processed tokens/);
   assert.match(tokens, /Tokens by type/);
   assert.match(tokens, /Cache read/);
+  assert.match(tokens, /Cache write/);
   assert.match(tokens, /Cache savings/);
   assert.match(tokens, /aria-label="Usage breakdown"/);
   assert.match(tokens, /<th[^>]*>Model<\/th>/);
   assert.match(tokens, /aria-label="[^"]+ GMT, [^"]+ tokens"/);
-  assert.match(render('tokens', 'antigravity'), /No turns were recorded for this selection/);
+  assert.match(render(emptyReport, 'tokens', 'antigravity'), /No turns were recorded for this selection/);
 });
 
 test('limits dashboard renders live-account and budget states and handles an empty fleet', async () => {
   const { createElement } = await import('react');
   const { renderToStaticMarkup } = await import('react-dom/server');
-  const { createDemoStore } = await vite.ssrLoadModule('/src/demo/demoStore.ts');
   const { LimitsDashboard } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
-  const demo = createDemoStore();
-  const report = demo.limits();
-  report.active_runs[0].cap_usd = 2;
+  const sampledAt = 1_796_700_000;
+  const agyPlan = {
+    provider: 'antigravity',
+    account_id: 'acct_0123456789abcdef',
+    plan_type: null,
+    checked_at: sampledAt - 10,
+    windows: [
+      { id: 'gemini-5h', kind: 'session', label: 'Gemini Models · 5-hour', used_percent: 0, window_duration_mins: 300, resets_at: null },
+      { id: 'gemini-weekly', kind: 'weekly', label: 'Gemini Models · Weekly', used_percent: 12.5, window_duration_mins: 10080, resets_at: sampledAt + 300000 },
+    ],
+    error: null,
+  };
+  const report = {
+    sampled_at: sampledAt,
+    providers: { codex: { active: 1, standby: 0, cooldown: 0 }, claude: { active: 1, standby: 0, cooldown: 0 }, antigravity: { active: 1, standby: 0, cooldown: 0 } },
+    workers: [
+      {
+        worker_id: 'worker-1',
+        label: 'macbook-pro',
+        accounts: [],
+        plan_limits: [
+          {
+            provider: 'codex',
+            account_id: 'acct_codex_1',
+            plan_type: 'prolite',
+            checked_at: sampledAt - 10,
+            windows: [{ id: 'primary', kind: 'weekly', label: 'Weekly', used_percent: 26, window_duration_mins: 10080, resets_at: sampledAt + 200000 }],
+            error: null,
+          },
+          {
+            provider: 'claude',
+            account_id: 'acct_claude_1',
+            plan_type: 'enterprise',
+            checked_at: sampledAt - 10,
+            windows: [{ id: 'five_hour', kind: 'session', label: 'Session', used_percent: 42, window_duration_mins: 300, resets_at: sampledAt + 9000 }],
+            error: null,
+          },
+          agyPlan,
+        ],
+      },
+    ],
+    active_runs: [{ run_id: 'run_1', repo: 'factory', worker_id: 'worker-1', spent_usd: 0.4, cap_usd: 2 }],
+    burn: { cost_24h_usd: 1.2, cost_7d_usd: 4.5 },
+  };
   const render = (props) => renderToStaticMarkup(createElement(LimitsDashboard, props));
   const limits = render({ report });
   assert.match(limits, /aria-label="Connected plan limits"/);
@@ -394,8 +494,7 @@ test('limits dashboard renders live-account and budget states and handles an emp
   assert.match(limits, /enterprise/);
   assert.match(limits, /74% left/);
   assert.match(limits, /Gemini Models · Weekly/);
-  // Duplicate Antigravity account on a second worker with drifting 5h reset_time should deduplicate into one row.
-  const agyPlan = report.workers[0].plan_limits.find((p) => p.provider === 'antigravity');
+  // Duplicate Antigravity account on a second worker with matching account_id deduplicates into one row.
   const dupReport = {
     ...report,
     workers: [

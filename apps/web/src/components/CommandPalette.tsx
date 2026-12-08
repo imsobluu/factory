@@ -1,5 +1,5 @@
 import {
-  ChartNoAxesColumn, CornerDownLeft, FlaskConical, Layers, Monitor, Moon, Plus, RotateCw, Search, Server, Settings, Sun,
+  ChartNoAxesColumn, CircleDot, CornerDownLeft, Layers, Monitor, Moon, Plus, RotateCw, Search, Server, Settings, Sun,
 } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
@@ -68,7 +68,7 @@ function PaletteDialog({
   theme,
   onChangeTheme,
 }: CommandPaletteProps) {
-  const { runs, demoMode, setDemoMode, refresh } = useFactory();
+  const { runs, refresh } = useFactory();
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -93,6 +93,11 @@ function PaletteDialog({
         id: 'new-run', group: 'Actions', label: 'New Run', hint: 'Start a blueprint run',
         keywords: 'new run create start enqueue task', icon: <Plus size={14} />,
         trailing: <span className="kbd">⌘N</span>, run: act(onOpenNewRun),
+      },
+      {
+        id: 'view-issues', group: 'Actions', label: 'Go to Issues', hint: 'GitHub & GitLab issues',
+        keywords: 'issues bugs github gitlab tracker go view', icon: <CircleDot size={14} />,
+        run: act(() => onChangeView('issues')),
       },
       {
         id: 'view-fleet', group: 'Actions', label: 'Go to Fleet', hint: 'Workers & capacity',
@@ -133,12 +138,6 @@ function PaletteDialog({
         run: act(() => onChangeTheme('system')),
       },
       {
-        id: 'toggle-demo', group: 'Actions', label: demoMode ? 'Exit Demo Mode' : 'Enter Demo Mode',
-        hint: demoMode ? 'Back to live coordinator' : 'Explore with sample data',
-        keywords: 'demo mode toggle sample data', icon: <FlaskConical size={14} />,
-        run: act(() => setDemoMode(!demoMode)),
-      },
-      {
         id: 'settings', group: 'Actions', label: 'Settings', hint: 'Token, theme & coordinator',
         keywords: 'settings preferences token auth coordinator url theme', icon: <Settings size={14} />,
         run: act(onOpenSettings),
@@ -170,7 +169,7 @@ function PaletteDialog({
       };
     });
     return [...actions, ...runItems];
-  }, [runs, demoMode, setDemoMode, refresh, onClose, onSelectRun, onChangeView, onOpenNewRun, onOpenSettings, theme, onChangeTheme]);
+  }, [runs, refresh, onClose, onSelectRun, onChangeView, onOpenNewRun, onOpenSettings, theme, onChangeTheme]);
 
   const filtered = useMemo(() => {
     const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);

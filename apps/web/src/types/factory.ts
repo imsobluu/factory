@@ -33,7 +33,7 @@ export interface ConfigCatalog {
   etag: string | null;
 }
 
-export type ActiveView = 'runs' | 'fleet' | 'compaction' | 'usage' | 'config';
+export type ActiveView = 'runs' | 'issues' | 'fleet' | 'compaction' | 'usage' | 'config';
 
 export interface EditableConfig extends ConfigCatalog {
   writable: boolean;
@@ -276,6 +276,72 @@ export interface LimitsReport {
   burn: { cost_24h_usd: number; cost_7d_usd: number };
 }
 
+export type IssueListState = 'open' | 'closed' | 'all';
+export type IssueListSort = 'updated' | 'created';
+export type IssueTrackerKind = 'github' | 'gitlab';
+
+export interface IssueActor {
+  login: string;
+  avatar_url: string | null;
+}
+
+export interface IssueLabel {
+  name: string;
+  color: string | null;
+}
+
+export interface IssueItem {
+  repo: string;
+  tracker: IssueTrackerKind;
+  host: string;
+  scope: string;
+  number: number;
+  display_key: string;
+  title: string;
+  state: 'open' | 'closed';
+  url: string;
+  author: IssueActor | null;
+  assignees: IssueActor[];
+  labels: IssueLabel[];
+  comment_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IssueTrackerSummary {
+  tracker: IssueTrackerKind;
+  host: string;
+  repo_count: number;
+  configured: boolean;
+}
+
+export interface IssueRepoError {
+  repo: string;
+  tracker: IssueTrackerKind;
+  host: string;
+  message: string;
+}
+
+export interface IssuesResponse {
+  fetched_at: number;
+  trackers: IssueTrackerSummary[];
+  issues: IssueItem[];
+  errors: IssueRepoError[];
+}
+
+export interface IssueComment {
+  id: string;
+  author: IssueActor | null;
+  body: string;
+  created_at: string;
+  url: string | null;
+}
+
+export interface IssueDetail extends IssueItem {
+  body: string;
+  comments: IssueComment[];
+}
+
 export interface RunSummary extends PlanResponse, Usage {
   status: RunStatus;
   phase: RunPhase;
@@ -366,8 +432,6 @@ export interface EvidenceItem {
   mime_type?: string;
   size_bytes?: number;
   caption?: string;
-  demo_data_url?: string;
-  demo_text?: string;
 }
 
 export interface ProofPacketBody {

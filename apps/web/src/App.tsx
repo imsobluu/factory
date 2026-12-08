@@ -1,9 +1,10 @@
-import { AlertTriangle, KeyRound, Sparkles } from 'lucide-react';
+import { AlertTriangle, KeyRound } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { CommandPalette } from './components/CommandPalette';
 import { CompactionView } from './components/CompactionView';
 import { ConfigView } from './components/ConfigView';
 import { FleetView } from './components/FleetView';
+import { IssuesView } from './components/IssuesView';
 import { NewRunComposer } from './components/NewRunComposer';
 import { RunInspector } from './components/RunInspector';
 import { RunThreadView } from './components/RunThreadView';
@@ -31,6 +32,7 @@ import type { ActiveView, BlueprintKind, RiskTier, UsageTab } from './types/fact
 
 interface ComposerDraft {
   repo?: string;
+  issue?: number;
   blueprint?: BlueprintKind;
   task?: string;
   riskTier?: RiskTier;
@@ -79,8 +81,6 @@ function WorkspaceShell({
   const {
     authRequired,
     connectionError,
-    demoMode,
-    setDemoMode,
     status,
     filteredRuns,
     selectedRunId,
@@ -116,9 +116,9 @@ function WorkspaceShell({
     return () => media.removeEventListener('change', onChange);
   }, [theme]);
 
-  const active = demoMode ? 0 : status?.active_runs ?? 0;
-  const queued = demoMode ? 0 : status?.queued_runs ?? 0;
-  const onlineWorkers = demoMode ? 0 : status?.workers_online ?? 0;
+  const active = status?.active_runs ?? 0;
+  const queued = status?.queued_runs ?? 0;
+  const onlineWorkers = status?.workers_online ?? 0;
   useEffect(() => {
     if (isDesktop) void updateTrayStatus(active, queued, onlineWorkers).catch(() => {});
   }, [isDesktop, active, queued, onlineWorkers]);
@@ -252,7 +252,7 @@ function WorkspaceShell({
     settingsOpen,
   ]);
 
-  const showBanner = !demoMode && (authRequired || Boolean(connectionError));
+  const showBanner = authRequired || Boolean(connectionError);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-canvas text-fg">
@@ -305,14 +305,6 @@ function WorkspaceShell({
               >
                 {authRequired ? 'Configure Token' : 'Connection Settings'}
               </button>
-              <button
-                type="button"
-                onClick={() => setDemoMode(true)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-line-subtle bg-canvas px-2.5 py-1 text-xs font-medium text-fg-secondary transition-colors hover:bg-hover hover:text-fg"
-              >
-                <Sparkles size={12} aria-hidden="true" />
-                Try Demo Mode
-              </button>
             </div>
           </div>
         )}
@@ -323,6 +315,12 @@ function WorkspaceShell({
               <RunThreadView
                 onOpenNewRun={() => openNewRun(null)}
                 onJumpToCompaction={handleJumpToCompaction}
+              />
+            )}
+            {activeView === 'issues' && (
+              <IssuesView
+                onRunIssue={(draft) => openNewRun(draft)}
+                onSelectRun={handleSelectRunFromPalette}
               />
             )}
             {activeView === 'fleet' && (

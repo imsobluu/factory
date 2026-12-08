@@ -15,7 +15,7 @@ import type { AgentCli, BlueprintKind, EnqueuePayload, PlanResponse, RiskTier } 
 export interface NewRunComposerProps {
   open: boolean;
   onClose: () => void;
-  initialDraft?: { repo?: string; blueprint?: BlueprintKind; task?: string; riskTier?: RiskTier } | null;
+  initialDraft?: { repo?: string; issue?: number; blueprint?: BlueprintKind; task?: string; riskTier?: RiskTier } | null;
   onEnqueued?: (runId: string) => void;
 }
 
@@ -63,7 +63,7 @@ function ComposerDialog({ initialDraft, onClose, onEnqueued }: Omit<NewRunCompos
   const minimumRisk = repoDefaults?.risk_tier;
   const riskTier = minimumRisk && (!riskOverride || riskOverride < minimumRisk) ? minimumRisk : riskOverride ?? 't1';
   const [tags, setTags] = useState<string>();
-  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(Boolean(initialDraft?.issue));
   const [preview, setPreview] = useState<PlanResponse | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState<'plan' | 'enqueue' | null>(null);
@@ -298,7 +298,13 @@ function ComposerDialog({ initialDraft, onClose, onEnqueued }: Omit<NewRunCompos
             <div className="grid gap-3 rounded-lg border border-line-subtle bg-canvas/60 p-3 sm:grid-cols-2">
               <label className="grid gap-1 text-xs text-fg-muted">
                 <span>Issue / MR #</span>
-                <input name="issue" className={fieldInput} placeholder="#123" maxLength={256} />
+                <input
+                  name="issue"
+                  defaultValue={initialDraft?.issue ? String(initialDraft.issue) : undefined}
+                  className={fieldInput}
+                  placeholder="#123"
+                  maxLength={256}
+                />
               </label>
               <label className="grid gap-1 text-xs text-fg-muted">
                 <span>Required worker tags</span>

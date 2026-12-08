@@ -1,7 +1,7 @@
 import type { FactoryClient } from './client';
 import type { StreamEvent } from '../types/factory';
 
-export type SseStatus = 'connecting' | 'live' | 'reconnecting' | 'disconnected' | 'demo';
+export type SseStatus = 'connecting' | 'live' | 'reconnecting' | 'disconnected';
 
 export function connectEvents(
   client: FactoryClient,
