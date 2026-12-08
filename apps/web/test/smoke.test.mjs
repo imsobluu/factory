@@ -395,6 +395,29 @@ test('limits dashboard renders live-account and budget states and handles an emp
   assert.match(limits, /enterprise/);
   assert.match(limits, /74% left/);
   assert.match(limits, /Gemini Models · Weekly/);
+  // Duplicate Antigravity account on a second worker with drifting 5h reset_time should deduplicate into one row.
+  const agyPlan = report.workers[0].plan_limits.find((p) => p.provider === 'antigravity');
+  const dupReport = {
+    ...report,
+    workers: [
+      ...report.workers,
+      {
+        worker_id: 'worker-dup',
+        label: 'oracle-arm64',
+        accounts: [],
+        plan_limits: [{
+          ...agyPlan,
+          checked_at: agyPlan.checked_at + 15,
+          windows: agyPlan.windows.map((w) =>
+            w.id === 'gemini-5h' ? { ...w, resets_at: agyPlan.checked_at + 18015 } : { ...w, resets_at: w.resets_at + 30 },
+          ),
+        }],
+      },
+    ],
+  };
+  const deduped = render({ report: dupReport });
+  assert.equal(deduped.match(/>Gemini Models · Weekly</g)?.length, 1);
+  assert.match(deduped, /\+ 1 more/);
   assert.match(limits, /24 hours.*7 days/);
   for (const provider of ['Codex', 'Claude', 'Antigravity']) assert.match(limits, new RegExp(`${provider} accounts`));
   assert.match(limits, /Proxy API Key.*Active.*Requests remaining/);

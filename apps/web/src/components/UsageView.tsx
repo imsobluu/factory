@@ -623,23 +623,38 @@ interface GroupedPlan {
   workers: string[];
 }
 
+function samePlanSnapshot(a: ProviderPlanLimits, b: ProviderPlanLimits): boolean {
+  if (a.provider !== b.provider || a.plan_type !== b.plan_type) return false;
+  if (a.windows.length !== b.windows.length) return false;
+  for (let i = 0; i < a.windows.length; i++) {
+    const wa = a.windows[i];
+    const wb = b.windows[i];
+    if (wa.id !== wb.id) return false;
+    if (Math.abs(wa.used_percent - wb.used_percent) > 2) return false;
+    // Untouched rolling windows (e.g. Antigravity 5-hour at 0% used) report reset_time ≈ now + 5h,
+    // which drifts by probe time across workers even for the exact same account.
+    const bothUntouched = wa.used_percent < 0.5 && wb.used_percent < 0.5;
+    if (!bothUntouched) {
+      if (wa.resets_at !== null && wb.resets_at !== null) {
+        if (Math.abs(wa.resets_at - wb.resets_at) > 600) return false;
+      } else if (wa.resets_at !== wb.resets_at) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 function ConnectedPlans({ report, elapsed }: { report: LimitsReport; elapsed: number }) {
   const nowSec = report.sampled_at + elapsed;
   const byProvider = new Map<typeof providers[number]['id'], GroupedPlan[]>();
   for (const worker of report.workers) {
     for (const plan of worker.plan_limits ?? []) {
       const list = byProvider.get(plan.provider) ?? [];
-      const key = JSON.stringify([
-        plan.plan_type,
-        plan.windows.map((w) => [w.id, Math.round(w.used_percent), w.resets_at]),
-      ]);
-      const existing = list.find((entry) =>
-        JSON.stringify([
-          entry.plan.plan_type,
-          entry.plan.windows.map((w) => [w.id, Math.round(w.used_percent), w.resets_at]),
-        ]) === key);
+      const existing = list.find((entry) => samePlanSnapshot(entry.plan, plan));
       if (existing) {
         if (!existing.workers.includes(worker.label)) existing.workers.push(worker.label);
+        if (plan.checked_at > existing.plan.checked_at) existing.plan = plan;
       } else {
         list.push({ plan, workers: [worker.label] });
       }
