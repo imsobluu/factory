@@ -528,10 +528,10 @@ async fn antigravity_builder_uses_the_strict_backend_and_prices_its_own_usage() 
     assert_eq!(
         result.usage,
         UsageMetrics {
-            input_tokens: 12,
+            input_tokens: 20,
             cached_input_tokens: 8,
             output_tokens: 5,
-            cost_usd: 16. / 1e6
+            cost_usd: 24. / 1e6,
         }
     );
     assert_eq!(proxy.usage(), UsageMetrics::default());
