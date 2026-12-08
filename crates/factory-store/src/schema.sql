@@ -62,3 +62,24 @@ CREATE TABLE IF NOT EXISTS intake_dedupe (
     occurrences INTEGER NOT NULL DEFAULT 1, last_run_id TEXT REFERENCES runs,
     actionability_score INTEGER NOT NULL CHECK(actionability_score BETWEEN 0 AND 100)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS transcript_usage (
+    turn_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs,
+    repo TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    cli TEXT NOT NULL,
+    model TEXT NOT NULL,
+    effort TEXT,
+    cost_usd REAL NOT NULL DEFAULT 0 CHECK(cost_usd>=0),
+    cache_savings_usd REAL NOT NULL DEFAULT 0 CHECK(cache_savings_usd>=0),
+    fast_usd REAL NOT NULL DEFAULT 0 CHECK(fast_usd>=0),
+    ultrafast_usd REAL NOT NULL DEFAULT 0 CHECK(ultrafast_usd>=0),
+    input_tokens INTEGER NOT NULL DEFAULT 0 CHECK(input_tokens>=0),
+    cached_input_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cached_input_tokens BETWEEN 0 AND input_tokens),
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cache_write_tokens>=0),
+    output_tokens INTEGER NOT NULL DEFAULT 0 CHECK(output_tokens>=0),
+    transcript_sha256 TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT(unixepoch())
+) STRICT;
+CREATE INDEX IF NOT EXISTS transcript_usage_created ON transcript_usage(created_at);
+CREATE INDEX IF NOT EXISTS transcript_usage_run ON transcript_usage(run_id);

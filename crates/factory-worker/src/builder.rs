@@ -32,6 +32,7 @@ pub struct BuilderTurnResult {
     pub effort: Option<String>,
     pub launched: bool,
     pub quota_limited: bool,
+    pub transcript: Option<(&'static str, String)>,
 }
 
 pub(crate) fn base_env() -> BTreeMap<String, String> {
@@ -121,6 +122,7 @@ pub(crate) async fn run_builder_turn_with_auth(
             effort: opts.effort.map(str::to_owned),
             launched: false,
             quota_limited: false,
+            transcript: None,
         });
     }
     if (direct || opts.spec.policy.mode == SandboxMode::Strict)
@@ -168,9 +170,8 @@ pub(crate) async fn run_builder_turn_with_auth(
     }
     let wt = &spec.worktree;
     let (program, mut args) = match opts.cli {
-        AgentCli::Codex => (
-            "codex",
-            vec![
+        AgentCli::Codex => {
+            let mut codex_args = vec![
                 "exec",
                 "-C",
                 wt.to_str()
@@ -180,12 +181,13 @@ pub(crate) async fn run_builder_turn_with_auth(
                 } else {
                     "--dangerously-bypass-approvals-and-sandbox"
                 },
-                "--ephemeral",
-                "--json",
-                "--color",
-                "never",
-            ],
-        ),
+            ];
+            if auth.is_none() {
+                codex_args.push("--ephemeral");
+            }
+            codex_args.extend(["--json", "--color", "never"]);
+            ("codex", codex_args)
+        }
         AgentCli::Claude => (
             "claude",
             vec![
@@ -294,12 +296,14 @@ pub(crate) async fn run_builder_turn_with_auth(
     };
     let mut message = String::new();
     let mut settings = CliTelemetry::default();
+    let cached_default = crate::plan_limits::cached_default_model(opts.cli);
     let resolve = |settings: &mut CliTelemetry| {
         if settings.model.as_deref() == Some("unknown") {
             settings.model = None;
         }
         settings.fill_settings(proxy_model.as_deref(), proxy_effort.as_deref());
         settings.fill_settings(model, effort);
+        settings.fill_settings(cached_default.as_deref(), None);
     };
     let quota_limited;
     let proxy_quota = || {
@@ -329,7 +333,18 @@ pub(crate) async fn run_builder_turn_with_auth(
                     {
                         message.push_str(&stdout);
                     }
-                    (codex_cli_telemetry(&stdout, &stderr), true)
+                    let mut t = codex_cli_telemetry(&stdout, &stderr);
+                    let rollout_raw = auth.and_then(|_| env.get("CODEX_HOME")).and_then(|home| {
+                        factory_verify::read_codex_session_transcript(Path::new(home))
+                    });
+                    if let Some(raw) = rollout_raw {
+                        let rollout = codex_rollout_telemetry(&raw);
+                        t.fill_settings(rollout.model.as_deref(), rollout.effort.as_deref());
+                        t.transcript = Some(("jsonl", raw));
+                    } else if !stdout.trim().is_empty() {
+                        t.transcript = Some(("jsonl", stdout.as_ref().to_owned()));
+                    }
+                    (t, true)
                 }
                 AgentCli::Claude => {
                     let (result, mut telemetry, valid) = claude_output(&stdout);
@@ -343,14 +358,20 @@ pub(crate) async fn run_builder_turn_with_auth(
                         telemetry.fill_settings(legacy.model.as_deref(), legacy.effort.as_deref());
                         telemetry.usage = telemetry.usage.or(legacy.usage);
                     }
+                    if !stdout.trim().is_empty() {
+                        telemetry.transcript = Some(("json", stdout.as_ref().to_owned()));
+                    }
                     (telemetry, valid)
                 }
                 AgentCli::Antigravity => {
                     match serde_json::from_slice::<AntigravityEnvelope>(&out.stdout) {
                         Ok(envelope) => {
                             let valid = envelope.is_success() && envelope.has_valid_usage();
-                            let telemetry = envelope.telemetry();
+                            let mut telemetry = envelope.telemetry();
                             message = envelope.error.unwrap_or(envelope.response);
+                            if !stdout.trim().is_empty() {
+                                telemetry.transcript = Some(("json", stdout.as_ref().to_owned()));
+                            }
                             (telemetry, valid)
                         }
                         Err(_) => (CliTelemetry::default(), false),
@@ -399,6 +420,7 @@ pub(crate) async fn run_builder_turn_with_auth(
     };
     let mut model = settings.model.unwrap_or_else(|| "unknown".into());
     let mut effort = settings.effort;
+    let mut transcript = settings.transcript;
     for k in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "FACTORY_PROXY_NONCE"] {
         if let Some(secret) = env.get(k).filter(|s| !s.is_empty()) {
             log = log.replace(secret, "[redacted]");
@@ -406,6 +428,9 @@ pub(crate) async fn run_builder_turn_with_auth(
             model = model.replace(secret, "[redacted]");
             if let Some(effort) = &mut effort {
                 *effort = effort.replace(secret, "[redacted]");
+            }
+            if let Some((_, raw)) = &mut transcript {
+                *raw = raw.replace(secret, "[redacted]");
             }
         }
     }
@@ -418,6 +443,7 @@ pub(crate) async fn run_builder_turn_with_auth(
         last_message: message.trim().chars().take(16384).collect(),
         launched: true,
         quota_limited,
+        transcript,
     })
 }
 

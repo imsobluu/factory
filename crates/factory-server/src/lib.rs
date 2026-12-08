@@ -202,12 +202,20 @@ pub fn build_router(state: AppState) -> Router {
                 upload_evidence.layer(DefaultBodyLimit::max(routes::MAX_EVIDENCE_BYTES as usize)),
             ),
         )
+        .route(
+            "/api/v1/runs/{run_id}/transcripts/{filename}",
+            get(transcript).put(
+                upload_transcript
+                    .layer(DefaultBodyLimit::max(routes::MAX_TRANSCRIPT_BYTES as usize)),
+            ),
+        )
         .route("/api/v1/runs/{run_id}/events", post(append_event))
         .route("/api/v1/runs/{run_id}/turns", post(append_turn))
         .route("/api/v1/runs/{run_id}/complete", post(complete))
         .route("/api/v1/runs/{run_id}/cancel", post(cancel))
         .route("/api/v1/stats", get(stats))
         .route("/api/v1/usage", get(usage))
+        .route("/api/v1/usage/rescan", post(rescan_usage))
         .route("/api/v1/limits", get(limits))
         .route("/api/v1/findings", get(findings))
         .route("/api/v1/intake/{source}", post(intake::intake))

@@ -1,12 +1,13 @@
-import { Gauge, TrendingDown, TrendingUp } from 'lucide-react';
-import { Fragment, useEffect, useId, useState } from 'react';
-import type { CSSProperties } from 'react';
+import { Check, ChevronDown, Gauge, TrendingDown, TrendingUp, X } from 'lucide-react';
+import { Fragment, useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { formatTokens, formatUsd } from '../lib/format';
 import { useFactory } from '../store/FactoryContext';
 import type {
-  AccountTelemetry, LimitsReport, PlanUsageWindow, ProviderPlanLimits, RateLimit, UsageGroup, UsageMetric,
+  AgentCli, LimitsReport, PlanUsageWindow, ProviderPlanLimits, UsageGroup, UsageMetric,
   UsageProvider, UsageReport, UsageTab, UsageTotals, UsageWindow,
 } from '../types/factory';
+import { ProviderIcon } from './ProviderIcon';
 
 const windows: UsageWindow[] = ['24h', '7d', '30d', '90d'];
 export const usageTabs = [
@@ -22,22 +23,34 @@ const providers = [
   { id: 'antigravity', label: 'Antigravity', color: '#8c7bd1' },
 ] as const;
 
+const ink = (percent: number) =>
+  `color-mix(in oklab, var(--text-primary) ${percent}%, var(--bg-canvas))`;
+
 const tokenSeries = [
-  { label: 'Uncached input', color: 'var(--text-primary)' },
-  { label: 'Cached input', color: '#4d9f8a' },
-  { label: 'Output', color: '#8c7bd1' },
+  { label: 'Input', color: ink(60) },
+  { label: 'Cache read', color: ink(30) },
+  { label: 'Cache write', color: ink(72) },
+  { label: 'Output', color: ink(100) },
 ] as const;
 
-const choice = 'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-fg-secondary transition-colors hover:text-fg aria-pressed:bg-elevated aria-pressed:text-fg';
+const speedSeries = [
+  { label: 'Standard', color: ink(34) },
+  { label: 'Fast', color: ink(66) },
+  { label: 'Ultrafast', color: ink(100) },
+] as const;
+
+const segmentedGroup = 'inline-flex items-center gap-0.5 rounded-lg bg-input p-0.5';
+const choice = 'inline-flex h-6 min-w-0 items-center justify-center rounded-md px-2.5 text-xs font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg aria-pressed:bg-active aria-pressed:text-fg aria-pressed:shadow-xs';
 const fullNumber = new Intl.NumberFormat();
 const exactUsd = new Intl.NumberFormat(undefined, {
   style: 'currency', currency: 'USD', maximumFractionDigits: 14,
 });
 const shortDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
+const shortHour = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' });
 
 const VIEW_WIDTH = 960;
-const VIEW_HEIGHT = 240;
-const PLOT_TOP = 10;
+const VIEW_HEIGHT = 260;
+const PLOT_TOP = 8;
 const TICK_COUNT = 4;
 
 interface Point {
@@ -141,7 +154,10 @@ function valueToY(value: number, max: number): number {
 }
 
 function tokenSplit(row: UsageTotals) {
-  return [Math.max(0, row.input_tokens - row.cached_input_tokens), row.cached_input_tokens, row.output_tokens];
+  const cacheRead = row.cached_input_tokens;
+  const cacheWrite = Math.min(row.cache_write_tokens ?? 0, Math.max(0, row.input_tokens - cacheRead));
+  const uncachedInput = Math.max(0, row.input_tokens - cacheRead - cacheWrite);
+  return [uncachedInput, cacheRead, cacheWrite, row.output_tokens] as const;
 }
 
 function metricValue(row: UsageTotals, metric: UsageMetric) {
@@ -167,6 +183,7 @@ function ShareBar({
   segments: readonly { label: string; value: number; color: string }[];
   format: (value: number) => string;
 }) {
+  const [hovered, setHovered] = useState<string | null>(null);
   const visible = segments.filter((segment) => segment.value > 0);
   const total = visible.reduce((sum, segment) => sum + segment.value, 0);
   if (total <= 0) return null;
@@ -174,21 +191,35 @@ function ShareBar({
   return (
     <div className="flex min-w-0 flex-col gap-2.5">
       <h3 className="text-sm font-medium text-fg">{label}</h3>
-      <div aria-hidden="true" className="flex h-2 gap-0.5">
-        {visible.map((segment) => (
-          <div
-            key={segment.label}
-            title={`${segment.label} · ${format(segment.value)} · ${(100 * segment.value / total).toFixed(1)}%`}
-            className="h-full min-w-1 rounded-xs first:rounded-l-full last:rounded-r-full"
-            style={{ flex: `${segment.value} 1 0`, backgroundColor: segment.color }}
-          />
-        ))}
+      <div aria-hidden="true" className="relative flex h-2 gap-0.5">
+        {visible.map((segment) => {
+          const pct = (100 * segment.value) / total;
+          return (
+            <div
+              key={segment.label}
+              onMouseEnter={() => setHovered(segment.label)}
+              onMouseLeave={() => setHovered((cur) => (cur === segment.label ? null : cur))}
+              className="relative h-full min-w-1 rounded-xs first:rounded-l-full last:rounded-r-full"
+              style={{ flex: `${segment.value} 1 0`, backgroundColor: segment.color }}
+            >
+              {hovered === segment.label && (
+                <div
+                  role="tooltip"
+                  className="animate-pop-in pointer-events-none absolute bottom-full left-1/2 z-40 mb-2 w-max -translate-x-1/2 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[11.5px] whitespace-nowrap text-fg shadow-[var(--shadow-pop)]"
+                >
+                  {segment.label} · <span className="tnum">{format(segment.value)}</span> · <span className="tnum">{pct.toFixed(1)}%</span>
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
       <ul aria-label={label} className="flex flex-wrap gap-x-4 gap-y-1 text-xs">
         {visible.map((segment) => (
           <li key={segment.label} className="flex items-center gap-1.5">
             <span aria-hidden="true" className="size-2 rounded-xs" style={{ backgroundColor: segment.color }} />
-            <span className="text-fg-secondary">{segment.label} {format(segment.value)}</span>
+            <span className="text-fg-muted">{segment.label}</span>{' '}
+            <span className="tnum text-fg">{format(segment.value)}</span>
           </li>
         ))}
       </ul>
@@ -196,53 +227,67 @@ function ShareBar({
   );
 }
 
+function bucketProviderValue(
+  bucket: UsageReport['buckets'][number],
+  providerId: typeof providers[number]['id'],
+  metric: UsageMetric,
+  selectedProvider: UsageProvider,
+  fallbackSingleProvider: string | null,
+): number {
+  if (metric === 'cost') {
+    return bucket.cost_by_provider?.[providerId] ?? (selectedProvider === providerId ? bucket.total_usd : 0);
+  }
+  if (bucket.tokens_by_provider && Object.keys(bucket.tokens_by_provider).length > 0) {
+    return bucket.tokens_by_provider[providerId] ?? 0;
+  }
+  const bucketTokens = bucket.input_tokens + bucket.output_tokens;
+  if (bucketTokens <= 0) return 0;
+  if (selectedProvider === providerId || fallbackSingleProvider === providerId) return bucketTokens;
+  if (bucket.cost_by_provider && bucket.total_usd > 0) {
+    const share = (bucket.cost_by_provider[providerId] ?? 0) / bucket.total_usd;
+    return Math.round(bucketTokens * share);
+  }
+  return 0;
+}
+
 function UsageChart({ report, metric, provider }: { report: UsageReport; metric: UsageMetric; provider: UsageProvider }) {
-  const gradientPrefix = useId();
   const [pinned, setPinned] = useState<number>();
   const [hovered, setHovered] = useState<number>();
   const [focused, setFocused] = useState<number>();
   const { buckets, bucket_seconds } = report;
   const count = buckets.length;
+  const hourly = bucket_seconds === 3600;
 
-  const series = metric === 'tokens'
-    ? tokenSeries.map((item) => ({ id: item.label, label: item.label, color: item.color }))
-    : [
-        ...providers.map((p) => ({ id: p.id as string, label: p.label, color: p.color })),
-        { id: 'other', label: 'Other', color: 'var(--text-secondary)' },
-      ];
+  const providersWithData = new Set(
+    report.breakdowns.provider
+      .filter((row) => metricValue(row, metric) > 0 && row.name)
+      .map((row) => row.name as string),
+  );
+  const fallbackSingleProvider = providersWithData.size === 1 ? ([...providersWithData][0] ?? null) : null;
 
-  const values = buckets.map((bucket) => {
-    if (metric === 'tokens') return tokenSplit(bucket);
-    const costs = providers.map(({ id }) => bucket.cost_by_provider?.[id] ?? (provider === id ? bucket.total_usd : 0));
-    const remainder = bucket.total_usd - costs.reduce((sum, cost) => sum + cost, 0);
-    return [...costs, remainder > bucket.total_usd * 1e-12 ? remainder : 0];
-  });
+  const activeProviders = providers.filter(({ id }) =>
+    provider ? id === provider : providersWithData.size === 0 ? true : providersWithData.has(id),
+  );
 
-  const activeSeriesIndices = series
-    .map((_, index) => index)
-    .filter((index) =>
-      metric === 'tokens'
-        ? true
-        : index < providers.length
-          ? !provider || providers[index].id === provider
-          : values.some((row) => row[index] > 0),
-    );
+  const values = buckets.map((bucket) =>
+    activeProviders.map(({ id }) => bucketProviderValue(bucket, id, metric, provider, fallbackSingleProvider)),
+  );
 
   const peak = values.reduce(
-    (max, row) => activeSeriesIndices.reduce((inner, idx) => Math.max(inner, row[idx] ?? 0), max),
+    (max, row) => row.reduce((inner, val) => Math.max(inner, val), max),
     0,
   );
   const scale = niceScale(peak, TICK_COUNT, metric === 'tokens' ? 1 : 0.01);
   const stepX = count < 2 ? 0 : VIEW_WIDTH / (count - 1);
 
-  const seriesPaths = activeSeriesIndices
-    .map((index) => {
+  const seriesPaths = activeProviders
+    .map((item, index) => {
       const total = values.reduce((sum, row) => sum + (row[index] ?? 0), 0);
       const pts: Point[] = count === 1
-        ? [{ x: 0, y: valueToY(values[0][index] ?? 0, scale.max) }, { x: VIEW_WIDTH, y: valueToY(values[0][index] ?? 0, scale.max) }]
+        ? [{ x: 0, y: valueToY(values[0]?.[index] ?? 0, scale.max) }, { x: VIEW_WIDTH, y: valueToY(values[0]?.[index] ?? 0, scale.max) }]
         : values.map((row, bucketIdx) => ({ x: bucketIdx * stepX, y: valueToY(row[index] ?? 0, scale.max) }));
       const line = curvePath(smoothCurve(pts));
-      return { index, item: series[index], total, line, area: areaPath(line), pts };
+      return { item, total, line, area: areaPath(line) };
     })
     .filter((entry) => entry.total > 0)
     .sort((a, b) => b.total - a.total);
@@ -250,115 +295,120 @@ function UsageChart({ report, metric, provider }: { report: UsageReport; metric:
   const active = buckets.findIndex(({ start_at }) => start_at === (hovered ?? focused ?? pinned));
   const exact = metric === 'cost' ? exactUsd : fullNumber;
   const timestamp = (start: number) => new Date(start * 1000).toUTCString();
-  const yTicks = [...scale.ticks].reverse();
+  const formatAxisPeriod = (start: number) => (hourly ? shortHour : shortDate).format(start * 1000);
+  const heading = hourly
+    ? (metric === 'tokens' ? 'Hourly processed tokens' : 'Hourly cost')
+    : (metric === 'tokens' ? 'Daily processed tokens' : 'Daily cost');
 
   return (
-    <section aria-label="Usage over time" className="flex min-w-0 flex-col gap-3">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h2 className="text-sm font-medium text-fg">{metric === 'cost' ? 'Estimated cost over time' : 'Tokens over time'}</h2>
-        <span className="text-xs text-fg-secondary">{bucket_seconds === 3600 ? 'Hourly' : 'Daily'} · UTC</span>
-      </div>
-      <div className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3">
-        <div aria-hidden="true" className="tnum -my-1.5 flex flex-col justify-between text-right text-[11px] leading-3 text-fg-secondary">
-          {yTicks.map((tick) => <span key={tick}>{displayValue(tick, metric)}</span>)}
-        </div>
-        <div className="relative h-56 sm:h-60">
-          <svg
-            viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
-            preserveAspectRatio="none"
-            aria-hidden="true"
-            className="absolute inset-0 h-full w-full overflow-visible"
-          >
-            <defs>
-              {seriesPaths.map(({ index, item }) => (
-                <linearGradient key={index} id={`${gradientPrefix}-${index}`} x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor={item.color} stopOpacity="0.24" />
-                  <stop offset="100%" stopColor={item.color} stopOpacity="0" />
-                </linearGradient>
-              ))}
-            </defs>
-            {scale.ticks.map((tick) => {
-              const y = valueToY(tick, scale.max);
-              return (
-                <line
-                  key={tick}
-                  x1="0"
-                  x2={VIEW_WIDTH}
-                  y1={y}
-                  y2={y}
-                  stroke="var(--border-subtle)"
-                  vectorEffect="non-scaling-stroke"
-                />
-              );
-            })}
-            {seriesPaths.map(({ index, item, line, area }) => (
-              <g key={index}>
-                {area && <path d={area} fill={`url(#${gradientPrefix}-${index})`} />}
-                {line && (
-                  <path
-                    d={line}
-                    fill="none"
-                    stroke={item.color}
-                    strokeWidth="1.75"
-                    vectorEffect="non-scaling-stroke"
-                  />
-                )}
-              </g>
-            ))}
-            {active >= 0 && count > 0 && (
-              <line
-                x1={count === 1 ? VIEW_WIDTH / 2 : active * stepX}
-                x2={count === 1 ? VIEW_WIDTH / 2 : active * stepX}
-                y1={PLOT_TOP}
-                y2={VIEW_HEIGHT}
-                stroke="var(--border-default)"
-                strokeDasharray="3 3"
-                vectorEffect="non-scaling-stroke"
-              />
-            )}
-          </svg>
-          <div className="absolute inset-0 flex">
-            {buckets.map(({ start_at }, index) => (
-              <button
-                key={start_at}
-                type="button"
-                aria-pressed={pinned === start_at}
-                aria-label={`${timestamp(start_at)}, ${exact.format(metricValue(buckets[index], metric))}${metric === 'tokens' ? ' tokens' : ''}`}
-                className="min-w-0 flex-1 focus-visible:bg-fg/5 focus-visible:z-10"
-                onPointerEnter={() => setHovered(start_at)}
-                onPointerLeave={() => setHovered(undefined)}
-                onFocus={() => setFocused(start_at)}
-                onBlur={() => setFocused(undefined)}
-                onClick={() => setPinned(pinned === start_at ? undefined : start_at)}
-              />
+    <section aria-label={heading} className="flex min-w-0 flex-col gap-3">
+      <h2 className="text-sm font-medium text-fg">{heading}</h2>
+      <div className="flex flex-col gap-1">
+        <div className="flex gap-2">
+          <div aria-hidden="true" className="relative h-56 w-14 shrink-0">
+            {scale.max > 0 && scale.ticks.map((tick) => (
+              <span
+                key={tick}
+                className="tnum absolute right-0 -translate-y-1/2 text-[10px] text-fg-muted"
+                style={{ top: `${(valueToY(tick, scale.max) / VIEW_HEIGHT) * 100}%` }}
+              >
+                {tick === 0 ? '0' : displayValue(tick, metric)}
+              </span>
             ))}
           </div>
-          {active >= 0 && (
-            <div
-              role="status"
-              className="pointer-events-none absolute top-2 z-10 min-w-44 max-w-full rounded-xl border border-line bg-elevated/95 px-3 py-2.5 text-xs shadow-[var(--shadow-pop)] backdrop-blur-md"
-              style={{ left: `clamp(0px, calc(${(active + 0.5) / count * 100}% - 7rem), max(0px, calc(100% - 14rem)))` }}
+          <div className="relative h-56 flex-1">
+            <svg
+              viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
+              preserveAspectRatio="none"
+              aria-hidden="true"
+              className="h-full w-full"
             >
-              <p className="mb-1.5 text-fg-secondary">{timestamp(buckets[active].start_at)}</p>
-              {activeSeriesIndices.map((i) => (metric === 'tokens' || values[active][i] > 0) && (
-                <div key={series[i].label} className="tnum flex items-center justify-between gap-4 py-0.5">
-                  <span className="inline-flex items-center gap-1.5 text-fg-secondary">
-                    <Dot color={series[i].color} />{series[i].label}
-                  </span>
-                  <span className="text-fg">{exact.format(values[active][i])}</span>
-                </div>
+              {scale.ticks.map((tick) => {
+                const y = valueToY(tick, scale.max);
+                return (
+                  <line
+                    key={tick}
+                    x1="0"
+                    x2={VIEW_WIDTH}
+                    y1={y}
+                    y2={y}
+                    stroke="var(--border-subtle)"
+                    strokeWidth="1"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                );
+              })}
+              {seriesPaths.map(({ item, area }) => area && (
+                <path key={`${item.id}-area`} d={area} fill={item.color} fillOpacity="0.12" />
               ))}
-              <div className="tnum mt-1.5 flex items-center justify-between gap-4 border-t border-line-subtle pt-1.5 font-medium text-fg">
-                <span className="text-fg-secondary">Total</span>
-                <span>{exact.format(metricValue(buckets[active], metric))}{metric === 'tokens' ? ' tokens' : ''}</span>
-              </div>
+              {seriesPaths.map(({ item, line }) => line && (
+                <path
+                  key={`${item.id}-line`}
+                  d={line}
+                  fill="none"
+                  stroke={item.color}
+                  strokeWidth="2"
+                  vectorEffect="non-scaling-stroke"
+                />
+              ))}
+              {active >= 0 && count > 0 && (
+                <line
+                  x1={count === 1 ? VIEW_WIDTH / 2 : active * stepX}
+                  x2={count === 1 ? VIEW_WIDTH / 2 : active * stepX}
+                  y1={PLOT_TOP}
+                  y2={VIEW_HEIGHT}
+                  stroke="currentColor"
+                  strokeWidth="1"
+                  className="text-fg-muted"
+                  vectorEffect="non-scaling-stroke"
+                />
+              )}
+            </svg>
+            <div className="absolute inset-0 flex">
+              {buckets.map(({ start_at }, index) => (
+                <button
+                  key={start_at}
+                  type="button"
+                  aria-pressed={pinned === start_at}
+                  aria-label={`${timestamp(start_at)}, ${exact.format(metricValue(buckets[index], metric))}${metric === 'tokens' ? ' tokens' : ''}`}
+                  className="min-w-0 flex-1 focus-visible:z-10 focus-visible:bg-fg/5"
+                  onPointerEnter={() => setHovered(start_at)}
+                  onPointerLeave={() => setHovered(undefined)}
+                  onFocus={() => setFocused(start_at)}
+                  onBlur={() => setFocused(undefined)}
+                  onClick={() => setPinned(pinned === start_at ? undefined : start_at)}
+                />
+              ))}
             </div>
-          )}
+            {active >= 0 && (
+              <div
+                role="status"
+                className="animate-pop-in pointer-events-none absolute top-2 z-10 min-w-40 max-w-full rounded-lg border border-line bg-surface px-2.5 py-2 text-xs shadow-[var(--shadow-pop)]"
+                style={{ left: `clamp(0px, calc(${(active + 0.5) / count * 100}% - 5rem), max(0px, calc(100% - 11rem)))` }}
+              >
+                <div className="mb-1 text-fg-muted">{formatAxisPeriod(buckets[active].start_at)}</div>
+                {activeProviders.map((item, idx) => (
+                  <div key={item.id} className="tnum flex items-center justify-between gap-3 py-0.5">
+                    <span className="flex items-center gap-1.5 text-fg-muted">
+                      <ProviderIcon provider={item.id} className="size-3" />
+                      {item.label}
+                    </span>
+                    <span className="text-fg">{displayValue(values[active]?.[idx] ?? 0, metric)}</span>
+                  </div>
+                ))}
+                <div className="tnum mt-1 flex items-center justify-between gap-3 border-t border-line-subtle pt-1">
+                  <span className="text-fg-muted">Total</span>
+                  <span className="text-fg">{displayValue(metricValue(buckets[active], metric), metric)}</span>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
-        <div className="col-start-2 mt-2 flex justify-between gap-3 text-[11px] text-fg-secondary">
+        <div aria-hidden="true" className="flex justify-between pl-16 text-[10px] text-fg-muted uppercase">
           {count > 0 && <>
-            <span>{shortDate.format(buckets[0].start_at * 1000)}</span>
-            <span>{shortDate.format(buckets[count - 1].start_at * 1000)}</span>
+            <span>{formatAxisPeriod(buckets[0].start_at)}</span>
+            <span>{formatAxisPeriod(buckets[Math.floor(count / 2)].start_at)}</span>
+            <span>{formatAxisPeriod(buckets[count - 1].start_at)}</span>
           </>}
         </div>
       </div>
@@ -366,163 +416,454 @@ function UsageChart({ report, metric, provider }: { report: UsageReport; metric:
   );
 }
 
-function Breakdown({ label, rows, metric, total }: { label: string; rows: UsageGroup[]; metric: UsageMetric; total: number }) {
+type BreakdownTab = 'model' | 'time' | 'repo' | 'worker';
+
+function BreakdownTable({
+  label,
+  rows,
+  metric,
+  total,
+  onSelectRow,
+}: {
+  label: string;
+  rows: UsageGroup[];
+  metric: UsageMetric;
+  total: number;
+  onSelectRow?: (row: UsageGroup) => void;
+}) {
   const sorted = [...rows].sort((a, b) => metricValue(b, metric) - metricValue(a, metric));
+  const peak = sorted.reduce((max, row) => Math.max(max, metricValue(row, metric)), 0);
   return (
-    <section className="flex min-w-0 flex-col gap-2">
-      <h2 className="text-sm font-medium text-fg">{label}</h2>
-      {sorted.length === 0 && <p className="py-2 text-xs text-fg-secondary">No usage recorded</p>}
-      <ul className="divide-y divide-line-subtle border-t border-line-subtle">
-        {sorted.map((row) => {
-          const share = total ? 100 * metricValue(row, metric) / total : 0;
-          const provider = providers.find(({ id }) => id === (row.provider ?? row.name));
-          return (
-            <li key={JSON.stringify([row.provider, row.name])} className="tnum grid gap-2 py-3 text-xs">
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex min-w-0 items-center gap-2 font-medium text-fg">
-                  {provider && <Dot color={provider.color} />}
-                  <span className="break-all">{label === 'Provider' && provider ? provider.label : row.name ?? 'Unknown'}</span>
-                </div>
-                <span className="shrink-0 font-semibold text-fg">{displayValue(row.total_usd, 'cost')}</span>
-              </div>
-              <progress
-                aria-label={`${row.name ?? 'Unknown'} share of ${metric}`}
-                value={share}
-                max={100}
-                className="usage-meter h-1 w-full"
-                style={{ '--usage-meter-fill': provider?.color } as CSSProperties}
-              />
-              <div className="flex flex-wrap gap-x-3 gap-y-1 text-fg-secondary">
-                <span className="text-fg">{share.toFixed(1)}% share</span>
-                <span>{row.cache_hit_rate_pct.toFixed(1)}% cache hit</span>
-                <span>{fullNumber.format(metricValue(row, 'tokens'))} tokens</span>
-                <span>{fullNumber.format(row.turn_count)} turns</span>
-              </div>
-            </li>
-          );
-        })}
-      </ul>
-    </section>
+    <table className="w-full text-sm">
+      <thead>
+        <tr className="border-b border-line text-right text-xs text-fg-muted">
+          <th className="py-2 pr-3 pl-2 text-left font-normal">#</th>
+          <th className="w-full py-2 text-left font-normal">{label}</th>
+          <th className="py-2 pl-6 font-normal">Cost</th>
+          <th className="hidden py-2 pl-6 font-normal sm:table-cell">Share</th>
+          <th className="py-2 pr-2 pl-6 font-normal">Tokens</th>
+        </tr>
+      </thead>
+      <tbody>
+        {sorted.length === 0 ? (
+          <tr>
+            <td colSpan={5} className="py-6 text-center text-fg-muted">
+              No activity in this window.
+            </td>
+          </tr>
+        ) : (
+          sorted.map((row, index) => {
+            const value = metricValue(row, metric);
+            const hasBar = value > 0 && peak > 0;
+            const share = total > 0 ? (100 * value) / total : 0;
+            const provider = providers.find(({ id }) => id === (row.provider ?? row.name));
+            return (
+              <tr
+                key={JSON.stringify([row.provider, row.name, index])}
+                onClick={onSelectRow ? () => onSelectRow(row) : undefined}
+                className={`tnum border-b border-line-subtle text-right whitespace-nowrap text-fg-muted transition-colors hover:bg-hover ${
+                  onSelectRow ? 'cursor-pointer' : ''
+                }`}
+              >
+                <td className="py-2.5 pr-3 pl-2 text-left text-xs">{index + 1}</td>
+                <td className="py-2.5 text-left whitespace-normal">
+                  {onSelectRow ? (
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onSelectRow(row);
+                      }}
+                      className={`flex items-center gap-2 text-left text-fg outline-none focus-visible:underline ${hasBar ? '' : 'py-1'}`}
+                    >
+                      {provider && <ProviderIcon provider={provider.id} className="size-3.5" />}
+                      <span className="break-all">{row.name ?? 'Unknown'}</span>
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-2 text-fg">
+                      {provider && <ProviderIcon provider={provider.id} className="size-3.5" />}
+                      <span className="break-all">{row.name ?? 'Unknown'}</span>
+                    </div>
+                  )}
+                  {hasBar && (
+                    <div aria-hidden="true" className="mt-1.5 h-0.5 max-w-48">
+                      <div
+                        className="h-full rounded-full"
+                        style={{
+                          width: `max(0.5rem, ${(value / peak) * 100}%)`,
+                          backgroundColor: provider?.color ?? 'var(--text-primary)',
+                        }}
+                      />
+                    </div>
+                  )}
+                </td>
+                <td className="py-2.5 pl-6 text-fg">{displayValue(row.total_usd, 'cost')}</td>
+                <td className="hidden py-2.5 pl-6 sm:table-cell">{share.toFixed(1)}%</td>
+                <td className="py-2.5 pr-2 pl-6">{formatTokens(metricValue(row, 'tokens'))}</td>
+              </tr>
+            );
+          })
+        )}
+      </tbody>
+    </table>
+  );
+}
+
+function TimeBreakdownTable({
+  report,
+  metric,
+  provider,
+}: {
+  report: UsageReport;
+  metric: UsageMetric;
+  provider: UsageProvider;
+}) {
+  const hourly = report.bucket_seconds === 3600;
+  const activeProviders = providers.filter(({ id }) =>
+    provider
+      ? id === provider
+      : report.breakdowns.provider.some((row) => row.name === id && metricValue(row, metric) > 0),
+  );
+  const fallbackSingleProvider = activeProviders.length === 1 ? activeProviders[0].id : null;
+  const rows = [...report.buckets].reverse().filter((bucket) => bucket.turn_count > 0);
+  const formatPeriod = (start: number) => (hourly ? shortHour : shortDate).format(start * 1000);
+
+  return (
+    <div className="overflow-x-auto" role="region" aria-label="Usage breakdown by time" tabIndex={0}>
+      <table className="w-full text-sm whitespace-nowrap">
+        <colgroup>
+          <col className="w-2/5" />
+        </colgroup>
+        <thead>
+          <tr className="border-b border-line text-left text-xs text-fg-muted">
+            <th className="py-2 pl-2 font-normal">{hourly ? 'Hour' : 'Day'}</th>
+            {activeProviders.map((item) => (
+              <th key={item.id} className="py-2 pl-4 text-right font-normal">{item.label}</th>
+            ))}
+            <th className="py-2 pl-4 text-right font-normal">Total</th>
+            <th className="py-2 pr-2 pl-4 text-right font-normal">{metric === 'tokens' ? 'Cost' : 'Tokens'}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.length === 0 ? (
+            <tr>
+              <td colSpan={activeProviders.length + 3} className="py-6 text-center text-fg-muted">
+                No activity in this window.
+              </td>
+            </tr>
+          ) : (
+            rows.map((bucket) => (
+              <tr key={bucket.start_at} className="tnum border-b border-line-subtle transition-colors hover:bg-hover">
+                <td className="py-2 pl-2 text-fg">{formatPeriod(bucket.start_at)}</td>
+                {activeProviders.map((item) => (
+                  <td key={item.id} className="py-2 pl-4 text-right text-fg-muted">
+                    {displayValue(bucketProviderValue(bucket, item.id, metric, provider, fallbackSingleProvider), metric)}
+                  </td>
+                ))}
+                <td className="py-2 pl-4 text-right text-fg">{displayValue(metricValue(bucket, metric), metric)}</td>
+                <td className="py-2 pr-2 pl-4 text-right text-fg-muted">
+                  {metric === 'tokens' ? displayValue(bucket.total_usd, 'cost') : formatTokens(metricValue(bucket, 'tokens'))}
+                </td>
+              </tr>
+            ))
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function estimateCacheSavingsUsd(totals: UsageTotals): number {
+  if (typeof totals.cache_savings_usd === 'number' && Number.isFinite(totals.cache_savings_usd)) {
+    return totals.cache_savings_usd;
+  }
+  const [uncached, cached, cacheWrite, output] = tokenSplit(totals);
+  if (cached <= 0 || totals.total_usd <= 0) return 0;
+  // Standard API pricing: cached input ~0.1x input, cache write ~1.25x input, output ~4x input.
+  const denom = uncached + 0.1 * cached + 1.25 * cacheWrite + 4 * output;
+  return denom > 0 ? totals.total_usd * ((0.9 * cached) / denom) : 0;
+}
+
+function costTypeSegments(totals: UsageTotals) {
+  const [uncached, cached, cacheWrite, output] = tokenSplit(totals);
+  const wInput = uncached;
+  const wCache = 0.1 * cached;
+  const wWrite = 1.25 * cacheWrite;
+  const wOutput = 4 * output;
+  const denom = wInput + wCache + wWrite + wOutput;
+  if (denom <= 0 || totals.total_usd <= 0) return [];
+  return [
+    { label: tokenSeries[0].label, value: (totals.total_usd * wInput) / denom, color: tokenSeries[0].color },
+    { label: tokenSeries[1].label, value: (totals.total_usd * wCache) / denom, color: tokenSeries[1].color },
+    { label: tokenSeries[2].label, value: (totals.total_usd * wWrite) / denom, color: tokenSeries[2].color },
+    { label: tokenSeries[3].label, value: (totals.total_usd * wOutput) / denom, color: tokenSeries[3].color },
+  ];
+}
+
+function tokenTypeSegments(totals: UsageTotals) {
+  const [uncached, cached, cacheWrite, output] = tokenSplit(totals);
+  return [
+    { label: tokenSeries[0].label, value: uncached, color: tokenSeries[0].color },
+    { label: tokenSeries[1].label, value: cached, color: tokenSeries[1].color },
+    { label: tokenSeries[2].label, value: cacheWrite, color: tokenSeries[2].color },
+    { label: tokenSeries[3].label, value: output, color: tokenSeries[3].color },
+  ];
+}
+
+function speedCostSegments(totals: UsageTotals) {
+  const fast = totals.fast_usd ?? 0;
+  const ultrafast = totals.ultrafast_usd ?? 0;
+  const standard = Math.max(0, totals.total_usd - fast - ultrafast);
+  return [
+    { label: speedSeries[0].label, value: standard, color: speedSeries[0].color },
+    { label: speedSeries[1].label, value: fast, color: speedSeries[1].color },
+    { label: speedSeries[2].label, value: ultrafast, color: speedSeries[2].color },
+  ];
+}
+
+// Adapted from pingdotgg/t3code (MIT) UsageModelDialog.tsx
+function ModelDetailDialog({
+  row,
+  totalCost,
+  onClose,
+}: {
+  row: UsageGroup;
+  totalCost: number;
+  onClose: () => void;
+}) {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  const meta = providers.find(({ id }) => id === row.provider);
+  const totalTokens = metricValue(row, 'tokens');
+  const costShare = totalCost > 0 ? (100 * row.total_usd) / totalCost : 0;
+  const perMillion = totalTokens > 0 && row.total_usd > 0 ? (row.total_usd / totalTokens) * 1_000_000 : null;
+  const stats = [
+    { label: 'Cost', value: displayValue(row.total_usd, 'cost') },
+    { label: 'Tokens', value: formatTokens(totalTokens) },
+    perMillion === null ? null : { label: 'Per 1M tokens', value: formatUsd(perMillion) },
+    row.input_tokens > 0 ? { label: 'Cache hit', value: `${row.cache_hit_rate_pct.toFixed(1)}%` } : null,
+  ].filter((item): item is { label: string; value: string } => item !== null);
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={row.name ?? 'Unknown model'}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="animate-pop-in flex w-full max-w-2xl flex-col gap-6 rounded-xl border border-line bg-surface p-6 shadow-[var(--shadow-pop)]">
+        <div className="flex items-start justify-between gap-4">
+          <div className="flex min-w-0 flex-col gap-1">
+            <div className="flex items-center gap-2 text-base font-semibold text-fg">
+              {meta && <ProviderIcon provider={meta.id} className="size-5" />}
+              <span className="truncate">{row.name ?? 'Unknown'}</span>
+            </div>
+            <p className="tnum text-xs text-fg-muted">
+              {meta?.label ?? row.provider ?? 'Unknown provider'}
+              {totalCost > 0 ? ` · ${costShare.toFixed(1)}% of cost` : ''}
+              {` · ${fullNumber.format(row.turn_count)} ${row.turn_count === 1 ? 'turn' : 'turns'}`}
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label="Close model details"
+            onClick={onClose}
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+          >
+            <X size={15} aria-hidden="true" />
+          </button>
+        </div>
+
+        <dl className="tnum grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4">
+          {stats.map((stat) => (
+            <div key={stat.label} className="flex min-w-0 flex-col gap-0.5">
+              <dt className="text-xs text-fg-muted">{stat.label}</dt>
+              <dd className="text-2xl font-semibold text-fg">{stat.value}</dd>
+            </div>
+          ))}
+        </dl>
+
+        <div className="grid gap-x-10 gap-y-8 sm:grid-cols-2">
+          {row.total_usd > 0 && (
+            <ShareBar label="Cost by type" segments={costTypeSegments(row)} format={(v) => formatUsd(v)} />
+          )}
+          <ShareBar label="Tokens by type" segments={tokenTypeSegments(row)} format={(v) => formatTokens(v)} />
+        </div>
+      </div>
+    </div>
   );
 }
 
 export function UsageDashboard({ report, metric, provider = '' }: { report: UsageReport; metric: UsageMetric; provider?: UsageProvider }) {
+  const [breakdownTab, setBreakdownTab] = useState<BreakdownTab>('model');
+  const [selectedModel, setSelectedModel] = useState<UsageGroup | null>(null);
   const { totals, breakdowns } = report;
   const totalTokens = metricValue(totals, 'tokens');
-  const [uncached, cached, output] = tokenSplit(totals);
+  const totalMetric = metricValue(totals, metric);
+  const [uncached, cached, cacheWrite, output] = tokenSplit(totals);
+  const uncachedTotal = uncached + cacheWrite;
+  const hourly = report.bucket_seconds === 3600;
 
   const rankedProviders = [...breakdowns.provider]
+    .filter((row) => metricValue(row, metric) > 0)
     .sort((a, b) => metricValue(b, metric) - metricValue(a, metric));
 
-  const providerSegments = rankedProviders.map((row) => {
-    const meta = providers.find(({ id }) => id === row.name);
-    return {
-      label: meta?.label ?? row.name ?? 'Unknown',
-      value: metricValue(row, metric),
-      color: meta?.color ?? 'var(--text-secondary)',
-    };
-  });
+  const tokenSegments = tokenTypeSegments(totals);
+  const costSegments = costTypeSegments(totals);
 
-  const tokenSegments = [
-    { label: tokenSeries[0].label, value: uncached, color: tokenSeries[0].color },
-    { label: tokenSeries[1].label, value: cached, color: tokenSeries[1].color },
-    { label: tokenSeries[2].label, value: output, color: tokenSeries[2].color },
-  ];
+  const runWord = totals.run_count === 1 ? 'run' : 'runs';
+  const turnWord = totals.turn_count === 1 ? 'turn' : 'turns';
 
   return (
-    <div className="flex flex-col gap-8">
-      {/* Top 2-column Hero (T3 Code layout): Hero figure + ranked providers | Smooth area chart */}
-      <section className="grid gap-8 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
-        <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-6">
+      {/* Top 2-column Hero (T3 Code layout) */}
+      <section className="grid gap-6 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
+        <div className="flex min-w-0 flex-col gap-5">
           <div className="flex flex-col gap-1">
-            <div className="tnum text-[34px] leading-none font-semibold tracking-tight text-fg sm:text-[38px]">
+            <p className="tnum text-4xl font-semibold text-fg">
               {metric === 'cost' ? displayValue(totals.total_usd, 'cost') : formatTokens(totalTokens)}
-            </div>
-            <p className="tnum text-xs text-fg-secondary">
-              {metric === 'cost' ? 'Estimated API-Equivalent Cost' : 'Total Tokens'} · {fullNumber.format(totals.run_count)} runs · {fullNumber.format(totals.turn_count)} turns
+            </p>
+            <p className="tnum text-xs text-fg-muted">
+              {fullNumber.format(totals.run_count)} {runWord} · {fullNumber.format(totals.turn_count)} {turnWord}
+              {metric === 'cost' ? ' · API estimate' : ''}
             </p>
           </div>
-          {rankedProviders.length > 0 && (
-            <ul aria-label="Provider summary" className="flex flex-col gap-3.5">
-              {rankedProviders.map((row) => {
-                const meta = providers.find(({ id }) => id === row.name);
-                return (
-                  <li key={row.name ?? 'unknown'} className="flex flex-col gap-0.5">
-                    <div className="flex items-center justify-between gap-4 text-sm">
-                      <span className="flex min-w-0 items-center gap-2 font-medium text-fg">
-                        <Dot color={meta?.color ?? 'var(--text-secondary)'} />
-                        <span className="truncate">{meta?.label ?? row.name ?? 'Unknown'}</span>
-                      </span>
-                      <span className="tnum shrink-0 font-medium text-fg">
-                        {displayValue(metricValue(row, metric), metric)}
-                      </span>
-                    </div>
-                    <p className="tnum pl-4 text-xs text-fg-secondary">
-                      {metric === 'cost'
-                        ? `${formatTokens(metricValue(row, 'tokens'))} tokens · ${row.cache_hit_rate_pct.toFixed(0)}% cached`
-                        : `${displayValue(row.total_usd, 'cost')} · ${row.cache_hit_rate_pct.toFixed(0)}% cached`}
-                    </p>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
+          {rankedProviders.map((row) => {
+            const meta = providers.find(({ id }) => id === row.name);
+            const rowVal = metricValue(row, metric);
+            const share = totalMetric > 0 ? (100 * rowVal) / totalMetric : 0;
+            const rowRuns = `${fullNumber.format(row.run_count)} ${row.run_count === 1 ? 'run' : 'runs'}`;
+            return (
+              <div key={row.name ?? 'unknown'} className="flex flex-col gap-1">
+                <dl className="flex items-baseline justify-between gap-4">
+                  <dt className="flex min-w-0 items-center gap-2 text-sm text-fg">
+                    <Dot color={meta?.color ?? 'var(--text-secondary)'} />
+                    {meta && <ProviderIcon provider={meta.id} className="size-4" />}
+                    <span className="flex min-w-0 items-baseline gap-1.5">
+                      <span className="truncate">{meta?.label ?? row.name ?? 'Unknown'}</span>
+                      <span className="tnum shrink-0 whitespace-nowrap text-[11px] text-fg-muted">{rowRuns}</span>
+                    </span>
+                  </dt>
+                  <dd className="tnum shrink-0 text-sm font-medium text-fg">
+                    {displayValue(rowVal, metric)}
+                  </dd>
+                </dl>
+                <p className="tnum text-xs text-fg-muted">
+                  {metric === 'cost'
+                    ? `${share.toFixed(1)}% of cost · ${formatTokens(metricValue(row, 'tokens'))} tokens`
+                    : `${share.toFixed(1)}% of tokens · ${displayValue(row.total_usd, 'cost')}`}
+                </p>
+              </div>
+            );
+          })}
         </div>
         {totals.turn_count === 0 ? (
-          <div className="flex items-center justify-center rounded-lg border border-dashed border-line-subtle p-8 text-sm text-fg-secondary">
+          <div className="flex items-center justify-center rounded-lg border border-dashed border-line-subtle p-8 text-sm text-fg-muted">
             No turns were recorded for this selection.
           </div>
         ) : (
-          <UsageChart key={`${report.window}-${metric}-${provider}`} report={report} metric={metric} provider={provider} />
+          <UsageChart
+            key={`${report.window}-${metric}-${provider}-${rankedProviders.map((r) => r.name).join(',')}`}
+            report={report}
+            metric={metric}
+            provider={provider}
+          />
         )}
       </section>
 
       {/* Flat 5-column Totals strip */}
-      <section className="flex flex-col gap-2.5 border-t border-line-subtle pt-6">
+      <section className="flex flex-col gap-2">
         <h2 className="text-sm font-medium text-fg">Totals</h2>
-        <dl className="tnum grid grid-cols-2 gap-x-6 gap-y-4 md:grid-cols-5">
-          <div className="flex flex-col gap-0.5">
-            <dt className="text-xs text-fg-secondary">Processed tokens</dt>
-            <dd className="text-lg font-medium text-fg">{formatTokens(totalTokens)}</dd>
+        <dl className="tnum grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-5">
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <dt className="text-xs text-fg-muted">Processed tokens</dt>
+            <dd className="text-base font-medium text-fg">{formatTokens(totalTokens)}</dd>
           </div>
-          <div className="flex flex-col gap-0.5">
-            <dt className="text-xs text-fg-secondary">Cached input</dt>
-            <dd className="text-lg font-medium text-fg">{formatTokens(cached)}</dd>
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <dt className="text-xs text-fg-muted">Cached input</dt>
+            <dd className="text-base font-medium text-fg">{formatTokens(cached)}</dd>
           </div>
-          <div className="flex flex-col gap-0.5">
-            <dt className="text-xs text-fg-secondary">Uncached input</dt>
-            <dd className="text-lg font-medium text-fg">{formatTokens(uncached)}</dd>
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <dt className="text-xs text-fg-muted">Uncached input</dt>
+            <dd className="text-base font-medium text-fg">{formatTokens(uncachedTotal)}</dd>
           </div>
-          <div className="flex flex-col gap-0.5">
-            <dt className="text-xs text-fg-secondary">Output</dt>
-            <dd className="text-lg font-medium text-fg">{formatTokens(output)}</dd>
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <dt className="text-xs text-fg-muted">Output</dt>
+            <dd className="text-base font-medium text-fg">{formatTokens(output)}</dd>
           </div>
-          <div className="flex flex-col gap-0.5">
-            <dt className="text-xs text-fg-secondary">Cache Hit Rate</dt>
-            <dd className="text-lg font-medium text-fg">{totals.cache_hit_rate_pct.toFixed(1)}%</dd>
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <dt className="text-xs text-fg-muted">Cache savings</dt>
+            <dd className="text-base font-medium text-fg">{formatUsd(estimateCacheSavingsUsd(totals))}</dd>
           </div>
         </dl>
       </section>
 
-      {totals.turn_count > 0 && (
-        <>
-          {/* Segmented Share Bars (T3 Code UsageShareBar) */}
-          <section className="grid gap-x-12 gap-y-8 border-t border-line-subtle pt-6 lg:grid-cols-2">
-            <ShareBar label="Token types" segments={tokenSegments} format={(value) => fullNumber.format(value)} />
-            <ShareBar label="Providers" segments={providerSegments} format={(value) => displayValue(value, metric)} />
-          </section>
+      {totalTokens > 0 && (
+        <section className="grid gap-x-12 gap-y-8 lg:grid-cols-2">
+          {metric === 'tokens' ? (
+            <ShareBar label="Tokens by type" segments={tokenSegments} format={(value) => formatTokens(value)} />
+          ) : (
+            <>
+              <ShareBar label="Cost by type" segments={costSegments} format={(value) => formatUsd(value)} />
+              {((totals.fast_usd ?? 0) + (totals.ultrafast_usd ?? 0) > 0) && (
+                <ShareBar label="Cost by speed" segments={speedCostSegments(totals)} format={(value) => formatUsd(value)} />
+              )}
+            </>
+          )}
+        </section>
+      )}
 
-          {/* Clean Borderless Breakdowns */}
-          <section className="flex flex-col gap-4 border-t border-line-subtle pt-6">
-            <h2 className="text-sm font-medium text-fg">Breakdown</h2>
-            <div className="grid items-start gap-x-12 gap-y-8 lg:grid-cols-2">
-              {([['Model', 'model'], ['Provider', 'provider'], ['Repository', 'repo'], ['Worker', 'worker']] as const)
-                .map(([label, key]) => (
-                  <Breakdown key={key} label={label} rows={breakdowns[key]} metric={metric} total={metricValue(totals, metric)} />
-                ))}
-            </div>
-          </section>
-        </>
+      {/* Breakdown table with T3 Code segmented switcher */}
+      <section className="flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="text-sm font-medium text-fg">Breakdown</h2>
+          <div role="group" aria-label="Usage breakdown" className={segmentedGroup}>
+            {([
+              { id: 'model', label: 'Model' },
+              { id: 'time', label: hourly ? 'Hour' : 'Day' },
+              { id: 'repo', label: 'Repo' },
+              { id: 'worker', label: 'Worker' },
+            ] as const).map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                className={choice}
+                aria-pressed={breakdownTab === option.id}
+                onClick={() => setBreakdownTab(option.id)}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        {breakdownTab === 'time' ? (
+          <TimeBreakdownTable report={report} metric={metric} provider={provider} />
+        ) : (
+          <BreakdownTable
+            label={breakdownTab === 'model' ? 'Model' : breakdownTab === 'repo' ? 'Repository' : 'Worker'}
+            rows={breakdowns[breakdownTab]}
+            metric={metric}
+            total={totalMetric}
+            onSelectRow={breakdownTab === 'model' ? setSelectedModel : undefined}
+          />
+        )}
+      </section>
+
+      {selectedModel && (
+        <ModelDetailDialog
+          row={selectedModel}
+          totalCost={totals.total_usd}
+          onClose={() => setSelectedModel(null)}
+        />
       )}
     </div>
   );
@@ -580,39 +921,170 @@ const PACE_META: Record<LimitPace, { label: string; Icon: typeof Gauge }> = {
   under: { label: 'Under pace: headroom left for the rest of the window', Icon: TrendingDown },
 };
 
-function PlanWindowBar({ color, win, nowSec }: { color: string; win: PlanUsageWindow; nowSec: number }) {
+function PaceBadge({ pace }: { pace: LimitPace }) {
+  const [open, setOpen] = useState(false);
+  const { label, Icon } = PACE_META[pace];
+  return (
+    <span
+      className="relative inline-flex shrink-0"
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+      onFocus={() => setOpen(true)}
+      onBlur={() => setOpen(false)}
+    >
+      <span
+        role="img"
+        tabIndex={0}
+        aria-label={label}
+        className="inline-flex cursor-default text-fg-muted outline-none hover:text-fg focus-visible:text-fg"
+      >
+        <Icon size={13} aria-hidden="true" />
+      </span>
+      {open && (
+        <span
+          role="tooltip"
+          className="animate-pop-in pointer-events-none absolute left-1/2 top-full z-40 mt-1.5 w-max max-w-60 -translate-x-1/2 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[11.5px] leading-snug text-fg shadow-[var(--shadow-pop)]"
+        >
+          {label}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function PopoverRow({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="grid grid-cols-[4.5rem_minmax(0,1fr)] gap-x-3">
+      <span className="text-fg-muted">{label}</span>
+      <span className="tnum min-w-0 text-fg">{children}</span>
+    </div>
+  );
+}
+
+function PlanWindowBar({
+  provider,
+  providerLabel,
+  planType,
+  workers,
+  color,
+  win,
+  nowSec,
+  showLabel,
+}: {
+  provider: typeof providers[number]['id'];
+  providerLabel: string;
+  planType: string | null;
+  workers: string[];
+  color: string;
+  win: PlanUsageWindow;
+  nowSec: number;
+  showLabel?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
   const remaining = remainingPercent(win);
+  const refillPercent = Math.max(0, 100 - remaining);
   const timeLeft = paceRemainingPercent(win, nowSec);
   const paceMark = paceMarkStyles(timeLeft);
   const resetSec = win.resets_at == null ? null : Math.max(0, win.resets_at - nowSec);
+  const resetsIn = resetSec !== null && resetSec > 0 ? `in ${countdown(resetSec)}` : null;
+  const refillPill = resetSec !== null && resetSec > 0 ? `↻ ${countdown(resetSec)}` : null;
+  const resetAtFormatted = win.resets_at != null && resetSec !== null && resetSec > 0
+    ? new Date(win.resets_at * 1000).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+    : null;
   const summary = [
     `${win.label}: ${remaining}% left`,
     timeLeft !== null ? `${timeLeft}% of window left` : null,
-    resetSec !== null && resetSec > 0 ? `resets in ${countdown(resetSec)}` : null,
+    resetsIn ? `resets ${resetsIn}` : null,
   ].filter(Boolean).join(' · ');
 
   return (
     <div
-      role="img"
-      aria-label={summary}
-      title={summary}
-      className="relative h-6 cursor-default rounded-full"
+      className="relative min-w-0"
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+      onFocus={() => setOpen(true)}
+      onBlur={() => setOpen(false)}
     >
-      <div className="absolute inset-0" style={paceMark?.gap}>
-        <div className="absolute inset-x-0 inset-y-1.5 rounded-full bg-elevated" />
-        {remaining > 0 && (
-          <div
-            className="absolute inset-y-1.5 left-0 rounded-full transition-[width] duration-300"
-            style={{ width: `${remaining}%`, backgroundColor: color }}
+      <div
+        role="img"
+        tabIndex={0}
+        aria-label={summary}
+        className={`relative h-8 min-w-0 cursor-pointer overflow-hidden rounded-md bg-elevated outline-none transition-shadow focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] ${
+          open ? 'ring-1 ring-inset ring-line' : ''
+        }`}
+      >
+        <div aria-hidden="true" className="absolute inset-0 overflow-hidden rounded-md">
+          <div className="absolute inset-0" style={paceMark?.gap}>
+            {remaining > 0 && (
+              <div
+                className="absolute inset-y-0 left-0 rounded-md opacity-35 transition-[width] duration-300"
+                style={{ width: `${remaining}%`, backgroundColor: color }}
+              />
+            )}
+            {remaining < 100 && resetSec !== null && resetSec > 0 && refillPercent > 0 && (
+              <div
+                className="absolute inset-y-0 right-0 opacity-20"
+                style={{
+                  width: `${refillPercent}%`,
+                  backgroundImage: `repeating-linear-gradient(135deg, transparent 0 1px, ${color} 1px 2px, transparent 2px 50%)`,
+                  backgroundSize: '7px 7px',
+                }}
+              />
+            )}
+          </div>
+        </div>
+        {paceMark && (
+          <span
+            aria-hidden="true"
+            className="absolute inset-y-0.5 w-0.5 -translate-x-1/2 rounded-full bg-fg"
+            style={paceMark.tick}
           />
         )}
+        <div className="relative flex h-full min-w-0 items-center gap-1.5 overflow-hidden rounded-md px-2 text-xs">
+          {showLabel && (
+            <>
+              <span className="min-w-0 truncate font-medium text-fg">{workers[0]}</span>
+              <span className="tnum shrink-0 font-semibold text-fg">{remaining}%</span>
+            </>
+          )}
+          {refillPill && (
+            <span className="tnum ml-auto flex min-w-0 items-center gap-1.5 overflow-hidden rounded-sm bg-canvas/85 px-1.5 py-0.5 text-[11px] leading-none whitespace-nowrap text-fg">
+              {refillPill}
+            </span>
+          )}
+        </div>
       </div>
-      {paceMark && (
-        <span
-          aria-hidden="true"
-          className="absolute inset-y-1 w-0.5 -translate-x-1/2 rounded-full bg-fg"
-          style={paceMark.tick}
-        />
+
+      {open && (
+        <div
+          role="tooltip"
+          className="animate-pop-in pointer-events-none absolute left-1/2 top-full z-40 mt-1.5 w-72 max-w-[calc(100vw-3rem)] -translate-x-1/2 rounded-lg border border-line bg-surface p-3.5 text-xs shadow-[var(--shadow-pop)]"
+        >
+          <div className="flex flex-col gap-2.5">
+            <div className="flex min-w-0 items-center gap-2 text-sm font-medium text-fg">
+              <ProviderIcon provider={provider} className="size-4" />
+              <span className="truncate">{providerLabel}</span>
+            </div>
+            {(planType || workers.length > 0) && (
+              <div className="flex flex-col gap-1 border-t border-line-subtle pt-2.5">
+                {planType && <PopoverRow label="Plan"><span className="capitalize">{planType}</span></PopoverRow>}
+                {workers.length > 0 && <PopoverRow label="Signed in"><span className="break-words">{workers.join(', ')}</span></PopoverRow>}
+              </div>
+            )}
+            <div className="flex flex-col gap-1 border-t border-line-subtle pt-2.5">
+              <PopoverRow label="Left">{remaining}%</PopoverRow>
+              {resetAtFormatted && (
+                <PopoverRow label="Resets">
+                  {resetAtFormatted}
+                  {resetsIn ? ` · ${resetsIn}` : ''}
+                </PopoverRow>
+              )}
+              {timeLeft !== null && (
+                <PopoverRow label="Even pace">{timeLeft}% left by now</PopoverRow>
+              )}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
@@ -645,6 +1117,43 @@ function samePlanSnapshot(a: ProviderPlanLimits, b: ProviderPlanLimits): boolean
   return true;
 }
 
+function WorkersBadge({ workers }: { workers: string[] }) {
+  const [open, setOpen] = useState(false);
+  const summary = workers.length > 1 ? `${workers[0]} + ${workers.length - 1} more` : workers[0];
+  return (
+    <span
+      className="relative ml-auto inline-flex"
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+      onFocus={() => setOpen(true)}
+      onBlur={() => setOpen(false)}
+    >
+      <span
+        tabIndex={workers.length > 1 ? 0 : undefined}
+        className="cursor-default text-xs font-normal text-fg-muted outline-none transition-colors hover:text-fg focus-visible:text-fg"
+      >
+        {summary}
+      </span>
+      {open && workers.length > 1 && (
+        <div
+          role="tooltip"
+          className="animate-pop-in pointer-events-none absolute right-0 top-full z-40 mt-1.5 w-max max-w-72 rounded-lg border border-line bg-surface p-2.5 text-xs shadow-[var(--shadow-pop)]"
+        >
+          <p className="mb-1.5 text-[11px] font-medium text-fg-muted">Signed in on {workers.length} workers</p>
+          <ul className="space-y-1">
+            {workers.map((name) => (
+              <li key={name} className="flex items-center gap-2 text-fg">
+                <span className="dot dot-pass size-1.5!" aria-hidden="true" />
+                <span className="truncate">{name}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </span>
+  );
+}
+
 function ConnectedPlans({ report, elapsed }: { report: LimitsReport; elapsed: number }) {
   const nowSec = report.sampled_at + elapsed;
   const byProvider = new Map<typeof providers[number]['id'], GroupedPlan[]>();
@@ -663,231 +1172,325 @@ function ConnectedPlans({ report, elapsed }: { report: LimitsReport; elapsed: nu
   }
 
   const hasAny = [...byProvider.values()].some((list) => list.length > 0);
-  if (!hasAny) return null;
+  if (!hasAny) {
+    return (
+      <section aria-label="Connected plan limits" className="rounded-lg border border-line-subtle p-4 text-xs text-fg-muted">
+        No connected plans reported by online workers.
+      </section>
+    );
+  }
 
   return (
-    <section aria-label="Connected plan limits" className="flex flex-col gap-5">
-      <div className="flex items-baseline justify-between gap-2">
-        <h2 className="text-sm font-medium text-fg">Connected Plans</h2>
-        <span className="text-xs text-fg-muted">Live CLI subscription quotas · vertical tick marks even pace</span>
-      </div>
-      <div className="divide-y divide-line-subtle border-y border-line-subtle">
-        {providers.map(({ id, label, color }) => {
-          const entries = byProvider.get(id) ?? [];
-          if (entries.length === 0) return null;
-          return entries.map(({ plan, workers }, idx) => {
-            const workerSummary = workers.length > 1
-              ? `${workers[0]} + ${workers.length - 1} more`
-              : workers[0];
-            return (
-              <div key={`${id}-${idx}`} className="flex flex-col gap-2.5 py-4">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="inline-flex items-center gap-2 text-sm font-medium text-fg">
-                    <Dot color={color} />
-                    {label}
-                  </span>
-                  {plan.plan_type && (
-                    <span className="rounded-md border border-line-subtle bg-input px-1.5 py-0.5 text-[11px] font-medium capitalize text-fg-secondary">
-                      {plan.plan_type}
-                    </span>
-                  )}
-                  <span className="ml-auto text-xs text-fg-muted" title={workers.join(', ')}>
-                    {workerSummary}
-                  </span>
-                </div>
-                {plan.windows.length === 0 ? (
-                  <p className="text-xs text-fg-muted">
-                    {plan.error ?? 'Connected — no active quota window reported.'}
-                  </p>
-                ) : (
-                  <div className="grid grid-cols-[minmax(0,11.5rem)_minmax(4rem,1fr)_6.5rem] items-center gap-x-4 gap-y-1">
-                    {plan.windows.map((win) => {
-                      const pace = paceOf(win, nowSec);
-                      const PaceIcon = pace ? PACE_META[pace].Icon : null;
-                      const resetSec = win.resets_at == null ? null : Math.max(0, win.resets_at - nowSec);
-                      return (
-                        <Fragment key={win.id}>
-                          <span className="flex min-w-0 items-center gap-2 text-xs">
-                            <span className="truncate text-fg-secondary" title={win.label}>{win.label}</span>
-                            <span className="tnum ml-auto shrink-0 font-medium text-fg">
-                              {remainingPercent(win)}% left
-                            </span>
-                          </span>
-                          <PlanWindowBar color={color} win={win} nowSec={nowSec} />
-                          <span className="tnum flex items-center gap-1.5 text-xs whitespace-nowrap text-fg-muted">
-                            {pace && PaceIcon && (
-                              <span role="img" aria-label={PACE_META[pace].label} title={PACE_META[pace].label} className="inline-flex text-fg-muted">
-                                <PaceIcon size={13} aria-hidden="true" />
-                              </span>
-                            )}
-                            <span className="ml-auto shrink-0">
-                              {resetSec !== null && resetSec > 0 ? countdown(resetSec) : ''}
-                            </span>
-                          </span>
-                        </Fragment>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            );
-          });
-        })}
-      </div>
-    </section>
-  );
-}
-
-function Quota({ label, value, now }: { label: string; value: RateLimit; now: number }) {
-  const reset = value.reset_at === null ? null : value.reset_at - now;
-  return (
-    <div className="tnum grid gap-1.5 text-xs">
-      <div className="flex flex-wrap justify-between gap-x-2 text-fg-secondary">
-        <span>{label}</span>
-        <span>{fullNumber.format(value.remaining)}{value.limit !== null && ` / ${fullNumber.format(value.limit)}`} remaining</span>
-      </div>
-      {value.limit !== null && value.limit > 0 && (
-        <progress className="usage-meter h-1.5 w-full" aria-label={`${label} remaining`} value={value.remaining} max={value.limit} />
-      )}
-      {reset !== null && <span className="text-fg-secondary">Resets in {countdown(reset)}</span>}
-    </div>
-  );
-}
-
-function accountStatus(account: AccountTelemetry, elapsed: number) {
-  return account.status === 'cooldown' && account.cooldown_remaining_sec <= elapsed ? 'standby' : account.status;
-}
-
-function ProviderLimits({ provider, report, elapsed }: { provider: typeof providers[number]; report: LimitsReport; elapsed: number }) {
-  const { id, label, color } = provider;
-  const accounts = report.workers.flatMap((worker) => worker.accounts
-    .filter((account) => account.provider === id).map((account) => ({ worker, account })));
-  const counts: Record<AccountTelemetry['status'], number> = { active: 0, standby: 0, cooldown: 0 };
-  for (const { account } of accounts) counts[accountStatus(account, elapsed)]++;
-  const now = report.sampled_at + elapsed;
-  return (
-    <section aria-label={`${label} accounts`} className="flex min-w-0 flex-col gap-2">
-      <header className="flex flex-wrap items-center justify-between gap-2 pb-1">
-        <h2 className="inline-flex items-center gap-2 text-sm font-medium text-fg"><Dot color={color} />{label}</h2>
-        {accounts.length > 0 && (
-          <p className="tnum text-xs text-fg-secondary">
-            {counts.active} active · {counts.standby} standby · {counts.cooldown} cooling down
-          </p>
-        )}
-      </header>
-      <div className="border-t border-line-subtle">
-        {accounts.length === 0 && <p className="py-3 text-xs text-fg-secondary">No accounts reported by online workers.</p>}
-        <ul className="divide-y divide-line-subtle">
-          {accounts.map(({ worker, account }) => {
-            const status = accountStatus(account, elapsed);
-            const reset = Math.max(0, account.cooldown_remaining_sec - elapsed);
-            const badge = status === 'active'
-              ? 'text-pass bg-pass/10'
-              : status === 'cooldown'
-                ? 'text-queued bg-queued/10'
-                : 'bg-elevated text-fg-secondary';
-            const rates = account.rate_limits;
-            const quotas = ([['Requests', rates?.requests], ['Tokens', rates?.tokens]] as const)
-              .filter(([, rate]) => rate && (rate.reset_at === null || rate.reset_at > now));
-            return (
-              <li key={JSON.stringify([worker.worker_id, account.account_id])} className="grid gap-2 py-3.5">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="break-all text-sm font-medium text-fg">{account.account_id}</p>
-                    <p className="break-words text-xs text-fg-secondary" title={worker.worker_id}>
-                      {worker.label} · {account.kind === 'oauth' ? 'OAuth' : 'Proxy API Key'}
-                    </p>
-                  </div>
-                  <span className={`${badge} tnum rounded-full px-2 py-0.5 text-[11px] font-medium`}>
-                    {status === 'active' ? 'Active' : status === 'standby' ? 'Standby' : `Cooldown · ${countdown(reset)}`}
-                  </span>
-                </div>
-                <p className="text-xs text-fg-secondary">
-                  {account.strategy === 'priority' ? `Priority ${account.priority}` : `Round robin · Position ${account.priority}`}
+    <section aria-label="Connected plan limits" className="flex flex-col gap-7">
+      {providers.map(({ id, label, color }) => {
+        const entries = byProvider.get(id) ?? [];
+        if (entries.length === 0) return null;
+        return entries.map(({ plan, workers }, idx) => (
+          <section key={`${id}-${idx}`} className="flex flex-col gap-3">
+            <h2 className="flex flex-wrap items-center gap-2 text-sm font-medium text-fg">
+              <ProviderIcon provider={id} className="size-4" />
+              <span>{label}</span>
+              {plan.plan_type && (
+                <span className="rounded-md bg-input px-1.5 py-0.5 text-[11px] font-medium capitalize text-fg-secondary">
+                  {plan.plan_type}
+                </span>
+              )}
+              <WorkersBadge workers={workers} />
+            </h2>
+              {plan.windows.length === 0 ? (
+                <p className="rounded-lg border border-line-subtle p-4 text-xs text-fg-muted">
+                  {plan.error ?? 'Connected — no active quota window reported.'}
                 </p>
-                {account.last_quota_limit_at !== null && (
-                  <p className="text-xs text-fg-secondary">
-                    Last quota limit {new Date(account.last_quota_limit_at * 1000).toUTCString()}
-                  </p>
-                )}
-                {quotas.map(([dimension, quota]) => quota && <Quota key={dimension} label={dimension} value={quota} now={now} />)}
-                {rates && quotas.length > 0 && (
-                  <p className="text-[11px] text-fg-secondary">
-                    Observed {new Date(rates.observed_at * 1000).toUTCString()}
-                  </p>
-                )}
-              </li>
-            );
-          })}
-        </ul>
-      </div>
+              ) : (
+                plan.windows.map((win) => {
+                  const remaining = remainingPercent(win);
+                  const refill = Math.max(0, 100 - remaining);
+                  const pace = paceOf(win, nowSec);
+                  const resetSec = win.resets_at == null ? null : Math.max(0, win.resets_at - nowSec);
+                  return (
+                    <div
+                      key={win.id}
+                      className="grid items-center gap-x-6 gap-y-3 rounded-lg border border-line-subtle p-4 md:grid-cols-[11rem_minmax(0,1fr)]"
+                    >
+                      <div className="flex flex-col gap-1">
+                        <span className="truncate text-sm font-medium text-fg" title={win.label}>
+                          {win.label}
+                        </span>
+                        <span className="flex items-baseline gap-2">
+                          <span className="tnum text-3xl font-semibold text-fg">{remaining}%</span>
+                          <span className="inline-flex items-center gap-2 text-sm text-fg-muted">
+                            <span>left</span>
+                            {pace && <PaceBadge pace={pace} />}
+                          </span>
+                        </span>
+                        {refill > 0 && resetSec !== null && resetSec > 0 && (
+                          <span className="tnum text-xs text-fg-muted">
+                            <span className="font-medium text-fg">↻ +{refill}%</span> in {countdown(resetSec)}
+                          </span>
+                        )}
+                      </div>
+                      <PlanWindowBar
+                        provider={id}
+                        providerLabel={label}
+                        planType={plan.plan_type}
+                        workers={workers}
+                        color={color}
+                        win={win}
+                        nowSec={nowSec}
+                        showLabel={entries.length > 1}
+                      />
+                    </div>
+                  );
+                })
+              )}
+            </section>
+          ));
+      })}
     </section>
   );
 }
 
-export function LimitsDashboard({ report, receivedAt = Date.now() }: { report: LimitsReport; receivedAt?: number }) {
+export function LimitsDashboard({
+  report,
+  receivedAt = Date.now(),
+  selectedWorkers = null,
+  hiddenProviders = new Set<AgentCli>(),
+}: {
+  report: LimitsReport;
+  receivedAt?: number;
+  selectedWorkers?: ReadonlySet<string> | null;
+  hiddenProviders?: ReadonlySet<AgentCli>;
+}) {
   const [clock, setClock] = useState(Date.now);
   useEffect(() => {
     const timer = setInterval(() => setClock(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
   const elapsed = Math.max(0, Math.floor((clock - receivedAt) / 1000));
+  const filteredReport: LimitsReport = {
+    ...report,
+    workers: report.workers
+      .filter((w) => selectedWorkers === null || selectedWorkers.has(w.worker_id))
+      .map((w) => ({
+        ...w,
+        plan_limits: hiddenProviders.size > 0
+          ? (w.plan_limits ?? []).filter((p) => !hiddenProviders.has(p.provider))
+          : w.plan_limits,
+      })),
+  };
   return (
     <div className="flex flex-col gap-8">
-      <ConnectedPlans report={report} elapsed={elapsed} />
-      <div className="grid items-start gap-x-10 gap-y-8 border-t border-line-subtle pt-6 lg:grid-cols-3">
-        {providers.map((provider) => <ProviderLimits key={provider.id} provider={provider} report={report} elapsed={elapsed} />)}
-      </div>
-      <section className="flex flex-col gap-2 border-t border-line-subtle pt-6" aria-label="Active run budgets">
-        <h2 className="text-sm font-medium text-fg">Active run budgets</h2>
-        {report.active_runs.length === 0 && <p className="py-2 text-xs text-fg-secondary">No active runs.</p>}
-        <ul className="divide-y divide-line-subtle border-t border-line-subtle">
-          {report.active_runs.map((run) => (
-            <li key={run.run_id} className="tnum grid gap-2 py-3.5 text-xs">
-              <div className="flex flex-wrap justify-between gap-2">
-                <span className="break-all text-fg" title={run.run_id}>{run.repo} · {run.run_id.slice(0, 8)}</span>
-                <span className="font-medium text-fg">
-                  {displayValue(run.spent_usd, 'cost')}
-                  {run.cap_usd === null ? ' · No cap' : ` / ${displayValue(run.cap_usd, 'cost')}`}
-                </span>
-              </div>
-              <span className="break-all text-fg-secondary">{run.worker_id}</span>
-              {run.cap_usd !== null && run.cap_usd > 0 && (
-                <progress
-                  aria-label={`Recorded spend for ${run.run_id}`}
-                  className="usage-meter h-1.5 w-full"
-                  max={run.cap_usd}
-                  value={run.spent_usd}
-                />
-              )}
-            </li>
-          ))}
-        </ul>
-      </section>
+      <ConnectedPlans report={filteredReport} elapsed={elapsed} />
     </div>
   );
 }
 
 export function UsageTabs({ tab, onTab }: { tab: UsageTab; onTab: (tab: UsageTab) => void }) {
   return (
-    <div role="group" aria-label="Usage views" className="inline-flex rounded-lg border border-line-subtle bg-surface p-0.5">
+    <div role="group" aria-label="Usage views" className={segmentedGroup}>
       {usageTabs.map(({ id, label, key }) => (
-        <button key={id} type="button" className={choice} aria-keyshortcuts={key} aria-pressed={tab === id} onClick={() => onTab(id)}>
-          {label} <kbd className="kbd" aria-hidden="true">{key}</kbd>
+        <button
+          key={id}
+          type="button"
+          className={choice}
+          title={`${label} (${key})`}
+          aria-keyshortcuts={key}
+          aria-pressed={tab === id}
+          onClick={() => onTab(id)}
+        >
+          {label}
         </button>
       ))}
     </div>
   );
 }
 
+function BreadcrumbMultiMenu<T extends string>({
+  ariaLabel,
+  allLabel,
+  label,
+  leading,
+  allSelected,
+  options,
+  isSelected,
+  onToggleAll,
+  onToggleItem,
+}: {
+  ariaLabel: string;
+  allLabel: string;
+  label: string;
+  leading?: ReactNode;
+  allSelected: boolean;
+  options: { value: T; label: string; icon?: ReactNode }[];
+  isSelected: (value: T) => boolean;
+  onToggleAll: (checked: boolean) => void;
+  onToggleItem: (value: T, checked: boolean) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  return (
+    <div ref={rootRef} className="relative">
+      <button
+        type="button"
+        aria-label={ariaLabel}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className={`inline-flex h-7 items-center gap-1.5 rounded-md px-1.5 text-sm font-medium transition-colors ${
+          open ? 'bg-hover text-fg' : 'text-fg-secondary hover:bg-hover hover:text-fg'
+        }`}
+      >
+        {leading}
+        <span className="max-w-44 truncate">{label}</span>
+        <ChevronDown size={13} className="shrink-0 text-fg-faint" aria-hidden="true" />
+      </button>
+      {open && (
+        <div
+          role="menu"
+          aria-label={ariaLabel}
+          className="animate-pop-in absolute left-0 top-full z-40 mt-1 min-w-52 rounded-lg border border-line bg-surface p-1 shadow-[var(--shadow-pop)]"
+        >
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={allSelected}
+            onClick={() => onToggleAll(!allSelected)}
+            className={`flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] transition-colors ${
+              allSelected ? 'text-fg' : 'text-fg-secondary hover:text-fg'
+            } hover:bg-hover`}
+          >
+            <span className="grid w-3.5 shrink-0 place-items-center">
+              {allSelected && <Check size={13} className="text-fg" aria-hidden="true" />}
+            </span>
+            <span className="min-w-0 flex-1 truncate">{allLabel}</span>
+          </button>
+          <div role="separator" className="my-1 h-px bg-line-subtle" />
+          {options.map((opt) => {
+            const checked = isSelected(opt.value);
+            return (
+              <Fragment key={opt.value}>
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={checked}
+                  onClick={() => onToggleItem(opt.value, !checked)}
+                  className={`flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] transition-colors ${
+                    checked ? 'text-fg' : 'text-fg-secondary hover:text-fg'
+                  } hover:bg-hover`}
+                >
+                  <span className="grid w-3.5 shrink-0 place-items-center">
+                    {checked && <Check size={13} className="text-fg" aria-hidden="true" />}
+                  </span>
+                  {opt.icon && <span className="grid shrink-0 place-items-center">{opt.icon}</span>}
+                  <span className="min-w-0 flex-1 truncate">{opt.label}</span>
+                </button>
+              </Fragment>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function filterUsageByProviders(report: UsageReport, hidden: ReadonlySet<AgentCli>): UsageReport {
+  if (hidden.size === 0) return report;
+  const keepProvider = (name: string | null | undefined) => !name || !hidden.has(name as AgentCli);
+  const keptProviders = report.breakdowns.provider.filter((row) => keepProvider(row.name));
+  const keptModels = report.breakdowns.model.filter((row) => keepProvider(row.provider));
+  const input_tokens = keptProviders.reduce((sum, r) => sum + r.input_tokens, 0);
+  const cached_input_tokens = keptProviders.reduce((sum, r) => sum + r.cached_input_tokens, 0);
+  const cache_write_tokens = keptProviders.reduce((sum, r) => sum + (r.cache_write_tokens ?? 0), 0);
+  const output_tokens = keptProviders.reduce((sum, r) => sum + r.output_tokens, 0);
+  const total_usd = keptProviders.reduce((sum, r) => sum + r.total_usd, 0);
+  const cache_savings_usd = keptProviders.reduce((sum, r) => sum + (r.cache_savings_usd ?? 0), 0);
+  const fast_usd = keptProviders.reduce((sum, r) => sum + (r.fast_usd ?? 0), 0);
+  const ultrafast_usd = keptProviders.reduce((sum, r) => sum + (r.ultrafast_usd ?? 0), 0);
+  const turn_count = keptProviders.reduce((sum, r) => sum + r.turn_count, 0);
+  const run_count = keptProviders.reduce((max, r) => Math.max(max, r.run_count), 0);
+  const totals: UsageTotals = {
+    total_usd,
+    cache_savings_usd,
+    fast_usd,
+    ultrafast_usd,
+    input_tokens,
+    cached_input_tokens,
+    cache_write_tokens,
+    output_tokens,
+    cache_hit_rate_pct: input_tokens > 0 ? (100 * cached_input_tokens) / input_tokens : 0,
+    run_count,
+    turn_count,
+  };
+  const buckets = report.buckets.map((bucket) => {
+    const cost_by_provider: Partial<Record<AgentCli, number>> = {};
+    const tokens_by_provider: Partial<Record<AgentCli, number>> = {};
+    let bCost = 0;
+    let bTok = 0;
+    for (const p of providers) {
+      if (hidden.has(p.id)) continue;
+      const c = bucket.cost_by_provider?.[p.id] ?? 0;
+      const t = bucket.tokens_by_provider?.[p.id] ?? 0;
+      if (c > 0) {
+        cost_by_provider[p.id] = c;
+        bCost += c;
+      }
+      if (t > 0) {
+        tokens_by_provider[p.id] = t;
+        bTok += t;
+      }
+    }
+    const origTok = bucket.input_tokens + bucket.output_tokens;
+    const ratio = origTok > 0 && bTok > 0 ? Math.min(1, bTok / origTok) : (bucket.total_usd > 0 ? Math.min(1, bCost / bucket.total_usd) : 0);
+    return {
+      ...bucket,
+      total_usd: bCost,
+      input_tokens: Math.round(bucket.input_tokens * ratio),
+      cached_input_tokens: Math.round(bucket.cached_input_tokens * ratio),
+      output_tokens: Math.round(bucket.output_tokens * ratio),
+      cost_by_provider,
+      tokens_by_provider,
+    };
+  });
+  return {
+    ...report,
+    totals,
+    buckets,
+    breakdowns: {
+      ...report.breakdowns,
+      provider: keptProviders,
+      model: keptModels,
+    },
+  };
+}
+
 export function UsageView({ tab, onTab }: { tab: UsageTab; onTab: (tab: UsageTab) => void }) {
-  const { loadUsage, loadLimits, usageRevision, limitsRevision } = useFactory();
+  const { loadUsage, loadLimits, usageRevision, limitsRevision, workers } = useFactory();
   const [window, setWindow] = useState<UsageWindow>('7d');
-  const [provider, setProvider] = useState<UsageProvider>('');
+  const [hiddenProviders, setHiddenProviders] = useState<ReadonlySet<AgentCli>>(() => new Set());
+  const [selectedEnvs, setSelectedEnvs] = useState<ReadonlySet<string> | null>(null);
   const limits = tab === 'limits';
+  const visibleProviders = providers.filter((p) => !hiddenProviders.has(p.id));
+  const singleProvider: UsageProvider = visibleProviders.length === 1 ? visibleProviders[0].id : '';
   const revision = limits ? limitsRevision : usageRevision;
   const loader = limits ? loadLimits : loadUsage;
-  const key = limits ? 'limits' : `${window}/${provider}`;
+  const key = limits ? 'limits' : `${window}/${singleProvider}`;
   const [result, setResult] = useState<{ key: string; loader: typeof loader; usage?: UsageReport; limits?: LimitsReport; receivedAt?: number; error?: string }>();
   const current = result?.key === key && result.loader === loader ? result : undefined;
 
@@ -896,34 +1499,99 @@ export function UsageView({ tab, onTab }: { tab: UsageTab; onTab: (tab: UsageTab
     const { signal } = controller;
     const request = limits
       ? loadLimits(signal).then((report) => ({ limits: report, receivedAt: Date.now() }))
-      : loadUsage(window, provider, signal).then((report) => ({ usage: report }));
+      : loadUsage(window, singleProvider, signal).then((report) => ({ usage: report }));
     void request.then((data) => {
       if (!signal.aborted) setResult({ key, loader, ...data });
     }, (error: unknown) => {
       if (!signal.aborted) setResult({ key, loader, error: error instanceof Error ? error.message : String(error) });
     });
     return () => controller.abort();
-  }, [key, limits, loadLimits, loader, loadUsage, provider, revision, window]);
+  }, [key, limits, loadLimits, loader, loadUsage, revision, singleProvider, window]);
+
+  const envOptions = (() => {
+    const seen = new Map<string, { label: string; online: boolean }>();
+    for (const w of workers) seen.set(w.worker_id, { label: w.label || w.worker_id, online: w.status === 'online' });
+    for (const w of current?.limits?.workers ?? []) {
+      if (!seen.has(w.worker_id)) seen.set(w.worker_id, { label: w.label || w.worker_id, online: true });
+    }
+    return [...seen.entries()].sort((a, b) => a[1].label.localeCompare(b[1].label));
+  })();
+
+  const allEnvsSelected = selectedEnvs === null;
+  const selectedEnvLabel = allEnvsSelected
+    ? 'All environments'
+    : selectedEnvs.size === 0
+      ? 'No environments'
+      : selectedEnvs.size === 1
+        ? (envOptions.find(([id]) => selectedEnvs.has(id))?.[1].label ?? [...selectedEnvs][0])
+        : `${selectedEnvs.size} environments`;
+
+  const allProvidersSelected = hiddenProviders.size === 0;
+  const selectedProviderMeta = visibleProviders.length === 1 ? visibleProviders[0] : undefined;
+  const selectedProviderLabel = allProvidersSelected
+    ? 'All providers'
+    : visibleProviders.length === 0
+      ? 'No providers'
+      : visibleProviders.length === 1
+        ? visibleProviders[0].label
+        : `${visibleProviders.length} providers`;
+
+  const displayedUsage = current?.usage
+    ? (singleProvider || allProvidersSelected
+        ? current.usage
+        : filterUsageByProviders(current.usage, hiddenProviders))
+    : undefined;
 
   return (
     <div className="mx-auto flex max-w-6xl flex-col gap-6 px-4 py-6 sm:px-8 sm:py-8">
       <header className="flex flex-wrap items-center justify-between gap-4 border-b border-line-subtle pb-4">
-        <div className="flex flex-wrap items-center gap-3">
-          <h1 className="text-lg font-semibold tracking-tight text-fg">Usage &amp; Spend</h1>
-          {!limits && (
-            <div role="group" aria-label="Provider" className="flex flex-wrap items-center gap-1">
-              <button type="button" className={`${choice} rounded-full`} aria-pressed={provider === ''} onClick={() => setProvider('')}>All</button>
-              {providers.map(({ id, label, color }) => (
-                <button key={id} type="button" className={`${choice} rounded-full`} aria-pressed={provider === id} onClick={() => setProvider(id)}>
-                  <Dot color={color} />{label}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
+        <nav aria-label="Usage breadcrumb" className="flex min-w-0 flex-wrap items-center gap-1 text-sm">
+          <h1 className="pr-0.5 font-semibold tracking-tight text-fg">Usage</h1>
+          <span aria-hidden="true" className="select-none text-fg-faint">/</span>
+          <BreadcrumbMultiMenu
+            ariaLabel="Filter by environment"
+            allLabel="All environments"
+            label={selectedEnvLabel}
+            allSelected={allEnvsSelected}
+            isSelected={(id) => selectedEnvs === null || selectedEnvs.has(id)}
+            onToggleAll={(checked) => setSelectedEnvs(checked ? null : new Set())}
+            onToggleItem={(id, checked) => {
+              const next = new Set(selectedEnvs === null ? envOptions.map(([envId]) => envId) : selectedEnvs);
+              if (checked) next.add(id);
+              else next.delete(id);
+              setSelectedEnvs(next.size === envOptions.length ? null : next);
+            }}
+            options={envOptions.map(([id, info]) => ({
+              value: id,
+              label: info.label,
+              icon: <span className={`dot ${info.online ? 'dot-pass' : 'dot-muted'}`} />,
+            }))}
+          />
+          <span aria-hidden="true" className="select-none text-fg-faint">/</span>
+          <BreadcrumbMultiMenu
+            ariaLabel="Filter by provider"
+            allLabel="All providers"
+            label={selectedProviderLabel}
+            leading={selectedProviderMeta && <ProviderIcon provider={selectedProviderMeta.id} className="size-3.5" />}
+            allSelected={allProvidersSelected}
+            isSelected={(id) => !hiddenProviders.has(id)}
+            onToggleAll={(checked) => setHiddenProviders(checked ? new Set() : new Set(providers.map((p) => p.id)))}
+            onToggleItem={(id, checked) => {
+              const next = new Set(hiddenProviders);
+              if (checked) next.delete(id);
+              else next.add(id);
+              setHiddenProviders(next);
+            }}
+            options={providers.map(({ id, label }) => ({
+              value: id,
+              label,
+              icon: <ProviderIcon provider={id} className="size-3.5" />,
+            }))}
+          />
+        </nav>
         <div className="flex flex-wrap items-center gap-2">
           {!limits && (
-            <div role="group" aria-label="Time window" className="inline-flex rounded-lg border border-line-subtle bg-surface p-0.5">
+            <div role="group" aria-label="Time window" className={segmentedGroup}>
               {windows.map((value) => (
                 <button key={value} type="button" className={choice} aria-pressed={window === value} onClick={() => setWindow(value)}>{value}</button>
               ))}
@@ -934,8 +1602,17 @@ export function UsageView({ tab, onTab }: { tab: UsageTab; onTab: (tab: UsageTab
       </header>
       {!current && <p role="status" className="text-sm text-fg-secondary">Loading {limits ? 'limits' : 'usage'}…</p>}
       {current?.error && <p role="alert" className="text-sm text-block">{current.error}</p>}
-      {!limits && current?.usage && <UsageDashboard report={current.usage} metric={tab} provider={provider} />}
-      {limits && current?.limits && <LimitsDashboard report={current.limits} receivedAt={current.receivedAt} />}
+      {!limits && displayedUsage && (
+        <UsageDashboard report={displayedUsage} metric={tab} provider={singleProvider} />
+      )}
+      {limits && current?.limits && (
+        <LimitsDashboard
+          report={current.limits}
+          receivedAt={current.receivedAt}
+          selectedWorkers={selectedEnvs}
+          hiddenProviders={hiddenProviders}
+        />
+      )}
     </div>
   );
 }

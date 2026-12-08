@@ -581,6 +581,7 @@ pub(crate) async fn heartbeat(
         "leases": renewed,
         "account_telemetry": true,
         "plan_limits_telemetry": true,
+        "transcript_storage": true,
         "lost_run_ids": lost,
         "lease_ttl_sec": ttl,
         "update": release.filter(|_| idle && !s.is_draining()),
@@ -1018,12 +1019,30 @@ enum EvidenceError {
     Io(#[from] std::io::Error),
 }
 
-/// Read `<runs_dir>/<repo>-<run_id>/evidence/<filename>` only if it is a regular, non-symlink file
-/// strictly inside the canonical evidence directory.
-fn read_evidence(
+pub(crate) const MAX_TRANSCRIPT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn safe_transcript_filename(filename: &str) -> Option<(Uuid, &'static str)> {
+    if !safe_filename(filename) {
+        return None;
+    }
+    let (stem, ext) = if let Some(s) = filename.strip_suffix(".jsonl") {
+        (s, "application/x-ndjson; charset=utf-8")
+    } else {
+        let s = filename.strip_suffix(".json")?;
+        (s, "application/json; charset=utf-8")
+    };
+    let turn_id = Uuid::parse_str(stem).ok()?;
+    Some((turn_id, ext))
+}
+
+/// Read `<runs_dir>/<repo>-<run_id>/<subdir>/<filename>` only if it is a regular, non-symlink file
+/// strictly inside the canonical subdirectory.
+fn read_run_file(
     runs_dir: &FsPath,
     run_dir: &str,
+    subdir: &str,
     filename: &str,
+    max_bytes: u64,
 ) -> Result<Vec<u8>, EvidenceError> {
     let not_found = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::NotFound => EvidenceError::NotFound,
@@ -1033,8 +1052,8 @@ fn read_evidence(
     // Every component below runs_dir must be a real directory (never a symlink, even one that
     // points at another run under runs_dir), and the leaf a regular file.
     let run_path = root.join(run_dir);
-    let evidence_dir = run_path.join("evidence");
-    for component in [&run_path, &evidence_dir] {
+    let target_dir = run_path.join(subdir);
+    for component in [&run_path, &target_dir] {
         if !fs::symlink_metadata(component)
             .map_err(not_found)?
             .file_type()
@@ -1043,13 +1062,13 @@ fn read_evidence(
             return Err(EvidenceError::Rejected);
         }
     }
-    let path: PathBuf = evidence_dir.join(filename);
+    let path: PathBuf = target_dir.join(filename);
     let link_meta = fs::symlink_metadata(&path).map_err(not_found)?;
     if !link_meta.file_type().is_file() {
         return Err(EvidenceError::Rejected);
     }
-    let dir = evidence_dir.canonicalize().map_err(not_found)?;
-    if dir != evidence_dir || !dir.starts_with(&root) {
+    let dir = target_dir.canonicalize().map_err(not_found)?;
+    if dir != target_dir || !dir.starts_with(&root) {
         return Err(EvidenceError::Rejected);
     }
     if path.canonicalize().map_err(not_found)?.parent() != Some(dir.as_path()) {
@@ -1068,15 +1087,23 @@ fn read_evidence(
     if !meta.is_file() {
         return Err(EvidenceError::Rejected);
     }
-    if meta.len() > MAX_EVIDENCE_BYTES {
+    if meta.len() > max_bytes {
         return Err(EvidenceError::TooLarge);
     }
     let mut bytes = Vec::new();
-    file.take(MAX_EVIDENCE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_EVIDENCE_BYTES {
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
         return Err(EvidenceError::TooLarge);
     }
     Ok(bytes)
+}
+
+fn read_evidence(
+    runs_dir: &FsPath,
+    run_dir: &str,
+    filename: &str,
+) -> Result<Vec<u8>, EvidenceError> {
+    read_run_file(runs_dir, run_dir, "evidence", filename, MAX_EVIDENCE_BYTES)
 }
 
 pub(crate) async fn evidence(
@@ -1139,33 +1166,35 @@ fn ensure_real_dir(path: &FsPath) -> Result<(), EvidenceError> {
     }
 }
 
-/// Atomically persist uploaded evidence strictly inside `<runs_dir>/<repo>-<run_id>/evidence/`.
-fn write_evidence(
+/// Atomically persist an uploaded file strictly inside `<runs_dir>/<repo>-<run_id>/<subdir>/`.
+fn write_run_file(
     runs_dir: &FsPath,
     run_dir: &str,
+    subdir: &str,
     filename: &str,
     bytes: &[u8],
+    max_bytes: u64,
 ) -> Result<(), EvidenceError> {
-    if bytes.len() as u64 > MAX_EVIDENCE_BYTES {
+    if bytes.len() as u64 > max_bytes {
         return Err(EvidenceError::TooLarge);
     }
     fs::create_dir_all(runs_dir)?;
     let root = runs_dir.canonicalize()?;
     let run_path = root.join(run_dir);
-    let evidence_dir = run_path.join("evidence");
+    let target_dir = run_path.join(subdir);
     ensure_real_dir(&run_path)?;
-    ensure_real_dir(&evidence_dir)?;
-    let dir = evidence_dir.canonicalize()?;
-    if dir != evidence_dir || !dir.starts_with(&root) {
+    ensure_real_dir(&target_dir)?;
+    let dir = target_dir.canonicalize()?;
+    if dir != target_dir || !dir.starts_with(&root) {
         return Err(EvidenceError::Rejected);
     }
-    let dest = evidence_dir.join(filename);
+    let dest = target_dir.join(filename);
     if let Ok(meta) = fs::symlink_metadata(&dest)
         && !meta.file_type().is_file()
     {
         return Err(EvidenceError::Rejected);
     }
-    let tmp = evidence_dir.join(format!(".upload-{}.tmp", Uuid::new_v4()));
+    let tmp = target_dir.join(format!(".upload-{}.tmp", Uuid::new_v4()));
     let mut open = fs::OpenOptions::new();
     open.write(true).create_new(true);
     #[cfg(unix)]
@@ -1191,6 +1220,22 @@ fn write_evidence(
         return Err(EvidenceError::Io(e));
     }
     Ok(())
+}
+
+fn write_evidence(
+    runs_dir: &FsPath,
+    run_dir: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<(), EvidenceError> {
+    write_run_file(
+        runs_dir,
+        run_dir,
+        "evidence",
+        filename,
+        bytes,
+        MAX_EVIDENCE_BYTES,
+    )
 }
 
 pub(crate) async fn upload_evidence(
@@ -1261,6 +1306,182 @@ pub(crate) async fn upload_evidence(
         "filename": filename,
         "sha256": actual_sha,
         "bytes": body.len(),
+    })))
+}
+
+pub(crate) async fn transcript(
+    State(s): State<AppState>,
+    Path((id, filename)): Path<(Uuid, String)>,
+) -> Result<Response, ApiError> {
+    let (_, content_type) = safe_transcript_filename(&filename)
+        .ok_or_else(|| ApiError::bad_request("invalid transcript filename"))?;
+    let run = s
+        .db(move |st| st.get_run(id))
+        .await?
+        .ok_or_else(|| ApiError::not_found("run not found"))?;
+    let repo = run.request.repo;
+    if !safe_filename(&repo) {
+        return Err(ApiError::bad_request("invalid repository name"));
+    }
+    let runs_dir = s.runs_dir.clone();
+    let run_dir = format!("{repo}-{id}");
+    let name = filename.clone();
+    let bytes = tokio::task::spawn_blocking(move || {
+        read_run_file(
+            &runs_dir,
+            &run_dir,
+            "transcripts",
+            &name,
+            MAX_TRANSCRIPT_BYTES,
+        )
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
+    .map_err(|e| match e {
+        EvidenceError::NotFound => ApiError::not_found("transcript not found"),
+        EvidenceError::Rejected => ApiError::new(StatusCode::FORBIDDEN, "transcript path rejected"),
+        EvidenceError::TooLarge => {
+            ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "transcript exceeds size cap")
+        }
+        EvidenceError::Io(io) => {
+            tracing::warn!(error = %io, "transcript read failed");
+            ApiError::internal()
+        }
+    })?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "private, no-cache"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+pub(crate) async fn upload_transcript(
+    State(s): State<AppState>,
+    Path((id, filename)): Path<(Uuid, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let (turn_id, _) = safe_transcript_filename(&filename)
+        .ok_or_else(|| ApiError::bad_request("invalid transcript filename"))?;
+    if body.len() as u64 > MAX_TRANSCRIPT_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "transcript exceeds size cap",
+        ));
+    }
+    let lease_raw = headers
+        .get("x-factory-lease")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ApiError::bad_request("missing x-factory-lease header"))?;
+    let lease: Lease = serde_json::from_str(lease_raw)
+        .map_err(|e| ApiError::bad_request(format!("invalid x-factory-lease header: {e}")))?;
+    check_lease(&lease, id)?;
+    let actual_sha = sha256(&body);
+    if let Some(raw_sha) = headers.get("x-factory-sha256") {
+        let expected = raw_sha
+            .to_str()
+            .map_err(|_| ApiError::bad_request("invalid x-factory-sha256 header"))?
+            .trim();
+        if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ApiError::bad_request("invalid x-factory-sha256 digest"));
+        }
+        if !actual_sha.eq_ignore_ascii_case(expected) {
+            return Err(ApiError::bad_request("transcript sha256 mismatch"));
+        }
+    }
+    let ttl = s.lease_ttl_sec();
+    let lease_worker_id = lease.worker_id.clone();
+    let (run, turn_ctx) = s
+        .db(move |st| {
+            st.renew_lease(&lease, ttl)?;
+            Ok((st.get_run(id)?, st.turn_transcript_context(id, turn_id)?))
+        })
+        .await?;
+    let run = run.ok_or_else(|| ApiError::not_found("run not found"))?;
+    let repo = run.request.repo;
+    if !safe_filename(&repo) {
+        return Err(ApiError::bad_request("invalid repository name"));
+    }
+    let runs_dir = s.runs_dir.clone();
+    let run_dir = format!("{repo}-{id}");
+    let name = filename.clone();
+    let bytes = body.clone();
+    tokio::task::spawn_blocking(move || {
+        write_run_file(
+            &runs_dir,
+            &run_dir,
+            "transcripts",
+            &name,
+            &bytes,
+            MAX_TRANSCRIPT_BYTES,
+        )
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
+    .map_err(|e| match e {
+        EvidenceError::NotFound => ApiError::not_found("transcript not found"),
+        EvidenceError::Rejected => ApiError::new(StatusCode::FORBIDDEN, "transcript path rejected"),
+        EvidenceError::TooLarge => {
+            ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "transcript exceeds size cap")
+        }
+        EvidenceError::Io(io) => {
+            tracing::warn!(error = %io, "transcript write failed");
+            ApiError::internal()
+        }
+    })?;
+    let mut reconciled = false;
+    if let Ok(text) = std::str::from_utf8(&body) {
+        let (ctx_repo, worker_id, cli, created_at) = match turn_ctx {
+            Some((r, w, c, ts)) => (r, w, c, Some(ts)),
+            None => (repo, lease_worker_id, run.request.builder, None),
+        };
+        let telemetry = factory_core::scan_turn_transcript(cli, text);
+        let model = telemetry.model.unwrap_or_else(|| "unknown".into());
+        let pricing = factory_proxy::PricingTable::from_config(&s.config().pricing);
+        let metrics = telemetry
+            .usage
+            .as_ref()
+            .map(|tokens| pricing.cli_usage(&model, tokens))
+            .unwrap_or_default();
+        let cache_savings_usd = pricing.cache_savings_usd(&model, metrics.cached_input_tokens);
+        let (fast_usd, ultrafast_usd) = match telemetry.speed.as_deref() {
+            Some("priority" | "fast") => (metrics.cost_usd, 0.0),
+            Some("ultrafast") => (0.0, metrics.cost_usd),
+            _ => (0.0, 0.0),
+        };
+        let record = factory_store::TranscriptUsageRecord {
+            turn_id,
+            run_id: id,
+            repo: ctx_repo,
+            worker_id,
+            cli,
+            model,
+            effort: telemetry.effort,
+            cost_usd: metrics.cost_usd,
+            cache_savings_usd,
+            fast_usd,
+            ultrafast_usd,
+            input_tokens: metrics.input_tokens,
+            cached_input_tokens: metrics.cached_input_tokens,
+            cache_write_tokens: telemetry
+                .usage
+                .as_ref()
+                .map_or(0, |u| u.cache_creation_input_tokens),
+            output_tokens: metrics.output_tokens,
+            transcript_sha256: actual_sha.clone(),
+            created_at,
+        };
+        reconciled = s.db(move |st| st.upsert_transcript_usage(&record)).await?;
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "filename": filename,
+        "sha256": actual_sha,
+        "bytes": body.len(),
+        "reconciled": reconciled,
     })))
 }
 
@@ -1431,6 +1652,135 @@ pub(crate) async fn usage(
         s.db(move |store| store.get_filtered_usage(query.window, query.provider))
             .await?,
     ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct RescanQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+/// Scan ONLY Factory run transcripts stored on the Coordinator (`<runs_dir>/<repo>-<run_id>/transcripts/`)
+/// and update the cached `transcript_usage` index (skipping unchanged SHA-256 digests unless `force=true`).
+pub(crate) async fn rescan_usage(
+    State(s): State<AppState>,
+    Query(query): Query<RescanQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let targets = s.db(|st| st.list_turn_transcript_targets()).await?;
+    let cached_shas: BTreeMap<Uuid, String> = if query.force {
+        BTreeMap::new()
+    } else {
+        let ids: Vec<Uuid> = targets.iter().map(|t| t.turn_id).collect();
+        s.db(move |st| {
+            let mut map = BTreeMap::new();
+            for turn_id in ids {
+                if let Some(sha) = st.transcript_usage_sha(turn_id)? {
+                    map.insert(turn_id, sha);
+                }
+            }
+            Ok(map)
+        })
+        .await?
+    };
+    let runs_dir = s.runs_dir.clone();
+    let pricing = factory_proxy::PricingTable::from_config(&s.config().pricing);
+    let updates = tokio::task::spawn_blocking(move || {
+        let mut scanned = 0usize;
+        let mut cached_hits = 0usize;
+        let mut records = Vec::new();
+        for target in targets {
+            let factory_store::TranscriptTarget {
+                run_id,
+                repo,
+                worker_id,
+                turn_id,
+                cli,
+                created_at,
+            } = target;
+            if !safe_filename(&repo) {
+                continue;
+            }
+            let run_dir = format!("{repo}-{run_id}");
+            for ext in ["jsonl", "json"] {
+                let filename = format!("{turn_id}.{ext}");
+                let Ok(bytes) = read_run_file(
+                    &runs_dir,
+                    &run_dir,
+                    "transcripts",
+                    &filename,
+                    MAX_TRANSCRIPT_BYTES,
+                ) else {
+                    continue;
+                };
+                scanned += 1;
+                let digest = sha256(&bytes);
+                if cached_shas.get(&turn_id).is_some_and(|s| s == &digest) {
+                    cached_hits += 1;
+                    break;
+                }
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    let telemetry = factory_core::scan_turn_transcript(cli, text);
+                    let model = telemetry.model.unwrap_or_else(|| "unknown".into());
+                    let metrics = telemetry
+                        .usage
+                        .as_ref()
+                        .map(|tokens| pricing.cli_usage(&model, tokens))
+                        .unwrap_or_default();
+                    let cache_savings_usd =
+                        pricing.cache_savings_usd(&model, metrics.cached_input_tokens);
+                    let (fast_usd, ultrafast_usd) = match telemetry.speed.as_deref() {
+                        Some("priority" | "fast") => (metrics.cost_usd, 0.0),
+                        Some("ultrafast") => (0.0, metrics.cost_usd),
+                        _ => (0.0, 0.0),
+                    };
+                    records.push(factory_store::TranscriptUsageRecord {
+                        turn_id,
+                        run_id,
+                        repo: repo.clone(),
+                        worker_id: worker_id.clone(),
+                        cli,
+                        model,
+                        effort: telemetry.effort,
+                        cost_usd: metrics.cost_usd,
+                        cache_savings_usd,
+                        fast_usd,
+                        ultrafast_usd,
+                        input_tokens: metrics.input_tokens,
+                        cached_input_tokens: metrics.cached_input_tokens,
+                        cache_write_tokens: telemetry
+                            .usage
+                            .as_ref()
+                            .map_or(0, |u| u.cache_creation_input_tokens),
+                        output_tokens: metrics.output_tokens,
+                        transcript_sha256: digest,
+                        created_at: Some(created_at),
+                    });
+                }
+                break;
+            }
+        }
+        (scanned, cached_hits, records)
+    })
+    .await
+    .map_err(|_| ApiError::internal())?;
+    let (scanned, cached_hits, records) = updates;
+    let updated = s
+        .db(move |st| {
+            let mut count = 0usize;
+            for record in records {
+                if st.upsert_transcript_usage(&record)? {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        })
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "scanned": scanned,
+        "cached": cached_hits,
+        "updated": updated,
+    })))
 }
 
 pub(crate) async fn limits(

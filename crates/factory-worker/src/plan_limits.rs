@@ -10,11 +10,36 @@
 use factory_core::{AgentCli, PlanUsageWindow, PlanWindowKind, ProviderPlanLimits};
 use factory_sandbox::find_on_path;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+
+static DEFAULT_MODELS: OnceLock<Mutex<BTreeMap<AgentCli, String>>> = OnceLock::new();
+
+fn record_default_model(cli: AgentCli, model: String) {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        return;
+    }
+    if let Ok(mut map) = DEFAULT_MODELS
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+    {
+        map.insert(cli, trimmed.to_owned());
+    }
+}
+
+/// Returns the default model last observed for `cli` during plan-limits probing, if any.
+pub fn cached_default_model(cli: AgentCli) -> Option<String> {
+    DEFAULT_MODELS
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|map| map.get(&cli).cloned())
+}
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_MINS: u32 = 5 * 60;
@@ -115,32 +140,81 @@ async fn probe_codex(checked_at: i64) -> Option<ProviderPlanLimits> {
         let stdout = child.stdout.take()?;
         let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"factory","version":"0.1.0"}}}"#;
         let read = r#"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}}"#;
+        let models = r#"{"jsonrpc":"2.0","id":3,"method":"model/list","params":{}}"#;
         stdin.write_all(init.as_bytes()).await.ok()?;
         stdin.write_all(b"\n").await.ok()?;
         stdin.write_all(read.as_bytes()).await.ok()?;
         stdin.write_all(b"\n").await.ok()?;
+        stdin.write_all(models.as_bytes()).await.ok()?;
+        stdin.write_all(b"\n").await.ok()?;
         let _ = stdin.flush().await;
 
         let mut lines = BufReader::new(stdout).lines();
-        for _ in 0..32 {
+        let mut limits = None;
+        let mut got_limits = false;
+        let mut got_models = false;
+        for _ in 0..48 {
             let Some(line) = lines.next_line().await.ok()? else {
                 break;
             };
             let Ok(value) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if value.get("id").and_then(Value::as_i64) == Some(2) {
-                let _ = child.kill().await;
-                return parse_codex_rate_limits(&value, checked_at);
+            match value.get("id").and_then(Value::as_i64) {
+                Some(2) => {
+                    limits = parse_codex_rate_limits(&value, checked_at);
+                    got_limits = true;
+                }
+                Some(3) => {
+                    if let Some(default_model) = parse_codex_default_model(&value) {
+                        record_default_model(AgentCli::Codex, default_model);
+                    }
+                    got_models = true;
+                }
+                _ => {}
+            }
+            if got_limits && got_models {
+                break;
             }
         }
         let _ = child.kill().await;
-        None
+        limits
     };
     tokio::time::timeout(PROBE_TIMEOUT, run)
         .await
         .ok()
         .flatten()
+}
+
+pub(crate) fn parse_codex_default_model(rpc_response: &Value) -> Option<String> {
+    let list = rpc_response
+        .get("result")
+        .and_then(|r| r.get("data").or_else(|| r.get("models")))
+        .and_then(Value::as_array)?;
+    list.iter()
+        .find(|m| m.get("isDefault").and_then(Value::as_bool) == Some(true))
+        .and_then(|m| {
+            m.get("model")
+                .or_else(|| m.get("id"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+pub(crate) fn parse_claude_default_model(control_response: &Value) -> Option<String> {
+    let list = control_response
+        .get("response")
+        .and_then(|r| r.get("response"))
+        .and_then(|r| r.get("models"))
+        .and_then(Value::as_array)?;
+    list.iter()
+        .find(|m| m.get("value").and_then(Value::as_str) == Some("default"))
+        .and_then(|m| m.get("resolvedModel").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 pub(crate) fn parse_codex_rate_limits(
@@ -261,15 +335,23 @@ async fn probe_claude(checked_at: i64) -> Option<ProviderPlanLimits> {
             let Ok(value) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if value.get("type").and_then(Value::as_str) == Some("control_response")
-                && value
+            if value.get("type").and_then(Value::as_str) == Some("control_response") {
+                match value
                     .get("response")
                     .and_then(|r| r.get("request_id"))
                     .and_then(Value::as_str)
-                    == Some("2")
-            {
-                let _ = child.kill().await;
-                return parse_claude_usage(&value, checked_at);
+                {
+                    Some("1") => {
+                        if let Some(default_model) = parse_claude_default_model(&value) {
+                            record_default_model(AgentCli::Claude, default_model);
+                        }
+                    }
+                    Some("2") => {
+                        let _ = child.kill().await;
+                        return parse_claude_usage(&value, checked_at);
+                    }
+                    _ => {}
+                }
             }
         }
         let _ = child.kill().await;
@@ -596,5 +678,39 @@ mod tests {
         assert_eq!(parsed.windows[1].id, "gemini-weekly");
         assert!((parsed.windows[1].used_percent - 12.5).abs() < 0.01);
         assert!(parsed.windows[1].resets_at.is_some());
+    }
+
+    #[test]
+    fn parses_default_models_from_codex_and_claude_probes() {
+        let codex = json!({
+            "id": 3,
+            "result": {
+                "data": [
+                    { "id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "isDefault": true },
+                    { "id": "gpt-6.1-sol", "model": "gpt-6.1-sol", "isDefault": false }
+                ]
+            }
+        });
+        assert_eq!(
+            parse_codex_default_model(&codex).as_deref(),
+            Some("gpt-6.2-sol")
+        );
+
+        let claude = json!({
+            "type": "control_response",
+            "response": {
+                "request_id": "1",
+                "response": {
+                    "models": [
+                        { "value": "default", "resolvedModel": "claude-sonnet-5-5" },
+                        { "value": "opus", "resolvedModel": "claude-opus-5-5" }
+                    ]
+                }
+            }
+        });
+        assert_eq!(
+            parse_claude_default_model(&claude).as_deref(),
+            Some("claude-sonnet-5-5")
+        );
     }
 }

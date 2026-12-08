@@ -7,7 +7,9 @@ use serde_json::Value;
 pub struct CliTelemetry {
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub speed: Option<String>,
     pub usage: Option<CliTokenUsage>,
+    pub transcript: Option<(&'static str, String)>,
 }
 
 impl CliTelemetry {
@@ -329,8 +331,106 @@ pub fn claude_cli_telemetry(envelope: &Value) -> CliTelemetry {
     CliTelemetry {
         model,
         effort: cli_reasoning_effort(envelope),
+        speed: envelope["speed"]
+            .as_str()
+            .or_else(|| envelope["service_tier"].as_str())
+            .and_then(setting)
+            .map(str::to_owned),
         usage,
+        transcript: None,
     }
+}
+
+/// Extract model, reasoning effort, and cumulative token usage from a Codex rollout session
+/// transcript (`sessions/.../rollout-*.jsonl`).
+pub fn codex_rollout_telemetry(jsonl: &str) -> CliTelemetry {
+    let mut telemetry = CliTelemetry::default();
+    for event in jsonl
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    {
+        match event["type"].as_str() {
+            Some("turn_context") => {
+                let payload = &event["payload"];
+                if let Some(name) = model(&payload["model"]) {
+                    telemetry.model = Some(name);
+                }
+                if let Some(effort) = cli_reasoning_effort(payload) {
+                    telemetry.effort = Some(effort);
+                }
+                if let Some(tier) = payload["service_tier"]
+                    .as_str()
+                    .or_else(|| payload["speed"].as_str())
+                    .and_then(setting)
+                {
+                    telemetry.speed = Some(tier.to_owned());
+                }
+            }
+            Some("event_msg") if event["payload"]["type"].as_str() == Some("token_count") => {
+                let info = &event["payload"]["info"];
+                if let Some(usage) = tokens(&info["total_token_usage"]) {
+                    telemetry.usage = Some(usage);
+                }
+            }
+            _ => {}
+        }
+    }
+    telemetry
+}
+
+/// Scan a stored per-turn CLI transcript (Codex rollout/JSONL, Claude JSON/JSONL, or Antigravity
+/// JSON envelope) and extract resolved model, reasoning effort, and token usage.
+pub fn scan_turn_transcript(cli: AgentCli, content: &str) -> CliTelemetry {
+    match cli {
+        AgentCli::Codex => {
+            let mut telemetry = codex_rollout_telemetry(content);
+            let stream = codex_cli_telemetry(content, "");
+            telemetry.fill_settings(stream.model.as_deref(), stream.effort.as_deref());
+            telemetry.usage = telemetry.usage.or(stream.usage);
+            telemetry
+        }
+        AgentCli::Claude => {
+            if let Ok(value) = serde_json::from_str::<Value>(content) {
+                return claude_cli_telemetry(&value);
+            }
+            let mut telemetry = CliTelemetry::default();
+            for event in content
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            {
+                if event["type"].as_str() == Some("result") {
+                    let parsed = claude_cli_telemetry(&event);
+                    telemetry.fill_settings(parsed.model.as_deref(), parsed.effort.as_deref());
+                    telemetry.usage = telemetry.usage.or(parsed.usage);
+                } else if event["type"].as_str() == Some("assistant") {
+                    let msg = &event["message"];
+                    if let Some(name) = model(&msg["model"]).filter(|m| m != "<synthetic>") {
+                        telemetry.model = Some(name);
+                    }
+                }
+            }
+            telemetry
+        }
+        AgentCli::Antigravity => serde_json::from_str::<AntigravityEnvelope>(content)
+            .map(|envelope| envelope.telemetry())
+            .unwrap_or_default(),
+    }
+}
+
+/// Extract configured default model and effort from Antigravity settings/config JSON.
+pub fn antigravity_settings_telemetry(value: &Value) -> CliTelemetry {
+    let user_settings = &value["userSettings"];
+    let mut telemetry = CliTelemetry::default();
+    telemetry.fill_settings(
+        model(&value["model"])
+            .or_else(|| model(&user_settings["model"]))
+            .or_else(|| model(&value["defaultModel"]))
+            .as_deref(),
+        cli_reasoning_effort(value)
+            .or_else(|| cli_reasoning_effort(user_settings))
+            .as_deref(),
+    );
+    telemetry
 }
 
 #[derive(Debug, Deserialize)]
@@ -339,6 +439,12 @@ pub struct AntigravityEnvelope {
     pub response: String,
     pub error: Option<String>,
     pub structured_output: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
     usage: Option<AntigravityUsage>,
 }
 
@@ -370,10 +476,12 @@ impl AntigravityEnvelope {
                 ..Default::default()
             })
         });
-        CliTelemetry {
+        let mut telemetry = CliTelemetry {
             usage,
             ..Default::default()
-        }
+        };
+        telemetry.fill_settings(self.model.as_deref(), self.effort.as_deref());
+        telemetry
     }
 
     pub fn has_valid_usage(&self) -> bool {
@@ -452,4 +560,20 @@ fn resolves_claude_envelope_model_and_effort() {
     }));
     assert_eq!(telemetry.model.as_deref(), Some("claude-fixture"));
     assert_eq!(telemetry.effort.as_deref(), Some("medium"));
+}
+
+#[test]
+fn resolves_codex_rollout_and_antigravity_settings_models() {
+    let rollout = codex_rollout_telemetry(
+        r#"{"type":"session_meta","payload":{"id":"abc"}}
+{"type":"turn_context","payload":{"model":"gpt-6.2-sol","effort":"high"}}"#,
+    );
+    assert_eq!(rollout.model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(rollout.effort.as_deref(), Some("high"));
+
+    let agy_settings = antigravity_settings_telemetry(&serde_json::json!({
+        "userSettings": { "model": "gemini-4-neon", "effort": "medium" }
+    }));
+    assert_eq!(agy_settings.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(agy_settings.effort.as_deref(), Some("medium"));
 }

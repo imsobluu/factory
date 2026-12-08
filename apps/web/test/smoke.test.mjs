@@ -330,7 +330,7 @@ test('usage tabs switch between cost, tokens and limits with active shortcuts', 
     buttons[index].props.onClick();
     assert.equal(tab, name);
     const controls = renderToStaticMarkup(createElement(FactoryProvider, null, createElement(UsageView, { tab, onTab })));
-    assert.match(controls, /Usage &amp; Spend/);
+    assert.match(controls, /Usage.*All environments.*All providers/);
     assert.match(controls, new RegExp(`aria-keyshortcuts="${shortcut}" aria-pressed="true"`));
     assert.doesNotMatch(controls, /disabled/);
     if (tab === 'limits') {
@@ -339,7 +339,7 @@ test('usage tabs switch between cost, tokens and limits with active shortcuts', 
     } else {
       assert.match(controls, /aria-pressed="true">7d/);
       assert.match(controls, /24h.*30d.*90d/);
-      assert.match(controls, /aria-label="Provider".*>All<.*Codex.*Claude.*Antigravity/);
+      assert.match(controls, /aria-label="Filter by provider" aria-haspopup="menu"[^>]*>.*All providers/);
     }
   }
 });
@@ -358,9 +358,9 @@ test('usage renders ranked breakdowns and provider-filtered charts, including em
   assert.equal(report.totals.run_count, 3);
   assert.equal(report.buckets.reduce((total, row) => total + row.turn_count, 0), report.totals.turn_count);
   const cost = render('cost');
-  assert.match(cost, /Estimated API-Equivalent Cost/);
+  assert.match(cost, /API estimate/);
   assert.match(cost, /\$1\.27/);
-  assert.match(cost, /Estimated cost over time/);
+  assert.match(cost, /Hourly cost/);
   assert.match(cost, /<svg.*<line.*<path/);
   const filtered = demo.usage('24h', 'claude');
   assert.ok(filtered.totals.turn_count > 0 && filtered.totals.turn_count < report.totals.turn_count);
@@ -369,13 +369,12 @@ test('usage renders ranked breakdowns and provider-filtered charts, including em
   assert.doesNotMatch(render('cost', 'claude'), />Codex<|>Antigravity</);
 
   const tokens = render('tokens');
-  assert.match(tokens, /Tokens over time/);
-  assert.ok(tokens.includes(`Cached input ${new Intl.NumberFormat().format(27000)}`));
-  assert.match(tokens, /Cache Hit Rate/);
-  for (const label of ['Provider', 'Model', 'Repository', 'Worker']) {
-    assert.match(tokens, new RegExp(`<h2[^>]*>${label}</h2>`));
-  }
-  assert.match(tokens, /% share.*% cache hit/);
+  assert.match(tokens, /Hourly processed tokens/);
+  assert.match(tokens, /Tokens by type/);
+  assert.match(tokens, /Cache read/);
+  assert.match(tokens, /Cache savings/);
+  assert.match(tokens, /aria-label="Usage breakdown"/);
+  assert.match(tokens, /<th[^>]*>Model<\/th>/);
   assert.match(tokens, /aria-label="[^"]+ GMT, [^"]+ tokens"/);
   assert.match(render('tokens', 'antigravity'), /No turns were recorded for this selection/);
 });
@@ -390,7 +389,7 @@ test('limits dashboard renders live-account and budget states and handles an emp
   report.active_runs[0].cap_usd = 2;
   const render = (props) => renderToStaticMarkup(createElement(LimitsDashboard, props));
   const limits = render({ report });
-  assert.match(limits, /Connected Plans/);
+  assert.match(limits, /aria-label="Connected plan limits"/);
   assert.match(limits, /prolite/);
   assert.match(limits, /enterprise/);
   assert.match(limits, /74% left/);
@@ -419,15 +418,10 @@ test('limits dashboard renders live-account and budget states and handles an emp
   assert.equal(deduped.match(/>Gemini Models · Weekly</g)?.length, 1);
   assert.match(deduped, /\+ 1 more/);
   assert.doesNotMatch(limits, /Estimated spend · Last 24 hours/);
-  for (const provider of ['Codex', 'Claude', 'Antigravity']) assert.match(limits, new RegExp(`${provider} accounts`));
-  assert.match(limits, /Proxy API Key.*Active.*Requests remaining/);
-  assert.match(limits, /OAuth.*Cooldown · 4m 30s/);
-  assert.match(limits, /Standby/);
-  assert.match(limits, /Active run budgets.*<progress aria-label="Recorded spend/);
-  assert.doesNotMatch(render({ report, receivedAt: Date.now() - 280_000 }), />Cooldown ·/);
+  assert.doesNotMatch(limits, /Codex accounts/);
+  assert.doesNotMatch(limits, /Active run budgets/);
   const empty = render({ report: { ...report, workers: [], active_runs: [] } });
-  assert.match(empty, /No accounts reported by online workers/);
-  assert.match(empty, /No active runs/);
+  assert.match(empty, /No connected plans reported by online workers/);
 });
 
 test('worker rollout compares full build IDs and handles missing versions', async () => {

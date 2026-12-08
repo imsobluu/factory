@@ -23,6 +23,26 @@ use std::{
 };
 use tokio::task::JoinSet;
 
+const MAX_LOCAL_TRANSCRIPT_BYTES: usize = 16 * 1024 * 1024;
+
+fn save_turn_transcript(run_dir: &Path, turn_id: Uuid, transcript: Option<(&str, &str)>) {
+    let Some((ext, content)) = transcript else {
+        return;
+    };
+    if content.trim().is_empty() || content.len() > MAX_LOCAL_TRANSCRIPT_BYTES {
+        return;
+    }
+    let dir = run_dir.join("transcripts");
+    if let Err(e) = fs::create_dir_all(&dir) {
+        tracing::warn!(%turn_id, error = %e, "failed to create transcripts directory");
+        return;
+    }
+    let path = dir.join(format!("{turn_id}.{ext}"));
+    if let Err(e) = atomic_write(&path, content.as_bytes()) {
+        tracing::warn!(%turn_id, error = %e, "failed to write turn transcript");
+    }
+}
+
 #[derive(Clone)]
 pub struct RunTaskOptions {
     pub factory_root: PathBuf,
@@ -776,6 +796,11 @@ impl Task<'_> {
             )
             .await?;
             if result.launched {
+                save_turn_transcript(
+                    self.dir,
+                    id,
+                    result.transcript.as_ref().map(|(e, s)| (*e, s.as_str())),
+                );
                 self.record_turn(
                     &Turn {
                         turn_id: id,
@@ -1643,7 +1668,10 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                     rc.and_then(|c| c.model.as_deref()),
                     rc.and_then(|c| c.effort.as_deref()),
                 );
-                let model = telemetry.model.unwrap_or_else(|| "unknown".into());
+                let model = telemetry
+                    .model
+                    .or_else(|| crate::plan_limits::cached_default_model(cli))
+                    .unwrap_or_else(|| "unknown".into());
                 let usage = meter.as_ref().map(ProxyServer::usage).unwrap_or_else(|| {
                     telemetry
                         .usage
@@ -1668,7 +1696,7 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                     verdict: result.review.as_ref().map(|r| r.verdict),
                     usage,
                 };
-                recorded_turns.push((turn, findings));
+                recorded_turns.push((turn, findings, telemetry.transcript));
                 let next_cli = candidates.get(idx + 1).copied();
                 final_result = Some(result);
                 if quota_limited && let Some(fallback) = next_cli {
@@ -1690,7 +1718,12 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
         for note in notes {
             t.event(RunPhase::Reviewing, &note)?;
         }
-        for (turn, findings) in turns {
+        for (turn, findings, transcript) in turns {
+            save_turn_transcript(
+                t.dir,
+                turn.turn_id,
+                transcript.as_ref().map(|(e, s)| (*e, s.as_str())),
+            );
             t.record_turn(&turn, &findings).await?;
         }
         results.push(r);
@@ -1862,7 +1895,10 @@ impl PooledReview<'_> {
                     role_config.and_then(|c| c.model.as_deref()),
                     role_config.and_then(|c| c.effort.as_deref()),
                 );
-                let model = telemetry.model.unwrap_or_else(|| "unknown".into());
+                let model = telemetry
+                    .model
+                    .or_else(|| crate::plan_limits::cached_default_model(cli))
+                    .unwrap_or_else(|| "unknown".into());
                 let usage = session.map(|p| p.usage()).unwrap_or_else(|| {
                     telemetry
                         .usage
@@ -1881,6 +1917,11 @@ impl PooledReview<'_> {
                         verdict: result.review.as_ref().map(|review| review.verdict),
                         usage,
                     };
+                    save_turn_transcript(
+                        task.dir,
+                        turn.turn_id,
+                        telemetry.transcript.as_ref().map(|(e, s)| (*e, s.as_str())),
+                    );
                     let findings = result
                         .review
                         .as_ref()

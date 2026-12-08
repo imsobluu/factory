@@ -88,6 +88,7 @@ struct Coordinator {
     base: Url,
     local_start: Arc<Mutex<()>>,
     account_state: Arc<crate::accounts::AccountState>,
+    transcript_storage: Arc<std::sync::atomic::AtomicBool>,
 }
 #[derive(Serialize)]
 struct RecordedTurn {
@@ -98,6 +99,7 @@ struct RecordedTurn {
 pub(crate) struct RemoteAttempt {
     coordinator: Coordinator,
     lease: Lease,
+    repo: String,
     holdout_digest: Option<String>,
     pub(crate) cancel: watch::Receiver<bool>,
     pub(crate) spent_elsewhere: f64,
@@ -210,7 +212,13 @@ impl RemoteAttempt {
                     delay = next_delay(delay);
                     tokio::time::sleep(delay).await;
                 }
-                result => return result.map(|_| ()),
+                Ok(_) => {
+                    self.coordinator
+                        .upload_turn_transcript(&self.lease, &self.repo, turn.turn_id)
+                        .await;
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
             }
         }
     }
@@ -226,6 +234,8 @@ struct Heartbeat {
     account_telemetry: bool,
     #[serde(default)]
     plan_limits_telemetry: bool,
+    #[serde(default)]
+    transcript_storage: bool,
     update: Option<ReleaseManifest>,
 }
 
@@ -479,6 +489,119 @@ impl Coordinator {
         }
         Ok(())
     }
+    async fn upload_turn_transcript(&self, lease: &Lease, repo: &str, turn_id: Uuid) {
+        if !self
+            .transcript_storage
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let dir = self
+            .cfg
+            .factory_root
+            .join("runs")
+            .join(format!("{repo}-{}", lease.run_id))
+            .join("transcripts");
+        for ext in ["jsonl", "json"] {
+            let name = format!("{turn_id}.{ext}");
+            let path = dir.join(&name);
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+                self.upload_transcript_file(lease, &name, &path).await;
+                return;
+            }
+        }
+    }
+
+    async fn upload_transcript_file(&self, lease: &Lease, name: &str, path: &std::path::Path) {
+        const MAX_TRANSCRIPT_UPLOAD_BYTES: u64 = 16 * 1024 * 1024;
+        let content_type = if name.ends_with(".jsonl") {
+            "application/x-ndjson; charset=utf-8"
+        } else if name.ends_with(".json") {
+            "application/json; charset=utf-8"
+        } else {
+            return;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if !meta.file_type().is_file() || meta.len() > MAX_TRANSCRIPT_UPLOAD_BYTES {
+            return;
+        }
+        let Ok(file) = std::fs::File::open(path) else {
+            return;
+        };
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        if file
+            .take(MAX_TRANSCRIPT_UPLOAD_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_TRANSCRIPT_UPLOAD_BYTES
+        {
+            return;
+        }
+        let Ok(lease_header) = serde_json::to_string(lease) else {
+            return;
+        };
+        let digest = sha256(&bytes);
+        let id = lease.run_id;
+        let mut url = self.base.clone();
+        let Ok(mut segments) = url.path_segments_mut() else {
+            return;
+        };
+        segments
+            .pop_if_empty()
+            .extend(["api", "v1", "runs", &id.to_string(), "transcripts", name]);
+        drop(segments);
+        let mut req = self
+            .client
+            .put(url)
+            .header("x-factory-lease", &lease_header)
+            .header("x-factory-sha256", &digest)
+            .header("content-type", content_type)
+            .body(bytes);
+        if let Some(token) = &self.cfg.token {
+            req = req.bearer_auth(token);
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {}
+            Ok(resp) => {
+                tracing::warn!(run_id = %id, filename = %name, status = %resp.status(), "transcript upload rejected");
+            }
+            Err(e) => {
+                tracing::warn!(run_id = %id, filename = %name, error = %e, "transcript upload failed");
+            }
+        }
+    }
+
+    async fn upload_transcripts(&self, claim: &ClaimedRun) {
+        if !self
+            .transcript_storage
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let id = claim.lease.run_id;
+        let transcripts_dir = self
+            .cfg
+            .factory_root
+            .join("runs")
+            .join(format!("{}-{id}", claim.run.request.repo))
+            .join("transcripts");
+        if !std::fs::symlink_metadata(&transcripts_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&transcripts_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            self.upload_transcript_file(&claim.lease, &name, &entry.path())
+                .await;
+        }
+    }
+
     async fn complete(&self, claim: &ClaimedRun, store: &WorkerStore) -> Result<()> {
         let id = claim.lease.run_id;
         let record = store.get_run(id)?;
@@ -486,6 +609,7 @@ impl Coordinator {
         if let Some(proof) = proof {
             self.upload_evidence(claim, proof).await?;
         }
+        self.upload_transcripts(claim).await;
         let status = proof.map_or(RunStatus::InfraError, |p| p.status);
         let turns = Self::local_turns(id, store)?;
         self.post(
@@ -690,6 +814,7 @@ async fn handle_claim(
     let attempt = RemoteAttempt {
         coordinator: c.clone(),
         lease: lease.clone(),
+        repo: claim.run.request.repo.clone(),
         holdout_digest,
         cancel: rx,
         spent_elsewhere: (spent - previous.as_ref().map_or(0., |r| r.usage.cost_usd)).max(0.),
@@ -882,6 +1007,7 @@ async fn run_daemon(
         base,
         local_start: Arc::new(Mutex::new(())),
         account_state: Arc::default(),
+        transcript_storage: Arc::default(),
     };
     let mut config = cfg.config.clone();
     let mut reg = worker_registration(cfg, &config);
@@ -966,6 +1092,10 @@ async fn run_daemon(
                 let beat = beat?;
                 account_telemetry = beat.account_telemetry;
                 plan_limits_telemetry = beat.plan_limits_telemetry;
+                c.transcript_storage.store(
+                    beat.transcript_storage,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 if sweep.as_ref().is_some_and(|job| !job.is_finished()) {
                     return Ok(false);
                 }
@@ -1277,6 +1407,7 @@ mod health_tests {
                 client: Client::builder().no_proxy().build().unwrap(),
                 local_start: Arc::default(),
                 account_state: Arc::default(),
+                transcript_storage: Arc::default(),
                 cfg: RemoteWorkerConfig {
                     server,
                     token: Some("fixture-bearer".into()),
@@ -1299,6 +1430,7 @@ mod health_tests {
                 acquired_at: 0,
                 expires_at: 0,
             },
+            repo: "example".into(),
             holdout_digest: Some(digest),
             cancel,
             spent_elsewhere: 0.,

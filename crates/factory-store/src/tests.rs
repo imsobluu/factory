@@ -259,7 +259,7 @@ fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
         .unwrap();
 
     let store = SqliteStore::open(&f.path).unwrap();
-    assert_eq!(store.turns(run.run_id).unwrap(), [legacy]);
+    assert_eq!(store.turns(run.run_id).unwrap(), [legacy.clone()]);
     let recent = turn(TurnRole::Builder);
     for _ in 0..2 {
         store.record_turn(&first, &recent, &[]).unwrap();
@@ -288,6 +288,40 @@ fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
     store
         .complete_run(&second, RunStatus::NoChanges, None)
         .unwrap();
+    let now: i64 = store
+        .connection()
+        .unwrap()
+        .query_row("SELECT unixepoch()", [], |r| r.get(0))
+        .unwrap();
+    for (t, worker_id, ts, sha) in [
+        (&legacy, "", now - 91 * 86400, "a".repeat(64)),
+        (&recent, "first", now - 8 * 86400, "b".repeat(64)),
+        (&other, "second", now, "c".repeat(64)),
+    ] {
+        assert!(
+            store
+                .upsert_transcript_usage(&crate::TranscriptUsageRecord {
+                    turn_id: t.turn_id,
+                    run_id: run.run_id,
+                    repo: "factory".into(),
+                    worker_id: worker_id.into(),
+                    cli: t.cli,
+                    model: t.model.clone(),
+                    effort: t.effort.clone(),
+                    cost_usd: t.usage.cost_usd,
+                    cache_savings_usd: 0.0,
+                    fast_usd: 0.0,
+                    ultrafast_usd: 0.0,
+                    input_tokens: t.usage.input_tokens,
+                    cached_input_tokens: t.usage.cached_input_tokens,
+                    cache_write_tokens: 0,
+                    output_tokens: t.usage.output_tokens,
+                    transcript_sha256: sha,
+                    created_at: Some(ts),
+                })
+                .unwrap()
+        );
+    }
     drop(store);
 
     let reopened = SqliteStore::open(&f.path).unwrap();

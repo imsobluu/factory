@@ -198,8 +198,12 @@ export interface UsageTotals {
   total_usd: number;
   input_tokens: number;
   cached_input_tokens: number;
+  cache_write_tokens?: number;
   output_tokens: number;
   cache_hit_rate_pct: number;
+  cache_savings_usd?: number;
+  fast_usd?: number;
+  ultrafast_usd?: number;
   run_count: number;
   turn_count: number;
 }
@@ -207,6 +211,7 @@ export interface UsageTotals {
 export type UsageBucket = UsageTotals & {
   start_at: number;
   cost_by_provider?: Partial<Record<AgentCli, number>>;
+  tokens_by_provider?: Partial<Record<AgentCli, number>>;
 };
 export type UsageGroup = UsageTotals & { name: string | null; provider?: AgentCli };
 

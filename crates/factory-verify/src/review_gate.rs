@@ -7,9 +7,9 @@ use crate::{
 use factory_core::{
     AgentCli, AntigravityEnvelope, CliTelemetry, REVIEW_OUTPUT_SCHEMA_JSON, RepoConfig,
     ReviewConfig, ReviewRole, ReviewVerdict, ReviewerRoleConfig, ReviewerSummary, SandboxBackend,
-    SandboxMode, SandboxPlatform, SandboxSpec, SandboxedCommand, claude_cli_telemetry,
-    cli_quota_error, codex_cli_telemetry, codex_config_telemetry, compile_globs,
-    parse_structured_review,
+    SandboxMode, SandboxPlatform, SandboxSpec, SandboxedCommand, antigravity_settings_telemetry,
+    claude_cli_telemetry, cli_quota_error, codex_cli_telemetry, codex_config_telemetry,
+    codex_rollout_telemetry, compile_globs, parse_structured_review,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -182,10 +182,31 @@ pub type ReviewGateOutput = factory_core::ReviewSummary;
 
 /// Read only settings from the profile this invocation uses.
 pub fn cli_profile_settings(cli: AgentCli, env: &BTreeMap<String, String>) -> CliTelemetry {
+    const LIMIT: u64 = 1024 * 1024;
+    if cli == AgentCli::Antigravity {
+        let Some(home) = env.get("HOME").or_else(|| env.get("USERPROFILE")) else {
+            return CliTelemetry::default();
+        };
+        let mut telemetry = CliTelemetry::default();
+        for rel in [
+            ".gemini/antigravity-cli/settings.json",
+            ".gemini/config/config.json",
+        ] {
+            if let Ok(file) = open_regular(Path::new(home), Path::new(rel))
+                && let Ok(bytes) = read_prefix(file, LIMIT + 1)
+                && bytes.len() as u64 <= LIMIT
+                && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            {
+                let parsed = antigravity_settings_telemetry(&value);
+                telemetry.fill_settings(parsed.model.as_deref(), parsed.effort.as_deref());
+            }
+        }
+        return telemetry;
+    }
     let (default_dir, filename) = match cli {
         AgentCli::Codex => (".codex", "config.toml"),
         AgentCli::Claude => (".claude", "settings.json"),
-        AgentCli::Antigravity => return CliTelemetry::default(),
+        AgentCli::Antigravity => unreachable!(),
     };
     let file = if let Some(root) = cli
         .profile_env()
@@ -202,7 +223,6 @@ pub fn cli_profile_settings(cli: AgentCli, env: &BTreeMap<String, String>) -> Cl
     } else {
         return CliTelemetry::default();
     };
-    const LIMIT: u64 = 1024 * 1024;
     let Some(bytes) = file
         .ok()
         .and_then(|file| read_prefix(file, LIMIT + 1).ok())
@@ -219,6 +239,42 @@ pub fn cli_profile_settings(cli: AgentCli, env: &BTreeMap<String, String>) -> Cl
             .unwrap_or_default(),
         AgentCli::Antigravity => CliTelemetry::default(),
     }
+}
+
+/// Read the single Codex rollout transcript written inside an isolated `CODEX_HOME`, if any.
+pub fn read_codex_session_transcript(codex_home: &Path) -> Option<String> {
+    fn walk(dir: &Path, depth: usize) -> Option<String> {
+        if depth > 6 {
+            return None;
+        }
+        let entries = fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                if let Some(found) = walk(&path, depth + 1) {
+                    return Some(found);
+                }
+            } else if meta.is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                && let Ok(text) = fs::read_to_string(&path)
+                && !text.trim().is_empty()
+            {
+                return Some(text);
+            }
+        }
+        None
+    }
+    walk(&codex_home.join("sessions"), 0)
+}
+
+/// Extract model and effort from the single Codex rollout transcript written inside an isolated `CODEX_HOME`.
+pub fn codex_session_telemetry(codex_home: &Path) -> CliTelemetry {
+    read_codex_session_transcript(codex_home)
+        .map(|text| codex_rollout_telemetry(&text))
+        .unwrap_or_default()
 }
 
 async fn review(
@@ -270,18 +326,11 @@ async fn review(
             let schema = tmp.path().join("schema.json");
             fs::write(&schema, REVIEW_OUTPUT_SCHEMA_JSON)?;
             let mut c = tokio::process::Command::new("codex");
-            c.args(["exec", "-C"])
-                .arg(&dir)
-                .args([
-                    "-s",
-                    "read-only",
-                    "--ephemeral",
-                    "--json",
-                    "--ignore-rules",
-                    "--color",
-                    "never",
-                    "-o",
-                ])
+            c.args(["exec", "-C"]).arg(&dir).args(["-s", "read-only"]);
+            if sandbox.is_none() {
+                c.arg("--ephemeral");
+            }
+            c.args(["--json", "--ignore-rules", "--color", "never", "-o"])
                 .arg(&output)
                 .arg("--output-schema")
                 .arg(schema);
@@ -407,21 +456,52 @@ async fn review(
         .filter(|out| direct && out.stdout.len() <= LIMIT)
         .map(|out| serde_json::from_slice::<AntigravityEnvelope>(&out.stdout));
     if let Ok(out) = &out {
+        let stdout_text = String::from_utf8_lossy(&out.stdout);
         *telemetry = match cli {
-            AgentCli::Codex => codex_cli_telemetry(
-                &String::from_utf8_lossy(&out.stdout),
-                &String::from_utf8_lossy(&out.stderr),
-            ),
-            AgentCli::Claude if out.stdout.len() <= LIMIT => serde_json::from_slice(&out.stdout)
-                .map(|value| claude_cli_telemetry(&value))
-                .unwrap_or_default(),
+            AgentCli::Codex => {
+                let mut t =
+                    codex_cli_telemetry(&stdout_text, &String::from_utf8_lossy(&out.stderr));
+                let rollout_raw = sandbox
+                    .and_then(|_| env.get("CODEX_HOME"))
+                    .and_then(|home| read_codex_session_transcript(Path::new(home)));
+                if let Some(raw) = rollout_raw {
+                    let rollout = codex_rollout_telemetry(&raw);
+                    t.fill_settings(rollout.model.as_deref(), rollout.effort.as_deref());
+                    t.transcript = Some(("jsonl", raw));
+                } else if !stdout_text.trim().is_empty() {
+                    t.transcript = Some(("jsonl", stdout_text.into_owned()));
+                }
+                t
+            }
+            AgentCli::Claude if out.stdout.len() <= LIMIT => {
+                let mut t = serde_json::from_slice(&out.stdout)
+                    .map(|value| claude_cli_telemetry(&value))
+                    .unwrap_or_default();
+                if !stdout_text.trim().is_empty() {
+                    t.transcript = Some(("json", stdout_text.into_owned()));
+                }
+                t
+            }
             AgentCli::Claude => CliTelemetry::default(),
-            AgentCli::Antigravity => antigravity
-                .as_ref()
-                .and_then(|value| value.as_ref().ok())
-                .map(AntigravityEnvelope::telemetry)
-                .unwrap_or_default(),
+            AgentCli::Antigravity => {
+                let mut t = antigravity
+                    .as_ref()
+                    .and_then(|value| value.as_ref().ok())
+                    .map(AntigravityEnvelope::telemetry)
+                    .unwrap_or_default();
+                if !stdout_text.trim().is_empty() {
+                    t.transcript = Some(("json", stdout_text.into_owned()));
+                }
+                t
+            }
         };
+        if let Some((_, raw)) = &mut telemetry.transcript {
+            for k in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "FACTORY_PROXY_NONCE"] {
+                if let Some(secret) = env.get(k).filter(|s| !s.is_empty()) {
+                    *raw = raw.replace(secret, "[redacted]");
+                }
+            }
+        }
     }
     // Proxied turns can resolve defaults from the inference request before these fallbacks.
     if !env.contains_key("FACTORY_PROXY_NONCE") {

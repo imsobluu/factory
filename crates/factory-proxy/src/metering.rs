@@ -128,6 +128,16 @@ impl PricingTable {
         fallback
     }
 
+    /// USD saved by serving `cached_input_tokens` at the cached rate instead of uncached input rate.
+    pub fn cache_savings_usd(&self, model: &str, cached_input_tokens: u64) -> f64 {
+        if cached_input_tokens == 0 {
+            return 0.0;
+        }
+        let price = self.price(model);
+        let delta = (price.input_per_mtok - price.cached_input_per_mtok).max(0.0);
+        (cached_input_tokens as f64 * delta) / 1e6
+    }
+
     pub fn cost_usd(&self, model: &str, input_tokens: u64, output_tokens: u64) -> f64 {
         self.cli_usage(
             model,

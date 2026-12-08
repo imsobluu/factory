@@ -480,7 +480,7 @@ function RunHoverCard({ run, top, left }: { run: RunSummary; top: number; left: 
     <div
       role="tooltip"
       style={{ top, left }}
-      className="surface-glass animate-fade-in pointer-events-none fixed z-50 w-72 rounded-xl border border-line p-3 text-xs shadow-[var(--shadow-pop)]"
+      className="animate-pop-in pointer-events-none fixed z-50 w-72 rounded-lg border border-line bg-surface p-3.5 text-xs shadow-[var(--shadow-pop)]"
     >
       <div className="flex items-start justify-between gap-2">
         <p className="line-clamp-2 font-medium leading-snug text-fg">{title}</p>

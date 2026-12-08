@@ -76,11 +76,24 @@ export function riskMeta(raw: unknown) {
   return { key: 't1', label: 'T1', cls: 'badge-t1', title: RISK_DESCRIPTIONS.t1 };
 }
 
+const usdFormatter = new Intl.NumberFormat('en-US', {
+  style: 'currency',
+  currency: 'USD',
+  currencyDisplay: 'narrowSymbol',
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+const compactTokensFormatter = new Intl.NumberFormat('en-US', {
+  notation: 'compact',
+  maximumFractionDigits: 1,
+});
+
 export function formatUsd(val: unknown) {
   const n = Number(val);
   if (!Number.isFinite(n)) return '$0.00';
   if (n > 0 && n < 0.01) return `$${n.toFixed(4)}`;
-  return `$${n.toFixed(2)}`;
+  return usdFormatter.format(n);
 }
 
 export function formatPercent(val: unknown) {
@@ -94,9 +107,8 @@ export function formatPercent(val: unknown) {
 export function formatTokens(n: unknown) {
   const num = Number(n);
   if (!Number.isFinite(num) || num <= 0) return '0';
-  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
-  if (num >= 1_000) return `${(num / 1_000).toFixed(1)}k`;
-  return String(Math.round(num));
+  if (num < 1_000) return String(Math.round(num));
+  return compactTokensFormatter.format(num);
 }
 
 export function formatDurationMs(ms: unknown) {

@@ -764,10 +764,12 @@ export function createDemoStore() {
     for (let start = bucketStart(start_at); start <= end_at; start += bucket_seconds) {
       const rows = entries.filter(({ run }) => bucketStart(run.updated_at) === start);
       const cost_by_provider: NonNullable<UsageReport['buckets'][number]['cost_by_provider']> = {};
+      const tokens_by_provider: NonNullable<UsageReport['buckets'][number]['tokens_by_provider']> = {};
       for (const { turn } of rows) {
         cost_by_provider[turn.cli] = (cost_by_provider[turn.cli] ?? 0) + turn.usage.cost_usd;
+        tokens_by_provider[turn.cli] = (tokens_by_provider[turn.cli] ?? 0) + turn.usage.input_tokens + turn.usage.output_tokens;
       }
-      buckets.push({ start_at: start, cost_by_provider, ...summarize(rows) });
+      buckets.push({ start_at: start, cost_by_provider, tokens_by_provider, ...summarize(rows) });
     }
     return {
       window, start_at, end_at, bucket_seconds, totals: summarize(entries), buckets,

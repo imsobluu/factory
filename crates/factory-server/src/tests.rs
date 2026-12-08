@@ -902,6 +902,32 @@ async fn fleet_worker_lifecycle_end_to_end() {
     assert_eq!(stats["cost_breakdown"]["builder_usd"], 0.5);
     assert_eq!(stats["top_recurring_findings"][0]["count"], 1);
 
+    // Seed the transcript_usage cache for the 2 completed turns (normally populated on transcript upload).
+    let store = SqliteStore::open(fx.dir.path().join("state.db")).expect("open store");
+    for (t, sha) in [(&builder, "1".repeat(64)), (&reviewer, "2".repeat(64))] {
+        store
+            .upsert_transcript_usage(&factory_store::TranscriptUsageRecord {
+                turn_id: t.turn_id,
+                run_id: rec.run_id,
+                repo: rec.repo.clone(),
+                worker_id: "macbook-pro".into(),
+                cli: t.cli,
+                model: t.model.clone(),
+                effort: t.effort.clone(),
+                cost_usd: t.usage.cost_usd,
+                cache_savings_usd: 0.0,
+                fast_usd: 0.0,
+                ultrafast_usd: 0.0,
+                input_tokens: t.usage.input_tokens,
+                cached_input_tokens: t.usage.cached_input_tokens,
+                cache_write_tokens: 0,
+                output_tokens: t.usage.output_tokens,
+                transcript_sha256: sha,
+                created_at: None,
+            })
+            .expect("upsert transcript usage");
+    }
+
     for (window, seconds) in [
         ("24h", 3600),
         ("7d", 86400),
@@ -917,7 +943,9 @@ async fn fleet_worker_lifecycle_end_to_end() {
             usage["totals"],
             json!({
                 "total_usd": 0.75, "input_tokens": 1500, "cached_input_tokens": 900,
-                "output_tokens": 250, "cache_hit_rate_pct": 60.0, "run_count": 1, "turn_count": 2,
+                "cache_write_tokens": 0, "output_tokens": 250, "cache_hit_rate_pct": 60.0,
+                "cache_savings_usd": 0.0, "fast_usd": 0.0, "ultrafast_usd": 0.0,
+                "run_count": 1, "turn_count": 2,
             })
         );
         let rows = &usage["breakdowns"];
@@ -1221,6 +1249,107 @@ async fn evidence_upload_enforces_lease_digest_and_symlink_guards() {
         .await
         .expect("send");
     assert_eq!(resp.status(), Status::CONFLICT);
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn transcript_upload_reconciles_unknown_model_and_rescan_scans_only_stored_transcripts() {
+    let fx = Fx::start(Some("tok"), |_| {}).await;
+    fx.register("w-tr", &["rust"]).await;
+    let run = fx
+        .enqueue(json!({"repo":"factory","task":"transcript test"}))
+        .await;
+    let id = run["run_id"].as_str().expect("run id").to_owned();
+    let (_, claim_v) = fx.post("/api/v1/workers/w-tr/claim", json!({})).await;
+    let claimed: ClaimedRun = serde_json::from_value(claim_v).expect("claim");
+    let lease_json = serde_json::to_string(&claimed.lease).expect("lease json");
+
+    let turn_id = Uuid::new_v4();
+    let (st, _) = fx
+        .post(
+            &format!("/api/v1/runs/{id}/turns"),
+            json!({
+                "lease": claimed.lease,
+                "turn": {
+                    "turn_id": turn_id,
+                    "role": "builder",
+                    "cli": "codex",
+                    "model": "unknown",
+                    "effort": null,
+                    "verdict": null,
+                    "usage": { "cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0 }
+                },
+                "findings": []
+            }),
+        )
+        .await;
+    assert_eq!(st, Status::OK);
+
+    // Before any transcript is uploaded, GET /api/v1/usage ignores raw `turns` rows.
+    let (st, empty_usage) = fx.get("/api/v1/usage?window=24h").await;
+    assert_eq!(st, Status::OK);
+    assert_eq!(empty_usage["totals"]["turn_count"], 0);
+
+    // Non-UUID transcript filename is rejected.
+    let resp = fx
+        .req(
+            reqwest::Method::PUT,
+            &format!("/api/v1/runs/{id}/transcripts/not-a-uuid.jsonl"),
+        )
+        .header("x-factory-lease", &lease_json)
+        .body("{}")
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), Status::BAD_REQUEST);
+
+    // Uploading the Codex rollout transcript stores it and reconciles model, effort, and usage.
+    let rollout = concat!(
+        "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.2-sol\",\"effort\":\"high\"}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":1000,\"cached_input_tokens\":600,\"output_tokens\":250}}}}\n"
+    );
+    let resp = fx
+        .req(
+            reqwest::Method::PUT,
+            &format!("/api/v1/runs/{id}/transcripts/{turn_id}.jsonl"),
+        )
+        .header("x-factory-lease", &lease_json)
+        .header("x-factory-sha256", sha256(rollout.as_bytes()))
+        .body(rollout)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), Status::OK);
+    let uploaded: Value = resp.json().await.expect("json");
+    assert_eq!(uploaded["reconciled"], true);
+
+    // Stored transcript is retrievable via GET.
+    let get_resp = fx
+        .req(
+            reqwest::Method::GET,
+            &format!("/api/v1/runs/{id}/transcripts/{turn_id}.jsonl"),
+        )
+        .send()
+        .await
+        .expect("get");
+    assert_eq!(get_resp.status(), Status::OK);
+    assert_eq!(get_resp.text().await.expect("text"), rollout);
+
+    // Usage endpoint reflects the reconciled model and computes cache_savings_usd.
+    let (st, usage) = fx.get("/api/v1/usage?window=24h").await;
+    assert_eq!(st, Status::OK);
+    assert_eq!(usage["breakdowns"]["model"][0]["name"], "gpt-6.2-sol");
+    assert_eq!(usage["totals"]["input_tokens"], 1000);
+    assert_eq!(usage["totals"]["cached_input_tokens"], 600);
+    assert_eq!(usage["totals"]["output_tokens"], 250);
+    assert!(usage["totals"]["cache_savings_usd"].as_f64().unwrap_or(0.0) >= 0.0);
+
+    // POST /api/v1/usage/rescan uses the SHA-256 cache and skips re-parsing unchanged files.
+    let (st, rescan) = fx.post("/api/v1/usage/rescan", json!({})).await;
+    assert_eq!(st, Status::OK);
+    assert_eq!(rescan["scanned"], 1);
+    assert_eq!(rescan["cached"], 1);
+    assert_eq!(rescan["updated"], 0);
     fx.stop().await;
 }
 

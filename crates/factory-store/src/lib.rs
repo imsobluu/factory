@@ -5,7 +5,7 @@ mod queue;
 mod usage;
 
 pub use limits::LimitsReport;
-pub use usage::{UsageReport, UsageWindow};
+pub use usage::{TranscriptTarget, TranscriptUsageRecord, UsageReport, UsageWindow};
 
 use db::*;
 use factory_core::*;
