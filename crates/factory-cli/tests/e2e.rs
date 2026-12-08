@@ -233,6 +233,10 @@ async fn real_coordinator_worker_feature() {
     script(&worker_suite.join("run.sh"), "exit 3");
     shared.factory.holdouts_dir = coordinator_root;
     shared.repos.get_mut("factory").unwrap().path = "coordinator-checkout".into();
+    let mut missing = shared.repos["factory"].clone();
+    missing.host = factory_core::GitHost::Gitlab;
+    missing.path.clear();
+    shared.repos.insert("catalog-only".into(), missing);
     let mut device = shared.fleet.devices["oracle-arm64"].clone();
     device.tags = vec!["catalog-fixture".into()];
     shared.fleet.devices.insert("test-worker".into(), device);
@@ -244,7 +248,7 @@ async fn real_coordinator_worker_feature() {
     let override_path = serde_json::to_string(&f.repo).unwrap();
     fs::write(
         f.root.join("factory.local.toml"),
-        format!("[repos.factory]\npath = {override_path}\n"),
+        format!("[repos.factory]\npath = {override_path}\n[repos.catalog-only]\npath = 'future-checkout'\n"),
     )
     .unwrap();
     opts.config_root = Some(catalog_root);
@@ -329,6 +333,44 @@ async fn real_coordinator_worker_feature() {
         .and_then(|w| w.resources)
         .expect("worker sent resource telemetry before claiming");
     assert!(sample.is_valid());
+    let missing: Value = client
+        .post(&endpoint)
+        .bearer_auth(&token)
+        .json(&json!({"repo":"catalog-only","blueprint":"feature","task":"missing checkout"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let missing_id = serde_json::from_value(missing["run_id"].clone()).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !db
+            .get_run(missing_id)
+            .unwrap()
+            .unwrap()
+            .status
+            .is_terminal()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        db.get_run(missing_id).unwrap().unwrap().status,
+        RunStatus::InfraError
+    );
+    let events = db.events(missing_id).unwrap();
+    let [.., diagnostic, completion] = &events[..] else {
+        panic!("missing coordinator failure events")
+    };
+    assert!(diagnostic.message.starts_with("infra error: "));
+    assert!(diagnostic.message.contains("future-checkout"));
+    assert!(diagnostic.message.contains("no remote_url is configured"));
+    assert_eq!(completion.phase, RunPhase::Failed);
     if seatbelt_blocked() {
         assert_eq!(p["status"], "error", "{p}");
         assert_eq!(p["commit_sha"], Value::Null);

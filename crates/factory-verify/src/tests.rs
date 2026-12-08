@@ -87,6 +87,100 @@ fn linked_worktree_fetch_pin_metadata_and_clean_removal() {
     assert!(create_worktree(root.path(), "../repo", &cfg, id, "x", "factory").is_err());
 }
 #[test]
+fn workers_clone_missing_or_empty_repo_and_share_it_across_runs() {
+    let source = repository();
+    let root = tempfile::tempdir().unwrap();
+    let bare = root.path().join("upstream.git");
+    git(
+        source.path(),
+        &["clone", "--bare", "--", ".", bare.to_str().unwrap()],
+    )
+    .unwrap();
+    let head = git(source.path(), &["rev-parse", "HEAD"]).unwrap();
+    for empty in [false, true] {
+        let path = root.path().join(format!("repos/{empty}"));
+        if empty {
+            fs::create_dir_all(&path).unwrap();
+        }
+        let mut cfg = repo_config(&path);
+        // The fixture constructs RepoConfig directly so all Git traffic stays on disk.
+        cfg.remote_url = Some(bare.to_str().unwrap().into());
+        cfg.remote = Some("upstream".into());
+        let start = std::sync::Barrier::new(2);
+        let trees = root.path().join("trees");
+        let run = || {
+            start.wait();
+            create_worktree(&trees, "repo", &cfg, Uuid::new_v4(), "clone", "factory").unwrap()
+        };
+        std::thread::scope(|threads| {
+            let other = threads.spawn(run);
+            for worktree in [run(), other.join().unwrap()] {
+                assert_eq!(worktree.base_sha, head);
+                assert_eq!(
+                    fs::read_to_string(worktree.worktree_dir.join("tracked")).unwrap(),
+                    "base\n"
+                );
+            }
+        });
+        assert_eq!(git(&path, &["remote"]).unwrap(), "upstream");
+    }
+}
+
+#[test]
+fn missing_clone_source_leaves_destination_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = repo_config(&root.path().join("missing"));
+    let err = create_worktree(
+        root.path(),
+        "repo",
+        &repo,
+        Uuid::new_v4(),
+        "clone",
+        "factory",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("no remote_url is configured"));
+    assert!(!repo.path.exists());
+}
+
+#[test]
+fn failed_clone_cleans_up_without_publishing_a_partial_checkout() {
+    let root = tempfile::tempdir().unwrap();
+    let mut repo = repo_config(&root.path().join("repos/fixture"));
+    repo.remote_url = Some(root.path().join("absent.git").to_str().unwrap().into());
+    let err = create_worktree(
+        root.path(),
+        "repo",
+        &repo,
+        Uuid::new_v4(),
+        "clone",
+        "factory",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("git clone failed"));
+    assert_eq!(fs::read_dir(root.path().join("repos")).unwrap().count(), 0);
+}
+
+#[test]
+fn a_populated_destination_cannot_resolve_to_its_parent_repository() {
+    let root = repository();
+    let path = root.path().join("repos/fixture");
+    write(&path, "keep", "local data");
+    let cfg = repo_config(&path);
+    let error = create_worktree(
+        root.path(),
+        "repo",
+        &cfg,
+        Uuid::new_v4(),
+        "clone",
+        "factory",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("nonempty"));
+    assert_eq!(fs::read_to_string(path.join("keep")).unwrap(), "local data");
+}
+
+#[test]
 fn diff_uses_configured_remote_and_preserves_unusual_names() {
     let d = repository();
     let p = d.path();

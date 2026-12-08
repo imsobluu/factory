@@ -130,6 +130,7 @@ pub fn configure_antigravity(
     let home = Path::new(home).canonicalize().map_err(SandboxError::Io)?;
     let google = home.join(".gemini");
     let profile = google.join("antigravity-cli");
+    let gemini_config = google.join("config");
     let settings = profile.join("settings.json");
     let mut foreign_profiles = [".codex", ".claude", ".claude.json"]
         .map(|dir| home.join(dir))
@@ -173,6 +174,14 @@ pub fn configure_antigravity(
                 .is_some_and(|real| real.starts_with(&home))
     });
     let allow_profile = profile_is_local && !foreign(&profile);
+    let gemini_config_real = gemini_config.canonicalize().ok();
+    let gemini_config_is_local = gemini_config.symlink_metadata().map_or(true, |meta| {
+        meta.is_dir()
+            && gemini_config_real
+                .as_ref()
+                .is_some_and(|real| real.starts_with(&home))
+    });
+    let allow_gemini_config = gemini_config_is_local && !foreign(&gemini_config);
     let config_dir = home.join(".config/antigravity");
     let config_dir_is_local = config_dir.symlink_metadata().map_or(true, |meta| {
         meta.is_dir()
@@ -184,14 +193,22 @@ pub fn configure_antigravity(
     let allow_config_dir = config_dir_is_local && !foreign(&config_dir);
     spec.policy.deny_read.extend(foreign_profiles);
     // agy needs read/write access to its own CLI state directory (logs, cache, DB,
-    // and Linux file-based token storage) while keeping settings.json read-only and
+    // and Linux file-based token storage) and read-only access to ~/.gemini/config
+    // (auth/user settings in agy >= 1.5), while keeping settings.json read-only and
     // sibling ~/.gemini directories denied.
-    spec.policy
-        .deny_read
-        .retain(|path| path != &profile && profile_real.as_ref().is_none_or(|real| path != real));
+    spec.policy.deny_read.retain(|path| {
+        path != &profile
+            && profile_real.as_ref().is_none_or(|real| path != real)
+            && path != &gemini_config
+            && gemini_config_real.as_ref().is_none_or(|real| path != real)
+    });
     if allow_profile {
         spec.policy.readable.push(profile.clone());
         spec.policy.writable.push(profile.clone());
+    }
+    if allow_gemini_config {
+        spec.policy.readable.push(gemini_config.clone());
+        spec.policy.deny_write.push(gemini_config);
     }
     if allow_config_dir {
         spec.policy.readable.push(config_dir.clone());
@@ -500,7 +517,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().canonicalize().unwrap();
         let profile = home.join(".gemini/antigravity-cli");
+        let gemini_config = home.join(".gemini/config");
         std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(&gemini_config).unwrap();
         let settings = profile.join("settings.json");
         std::fs::write(&settings, "{}").unwrap();
         let wt = home.join("worktree");
@@ -527,6 +546,10 @@ mod tests {
         assert!(!spec.policy.deny_read.contains(&profile));
         assert!(spec.policy.readable.contains(&profile));
         assert!(spec.policy.writable.contains(&profile));
+        assert!(!spec.policy.deny_read.contains(&gemini_config));
+        assert!(spec.policy.readable.contains(&gemini_config));
+        assert!(spec.policy.deny_write.contains(&gemini_config));
+        assert!(!spec.policy.writable.contains(&gemini_config));
         assert!(spec.policy.deny_write.contains(&settings));
         assert!(spec.policy.deny_read.contains(&home.join(".gemini")));
         assert!(spec.policy.deny_read.contains(&home.join(".codex")));

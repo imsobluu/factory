@@ -139,9 +139,25 @@ pub fn default_backend(mode: SandboxMode) -> Result<Box<dyn SandboxBackend>, San
 /// Locate an executable on `PATH`.
 pub fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .flat_map(|dir| [dir.join(name), dir.join(format!("{name}.exe"))])
-        .find(|p| is_executable(p))
+    #[cfg(windows)]
+    {
+        std::env::split_paths(&path)
+            .flat_map(|dir| {
+                [
+                    dir.join(format!("{name}.exe")),
+                    dir.join(format!("{name}.cmd")),
+                    dir.join(format!("{name}.bat")),
+                    dir.join(name),
+                ]
+            })
+            .find(|p| is_executable(p))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::split_paths(&path)
+            .flat_map(|dir| [dir.join(name), dir.join(format!("{name}.exe"))])
+            .find(|p| is_executable(p))
+    }
 }
 
 fn is_executable(p: &Path) -> bool {

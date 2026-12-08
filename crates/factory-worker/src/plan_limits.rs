@@ -8,7 +8,9 @@
 //! Window mapping and pace conventions adapted from `pingdotgg/t3code` (MIT License).
 
 use factory_core::{AgentCli, PlanUsageWindow, PlanWindowKind, ProviderPlanLimits};
+use factory_sandbox::find_on_path;
 use serde_json::Value;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -95,9 +97,13 @@ pub async fn probe_installed_plan_limits(installed: &[AgentCli]) -> Vec<Provider
     results
 }
 
+fn resolve_cli_bin(cli: AgentCli) -> PathBuf {
+    find_on_path(cli.binary()).unwrap_or_else(|| PathBuf::from(cli.binary()))
+}
+
 async fn probe_codex(checked_at: i64) -> Option<ProviderPlanLimits> {
     let run = async {
-        let mut child = Command::new("codex")
+        let mut child = Command::new(resolve_cli_bin(AgentCli::Codex))
             .arg("app-server")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -218,7 +224,7 @@ pub(crate) fn parse_codex_rate_limits(
 
 async fn probe_claude(checked_at: i64) -> Option<ProviderPlanLimits> {
     let run = async {
-        let mut child = Command::new("claude")
+        let mut child = Command::new(resolve_cli_bin(AgentCli::Claude))
             .args([
                 "-p",
                 "--input-format",
@@ -407,7 +413,7 @@ pub(crate) fn parse_claude_usage(
 
 async fn probe_antigravity(checked_at: i64) -> Option<ProviderPlanLimits> {
     let run = async {
-        let output = Command::new("agy")
+        let output = Command::new(resolve_cli_bin(AgentCli::Antigravity))
             .args(["usage", "--json"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
