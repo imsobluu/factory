@@ -53,7 +53,6 @@ pub fn detect_host_capabilities() -> (String, String, Vec<String>) {
         ("python", &["python3", "python"]),
         ("playwright", &["playwright"]),
         ("docker", &["docker"]),
-        ("agy", &["agy"]),
     ] {
         if bins.iter().any(|bin| find_on_path(bin).is_some()) {
             tags.push(tag.into());
