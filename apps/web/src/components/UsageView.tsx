@@ -1609,14 +1609,15 @@ export function UsageView({ tab, onTab }: { tab: UsageTab; onTab: (tab: UsageTab
           ) : (
             <button
               type="button"
-              disabled={refreshingLimits}
+              aria-busy={refreshingLimits}
               onClick={() => {
+                if (refreshingLimits) return;
                 setRefreshingLimits(true);
                 void refreshLimits().finally(() => {
                   globalThis.setTimeout(() => setRefreshingLimits(false), 1200);
                 });
               }}
-              className="inline-flex items-center gap-1.5 rounded-md border border-line-subtle bg-input/50 px-2.5 py-1 text-xs font-medium text-fg-secondary transition-colors hover:bg-hover hover:text-fg disabled:opacity-50"
+              className={`inline-flex items-center gap-1.5 rounded-md border border-line-subtle bg-input/50 px-2.5 py-1 text-xs font-medium text-fg-secondary transition-colors hover:bg-hover hover:text-fg ${refreshingLimits ? 'pointer-events-none opacity-50' : ''}`}
               title="Trigger an immediate limits probe on one worker per account"
             >
               <svg
