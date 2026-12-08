@@ -341,10 +341,13 @@ fn is_default_weight(weight: &std::num::NonZeroU32) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepoConfig {
+    #[serde(default)]
     pub path: PathBuf,
     pub host: GitHost,
     pub remote: Option<String>,
     pub remote_pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
     pub public: bool,
     pub default_branch: String,
     pub build_class: BuildClass,
@@ -353,6 +356,55 @@ pub struct RepoConfig {
     pub ui_globs: Vec<String>,
     pub security_globs: Vec<String>,
     pub notes: Option<String>,
+}
+
+impl RepoConfig {
+    pub fn clone_url(&self) -> Option<String> {
+        if let Some(url) = &self.remote_url {
+            return Some(url.clone());
+        }
+        let pattern = self.remote_pattern.as_deref()?;
+        let (owner, repo) = pattern.split_once('/')?;
+        let valid_part = |part: &str| {
+            !part.is_empty()
+                && !part.starts_with('-')
+                && !matches!(part, "." | "..")
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        };
+        (self.host == GitHost::Github && valid_part(owner) && valid_part(repo))
+            .then(|| format!("https://github.com/{pattern}.git"))
+    }
+}
+
+fn valid_remote_url(value: &str) -> bool {
+    // Catalog URLs are shared with the fleet. Authentication belongs to the host Git client.
+    if value.contains(['?', '#', '\\'])
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    if let Some(scp) = value.strip_prefix("git@") {
+        return scp.split_once(':').is_some_and(|(host, path)| {
+            !host.is_empty()
+                && !host.starts_with('-')
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+                && !path.is_empty()
+        });
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    matches!(scheme, "http" | "https" | "ssh")
+        && !rest.starts_with('/')
+        && url::Url::parse(value).is_ok_and(|url| {
+            url.host_str().is_some_and(|host| !host.starts_with('-'))
+                && url.password().is_none()
+                && (scheme == "ssh" || url.username().is_empty())
+        })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -418,6 +470,7 @@ impl FactoryConfig {
             .repos
             .values_mut()
             .map(|r| &mut r.path)
+            .filter(|path| !path.as_os_str().is_empty())
             .chain(std::iter::once(&mut cfg.factory.holdouts_dir))
         {
             *path = root.join(expand_home(path));
@@ -492,7 +545,20 @@ impl FactoryConfig {
     pub fn parse(base: &str, local: Option<&str>) -> Result<Self, ConfigError> {
         let mut value = parse_config_layer(base)?;
         if let Some(local) = local {
-            merge(&mut value, parse_config_layer(local)?);
+            let mut overlay = parse_config_layer(local)?;
+            if let Some(repos) = overlay.get_mut("repos").and_then(toml::Value::as_table_mut) {
+                // Path-only overrides may refer to repos advertised later by the coordinator.
+                repos.retain(|name, fields| {
+                    value
+                        .get("repos")
+                        .and_then(|repos| repos.get(name))
+                        .is_some()
+                        || !fields.as_table().is_some_and(|t| {
+                            t.len() == 1 && t.get("path").is_some_and(toml::Value::is_str)
+                        })
+                });
+            }
+            merge(&mut value, overlay);
         }
         let cfg: Self = value.try_into()?;
         let mut names = BTreeSet::new();
@@ -672,6 +738,16 @@ impl FactoryConfig {
         for (name, repo) in &cfg.repos {
             if !names.insert(name.to_ascii_lowercase()) {
                 return Err(ConfigError::Invalid(format!("ambiguous repo name {name}")));
+            }
+            if repo
+                .remote_url
+                .as_deref()
+                .is_some_and(|url| !valid_remote_url(url))
+            {
+                return Err(invalid_field(
+                    "repos.*.remote_url",
+                    "Expected an HTTP(S), SSH or git@ clone URL without embedded credentials.",
+                ));
             }
             if !valid_capability_tags(&repo.required_tags) {
                 return Err(invalid_field(
@@ -877,6 +953,65 @@ pub fn resolve_target<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repo_clone_sources_and_optional_path() {
+        let base = include_str!("../../../factory.toml").replace("path = \".\"", "");
+        let cfg = FactoryConfig::parse_at(
+            Path::new("fixture-root"),
+            &base,
+            Some("[repos.future]\npath = 'checkout'"),
+        )
+        .unwrap();
+        assert!(!cfg.repos.contains_key("future"));
+        let mut repo = cfg.repos["factory"].clone();
+        assert!(repo.path.as_os_str().is_empty());
+        assert_eq!(
+            repo.clone_url().as_deref(),
+            Some("https://github.com/imsobluu/factory.git")
+        );
+        for pattern in [
+            "owner",
+            "-owner/repo",
+            "owner/re po",
+            "../repo",
+            "owner/",
+            "/repo",
+            "owner/repo/sub",
+        ] {
+            repo.remote_pattern = Some(pattern.into());
+            assert!(repo.clone_url().is_none(), "{pattern}");
+        }
+        repo.remote_pattern = Some("group/repo".into());
+        repo.host = GitHost::Gitlab;
+        assert!(repo.clone_url().is_none());
+        for url in [
+            "https://git.example/group/repo.git",
+            "http://git.example/repo",
+            "ssh://git@git.example:2222/repo",
+            "git@git.example:group/repo",
+        ] {
+            let overlay = format!("[repos.factory]\nhost = 'gitlab'\nremote_url = '{url}'");
+            let cfg = FactoryConfig::parse(&base, Some(&overlay)).unwrap();
+            assert_eq!(cfg.repos["factory"].clone_url().as_deref(), Some(url));
+        }
+        for url in [
+            "",
+            " ",
+            "-option",
+            "file:///fixture",
+            "ftp://git.example/repo",
+            "https://",
+            "git@host",
+            "https://user:fixture@git.example/repo",
+        ] {
+            let overlay = format!("[repos.factory]\nremote_url = '{url}'");
+            assert!(
+                FactoryConfig::parse(&base, Some(&overlay)).is_err(),
+                "{url}"
+            );
+        }
+    }
 
     #[test]
     fn builder_defaults_are_optional_and_overlay_by_field() {

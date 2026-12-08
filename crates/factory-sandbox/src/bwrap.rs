@@ -44,6 +44,7 @@ const HOME_TOOLCHAINS: &[&str] = &[
     ".cargo",
     ".rustup",
     ".local/bin",
+    ".local/lib/node_modules", // Runtime for npm-installed CLIs linked from .local/bin.
     ".local/share/uv/python",
     ".local/share/pnpm",
     ".nvm",
@@ -121,7 +122,7 @@ fn too_broad(dir: &Path, home: Option<&Path>) -> bool {
 
 /// Read-only system roots, home toolchains, and the command's `PATH` entries (plus their
 /// toolchain prefix for `.../bin` dirs) so binaries and their runtime files resolve.
-fn base_mounts(command: &SandboxedCommand, m: &mut Mounts) {
+fn base_mounts(command: &SandboxedCommand, m: &mut Mounts, home: Option<&Path>) {
     for root in SYSTEM_RO.iter().map(Path::new) {
         match root.symlink_metadata() {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -134,7 +135,6 @@ fn base_mounts(command: &SandboxedCommand, m: &mut Mounts) {
             _ => {}
         }
     }
-    let home = std::env::home_dir();
     let mut extra: Vec<PathBuf> = home
         .iter()
         .flat_map(|h| HOME_TOOLCHAINS.iter().map(move |t| h.join(t)))
@@ -150,7 +150,7 @@ fn base_mounts(command: &SandboxedCommand, m: &mut Mounts) {
         }
     }
     for dir in extra {
-        if dir.is_dir() && !too_broad(&dir, home.as_deref()) && !m.covers(&dir) {
+        if dir.is_dir() && !too_broad(&dir, home) && !m.covers(&dir) {
             m.bind("--ro-bind", &dir);
         }
     }
@@ -193,7 +193,7 @@ pub fn bwrap_args(
     }
     // No `--ro-bind / /`: the root is an empty tmpfs, so unscanned sibling repos and home
     // secrets are simply absent.
-    base_mounts(command, &mut m);
+    base_mounts(command, &mut m, std::env::home_dir().as_deref());
     if matches!(spec.policy.network, SandboxNetwork::AllowOutbound)
         && let Ok(resolv) = std::fs::canonicalize("/etc/resolv.conf")
         && resolv.is_file()
@@ -405,6 +405,22 @@ mod tests {
         assert!(!a.contains(&s(&sib)));
         assert!(!a.iter().any(|x| x.ends_with(".env")));
         assert!(!a.contains(&s(&home)), "home must never be bound wholesale");
+    }
+
+    #[test]
+    fn local_npm_runtime_is_mounted_read_only() {
+        let home = tempfile::tempdir().unwrap();
+        let modules = home.path().join(".local/lib/node_modules");
+        std::fs::create_dir_all(&modules).unwrap();
+        let mut mounts = Mounts::default();
+        base_mounts(&cmd(home.path()), &mut mounts, Some(home.path()));
+        assert!(
+            mounts
+                .args
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == modules && w[2] == modules)
+        );
+        assert!(!mounts.covers(&home.path().join(".local/lib")));
     }
 
     #[test]

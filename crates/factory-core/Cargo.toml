@@ -13,6 +13,7 @@ chrono.workspace = true
 uuid.workspace = true
 sha2.workspace = true
 globset.workspace = true
+url = "=2.5.9"
 
 [dev-dependencies]
 tempfile.workspace = true

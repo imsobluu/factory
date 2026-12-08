@@ -241,7 +241,7 @@ impl Coordinator {
         }
     }
 
-    async fn fetch_catalog(&self, digest: &str) -> Result<String> {
+    async fn fetch_catalog(&self, digest: &str) -> Result<FactoryConfig> {
         let mut response = self
             .authenticate(self.client.get(self.url(&["config"])?))
             .send()
@@ -261,15 +261,14 @@ impl Coordinator {
         }
         let invalid = |_| WorkerError::Invalid("invalid coordinator catalog".into());
         let body = std::str::from_utf8(&body).map_err(invalid)?;
-        let shared = FactoryConfig::parse(body, None)
-            .map_err(|_| WorkerError::Invalid("invalid coordinator catalog".into()))?;
-        worker_catalog(shared, &self.cfg.config)
+        FactoryConfig::parse(body, None)
+            .map_err(|_| WorkerError::Invalid("invalid coordinator catalog".into()))
     }
 
     async fn refresh_catalog(
         &self,
         observed: &str,
-        fetched: &mut Option<(String, String)>,
+        fetched: &mut Option<(String, FactoryConfig)>,
         applied: Option<&(String, Option<String>)>,
     ) -> Result<Option<CatalogUpdate>> {
         if fetched
@@ -286,7 +285,12 @@ impl Coordinator {
         if applied.is_some_and(|(sha, previous)| sha == digest && *previous == local) {
             return Ok(None);
         }
-        let mut config = shared_config(&self.cfg.factory_root, base, local.as_deref())?;
+        let mut config = shared_config(
+            &self.cfg.factory_root,
+            base.clone(),
+            &self.cfg.config,
+            local.as_deref(),
+        )?;
         config.accounts.clone_from(&self.cfg.config.accounts);
         let registration = worker_registration(&self.cfg, &config);
         if !valid_capability_tags(&registration.tags) {
@@ -498,9 +502,62 @@ struct CatalogUpdate {
     version: (String, Option<String>),
 }
 
-fn worker_catalog(mut shared: FactoryConfig, local: &FactoryConfig) -> Result<String> {
-    // Repository definitions and execution policy are controlled by the worker host.
-    shared.repos.clone_from(&local.repos);
+fn shared_config(
+    root: &std::path::Path,
+    mut shared: FactoryConfig,
+    local: &FactoryConfig,
+    overrides: Option<&str>,
+) -> Result<FactoryConfig> {
+    let invalid = || WorkerError::Invalid("invalid merged worker configuration".into());
+    // Startup config already includes the override file that was present at launch.
+    // Reload repo paths so deleting an override restores the worker's current base path.
+    let disk_base = match std::fs::read_to_string(root.join("factory.toml")) {
+        Ok(base) => Some(toml::from_str::<toml::Table>(&base).map_err(|_| invalid())?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut overlay: toml::Table =
+        toml::from_str(overrides.unwrap_or_default()).map_err(|_| invalid())?;
+    let mut overrides = overlay.get_mut("repos").and_then(toml::Value::as_table_mut);
+    for (name, repo) in &mut shared.repos {
+        if !holdout_bundle::valid_component(name) {
+            return Err(invalid());
+        }
+        if let Some(fields) = overrides
+            .as_deref_mut()
+            .and_then(|repos| repos.get_mut(name))
+            .and_then(toml::Value::as_table_mut)
+        {
+            fields.retain(|key, value| key == "path" && value.as_str() != Some(""));
+            if fields.contains_key("path") {
+                continue;
+            }
+        }
+        let worker_path = match &disk_base {
+            Some(base) => base
+                .get("repos")
+                .and_then(|r| r.get(name))
+                .and_then(|r| r.get("path"))
+                .and_then(toml::Value::as_str)
+                .map(std::path::Path::new),
+            None => local.repos.get(name).map(|r| r.path.as_path()),
+        };
+        if let Some(path) = worker_path
+            && !path.as_os_str().is_empty()
+            && root.join(expand_home(path)).is_dir()
+        {
+            repo.path = path.into();
+        } else if repo.path.as_os_str().is_empty() || !root.join(expand_home(&repo.path)).is_dir() {
+            repo.path = PathBuf::from("repos").join(name.as_str());
+        }
+    }
+    for (name, repo) in &local.repos {
+        shared
+            .repos
+            .entry(name.clone())
+            .or_insert_with(|| repo.clone());
+    }
+    // Worker execution policy remains host-controlled.
     shared.review.clone_from(&local.review);
     shared.factory.default_builder = local.factory.default_builder;
     shared.proxy.clone_from(&local.proxy);
@@ -517,14 +574,9 @@ fn worker_catalog(mut shared: FactoryConfig, local: &FactoryConfig) -> Result<St
     shared.factory.worktree_gc_enabled = local.factory.worktree_gc_enabled;
     shared.factory.worktree_retention_hours = local.factory.worktree_retention_hours;
     shared.factory.failed_worktree_retention_hours = local.factory.failed_worktree_retention_hours;
-    shared
-        .catalog_toml()
-        .map_err(|_| WorkerError::Invalid("could not prepare coordinator catalog".into()))
-}
-
-fn shared_config(root: &std::path::Path, base: &str, local: Option<&str>) -> Result<FactoryConfig> {
-    let config = FactoryConfig::parse_at(root, base, local)
-        .map_err(|_| WorkerError::Invalid("invalid merged worker configuration".into()))?;
+    let base = shared.catalog_toml().map_err(|_| invalid())?;
+    let overlay = toml::to_string(&overlay).map_err(|_| invalid())?;
+    let config = FactoryConfig::parse_at(root, &base, Some(&overlay)).map_err(|_| invalid())?;
     config
         .factory
         .sandbox_mode
@@ -670,6 +722,7 @@ async fn handle_claim(
                     let _ = (&mut job).await?;
                     finished = true;
                 }
+                c.events(lease, store.as_ref(), &mut seq).await?;
                 break c.complete(&claim, store.as_ref()).await;
             }
             result = &mut job, if !finished => {
@@ -1362,20 +1415,51 @@ mod config_tests {
     use super::*;
 
     #[test]
+    fn removing_a_startup_override_restores_the_worker_base_path() {
+        let root = tempfile::tempdir().unwrap();
+        let base = include_str!("../../../factory.toml");
+        std::fs::write(root.path().join("factory.toml"), base).unwrap();
+        std::fs::create_dir(root.path().join("previous")).unwrap();
+        let startup = FactoryConfig::parse_at(
+            root.path(),
+            base,
+            Some("[repos.factory]\npath = 'previous'"),
+        )
+        .unwrap();
+        let shared = FactoryConfig::parse(base, None).unwrap();
+        let config = shared_config(root.path(), shared, &startup, None).unwrap();
+        assert_eq!(config.repos["factory"].path, root.path());
+    }
+
+    #[test]
     fn catalog_merge_resolves_local_paths_and_rejects_invalid_overrides() {
         let root = tempfile::tempdir().unwrap();
         let fixture = include_str!("../../../factory.toml");
-        let startup = FactoryConfig::parse_at(root.path(), fixture, None).unwrap();
+        let mut startup = FactoryConfig::parse_at(root.path(), fixture, None).unwrap();
         let mut shared = startup.clone();
+        startup
+            .repos
+            .insert("local-only".into(), startup.repos["factory"].clone());
         let repo = shared.repos.get_mut("factory").unwrap();
         repo.path = "../coordinator-checkout".into();
         repo.remote = Some("coordinator-remote".into());
         repo.remote_pattern = Some("fixture/coordinator".into());
+        repo.remote_url = Some("ssh://git@git.example/fixture/coordinator.git".into());
         repo.host = GitHost::Gitlab;
         repo.ui_globs.clear();
         repo.security_globs.clear();
         let extra = repo.clone();
-        shared.repos.insert("coordinator-only".into(), extra);
+        shared
+            .repos
+            .insert("coordinator-only".into(), extra.clone());
+        let mut present = extra.clone();
+        present.path = "on-disk".into();
+        std::fs::create_dir(root.path().join("on-disk")).unwrap();
+        shared.repos.insert("present".into(), present);
+        let mut stale = extra;
+        stale.path = "missing-worker-path".into();
+        startup.repos.insert("present".into(), stale);
+
         shared
             .review
             .roles
@@ -1398,11 +1482,11 @@ mod config_tests {
         );
         shared.factory.worktree_gc_enabled = false;
         shared.factory.worktree_retention_hours = 1;
-        let base = worker_catalog(shared, &startup).unwrap();
+        let expected = shared.repos["factory"].clone();
         let override_file = root.path().join("factory.local.toml");
         let load = || {
             let local = FactoryConfig::read_local(root.path()).unwrap();
-            shared_config(root.path(), &base, local.as_deref())
+            shared_config(root.path(), shared.clone(), &startup, local.as_deref())
         };
         assert_eq!(
             load().unwrap().repos["factory"].path,
@@ -1410,7 +1494,7 @@ mod config_tests {
         );
         std::fs::write(
             &override_file,
-            "[repos.factory]\npath = 'local-checkout'\n[proxy]\nmax_mcp_tools = 7\n\
+            "[repos.factory]\npath = 'local-checkout'\nhost = 'github'\nnotes = 'stale'\n[proxy]\nmax_mcp_tools = 7\n\
              [builder.codex]\neffort = 'high'",
         )
         .unwrap();
@@ -1426,13 +1510,20 @@ mod config_tests {
         assert!(config.factory.worktree_gc_enabled);
         assert_eq!(config.factory.worktree_retention_hours, 24);
         let repo = &config.repos["factory"];
-        let expected = &startup.repos["factory"];
+
+        assert_eq!(config.repos["present"].path, root.path().join("on-disk"));
+        assert!(config.repos.contains_key("local-only"));
+        assert_eq!(repo.remote_url, expected.remote_url);
+        assert_eq!(repo.notes, expected.notes);
         assert_eq!(repo.remote, expected.remote);
         assert_eq!(repo.remote_pattern, expected.remote_pattern);
         assert_eq!(repo.host, expected.host);
         assert_eq!(repo.ui_globs, expected.ui_globs);
         assert_eq!(repo.security_globs, expected.security_globs);
-        assert!(!config.repos.contains_key("coordinator-only"));
+        assert_eq!(
+            config.repos["coordinator-only"].path,
+            root.path().join("repos/coordinator-only")
+        );
         assert_eq!(
             config.review.roles[&ReviewRole::Change].label,
             startup.review.roles[&ReviewRole::Change].label

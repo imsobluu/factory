@@ -371,6 +371,30 @@ pub async fn resume_factory_task(
     execute(opts.options, store, true, None).await
 }
 
+fn infra_error_detail(error: WorkerError) -> String {
+    // Transport URLs, invalid JSON values and panic payloads can include private input.
+    let message = match error {
+        WorkerError::Http(e) | WorkerError::Proxy(factory_proxy::ProxyError::Client(e)) => {
+            e.without_url().to_string()
+        }
+        WorkerError::Json(e)
+        | WorkerError::Verify(VerifyError::Json(e) | VerifyError::Review(ReviewError::Json(e)))
+        | WorkerError::Store(factory_store::StoreError::Json(e)) => {
+            format!("invalid JSON at line {} column {}", e.line(), e.column())
+        }
+        WorkerError::Join(e) if e.is_panic() => "worker task panicked".into(),
+        e => e.to_string(),
+    };
+    message
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(1024)
+        .collect()
+}
+
 pub(crate) async fn execute(
     mut opts: RunTaskOptions,
     store: &WorkerStore,
@@ -469,7 +493,7 @@ pub(crate) async fn execute(
         match result {
             Ok(status) => (status, None),
             Err(WorkerError::Stopped(status)) => (status, None),
-            Err(e) => (RunStatus::InfraError, Some(e.to_string())),
+            Err(e) => (RunStatus::InfraError, Some(infra_error_detail(e))),
         }
     };
     proof.status = status;
@@ -484,6 +508,15 @@ pub(crate) async fn execute(
     let record = store
         .get_run(id)?
         .ok_or_else(|| WorkerError::Invalid("run missing".into()))?;
+    if let Some(message) = &detail {
+        // A claimed run is still Queued until the first pipeline milestone.
+        let phase = if record.phase == RunPhase::Queued {
+            RunPhase::Building
+        } else {
+            record.phase
+        };
+        store.append_event(&lease, phase, &format!("infra error: {message}"))?;
+    }
     proof.cost = CostSummary {
         total_usd: record.usage.cost_usd,
         input_tokens: record.usage.input_tokens,
@@ -511,6 +544,47 @@ pub(crate) async fn execute(
         run_dir,
         artifact_sha,
     })
+}
+
+#[tokio::test]
+async fn pipeline_infra_error_records_reason_before_completion() {
+    let root = tempfile::tempdir().unwrap();
+    let store = factory_store::SqliteStore::open(root.path().join("state.db")).unwrap();
+    let mut config = FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap();
+    let repo = config.repos.get_mut("factory").unwrap();
+    repo.path = root.path().join("missing");
+    repo.remote_pattern = None;
+    let request = NewRun::new(
+        "factory",
+        "fixture",
+        BlueprintKind::Feature,
+        RiskTier::T0,
+        AgentCli::Codex,
+    );
+    let id = request.run_id;
+    let opts = RunTaskOptions::new(root.path().into(), Arc::new(config), request);
+    assert_eq!(
+        run_factory_task(opts, &store).await.unwrap().proof.status,
+        RunStatus::InfraError
+    );
+    let events = store.events(id).unwrap();
+    let [.., diagnostic, completion] = &events[..] else {
+        panic!("missing failure events")
+    };
+    assert!(diagnostic.message.starts_with("infra error: "));
+    assert!(diagnostic.message.contains("no remote_url is configured"));
+    assert_eq!(completion.phase, RunPhase::Failed);
+    assert_eq!(completion.message, "completed");
+}
+
+#[test]
+fn infra_errors_omit_multiline_details_and_bound_display_text() {
+    let detail = infra_error_detail(WorkerError::Invalid(format!(
+        "a\0{}\nprivate fixture",
+        "é".repeat(2000)
+    )));
+    assert_eq!(detail.chars().count(), 1024);
+    assert!(detail.chars().all(|c| c == 'a' || c == 'é'));
 }
 
 #[test]

@@ -143,6 +143,69 @@ pub fn create_worktree(
     )
 }
 
+fn ensure_local_repo(config: &RepoConfig, remote: &str) -> Result<()> {
+    let path = &config.path;
+    if path.as_os_str().is_empty() {
+        return Err(VerifyError::Invalid(
+            "no local repository path configured".into(),
+        ));
+    }
+    match fs::read_dir(path) {
+        Ok(mut entries) => {
+            if entries.next().transpose()?.is_some() {
+                if !path.join(".git").try_exists()? {
+                    // A bare repo is valid. An unrelated directory inside another checkout is not.
+                    git(path, &["rev-parse", "--resolve-git-dir", "."]).map_err(|_| {
+                        VerifyError::Invalid(
+                            "local repository path is nonempty and is not a Git repository".into(),
+                        )
+                    })?;
+                }
+                return Ok(());
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let url = config.clone_url().ok_or_else(|| {
+        VerifyError::Invalid(format!(
+            "local repository path is missing or empty and no remote_url is configured ({})",
+            path.display()
+        ))
+    })?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let clone = tempfile::tempdir_in(parent)?;
+    let output = git_cmd(clone.path())
+        .args(["clone", "--no-tags", "--origin", remote, "--", &url, "."])
+        .output()?;
+    if !output.status.success() {
+        if path.join(".git").is_dir() {
+            return Ok(());
+        }
+        return Err(VerifyError::Command {
+            program: "git clone".into(),
+            code: output.status.code(),
+        });
+    }
+    // Windows cannot rename over an empty directory. remove_dir never removes its contents.
+    #[cfg(windows)]
+    match fs::remove_dir(path) {
+        Ok(()) => {}
+        Err(_) if path.join(".git").is_dir() => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    match fs::rename(clone.path(), path) {
+        Ok(()) => Ok(()),
+        Err(_) if path.join(".git").is_dir() => Ok(()), // A concurrent clone was published first.
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub fn create_worktree_at(
     worktrees_root: &Path,
     repo_name: &str,
@@ -153,8 +216,9 @@ pub fn create_worktree_at(
     options: &factory_core::ExecutionOptions,
 ) -> Result<WorktreeMeta> {
     component(repo_name)?;
-    let repo_dir = config.path.canonicalize()?;
     let remote = config.remote.as_deref().unwrap_or("origin");
+    ensure_local_repo(config, remote)?;
+    let repo_dir = config.path.canonicalize()?;
     let def = &config.default_branch;
     let base_sha = if let Some(base) = &options.base {
         commit(&repo_dir, base)?

@@ -381,6 +381,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+ "url",
  "uuid",
 ]
 
@@ -491,6 +492,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "toml",
  "tracing",
  "uuid",
  "windows-sys 0.61.2",

@@ -283,6 +283,7 @@ mod tests {
             path: PathBuf::from("/r"),
             host: GitHost::Github,
             remote: None,
+            remote_url: None,
             remote_pattern: None,
             public: false,
             default_branch: "main".into(),

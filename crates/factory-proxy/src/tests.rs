@@ -421,6 +421,7 @@ fn repo() -> RepoConfig {
         path: PathBuf::from("/secret/host/path"),
         host: GitHost::Github,
         remote: None,
+        remote_url: None,
         remote_pattern: None,
         public: false,
         default_branch: "main".into(),
