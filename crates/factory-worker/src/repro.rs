@@ -1,7 +1,7 @@
 use crate::{Result, WorkerError, runner::git};
 use factory_core::*;
 use factory_verify::{
-    StackCheckOptions, WorktreeMeta, compute_worktree_tree_sha, run_stack_checks,
+    StackCheckOptions, StackStepResult, WorktreeMeta, compute_worktree_tree_sha, run_stack_checks,
 };
 use std::{path::Path, time::Duration};
 
@@ -119,9 +119,76 @@ pub(crate) async fn assertion(
         result
             .steps
             .last()
-            .map(|s| format!("{}: exit {:?}", s.summary.name, s.summary.exit_code))
+            .map(step_detail)
             .unwrap_or_else(|| "no deterministic test".into()),
     ))
+}
+
+const STEP_EXCERPT_LIMIT: usize = 320;
+
+fn step_detail(step: &StackStepResult) -> String {
+    let header = format!("{}: exit {:?}", step.summary.name, step.summary.exit_code);
+    if step.summary.ok {
+        return header;
+    }
+    let Some(excerpt) = failure_excerpt(&step.stdout, &step.stderr) else {
+        return header;
+    };
+    format!("{header} — {excerpt}")
+}
+
+fn failure_excerpt(stdout: &str, stderr: &str) -> Option<String> {
+    fn non_empty_lines(text: &str) -> Vec<&str> {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect()
+    }
+    let out_lines = non_empty_lines(stdout);
+    let err_lines = non_empty_lines(stderr);
+    let signal = |l: &&str| {
+        l.contains("FAILED")
+            || l.contains("panicked at")
+            || l.contains("Error:")
+            || l.contains("error:")
+            || l.contains("error[")
+            || l.contains("TypeError:")
+            || l.contains("AssertionError")
+            || l.contains("Caused by:")
+            || l.contains("Error code ")
+    };
+    let mut picked: Vec<&str> = out_lines
+        .iter()
+        .chain(err_lines.iter())
+        .copied()
+        .filter(|l| signal(l))
+        .take(3)
+        .collect();
+    if picked.is_empty() {
+        let fallback = if !err_lines.is_empty() {
+            &err_lines
+        } else {
+            &out_lines
+        };
+        picked = fallback.iter().rev().take(3).rev().copied().collect();
+    }
+    if picked.is_empty() {
+        return None;
+    }
+    let joined = picked
+        .join(" | ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if joined.len() <= STEP_EXCERPT_LIMIT {
+        Some(joined)
+    } else {
+        let mut end = STEP_EXCERPT_LIMIT;
+        while !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(format!("{}...", &joined[..end]))
+    }
 }
 
 pub struct ReproCheckOptions<'a> {
@@ -240,4 +307,57 @@ pub async fn verify_repro_fails_on_base(
         test_tree: tree,
         test_files: files,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(
+        name: &str,
+        ok: bool,
+        code: Option<i32>,
+        stdout: &str,
+        stderr: &str,
+    ) -> StackStepResult {
+        StackStepResult {
+            summary: StepSummary {
+                name: name.into(),
+                ok,
+                duration_ms: 10,
+                exit_code: code,
+            },
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    #[test]
+    fn step_detail_extracts_failure_lines_and_bounds_length() {
+        let ok = step("cargo test --workspace", true, Some(0), "ok", "");
+        assert_eq!(step_detail(&ok), "cargo test --workspace: exit Some(0)");
+
+        let failed = step(
+            "cargo test --workspace",
+            false,
+            Some(101),
+            "running 14 tests\nslow_verification --- FAILED\nError: unable to open database file\nCaused by:\n    Error code 14: Unable to open the database file\n",
+            "",
+        );
+        let detail = step_detail(&failed);
+        assert!(detail.starts_with("cargo test --workspace: exit Some(101) — "));
+        assert!(detail.contains("slow_verification --- FAILED"));
+        assert!(detail.contains("Error: unable to open database file"));
+
+        let long = step(
+            "npm run test",
+            false,
+            Some(1),
+            "",
+            &format!("TypeError: {}", "x".repeat(500)),
+        );
+        let bounded = step_detail(&long);
+        assert!(bounded.ends_with("..."));
+        assert!(bounded.len() <= "npm run test: exit Some(1) — ".len() + STEP_EXCERPT_LIMIT + 3);
+    }
 }
