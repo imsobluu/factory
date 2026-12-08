@@ -1098,20 +1098,28 @@ interface GroupedPlan {
 function samePlanSnapshot(a: ProviderPlanLimits, b: ProviderPlanLimits): boolean {
   if (a.provider !== b.provider || a.plan_type !== b.plan_type) return false;
   if (a.windows.length !== b.windows.length) return false;
+  if (a.windows.some((wa, i) => wa.id !== b.windows[i]?.id)) return false;
+
+  // Workers poll every 5m on independent clocks, so used_percent and rolling 5h windows can
+  // diverge mid-session for the exact same subscription. Anchor identity on stable long-window
+  // reset timestamps (weekly/monthly) when available, and ignore untouched rolling windows.
+  const longAnchors = a.windows
+    .map((wa, i) => [wa, b.windows[i]] as const)
+    .filter(([wa, wb]) =>
+      (wa.kind === 'weekly' || wa.kind === 'monthly') &&
+      wa.resets_at !== null &&
+      wb.resets_at !== null,
+    );
+  if (longAnchors.length > 0) {
+    return longAnchors.every(([wa, wb]) => Math.abs((wa.resets_at ?? 0) - (wb.resets_at ?? 0)) <= 600);
+  }
+
   for (let i = 0; i < a.windows.length; i++) {
     const wa = a.windows[i];
     const wb = b.windows[i];
-    if (wa.id !== wb.id) return false;
-    if (Math.abs(wa.used_percent - wb.used_percent) > 2) return false;
-    // Untouched rolling windows (e.g. Antigravity 5-hour at 0% used) report reset_time ≈ now + 5h,
-    // which drifts by probe time across workers even for the exact same account.
-    const bothUntouched = wa.used_percent < 0.5 && wb.used_percent < 0.5;
-    if (!bothUntouched) {
-      if (wa.resets_at !== null && wb.resets_at !== null) {
-        if (Math.abs(wa.resets_at - wb.resets_at) > 600) return false;
-      } else if (wa.resets_at !== wb.resets_at) {
-        return false;
-      }
+    const untouched = wa.used_percent < 0.5 || wb.used_percent < 0.5;
+    if (!untouched && wa.resets_at !== null && wb.resets_at !== null) {
+      if (Math.abs(wa.resets_at - wb.resets_at) > 600) return false;
     }
   }
   return true;
