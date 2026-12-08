@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use factory_core::*;
-use factory_sandbox::find_on_path;
+use factory_sandbox::{BuildSemaphore, find_on_path};
 use factory_store::SqliteStore;
 use reqwest::{Client, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -600,11 +600,31 @@ fn retryable(e: &WorkerError) -> bool {
     matches!(e,WorkerError::Http(e) if e.is_connect() || e.is_timeout() || e.is_body() || e.is_request() && e.status().is_none() || e.status().is_some_and(|s|s.is_server_error() || s==StatusCode::TOO_MANY_REQUESTS))
 }
 
+async fn acquire_build_slot(
+    slots: &BuildSemaphore,
+    class: BuildClass,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    if *cancel.borrow() {
+        return Err(WorkerError::Stopped(RunStatus::Interrupted));
+    }
+    tokio::select! {
+        permit = slots.acquire(class) => {
+            permit.map_err(|e| WorkerError::Invalid(e.to_string()))
+        }
+        changed = cancel.changed() => {
+            let _ = changed;
+            Err(WorkerError::Stopped(RunStatus::Interrupted))
+        }
+    }
+}
+
 async fn handle_claim(
     c: &Coordinator,
     claim: ClaimedRun,
     holdout_digest: Option<String>,
     store: Arc<WorkerStore>,
+    slots: Arc<BuildSemaphore>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let lease = &claim.lease;
@@ -660,6 +680,13 @@ async fn handle_claim(
             return c.post_budget_exceeded(lease).await;
         }
     }
+    let build_class = c
+        .cfg
+        .config
+        .repos
+        .get(&claim.run.request.repo)
+        .map_or(BuildClass::Light, |r| r.build_class);
+    let mut slot_cancel = rx.clone();
     let attempt = RemoteAttempt {
         coordinator: c.clone(),
         lease: lease.clone(),
@@ -689,6 +716,14 @@ async fn handle_claim(
     let interval = Duration::from_secs(c.cfg.config.factory.heartbeat_interval_sec.max(1).into());
     let mut heartbeat = interval.min(ttl / 3);
     let local = store.clone();
+    if slots.available(build_class) == 0 {
+        let _ = c
+            .post(
+                &["runs", &id.to_string(), "events"],
+                &json!({"lease":lease,"phase":RunPhase::Queued,"message":"waiting for build slot"}),
+            )
+            .await;
+    }
     let handle = tokio::runtime::Handle::current();
     let mut job = tokio::task::spawn_blocking(move || {
         handle.block_on(async move {
@@ -698,6 +733,7 @@ async fn handle_claim(
             {
                 return Ok(());
             }
+            let _slot = acquire_build_slot(&slots, build_class, &mut slot_cancel).await?;
             execute(opts, local.as_ref(), previous.is_some(), Some(attempt))
                 .await
                 .map(|_| ())
@@ -855,6 +891,7 @@ async fn run_daemon(
         .filter_map(|(cli, found)| found.then_some(cli))
         .collect::<Vec<_>>();
     let shutdown_rx = shutdown_tx.subscribe();
+    let slots = Arc::new(BuildSemaphore::from_defaults(&config.factory));
     let mut jobs = tokio::task::JoinSet::new();
     let mut sweep: Option<tokio::task::JoinHandle<Result<()>>> = None;
     let daemon = async {
@@ -1023,9 +1060,11 @@ async fn run_daemon(
                         let mut attempt = c.clone();
                         attempt.cfg.config = config.clone();
                         let store = store.clone();
+                        let slots = slots.clone();
                         let shutdown = shutdown_rx.clone();
                         jobs.spawn(async move {
-                            handle_claim(&attempt, claim, holdout_digest, store, shutdown).await
+                            handle_claim(&attempt, claim, holdout_digest, store, slots, shutdown)
+                                .await
                         });
                         health_tx.send_modify(|health| health.active_runs = jobs.len());
                     } else if jobs.is_empty()
@@ -1540,5 +1579,40 @@ mod config_tests {
         assert!(load().is_err());
         std::fs::write(&override_file, "[proxy]\nmax_mcp_tools = 'invalid'").unwrap();
         assert!(load().is_err());
+    }
+
+    #[tokio::test]
+    async fn acquire_build_slot_serializes_heavy_builds_and_honors_cancel() {
+        let slots = BuildSemaphore::new(1, 2);
+        let (tx, mut rx1) = watch::channel(false);
+        let mut rx2 = rx1.clone();
+        let mut rx_light = rx1.clone();
+
+        let heavy1 = acquire_build_slot(&slots, BuildClass::HeavyRust, &mut rx1)
+            .await
+            .expect("first heavy slot");
+        let _light = acquire_build_slot(&slots, BuildClass::Light, &mut rx_light)
+            .await
+            .expect("light slot available alongside heavy");
+
+        let waiter = tokio::spawn({
+            let slots = slots.clone();
+            async move { acquire_build_slot(&slots, BuildClass::HeavyRust, &mut rx2).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "second heavy run must wait");
+
+        tx.send_replace(true);
+        let cancelled = waiter.await.expect("join");
+        assert!(matches!(
+            cancelled,
+            Err(WorkerError::Stopped(RunStatus::Interrupted))
+        ));
+
+        drop(heavy1);
+        let (_tx3, mut rx3) = watch::channel(false);
+        let _heavy2 = acquire_build_slot(&slots, BuildClass::HeavyRust, &mut rx3)
+            .await
+            .expect("slot released after first heavy completes");
     }
 }
