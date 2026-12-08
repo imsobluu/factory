@@ -74,7 +74,15 @@ pub(crate) fn plan(root: &Path, skip_hook: bool) -> Result<(Vec<Step>, &'static 
                 .next()
                 .is_some_and(|s| s.trim() == "[workspace]")
         });
-        steps.push(Step::new(root, "cargo", &["fmt", "--check"]));
+        steps.push(Step::new(
+            root,
+            "cargo",
+            if workspace {
+                &["fmt", "--all", "--check"]
+            } else {
+                &["fmt", "--check"]
+            },
+        ));
         for action in ["clippy", "test"] {
             let mut args = vec![action];
             if workspace {
