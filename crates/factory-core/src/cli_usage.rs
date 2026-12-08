@@ -358,12 +358,13 @@ impl AntigravityEnvelope {
 
     pub fn telemetry(&self) -> CliTelemetry {
         let usage = self.usage.as_ref().and_then(|usage| {
-            // The CLI includes thinking in output and cache reads in input.
-            (usage.cache_read_tokens <= usage.input_tokens
-                && usage.thinking_tokens <= usage.output_tokens
+            // The CLI includes thinking in output, while cache_read_tokens is reported
+            // separately from non-cached input_tokens (with total_tokens = input + output).
+            let total_input = usage.input_tokens.checked_add(usage.cache_read_tokens)?;
+            (usage.thinking_tokens <= usage.output_tokens
                 && usage.input_tokens.checked_add(usage.output_tokens) == Some(usage.total_tokens))
             .then_some(CliTokenUsage {
-                input_tokens: usage.input_tokens,
+                input_tokens: total_input,
                 output_tokens: usage.output_tokens,
                 cached_input_tokens: usage.cache_read_tokens,
                 ..Default::default()
@@ -387,10 +388,18 @@ fn antigravity_envelope_validates_usage_and_terminal_status() {
     assert!(envelope.is_success());
     assert_eq!(envelope.response, "done");
     let usage = envelope.telemetry().usage.unwrap();
-    assert_eq!(usage.input_tokens, 10415);
+    assert_eq!(usage.input_tokens, 10415 + 8113);
     assert_eq!(usage.cached_input_tokens, 8113);
     assert_eq!(usage.output_tokens, 657);
-    for (old, new) in [("8113", "20000"), ("616", "800"), ("11072", "1")] {
+    // Multi-turn cached runs commonly have cache_read_tokens >> non-cached input_tokens.
+    let cached = r#"{"status":"SUCCESS","response":"done","usage":{"input_tokens":152657,"output_tokens":4200,"thinking_tokens":1800,"cache_read_tokens":1075965,"total_tokens":156857}}"#;
+    let cached_env: AntigravityEnvelope = serde_json::from_str(cached).unwrap();
+    assert!(cached_env.has_valid_usage());
+    let cached_usage = cached_env.telemetry().usage.unwrap();
+    assert_eq!(cached_usage.input_tokens, 152657 + 1075965);
+    assert_eq!(cached_usage.cached_input_tokens, 1075965);
+    assert_eq!(cached_usage.output_tokens, 4200);
+    for (old, new) in [("616", "800"), ("11072", "1")] {
         let invalid: AntigravityEnvelope = serde_json::from_str(&raw.replace(old, new)).unwrap();
         assert!(!invalid.has_valid_usage());
     }

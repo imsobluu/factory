@@ -862,7 +862,7 @@ async fn antigravity_reviewer_uses_structured_output_in_a_read_only_sandbox() {
             usage.cached_input_tokens,
             usage.output_tokens
         ),
-        (12, 8, 5)
+        (20, 8, 5)
     );
     let (summary, _, _) = run_sandboxed_review_role(
         &opts,
