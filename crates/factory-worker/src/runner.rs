@@ -25,22 +25,26 @@ use tokio::task::JoinSet;
 
 const MAX_LOCAL_TRANSCRIPT_BYTES: usize = 16 * 1024 * 1024;
 
-fn save_turn_transcript(run_dir: &Path, turn_id: Uuid, transcript: Option<(&str, &str)>) {
-    let Some((ext, content)) = transcript else {
-        return;
-    };
+fn save_turn_transcript(
+    run_dir: &Path,
+    turn_id: Uuid,
+    transcript: Option<(&str, &str)>,
+) -> Option<String> {
+    let (ext, content) = transcript?;
     if content.trim().is_empty() || content.len() > MAX_LOCAL_TRANSCRIPT_BYTES {
-        return;
+        return None;
     }
     let dir = run_dir.join("transcripts");
     if let Err(e) = fs::create_dir_all(&dir) {
         tracing::warn!(%turn_id, error = %e, "failed to create transcripts directory");
-        return;
+        return None;
     }
     let path = dir.join(format!("{turn_id}.{ext}"));
     if let Err(e) = atomic_write(&path, content.as_bytes()) {
         tracing::warn!(%turn_id, error = %e, "failed to write turn transcript");
+        return None;
     }
+    Some(sha256(content.as_bytes()))
 }
 
 #[derive(Clone)]
@@ -713,8 +717,55 @@ impl Task<'_> {
     fn spent(&self) -> Result<f64> {
         spent_usd(self.store, self.lease.run_id, self.remote)
     }
-    async fn record_turn(&self, turn: &Turn, findings: &[StructuredFinding]) -> Result<()> {
+    async fn record_turn_with_transcript(
+        &self,
+        turn: &Turn,
+        findings: &[StructuredFinding],
+        transcript: Option<(&str, &str)>,
+    ) -> Result<()> {
+        let transcript_sha = save_turn_transcript(self.dir, turn.turn_id, transcript);
         self.store.record_turn(self.lease, turn, findings)?;
+        if let (Some(sha), Some((_, raw))) = (transcript_sha, transcript) {
+            let telemetry = scan_turn_transcript(turn.cli, raw);
+            let model = telemetry
+                .model
+                .filter(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("unknown"))
+                .unwrap_or_else(|| turn.model.clone());
+            let pricing = PricingTable::from_config(&self.opts.config.pricing);
+            let metrics = telemetry
+                .usage
+                .as_ref()
+                .map(|tokens| pricing.cli_usage(&model, tokens))
+                .unwrap_or(turn.usage);
+            let cache_savings_usd = pricing.cache_savings_usd(&model, metrics.cached_input_tokens);
+            let (fast_usd, ultrafast_usd) = match telemetry.speed.as_deref() {
+                Some("priority" | "fast") => (metrics.cost_usd, 0.0),
+                Some("ultrafast") => (0.0, metrics.cost_usd),
+                _ => (0.0, 0.0),
+            };
+            let _ = self.store.record_transcript_usage(&TranscriptUsageRecord {
+                turn_id: turn.turn_id,
+                run_id: self.lease.run_id,
+                repo: self.opts.request.repo.clone(),
+                worker_id: self.opts.worker_id.clone(),
+                cli: turn.cli,
+                model,
+                effort: telemetry.effort.or_else(|| turn.effort.clone()),
+                cost_usd: metrics.cost_usd,
+                cache_savings_usd,
+                fast_usd,
+                ultrafast_usd,
+                input_tokens: metrics.input_tokens,
+                cached_input_tokens: metrics.cached_input_tokens,
+                cache_write_tokens: telemetry
+                    .usage
+                    .as_ref()
+                    .map_or(0, |u| u.cache_creation_input_tokens),
+                output_tokens: metrics.output_tokens,
+                transcript_sha256: sha,
+                created_at: None,
+            });
+        }
         if let Some(remote) = self.remote {
             remote.submit(turn, findings).await?;
         }
@@ -796,12 +847,7 @@ impl Task<'_> {
             )
             .await?;
             if result.launched {
-                save_turn_transcript(
-                    self.dir,
-                    id,
-                    result.transcript.as_ref().map(|(e, s)| (*e, s.as_str())),
-                );
-                self.record_turn(
+                self.record_turn_with_transcript(
                     &Turn {
                         turn_id: id,
                         role: TurnRole::Builder,
@@ -812,6 +858,7 @@ impl Task<'_> {
                         usage: result.usage,
                     },
                     &[],
+                    result.transcript.as_ref().map(|(e, s)| (*e, s.as_str())),
                 )
                 .await?;
             }
@@ -1719,12 +1766,12 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
             t.event(RunPhase::Reviewing, &note)?;
         }
         for (turn, findings, transcript) in turns {
-            save_turn_transcript(
-                t.dir,
-                turn.turn_id,
+            t.record_turn_with_transcript(
+                &turn,
+                &findings,
                 transcript.as_ref().map(|(e, s)| (*e, s.as_str())),
-            );
-            t.record_turn(&turn, &findings).await?;
+            )
+            .await?;
         }
         results.push(r);
     }
@@ -1917,17 +1964,17 @@ impl PooledReview<'_> {
                         verdict: result.review.as_ref().map(|review| review.verdict),
                         usage,
                     };
-                    save_turn_transcript(
-                        task.dir,
-                        turn.turn_id,
-                        telemetry.transcript.as_ref().map(|(e, s)| (*e, s.as_str())),
-                    );
                     let findings = result
                         .review
                         .as_ref()
                         .map(|review| review.findings.as_slice())
                         .unwrap_or_default();
-                    task.record_turn(&turn, findings).await?;
+                    task.record_turn_with_transcript(
+                        &turn,
+                        findings,
+                        telemetry.transcript.as_ref().map(|(e, s)| (*e, s.as_str())),
+                    )
+                    .await?;
                 }
                 if auth.is_none() && quota {
                     self.state.note_default_quota(cli, false);

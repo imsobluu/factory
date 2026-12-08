@@ -4,8 +4,9 @@ mod limits;
 mod queue;
 mod usage;
 
+pub use factory_core::TranscriptUsageRecord;
 pub use limits::LimitsReport;
-pub use usage::{TranscriptTarget, TranscriptUsageRecord, UsageReport, UsageWindow};
+pub use usage::{TranscriptTarget, UsageReport, UsageWindow};
 
 use db::*;
 use factory_core::*;
@@ -198,6 +199,9 @@ impl StateStore for SqliteStore {
     ) -> Result<()> {
         validate_turn(turn, findings)?;
         self.write(|db| record_turn(db, lease, turn, findings))
+    }
+    fn record_transcript_usage(&self, record: &TranscriptUsageRecord) -> Result<bool> {
+        self.upsert_transcript_usage(record)
     }
     fn turns(&self, id: Uuid) -> Result<Vec<Turn>> {
         list(

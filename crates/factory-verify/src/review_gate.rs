@@ -9,7 +9,7 @@ use factory_core::{
     ReviewConfig, ReviewRole, ReviewVerdict, ReviewerRoleConfig, ReviewerSummary, SandboxBackend,
     SandboxMode, SandboxPlatform, SandboxSpec, SandboxedCommand, antigravity_settings_telemetry,
     claude_cli_telemetry, cli_quota_error, codex_cli_telemetry, codex_config_telemetry,
-    codex_rollout_telemetry, compile_globs, parse_structured_review,
+    codex_rollout_telemetry, compile_globs, parse_structured_review, scan_turn_transcript,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -457,51 +457,47 @@ async fn review(
         .map(|out| serde_json::from_slice::<AntigravityEnvelope>(&out.stdout));
     if let Ok(out) = &out {
         let stdout_text = String::from_utf8_lossy(&out.stdout);
-        *telemetry = match cli {
+        let stderr_text = String::from_utf8_lossy(&out.stderr);
+        let captured = match cli {
             AgentCli::Codex => {
-                let mut t =
-                    codex_cli_telemetry(&stdout_text, &String::from_utf8_lossy(&out.stderr));
-                let rollout_raw = sandbox
+                let rollout = sandbox
                     .and_then(|_| env.get("CODEX_HOME"))
                     .and_then(|home| read_codex_session_transcript(Path::new(home)));
-                if let Some(raw) = rollout_raw {
-                    let rollout = codex_rollout_telemetry(&raw);
-                    t.fill_settings(rollout.model.as_deref(), rollout.effort.as_deref());
-                    t.transcript = Some(("jsonl", raw));
+                if let Some(raw) = rollout {
+                    Some(("jsonl", raw))
                 } else if !stdout_text.trim().is_empty() {
-                    t.transcript = Some(("jsonl", stdout_text.into_owned()));
+                    Some(("jsonl", stdout_text.into_owned()))
+                } else {
+                    None
                 }
-                t
             }
-            AgentCli::Claude if out.stdout.len() <= LIMIT => {
-                let mut t = serde_json::from_slice(&out.stdout)
-                    .map(|value| claude_cli_telemetry(&value))
-                    .unwrap_or_default();
-                if !stdout_text.trim().is_empty() {
-                    t.transcript = Some(("json", stdout_text.into_owned()));
-                }
-                t
+            AgentCli::Claude if out.stdout.len() <= LIMIT && !stdout_text.trim().is_empty() => {
+                Some(("json", stdout_text.into_owned()))
             }
-            AgentCli::Claude => CliTelemetry::default(),
-            AgentCli::Antigravity => {
-                let mut t = antigravity
-                    .as_ref()
-                    .and_then(|value| value.as_ref().ok())
-                    .map(AntigravityEnvelope::telemetry)
-                    .unwrap_or_default();
-                if !stdout_text.trim().is_empty() {
-                    t.transcript = Some(("json", stdout_text.into_owned()));
-                }
-                t
+            AgentCli::Antigravity if !stdout_text.trim().is_empty() => {
+                Some(("json", stdout_text.into_owned()))
             }
+            _ => None,
         };
-        if let Some((_, raw)) = &mut telemetry.transcript {
+        let mut t = captured
+            .as_ref()
+            .map(|(_, raw)| scan_turn_transcript(cli, raw))
+            .unwrap_or_default();
+        if cli == AgentCli::Codex && (t.model.is_none() || t.effort.is_none() || t.usage.is_none())
+        {
+            let fallback = codex_cli_telemetry("", &stderr_text);
+            t.fill_settings(fallback.model.as_deref(), fallback.effort.as_deref());
+            t.usage = t.usage.or(fallback.usage);
+        }
+        t.transcript = captured;
+        if let Some((_, raw)) = &mut t.transcript {
             for k in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "FACTORY_PROXY_NONCE"] {
                 if let Some(secret) = env.get(k).filter(|s| !s.is_empty()) {
                     *raw = raw.replace(secret, "[redacted]");
                 }
             }
         }
+        *telemetry = t;
     }
     // Proxied turns can resolve defaults from the inference request before these fallbacks.
     if !env.contains_key("FACTORY_PROXY_NONCE") {

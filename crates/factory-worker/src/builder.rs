@@ -333,17 +333,24 @@ pub(crate) async fn run_builder_turn_with_auth(
                     {
                         message.push_str(&stdout);
                     }
-                    let mut t = codex_cli_telemetry(&stdout, &stderr);
-                    let rollout_raw = auth.and_then(|_| env.get("CODEX_HOME")).and_then(|home| {
-                        factory_verify::read_codex_session_transcript(Path::new(home))
-                    });
-                    if let Some(raw) = rollout_raw {
-                        let rollout = codex_rollout_telemetry(&raw);
-                        t.fill_settings(rollout.model.as_deref(), rollout.effort.as_deref());
-                        t.transcript = Some(("jsonl", raw));
-                    } else if !stdout.trim().is_empty() {
-                        t.transcript = Some(("jsonl", stdout.as_ref().to_owned()));
+                    let captured = auth
+                        .and_then(|_| env.get("CODEX_HOME"))
+                        .and_then(|home| {
+                            factory_verify::read_codex_session_transcript(Path::new(home))
+                        })
+                        .or_else(|| {
+                            (!stdout.trim().is_empty()).then(|| stdout.as_ref().to_owned())
+                        });
+                    let mut t = captured
+                        .as_deref()
+                        .map(|raw| scan_turn_transcript(AgentCli::Codex, raw))
+                        .unwrap_or_default();
+                    if t.model.is_none() || t.effort.is_none() || t.usage.is_none() {
+                        let fallback = codex_cli_telemetry("", &stderr);
+                        t.fill_settings(fallback.model.as_deref(), fallback.effort.as_deref());
+                        t.usage = t.usage.or(fallback.usage);
                     }
+                    t.transcript = captured.map(|raw| ("jsonl", raw));
                     (t, true)
                 }
                 AgentCli::Claude => {

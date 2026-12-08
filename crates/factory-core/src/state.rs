@@ -452,6 +452,28 @@ impl IntakeEvent {
 
 /// Blocking coordinator persistence. Use a blocking executor from async request handlers.
 /// Timestamps are UTC Unix seconds. A lease token fences every attempt's worker writes.
+/// Cached usage record extracted from a Factory run transcript.
+#[derive(Debug, Clone)]
+pub struct TranscriptUsageRecord {
+    pub turn_id: Uuid,
+    pub run_id: Uuid,
+    pub repo: String,
+    pub worker_id: String,
+    pub cli: AgentCli,
+    pub model: String,
+    pub effort: Option<String>,
+    pub cost_usd: f64,
+    pub cache_savings_usd: f64,
+    pub fast_usd: f64,
+    pub ultrafast_usd: f64,
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    pub transcript_sha256: String,
+    pub created_at: Option<i64>,
+}
+
 pub trait StateStore: Send + Sync {
     type Error: std::error::Error + Send + Sync + 'static;
     fn enqueue(&self, run: &NewRun) -> Result<(), Self::Error>;
@@ -478,6 +500,12 @@ pub trait StateStore: Send + Sync {
         turn: &Turn,
         findings: &[StructuredFinding],
     ) -> Result<(), Self::Error>;
+    fn record_transcript_usage(
+        &self,
+        _record: &TranscriptUsageRecord,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
     fn turns(&self, run_id: Uuid) -> Result<Vec<Turn>, Self::Error>;
     fn findings(
         &self,

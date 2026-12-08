@@ -2,7 +2,7 @@ use crate::{
     Result, SqliteStore,
     db::{list, name, named},
 };
-use factory_core::{AgentCli, Uuid};
+use factory_core::{AgentCli, TranscriptUsageRecord, Uuid};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -16,28 +16,6 @@ pub struct TranscriptTarget {
     pub turn_id: Uuid,
     pub cli: AgentCli,
     pub created_at: i64,
-}
-
-/// Cached usage record extracted from a Coordinator-stored Factory run transcript.
-#[derive(Debug, Clone)]
-pub struct TranscriptUsageRecord {
-    pub turn_id: Uuid,
-    pub run_id: Uuid,
-    pub repo: String,
-    pub worker_id: String,
-    pub cli: AgentCli,
-    pub model: String,
-    pub effort: Option<String>,
-    pub cost_usd: f64,
-    pub cache_savings_usd: f64,
-    pub fast_usd: f64,
-    pub ultrafast_usd: f64,
-    pub input_tokens: u64,
-    pub cached_input_tokens: u64,
-    pub cache_write_tokens: u64,
-    pub output_tokens: u64,
-    pub transcript_sha256: String,
-    pub created_at: Option<i64>,
 }
 
 #[derive(Debug, Default, Clone, Copy, Deserialize, Serialize)]

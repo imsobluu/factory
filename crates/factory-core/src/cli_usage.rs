@@ -381,7 +381,7 @@ pub fn codex_rollout_telemetry(jsonl: &str) -> CliTelemetry {
 /// Scan a stored per-turn CLI transcript (Codex rollout/JSONL, Claude JSON/JSONL, or Antigravity
 /// JSON envelope) and extract resolved model, reasoning effort, and token usage.
 pub fn scan_turn_transcript(cli: AgentCli, content: &str) -> CliTelemetry {
-    match cli {
+    let mut telemetry = match cli {
         AgentCli::Codex => {
             let mut telemetry = codex_rollout_telemetry(content);
             let stream = codex_cli_telemetry(content, "");
@@ -391,30 +391,39 @@ pub fn scan_turn_transcript(cli: AgentCli, content: &str) -> CliTelemetry {
         }
         AgentCli::Claude => {
             if let Ok(value) = serde_json::from_str::<Value>(content) {
-                return claude_cli_telemetry(&value);
-            }
-            let mut telemetry = CliTelemetry::default();
-            for event in content
-                .lines()
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            {
-                if event["type"].as_str() == Some("result") {
-                    let parsed = claude_cli_telemetry(&event);
-                    telemetry.fill_settings(parsed.model.as_deref(), parsed.effort.as_deref());
-                    telemetry.usage = telemetry.usage.or(parsed.usage);
-                } else if event["type"].as_str() == Some("assistant") {
-                    let msg = &event["message"];
-                    if let Some(name) = model(&msg["model"]).filter(|m| m != "<synthetic>") {
-                        telemetry.model = Some(name);
+                claude_cli_telemetry(&value)
+            } else {
+                let mut telemetry = CliTelemetry::default();
+                for event in content
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                {
+                    if event["type"].as_str() == Some("result") {
+                        let parsed = claude_cli_telemetry(&event);
+                        telemetry.fill_settings(parsed.model.as_deref(), parsed.effort.as_deref());
+                        telemetry.usage = telemetry.usage.or(parsed.usage);
+                    } else if event["type"].as_str() == Some("assistant") {
+                        let msg = &event["message"];
+                        if let Some(name) = model(&msg["model"]).filter(|m| m != "<synthetic>") {
+                            telemetry.model = Some(name);
+                        }
                     }
                 }
+                telemetry
             }
-            telemetry
         }
         AgentCli::Antigravity => serde_json::from_str::<AntigravityEnvelope>(content)
             .map(|envelope| envelope.telemetry())
             .unwrap_or_default(),
+    };
+    if telemetry
+        .model
+        .as_deref()
+        .is_some_and(|m| m.trim().is_empty() || m.eq_ignore_ascii_case("unknown"))
+    {
+        telemetry.model = None;
     }
+    telemetry
 }
 
 /// Extract configured default model and effort from Antigravity settings/config JSON.
