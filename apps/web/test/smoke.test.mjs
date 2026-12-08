@@ -418,7 +418,7 @@ test('limits dashboard renders live-account and budget states and handles an emp
   const deduped = render({ report: dupReport });
   assert.equal(deduped.match(/>Gemini Models · Weekly</g)?.length, 1);
   assert.match(deduped, /\+ 1 more/);
-  assert.match(limits, /24 hours.*7 days/);
+  assert.doesNotMatch(limits, /Estimated spend · Last 24 hours/);
   for (const provider of ['Codex', 'Claude', 'Antigravity']) assert.match(limits, new RegExp(`${provider} accounts`));
   assert.match(limits, /Proxy API Key.*Active.*Requests remaining/);
   assert.match(limits, /OAuth.*Cooldown · 4m 30s/);

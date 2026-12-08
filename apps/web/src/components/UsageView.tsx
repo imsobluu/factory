@@ -835,18 +835,6 @@ export function LimitsDashboard({ report, receivedAt = Date.now() }: { report: L
   return (
     <div className="flex flex-col gap-8">
       <ConnectedPlans report={report} elapsed={elapsed} />
-      <dl className="tnum grid grid-cols-2 gap-x-8 gap-y-4">
-        <div className="flex flex-col gap-1">
-          <dt className="text-xs text-fg-secondary">Estimated spend · Last 24 hours</dt>
-          <dd className="text-3xl font-semibold tracking-tight text-fg">{displayValue(report.burn.cost_24h_usd, 'cost')}</dd>
-          <dd className="text-xs text-fg-secondary">Recorded turn spend</dd>
-        </div>
-        <div className="flex flex-col gap-1">
-          <dt className="text-xs text-fg-secondary">Estimated spend · Last 7 days</dt>
-          <dd className="text-3xl font-semibold tracking-tight text-fg">{displayValue(report.burn.cost_7d_usd, 'cost')}</dd>
-          <dd className="text-xs text-fg-secondary">{displayValue(report.burn.cost_7d_usd / 7, 'cost')} per day on average</dd>
-        </div>
-      </dl>
       <div className="grid items-start gap-x-10 gap-y-8 border-t border-line-subtle pt-6 lg:grid-cols-3">
         {providers.map((provider) => <ProviderLimits key={provider.id} provider={provider} report={report} elapsed={elapsed} />)}
       </div>
