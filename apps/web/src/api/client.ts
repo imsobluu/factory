@@ -134,6 +134,8 @@ export function createFactoryClient({ baseUrl = '', token }: FactoryClientOption
     usage: (window: UsageWindow | 'all', signal?: AbortSignal, provider: UsageProvider = '') =>
       json<UsageReport>(query('/usage', { window, provider }), { signal }),
     limits: (signal?: AbortSignal) => json<LimitsReport>('/limits', { signal }),
+    refreshLimits: (signal?: AbortSignal) =>
+      json<{ ok: boolean; queued: number }>('/limits/refresh', { method: 'POST', signal }),
     findings: (filters: FindingsQuery = {}, signal?: AbortSignal) =>
       json<FindingsResponse>(query('/findings', filters), { signal }),
     events: (signal: AbortSignal) => request('/events/stream', { signal }, 'text/event-stream'),

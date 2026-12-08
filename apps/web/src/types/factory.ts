@@ -256,6 +256,7 @@ export interface PlanUsageWindow {
 
 export interface ProviderPlanLimits {
   provider: AgentCli;
+  account_id?: string | null;
   plan_type: string | null;
   checked_at: number;
   windows: PlanUsageWindow[];

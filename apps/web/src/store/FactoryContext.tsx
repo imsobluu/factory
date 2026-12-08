@@ -71,6 +71,7 @@ interface FactoryState extends Dashboard {
   usageRevision: number;
   loadUsage: (window: UsageWindow, provider: UsageProvider, signal: AbortSignal) => Promise<UsageReport>;
   loadLimits: (signal: AbortSignal) => Promise<LimitsReport>;
+  refreshLimits: () => Promise<void>;
   limitsRevision: number;
   plan: (payload: EnqueuePayload) => Promise<PlanResponse>;
   enqueue: (payload: EnqueuePayload) => Promise<RunSummary>;
@@ -109,6 +110,10 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
     demo ? demo.usage(window, provider) : client.usage(window, signal, provider), [client, demo]);
   const loadLimits = useCallback(async (signal: AbortSignal) =>
     demo ? demo.limits() : client.limits(signal), [client, demo]);
+  const refreshLimits = useCallback(async () => {
+    if (!demo) await client.refreshLimits();
+    setFleetRevision((n) => n + 1);
+  }, [client, demo]);
   const [filters, setFilters] = useState<Filters>({ repo: '', status: '', search: '' });
   const [compactFilters, setCompactFilters] = useState<CompactFilters>({ repo: '', days: 30 });
   const [live, setLive] = useState({ client, data: emptyDashboard });
@@ -323,6 +328,7 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
       usageRevision: revision,
       loadUsage,
       loadLimits,
+      refreshLimits,
       limitsRevision: revision + fleetRevision,
       async plan(payload) {
         return demo ? demo.plan(payload) : client.plan(payload, scope.current?.signal);

@@ -7,7 +7,7 @@
 //!
 //! Window mapping and pace conventions adapted from `pingdotgg/t3code` (MIT License).
 
-use factory_core::{AgentCli, PlanUsageWindow, PlanWindowKind, ProviderPlanLimits};
+use factory_core::{AgentCli, PlanUsageWindow, PlanWindowKind, ProviderPlanLimits, sha256};
 use factory_sandbox::find_on_path;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -51,6 +51,24 @@ fn now_epoch_sec() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+pub(crate) fn account_fingerprint(
+    provider: AgentCli,
+    email: &str,
+    workspace: Option<&str>,
+) -> Option<String> {
+    let email = email.trim().to_ascii_lowercase();
+    if email.is_empty() {
+        return None;
+    }
+    let mut input = format!("{}:{email}", provider.binary());
+    if let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
+        input.push(':');
+        input.push_str(&ws.to_ascii_lowercase());
+    }
+    let digest = sha256(input.as_bytes());
+    Some(format!("acct_{}", &digest[..16]))
 }
 
 fn clamp_percent(value: f64) -> f64 {
@@ -141,19 +159,24 @@ async fn probe_codex(checked_at: i64) -> Option<ProviderPlanLimits> {
         let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"factory","version":"0.1.0"}}}"#;
         let read = r#"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}}"#;
         let models = r#"{"jsonrpc":"2.0","id":3,"method":"model/list","params":{}}"#;
+        let account = r#"{"jsonrpc":"2.0","id":4,"method":"account/read","params":{}}"#;
         stdin.write_all(init.as_bytes()).await.ok()?;
         stdin.write_all(b"\n").await.ok()?;
         stdin.write_all(read.as_bytes()).await.ok()?;
         stdin.write_all(b"\n").await.ok()?;
         stdin.write_all(models.as_bytes()).await.ok()?;
         stdin.write_all(b"\n").await.ok()?;
+        stdin.write_all(account.as_bytes()).await.ok()?;
+        stdin.write_all(b"\n").await.ok()?;
         let _ = stdin.flush().await;
 
         let mut lines = BufReader::new(stdout).lines();
         let mut limits = None;
+        let mut account_id = None;
         let mut got_limits = false;
         let mut got_models = false;
-        for _ in 0..48 {
+        let mut got_account = false;
+        for _ in 0..64 {
             let Some(line) = lines.next_line().await.ok()? else {
                 break;
             };
@@ -171,13 +194,20 @@ async fn probe_codex(checked_at: i64) -> Option<ProviderPlanLimits> {
                     }
                     got_models = true;
                 }
+                Some(4) => {
+                    account_id = parse_codex_account_id(&value);
+                    got_account = true;
+                }
                 _ => {}
             }
-            if got_limits && got_models {
+            if got_limits && got_models && got_account {
                 break;
             }
         }
         let _ = child.kill().await;
+        if let Some(ref mut l) = limits {
+            l.account_id = account_id;
+        }
         limits
     };
     tokio::time::timeout(PROBE_TIMEOUT, run)
@@ -217,11 +247,40 @@ pub(crate) fn parse_claude_default_model(control_response: &Value) -> Option<Str
         .map(str::to_owned)
 }
 
+pub(crate) fn parse_codex_account_id(rpc_response: &Value) -> Option<String> {
+    let account = rpc_response.get("result")?.get("account")?;
+    let email = account.get("email").and_then(Value::as_str)?;
+    let workspace = account
+        .get("workspaceId")
+        .or_else(|| account.get("accountId"))
+        .and_then(Value::as_str);
+    account_fingerprint(AgentCli::Codex, email, workspace)
+}
+
+pub(crate) fn parse_claude_account_id(control_response: &Value) -> Option<String> {
+    let account = control_response
+        .get("response")
+        .and_then(|r| r.get("response"))
+        .and_then(|r| r.get("account"))?;
+    let email = account.get("email").and_then(Value::as_str)?;
+    let workspace = account
+        .get("organizationUuid")
+        .or_else(|| account.get("organizationId"))
+        .or_else(|| account.get("organization"))
+        .and_then(Value::as_str);
+    account_fingerprint(AgentCli::Claude, email, workspace)
+}
+
 pub(crate) fn parse_codex_rate_limits(
     rpc_response: &Value,
     checked_at: i64,
 ) -> Option<ProviderPlanLimits> {
-    let snapshot = rpc_response.get("result")?.get("rateLimits")?;
+    let result = rpc_response.get("result")?;
+    let snapshot = result
+        .get("rateLimitsByLimitId")
+        .and_then(|m| m.get("codex"))
+        .filter(|v| v.is_object())
+        .or_else(|| result.get("rateLimits").filter(|v| v.is_object()))?;
     if let Some(limit_id) = snapshot.get("limitId").and_then(Value::as_str)
         && limit_id != "codex"
     {
@@ -289,6 +348,7 @@ pub(crate) fn parse_codex_rate_limits(
     }
     Some(ProviderPlanLimits {
         provider: AgentCli::Codex,
+        account_id: None,
         plan_type,
         checked_at,
         windows,
@@ -328,6 +388,7 @@ async fn probe_claude(checked_at: i64) -> Option<ProviderPlanLimits> {
         let _ = stdin.flush().await;
 
         let mut lines = BufReader::new(stdout).lines();
+        let mut account_id = None;
         for _ in 0..64 {
             let Some(line) = lines.next_line().await.ok()? else {
                 break;
@@ -345,10 +406,13 @@ async fn probe_claude(checked_at: i64) -> Option<ProviderPlanLimits> {
                         if let Some(default_model) = parse_claude_default_model(&value) {
                             record_default_model(AgentCli::Claude, default_model);
                         }
+                        account_id = parse_claude_account_id(&value);
                     }
                     Some("2") => {
                         let _ = child.kill().await;
-                        return parse_claude_usage(&value, checked_at);
+                        let mut limits = parse_claude_usage(&value, checked_at)?;
+                        limits.account_id = account_id;
+                        return Some(limits);
                     }
                     _ => {}
                 }
@@ -391,6 +455,68 @@ fn claude_window_percent(bucket: &Value) -> Option<f64> {
     None
 }
 
+fn scope_token(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_sep = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+fn read_claude_spend_percent(rates: &Value) -> Option<(f64, Option<i64>)> {
+    if let Some(spend) = rates.get("spend").filter(|v| v.is_object())
+        && spend.get("enabled").and_then(Value::as_bool) == Some(true)
+        && let (Some(used), Some(limit)) = (spend.get("used"), spend.get("limit"))
+    {
+        let used_cur = used
+            .get("currency")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let limit_cur = limit
+            .get("currency")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let used_exp = used.get("exponent").and_then(Value::as_u64);
+        let limit_exp = limit.get("exponent").and_then(Value::as_u64);
+        let used_amt = used.get("amount_minor").and_then(Value::as_f64);
+        let limit_amt = limit.get("amount_minor").and_then(Value::as_f64);
+        if !used_cur.is_empty()
+            && used_cur == limit_cur
+            && used_exp.is_some()
+            && used_exp == limit_exp
+            && let (Some(u), Some(l)) = (used_amt, limit_amt)
+            && u.is_finite()
+            && l.is_finite()
+            && u >= 0.0
+            && l > 0.0
+        {
+            return Some((
+                clamp_percent((u / l) * 100.0),
+                parse_reset_epoch(spend.get("resets_at")),
+            ));
+        }
+    }
+    if let Some(extra) = rates.get("extra_usage").filter(|v| v.is_object())
+        && extra.get("is_enabled").and_then(Value::as_bool) == Some(true)
+        && let Some(pct) = claude_window_percent(extra)
+    {
+        return Some((pct, parse_reset_epoch(extra.get("resets_at"))));
+    }
+    None
+}
+
 pub(crate) fn parse_claude_usage(
     control_response: &Value,
     checked_at: i64,
@@ -407,6 +533,7 @@ pub(crate) fn parse_claude_usage(
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(64).collect::<String>());
     let mut windows = Vec::new();
+    let mut seen_ids = std::collections::BTreeSet::new();
     if let Some(rates) = body.get("rate_limits").filter(|v| v.is_object()) {
         for (key, kind, label, mins) in [
             (
@@ -416,18 +543,6 @@ pub(crate) fn parse_claude_usage(
                 SESSION_MINS,
             ),
             ("seven_day", PlanWindowKind::Weekly, "Weekly", WEEK_MINS),
-            (
-                "seven_day_opus",
-                PlanWindowKind::Weekly,
-                "Weekly · Opus",
-                WEEK_MINS,
-            ),
-            (
-                "seven_day_sonnet",
-                PlanWindowKind::Weekly,
-                "Weekly · Sonnet",
-                WEEK_MINS,
-            ),
         ] {
             let Some(bucket) = rates.get(key).filter(|v| v.is_object()) else {
                 continue;
@@ -435,6 +550,7 @@ pub(crate) fn parse_claude_usage(
             let Some(used_percent) = claude_window_percent(bucket) else {
                 continue;
             };
+            seen_ids.insert(key.to_string());
             windows.push(PlanUsageWindow {
                 id: key.to_string(),
                 kind,
@@ -444,40 +560,72 @@ pub(crate) fn parse_claude_usage(
                 resets_at: parse_reset_epoch(bucket.get("resets_at")),
             });
         }
-        if let Some(extra) = rates.get("extra_usage").filter(|v| v.is_object())
-            && extra.get("is_enabled").and_then(Value::as_bool) == Some(true)
-            && let Some(used_percent) = claude_window_percent(extra)
-        {
+        if let Some(scoped) = rates.get("model_scoped").and_then(Value::as_array) {
+            for entry in scoped {
+                let Some(display_name) = entry
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let Some(used_percent) = claude_window_percent(entry) else {
+                    continue;
+                };
+                let token = scope_token(display_name);
+                if token.is_empty() {
+                    continue;
+                }
+                let id = format!("seven_day_{token}");
+                if !seen_ids.insert(id.clone()) {
+                    continue;
+                }
+                windows.push(PlanUsageWindow {
+                    id: id.chars().take(128).collect(),
+                    kind: PlanWindowKind::Weekly,
+                    label: format!("Weekly · {display_name}")
+                        .chars()
+                        .take(128)
+                        .collect(),
+                    used_percent,
+                    window_duration_mins: Some(WEEK_MINS),
+                    resets_at: parse_reset_epoch(entry.get("resets_at")),
+                });
+            }
+        }
+        // Fallback for older Claude CLIs that emit fixed seven_day_opus / seven_day_sonnet keys.
+        for (key, label) in [
+            ("seven_day_opus", "Weekly · Opus"),
+            ("seven_day_sonnet", "Weekly · Sonnet"),
+        ] {
+            if seen_ids.contains(key) {
+                continue;
+            }
+            let Some(bucket) = rates.get(key).filter(|v| v.is_object()) else {
+                continue;
+            };
+            let Some(used_percent) = claude_window_percent(bucket) else {
+                continue;
+            };
+            seen_ids.insert(key.to_string());
             windows.push(PlanUsageWindow {
-                id: "extra_usage".to_string(),
-                kind: PlanWindowKind::Monthly,
-                label: "Monthly extra usage".to_string(),
+                id: key.to_string(),
+                kind: PlanWindowKind::Weekly,
+                label: label.to_string(),
                 used_percent,
-                window_duration_mins: Some(MONTH_MINS),
-                resets_at: parse_reset_epoch(extra.get("resets_at")),
+                window_duration_mins: Some(WEEK_MINS),
+                resets_at: parse_reset_epoch(bucket.get("resets_at")),
             });
         }
-        if let Some(spend) = rates.get("spend").filter(|v| v.is_object())
-            && spend.get("enabled").and_then(Value::as_bool) == Some(true)
-            && let (Some(used), Some(limit)) = (
-                spend
-                    .get("used")
-                    .and_then(|u| u.get("amount_minor"))
-                    .and_then(Value::as_f64),
-                spend
-                    .get("limit")
-                    .and_then(|l| l.get("amount_minor"))
-                    .and_then(Value::as_f64),
-            )
-            && limit > 0.0
-        {
+        if let Some((used_percent, resets_at)) = read_claude_spend_percent(rates) {
             windows.push(PlanUsageWindow {
-                id: "spend".to_string(),
+                id: "monthly_spend".to_string(),
                 kind: PlanWindowKind::Monthly,
                 label: "Monthly spend".to_string(),
-                used_percent: clamp_percent((used / limit) * 100.0),
+                used_percent,
                 window_duration_mins: Some(MONTH_MINS),
-                resets_at: None,
+                resets_at,
             });
         }
     }
@@ -486,11 +634,24 @@ pub(crate) fn parse_claude_usage(
     }
     Some(ProviderPlanLimits {
         provider: AgentCli::Claude,
+        account_id: None,
         plan_type,
         checked_at,
         windows,
         error: None,
     })
+}
+
+fn read_antigravity_account_id() -> Option<String> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let path = PathBuf::from(home)
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let email = val.get("id_token_email").and_then(Value::as_str)?;
+    account_fingerprint(AgentCli::Antigravity, email, None)
 }
 
 async fn probe_antigravity(checked_at: i64) -> Option<ProviderPlanLimits> {
@@ -505,7 +666,9 @@ async fn probe_antigravity(checked_at: i64) -> Option<ProviderPlanLimits> {
             .await
             .ok()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_antigravity_usage(&stdout, checked_at)
+        let mut limits = parse_antigravity_usage(&stdout, checked_at)?;
+        limits.account_id = read_antigravity_account_id();
+        Some(limits)
     };
     tokio::time::timeout(PROBE_TIMEOUT, run)
         .await
@@ -588,6 +751,7 @@ pub(crate) fn parse_antigravity_usage(stdout: &str, checked_at: i64) -> Option<P
     });
     Some(ProviderPlanLimits {
         provider: AgentCli::Antigravity,
+        account_id: None,
         plan_type: None,
         checked_at,
         windows,
@@ -646,8 +810,77 @@ mod tests {
         assert_eq!(parsed.windows.len(), 2);
         assert_eq!(parsed.windows[0].label, "Session");
         assert!((parsed.windows[0].used_percent - 42.5).abs() < 0.01);
-        assert_eq!(parsed.windows[1].label, "Monthly extra usage");
+        assert_eq!(parsed.windows[1].label, "Monthly spend");
         assert!((parsed.windows[1].used_percent - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn parses_codex_rate_limits_by_limit_id_and_account_fingerprint() {
+        let resp = json!({
+            "id": 2,
+            "result": {
+                "rateLimits": {
+                    "limitId": "other_model",
+                    "primary": { "usedPercent": 99, "windowDurationMins": 300 }
+                },
+                "rateLimitsByLimitId": {
+                    "codex": {
+                        "limitId": "codex",
+                        "planType": "plus",
+                        "primary": { "usedPercent": 15, "windowDurationMins": 300, "resetsAt": 1796888292 }
+                    }
+                }
+            }
+        });
+        let parsed = parse_codex_rate_limits(&resp, 1_796_676_637).expect("codex limits");
+        assert_eq!(parsed.plan_type.as_deref(), Some("plus"));
+        assert_eq!(parsed.windows.len(), 1);
+        assert!((parsed.windows[0].used_percent - 15.0).abs() < 0.01);
+
+        let acct1 = parse_codex_account_id(&json!({
+            "id": 4,
+            "result": { "account": { "email": "User@Example.com ", "workspaceId": "ws-1" } }
+        }));
+        let acct2 = parse_codex_account_id(&json!({
+            "id": 4,
+            "result": { "account": { "email": "user@example.com", "workspaceId": "WS-1" } }
+        }));
+        assert!(acct1.as_deref().is_some_and(|s| s.starts_with("acct_")));
+        assert_eq!(acct1, acct2);
+    }
+
+    #[test]
+    fn parses_claude_model_scoped_and_prefers_spend_over_extra() {
+        let resp = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "2",
+                "response": {
+                    "subscription_type": "max",
+                    "rate_limits": {
+                        "five_hour": { "utilization": 12.0, "resets_at": "2026-12-08T05:00:00Z" },
+                        "model_scoped": [
+                            { "display_name": "Sonnet", "utilization": 33.5, "resets_at": "2026-12-13T00:00:00Z" }
+                        ],
+                        "seven_day_sonnet": { "utilization": 99.0 },
+                        "spend": {
+                            "enabled": true,
+                            "used": { "amount_minor": 2500, "currency": "USD", "exponent": 2 },
+                            "limit": { "amount_minor": 10000, "currency": "USD", "exponent": 2 }
+                        },
+                        "extra_usage": { "is_enabled": true, "monthly_limit": 5000, "used_credits": 5000 }
+                    }
+                }
+            }
+        });
+        let parsed = parse_claude_usage(&resp, 1_796_676_637).expect("claude limits");
+        assert_eq!(parsed.windows.len(), 3);
+        assert_eq!(parsed.windows[1].id, "seven_day_sonnet");
+        assert_eq!(parsed.windows[1].label, "Weekly · Sonnet");
+        assert!((parsed.windows[1].used_percent - 33.5).abs() < 0.01);
+        assert_eq!(parsed.windows[2].id, "monthly_spend");
+        assert!((parsed.windows[2].used_percent - 25.0).abs() < 0.01);
     }
 
     #[test]

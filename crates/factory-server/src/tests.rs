@@ -1935,3 +1935,54 @@ async fn holdout_endpoint_requires_authentication_and_observes_changes() {
     assert_eq!(request().send().await.unwrap().status(), Status::NOT_FOUND);
     fx.stop().await;
 }
+
+#[test]
+fn plan_limits_clock_elects_single_worker_per_account_and_supports_refresh() {
+    let mut clock = crate::PlanLimitsClock::default();
+    let t0 = Instant::now();
+    let sample = |checked_at: i64| {
+        vec![factory_core::ProviderPlanLimits {
+            provider: AgentCli::Antigravity,
+            account_id: Some("acct_0123456789abcdef".into()),
+            plan_type: None,
+            checked_at,
+            windows: Vec::new(),
+            error: None,
+        }]
+    };
+
+    // Initial startup reports register the slot without triggering an immediate second probe.
+    assert!(clock.on_heartbeat("w1", Some(&sample(100)), t0).is_empty());
+    assert!(clock.on_heartbeat("w2", Some(&sample(100)), t0).is_empty());
+
+    // After the 5-minute interval elapses, only the first worker to heartbeat is elected.
+    let t_due = t0 + Duration::from_secs(301);
+    assert_eq!(
+        clock.on_heartbeat("w1", Some(&sample(100)), t_due),
+        vec![AgentCli::Antigravity]
+    );
+    assert!(
+        clock
+            .on_heartbeat("w2", Some(&sample(100)), t_due + Duration::from_secs(5))
+            .is_empty()
+    );
+
+    // Once w1 reports a newer checked_at, the clock resets for another 5 minutes.
+    assert!(
+        clock
+            .on_heartbeat("w1", Some(&sample(401)), t_due + Duration::from_secs(10))
+            .is_empty()
+    );
+
+    // Manual Refresh immediately queues all known slots for the next heartbeat.
+    assert_eq!(clock.request_refresh(), 1);
+    assert_eq!(
+        clock.on_heartbeat("w2", Some(&sample(401)), t_due + Duration::from_secs(12)),
+        vec![AgentCli::Antigravity]
+    );
+    assert!(
+        clock
+            .on_heartbeat("w1", Some(&sample(401)), t_due + Duration::from_secs(13))
+            .is_empty()
+    );
+}

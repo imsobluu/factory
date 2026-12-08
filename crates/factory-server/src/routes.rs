@@ -549,6 +549,7 @@ pub(crate) async fn heartbeat(
                     .iter()
                     .all(|entry| entry.is_valid() && providers.insert(entry.provider))
         });
+    let probe_plan_limits = s.plan_limits_heartbeat(&worker_id, plan_limits.as_deref());
     let mut event = json!({ "worker_id": worker_id });
     if let Some(sample) = resources.as_ref().filter(|sample| sample.is_valid()) {
         event["resources"] = json!(sample);
@@ -581,6 +582,7 @@ pub(crate) async fn heartbeat(
         "leases": renewed,
         "account_telemetry": true,
         "plan_limits_telemetry": true,
+        "probe_plan_limits": probe_plan_limits,
         "transcript_storage": true,
         "lost_run_ids": lost,
         "lease_ttl_sec": ttl,
@@ -1788,6 +1790,11 @@ pub(crate) async fn limits(
 ) -> Result<Json<factory_store::LimitsReport>, ApiError> {
     let (stale, _) = worker_thresholds(s.lease_ttl_sec());
     Ok(Json(s.db(move |store| store.get_limits(stale)).await?))
+}
+
+pub(crate) async fn refresh_limits(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let queued = s.request_plan_limits_refresh();
+    Ok(Json(json!({ "ok": true, "queued": queued })))
 }
 
 pub(crate) async fn stats(

@@ -234,6 +234,8 @@ pub struct PlanUsageWindow {
 #[serde(deny_unknown_fields)]
 pub struct ProviderPlanLimits {
     pub provider: AgentCli,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     pub plan_type: Option<String>,
     pub checked_at: i64,
     pub windows: Vec<PlanUsageWindow>,
@@ -242,7 +244,10 @@ pub struct ProviderPlanLimits {
 
 impl ProviderPlanLimits {
     pub fn is_valid(&self) -> bool {
-        self.plan_type.as_ref().is_none_or(|p| p.len() <= 64)
+        self.account_id
+            .as_ref()
+            .is_none_or(|a| !a.is_empty() && a.len() <= 64)
+            && self.plan_type.as_ref().is_none_or(|p| p.len() <= 64)
             && self.error.as_ref().is_none_or(|e| e.len() <= 256)
             && self.windows.len() <= 16
             && self.windows.iter().all(|w| {

@@ -234,6 +234,8 @@ struct Heartbeat {
     #[serde(default)]
     plan_limits_telemetry: bool,
     #[serde(default)]
+    probe_plan_limits: Option<Vec<AgentCli>>,
+    #[serde(default)]
     transcript_storage: bool,
     update: Option<ReleaseManifest>,
 }
@@ -1025,6 +1027,8 @@ async fn run_daemon(
         let mut registered = false;
         let mut account_telemetry = false;
         let mut plan_limits_telemetry = false;
+        let mut coordinator_plan_limits_clock = false;
+        let mut pending_plan_limits_probe: Vec<AgentCli> = Vec::new();
         let mut cached_plan_limits: Option<Vec<ProviderPlanLimits>> = None;
         let mut plan_limits_job: Option<tokio::task::JoinHandle<Vec<ProviderPlanLimits>>> = None;
         let mut next_plan_limits_probe = tokio::time::Instant::now();
@@ -1051,19 +1055,42 @@ async fn run_daemon(
                     && let Some(job) = plan_limits_job.take()
                 {
                     if let Ok(probed) = job.await {
-                        cached_plan_limits = Some(probed);
+                        match cached_plan_limits.as_mut() {
+                            Some(existing) if !probed.is_empty() => {
+                                for fresh in probed {
+                                    if let Some(slot) =
+                                        existing.iter_mut().find(|e| e.provider == fresh.provider)
+                                    {
+                                        *slot = fresh;
+                                    } else {
+                                        existing.push(fresh);
+                                    }
+                                }
+                                existing.sort_by_key(|e| e.provider);
+                            }
+                            None => cached_plan_limits = Some(probed),
+                            _ => {}
+                        }
                     }
                     next_plan_limits_probe = now + Duration::from_secs(300);
                 }
-                if plan_limits_telemetry
-                    && plan_limits_job.is_none()
-                    && !installed.is_empty()
-                    && now >= next_plan_limits_probe
-                {
-                    let clis = installed.clone();
-                    plan_limits_job = Some(tokio::spawn(async move {
-                        crate::plan_limits::probe_installed_plan_limits(&clis).await
-                    }));
+                if plan_limits_telemetry && plan_limits_job.is_none() && !installed.is_empty() {
+                    let to_probe = if cached_plan_limits.is_none() {
+                        // Startup probe so the Coordinator learns installed providers & account IDs.
+                        installed.clone()
+                    } else if !pending_plan_limits_probe.is_empty() {
+                        std::mem::take(&mut pending_plan_limits_probe)
+                    } else if !coordinator_plan_limits_clock && now >= next_plan_limits_probe {
+                        // Fallback for older Coordinators without single-clock election.
+                        installed.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    if !to_probe.is_empty() {
+                        plan_limits_job = Some(tokio::spawn(async move {
+                            crate::plan_limits::probe_installed_plan_limits(&to_probe).await
+                        }));
+                    }
                 }
                 let resources = if now >= next_sample {
                     next_sample =
@@ -1091,6 +1118,14 @@ async fn run_daemon(
                 let beat = beat?;
                 account_telemetry = beat.account_telemetry;
                 plan_limits_telemetry = beat.plan_limits_telemetry;
+                if let Some(requested) = beat.probe_plan_limits {
+                    coordinator_plan_limits_clock = true;
+                    for cli in requested {
+                        if installed.contains(&cli) && !pending_plan_limits_probe.contains(&cli) {
+                            pending_plan_limits_probe.push(cli);
+                        }
+                    }
+                }
                 c.transcript_storage.store(
                     beat.transcript_storage,
                     std::sync::atomic::Ordering::Relaxed,

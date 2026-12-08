@@ -1096,13 +1096,14 @@ interface GroupedPlan {
 }
 
 function samePlanSnapshot(a: ProviderPlanLimits, b: ProviderPlanLimits): boolean {
-  if (a.provider !== b.provider || a.plan_type !== b.plan_type) return false;
+  if (a.provider !== b.provider) return false;
+  if (a.account_id && b.account_id) return a.account_id === b.account_id;
+  if (a.plan_type !== b.plan_type) return false;
   if (a.windows.length !== b.windows.length) return false;
   if (a.windows.some((wa, i) => wa.id !== b.windows[i]?.id)) return false;
 
-  // Workers poll every 5m on independent clocks, so used_percent and rolling 5h windows can
-  // diverge mid-session for the exact same subscription. Anchor identity on stable long-window
-  // reset timestamps (weekly/monthly) when available, and ignore untouched rolling windows.
+  // Fallback for legacy workers without account_id: anchor on stable long-window reset
+  // timestamps (weekly/monthly) when available, and ignore untouched rolling windows.
   const longAnchors = a.windows
     .map((wa, i) => [wa, b.windows[i]] as const)
     .filter(([wa, wb]) =>
@@ -1489,8 +1490,9 @@ function filterUsageByProviders(report: UsageReport, hidden: ReadonlySet<AgentCl
 }
 
 export function UsageView({ tab, onTab }: { tab: UsageTab; onTab: (tab: UsageTab) => void }) {
-  const { loadUsage, loadLimits, usageRevision, limitsRevision, workers } = useFactory();
+  const { loadUsage, loadLimits, refreshLimits, usageRevision, limitsRevision, workers } = useFactory();
   const [window, setWindow] = useState<UsageWindow>('7d');
+  const [refreshingLimits, setRefreshingLimits] = useState(false);
   const [hiddenProviders, setHiddenProviders] = useState<ReadonlySet<AgentCli>>(() => new Set());
   const [selectedEnvs, setSelectedEnvs] = useState<ReadonlySet<string> | null>(null);
   const limits = tab === 'limits';
@@ -1598,12 +1600,40 @@ export function UsageView({ tab, onTab }: { tab: UsageTab; onTab: (tab: UsageTab
           />
         </nav>
         <div className="flex flex-wrap items-center gap-2">
-          {!limits && (
+          {!limits ? (
             <div role="group" aria-label="Time window" className={segmentedGroup}>
               {windows.map((value) => (
                 <button key={value} type="button" className={choice} aria-pressed={window === value} onClick={() => setWindow(value)}>{value}</button>
               ))}
             </div>
+          ) : (
+            <button
+              type="button"
+              disabled={refreshingLimits}
+              onClick={() => {
+                setRefreshingLimits(true);
+                void refreshLimits().finally(() => {
+                  globalThis.setTimeout(() => setRefreshingLimits(false), 1200);
+                });
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md border border-line-subtle bg-input/50 px-2.5 py-1 text-xs font-medium text-fg-secondary transition-colors hover:bg-hover hover:text-fg disabled:opacity-50"
+              title="Trigger an immediate limits probe on one worker per account"
+            >
+              <svg
+                className={`size-3.5 ${refreshingLimits ? 'animate-spin' : ''}`}
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <path d="M21 3v6h-6" />
+              </svg>
+              <span>{refreshingLimits ? 'Refreshing…' : 'Refresh'}</span>
+            </button>
           )}
           <UsageTabs tab={tab} onTab={onTab} />
         </div>

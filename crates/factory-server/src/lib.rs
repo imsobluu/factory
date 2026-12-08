@@ -22,15 +22,19 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use factory_core::{ConfigError, FactoryConfig, MAX_CATALOG_BYTES, ReleaseManifest, sha256};
+use factory_core::{
+    AgentCli, ConfigError, FactoryConfig, MAX_CATALOG_BYTES, ProviderPlanLimits, ReleaseManifest,
+    sha256,
+};
 use factory_store::{SqliteStore, StoreError};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     io,
     net::SocketAddr,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -77,6 +81,73 @@ impl ConfigSnapshot {
     }
 }
 
+const PLAN_LIMITS_POLL_INTERVAL: Duration = Duration::from_secs(300);
+const PLAN_LIMITS_LEASE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+struct PlanLimitsSlot {
+    last_checked_at: i64,
+    next_due: Instant,
+    in_flight: Option<(String, Instant)>,
+    force_refresh: bool,
+}
+
+/// Single Coordinator clock that elects one online worker per `(provider, account_id)` to probe
+/// subscription limits every 5 minutes (or immediately when an operator clicks Refresh).
+#[derive(Debug, Default)]
+pub(crate) struct PlanLimitsClock {
+    slots: BTreeMap<(AgentCli, Option<String>), PlanLimitsSlot>,
+}
+
+impl PlanLimitsClock {
+    pub(crate) fn on_heartbeat(
+        &mut self,
+        worker_id: &str,
+        reported: Option<&[ProviderPlanLimits]>,
+        now: Instant,
+    ) -> Vec<AgentCli> {
+        let Some(entries) = reported else {
+            return Vec::new();
+        };
+        let mut to_probe = Vec::new();
+        for entry in entries {
+            let key = (entry.provider, entry.account_id.clone());
+            let slot = self.slots.entry(key).or_insert_with(|| PlanLimitsSlot {
+                last_checked_at: entry.checked_at,
+                next_due: now + PLAN_LIMITS_POLL_INTERVAL,
+                in_flight: None,
+                force_refresh: false,
+            });
+            if entry.checked_at > slot.last_checked_at {
+                slot.last_checked_at = entry.checked_at;
+                slot.next_due = now + PLAN_LIMITS_POLL_INTERVAL;
+                slot.in_flight = None;
+                slot.force_refresh = false;
+            }
+            if let Some((_, leased_at)) = &slot.in_flight
+                && now.saturating_duration_since(*leased_at) >= PLAN_LIMITS_LEASE_TIMEOUT
+            {
+                slot.in_flight = None;
+            }
+            if (slot.force_refresh || now >= slot.next_due) && slot.in_flight.is_none() {
+                slot.in_flight = Some((worker_id.to_owned(), now));
+                if !to_probe.contains(&entry.provider) {
+                    to_probe.push(entry.provider);
+                }
+            }
+        }
+        to_probe
+    }
+
+    pub(crate) fn request_refresh(&mut self) -> usize {
+        for slot in self.slots.values_mut() {
+            slot.force_refresh = true;
+            slot.in_flight = None;
+        }
+        self.slots.len()
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<SqliteStore>,
@@ -92,6 +163,7 @@ pub struct AppState {
     release: Option<Arc<release::Release>>,
     drain_file: Option<Arc<PathBuf>>,
     claim_gate: Arc<RwLock<()>>,
+    plan_limits_clock: Arc<Mutex<PlanLimitsClock>>,
 }
 
 impl AppState {
@@ -124,7 +196,26 @@ impl AppState {
             release: None,
             drain_file: None,
             claim_gate: Arc::default(),
+            plan_limits_clock: Arc::default(),
         }
+    }
+
+    pub(crate) fn plan_limits_heartbeat(
+        &self,
+        worker_id: &str,
+        reported: Option<&[ProviderPlanLimits]>,
+    ) -> Vec<AgentCli> {
+        let Ok(mut clock) = self.plan_limits_clock.lock() else {
+            return Vec::new();
+        };
+        clock.on_heartbeat(worker_id, reported, Instant::now())
+    }
+
+    pub(crate) fn request_plan_limits_refresh(&self) -> usize {
+        let Ok(mut clock) = self.plan_limits_clock.lock() else {
+            return 0;
+        };
+        clock.request_refresh()
     }
 
     pub(crate) fn emit(&self, kind: &'static str, data: Value) {
@@ -217,6 +308,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/usage", get(usage))
         .route("/api/v1/usage/rescan", post(rescan_usage))
         .route("/api/v1/limits", get(limits))
+        .route("/api/v1/limits/refresh", post(refresh_limits))
         .route("/api/v1/findings", get(findings))
         .route("/api/v1/intake/{source}", post(intake::intake))
         .route("/api/v1/events/stream", get(event_stream))
