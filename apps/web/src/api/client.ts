@@ -97,6 +97,8 @@ export function createFactoryClient({ baseUrl = '', token }: FactoryClientOption
 
   return {
     health: (signal?: AbortSignal) => json<Health>('/health', { signal }),
+    triggerUpdate: (signal?: AbortSignal) =>
+      json<{ ok: boolean; triggered: boolean; throttled?: boolean }>('/system/update', { method: 'POST', signal }),
     status: (details = false, signal?: AbortSignal) =>
       json<Status>(details ? '/status?details=true' : '/status', { signal }),
     async config(signal?: AbortSignal): Promise<ConfigCatalog> {

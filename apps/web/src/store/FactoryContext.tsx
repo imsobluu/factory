@@ -66,6 +66,7 @@ interface FactoryState extends Dashboard {
   selectedRunError: string | null;
   selectedRunLoading: boolean;
   refresh: () => void;
+  triggerUpdate: () => Promise<{ ok: boolean; triggered: boolean; throttled?: boolean }>;
   usageRevision: number;
   loadUsage: (window: UsageWindow, provider: UsageProvider, signal: AbortSignal) => Promise<UsageReport>;
   loadLimits: (signal: AbortSignal) => Promise<LimitsReport>;
@@ -113,6 +114,11 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
   const refreshLimits = useCallback(async () => {
     await client.refreshLimits();
     setFleetRevision((n) => n + 1);
+  }, [client]);
+  const triggerUpdate = useCallback(async () => {
+    const res = await client.triggerUpdate();
+    setRevision((n) => n + 1);
+    return res;
   }, [client]);
   const loadIssues = useCallback(
     async (
@@ -313,6 +319,7 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
       selectedRunLoading: Boolean(selectedRunId &&
         (loadingDetail || detail?.client !== client || detail.id !== selectedRunId)),
       refresh,
+      triggerUpdate,
       usageRevision: revision,
       loadUsage,
       loadLimits,

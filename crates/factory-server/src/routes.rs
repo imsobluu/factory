@@ -185,9 +185,48 @@ pub(crate) async fn health(State(s): State<AppState>) -> Result<Json<Value>, Api
         "db_backend": "sqlite-wal",
         "build_id": BUILD_ID,
         "drain_supported": s.drain_file.is_some(),
+        "update_trigger_supported": s.update_trigger_file.is_some(),
         "draining": draining,
         "drained": drained,
     })))
+}
+
+pub(crate) async fn trigger_update(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let Some(path) = s.update_trigger_file.as_ref() else {
+        return Err(ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "on-demand coordinator updates are not configured (set FACTORY_UPDATE_TRIGGER_FILE)",
+        ));
+    };
+    let cooldown = std::time::Duration::from_secs(15);
+    if let Ok(mut last) = s.update_trigger_last.lock() {
+        let now = std::time::Instant::now();
+        if let Some(prev) = *last
+            && now.saturating_duration_since(prev) < cooldown
+        {
+            return Ok(Json(json!({
+                "ok": true,
+                "triggered": false,
+                "throttled": true,
+            })));
+        }
+        *last = Some(now);
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = path.as_ref().clone();
+    tokio::task::spawn_blocking(move || std::fs::write(&path, format!("{ts}\n")))
+        .await
+        .map_err(|_| ApiError::internal())?
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("update trigger failed: {e}"),
+            )
+        })?;
+    Ok(Json(json!({ "ok": true, "triggered": true })))
 }
 
 fn count(st: &SqliteStore, status: RunStatus) -> Result<usize, StoreError> {

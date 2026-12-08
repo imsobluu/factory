@@ -329,6 +329,7 @@ async fn execute(cli: Cli) -> Result<()> {
             bind,
             release_dir,
             drain_file,
+            update_trigger_file,
         } => {
             let l = local_ref()?;
             let mut o = factory_server::ServerOptions::new(
@@ -342,6 +343,7 @@ async fn execute(cli: Cli) -> Result<()> {
             o.server_token = cli.token;
             o.release_dir = release_dir;
             o.drain_file = drain_file;
+            o.update_trigger_file = update_trigger_file;
             o.config_root = Some(l.root.clone());
             let handle = Box::pin(factory_server::start_server(o)).await?;
             println!("Proof-Packet Operator UI  http://{}/", handle.addr);

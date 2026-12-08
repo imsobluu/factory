@@ -1,0 +1,9 @@
+[Unit]
+Description=Trigger Factory Coordinator update on operator request
+
+[Path]
+PathModified=/opt/factory/deploy/oracle/data/update-trigger
+Unit=factory-coordinator-update.service
+
+[Install]
+WantedBy=multi-user.target

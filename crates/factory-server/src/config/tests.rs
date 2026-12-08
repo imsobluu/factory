@@ -35,6 +35,7 @@ impl Fixture {
             reaper_interval: Duration::from_secs(1),
             release_dir: None,
             drain_file: None,
+            update_trigger_file: None,
         })
         .await
         .unwrap();

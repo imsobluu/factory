@@ -24,6 +24,7 @@ export interface Health {
   db_backend: string;
   build_id: string;
   drain_supported: boolean;
+  update_trigger_supported?: boolean;
   draining: boolean;
   drained: boolean;
 }

@@ -6,6 +6,7 @@ services:
       FACTORY_SERVER_TOKEN: ${FACTORY_SERVER_TOKEN:?Set FACTORY_SERVER_TOKEN in .env}
       RUST_LOG: ${RUST_LOG:-info}
       FACTORY_DRAIN_FILE: /rollout/drain
+      FACTORY_UPDATE_TRIGGER_FILE: /data/update-trigger
     volumes:
       - ./data:/data
       - ./rollout:/rollout:ro

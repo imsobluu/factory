@@ -55,6 +55,7 @@ impl Fx {
             reaper_interval: Duration::from_millis(100),
             release_dir,
             drain_file: with_release.then(|| dir.path().join("drain")),
+            update_trigger_file: None,
         })
         .await
         .expect("start server");

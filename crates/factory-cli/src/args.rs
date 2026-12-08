@@ -246,6 +246,9 @@ pub enum Command {
         /// Pause new claims while this deployment marker exists.
         #[arg(long, env = "FACTORY_DRAIN_FILE")]
         drain_file: Option<PathBuf>,
+        /// Touch this file on `POST /api/v1/system/update` so a host systemd `.path` unit pulls the latest image immediately.
+        #[arg(long, env = "FACTORY_UPDATE_TRIGGER_FILE")]
+        update_trigger_file: Option<PathBuf>,
     },
     /// Install the Coordinator's release into this stopped worker installation.
     Upgrade,

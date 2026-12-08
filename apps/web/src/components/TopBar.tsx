@@ -37,9 +37,10 @@ export function TopBar({
   onOpenNewRun, onOpenCommandPalette, isDesktop,
 }: TopBarProps) {
   const {
-    selectedRun, selectedRunLoading, refresh, cancel, workers, health, status, compactStats, globalStats, compactFilters,
+    selectedRun, selectedRunLoading, refresh, triggerUpdate, cancel, workers, health, status, compactStats, globalStats, compactFilters,
   } = useFactory();
   const [refreshing, setRefreshing] = useState(false);
+  const [updateNotice, setUpdateNotice] = useState<string | null>(null);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
@@ -66,10 +67,28 @@ export function TopBar({
   }
 
   function handleRefresh() {
-    refresh();
     setRefreshing(true);
     clearTimeout(refreshTimer.current);
-    refreshTimer.current = setTimeout(() => setRefreshing(false), 700);
+    if (health?.update_trigger_supported) {
+      setUpdateNotice('Checking for build…');
+      void triggerUpdate()
+        .then((res) => {
+          setUpdateNotice(res.triggered ? 'Pulling latest build…' : 'Check already in progress');
+        })
+        .catch(() => {
+          setUpdateNotice(null);
+          refresh();
+        })
+        .finally(() => {
+          refreshTimer.current = setTimeout(() => {
+            setRefreshing(false);
+            setUpdateNotice(null);
+          }, 4000);
+        });
+    } else {
+      refresh();
+      refreshTimer.current = setTimeout(() => setRefreshing(false), 700);
+    }
   }
 
   async function handleCancel() {
@@ -240,7 +259,15 @@ export function TopBar({
             {cancelling ? 'Cancelling…' : confirmCancel ? 'Confirm cancel' : 'Cancel'}
           </button>
         )}
-        <GhostIcon label="Refresh" onClick={handleRefresh}>
+        {updateNotice && (
+          <span role="status" className="mr-1 text-[11.5px] text-fg-muted">
+            {updateNotice}
+          </span>
+        )}
+        <GhostIcon
+          label={health?.update_trigger_supported ? 'Check for latest build' : 'Refresh'}
+          onClick={handleRefresh}
+        >
           <RotateCw size={14} className={refreshing ? 'animate-spin [animation-duration:700ms]' : ''} />
         </GhostIcon>
         {activeView === 'runs' && (

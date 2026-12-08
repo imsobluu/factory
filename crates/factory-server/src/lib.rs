@@ -163,6 +163,8 @@ pub struct AppState {
     started: Instant,
     release: Option<Arc<release::Release>>,
     drain_file: Option<Arc<PathBuf>>,
+    update_trigger_file: Option<Arc<PathBuf>>,
+    update_trigger_last: Arc<Mutex<Option<Instant>>>,
     claim_gate: Arc<RwLock<()>>,
     plan_limits_clock: Arc<Mutex<PlanLimitsClock>>,
     issues_store: Arc<Mutex<issues::IssuesStore>>,
@@ -197,6 +199,8 @@ impl AppState {
             started: Instant::now(),
             release: None,
             drain_file: None,
+            update_trigger_file: None,
+            update_trigger_last: Arc::default(),
             claim_gate: Arc::default(),
             plan_limits_clock: Arc::default(),
             issues_store: Arc::default(),
@@ -283,6 +287,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/assets/styles.css", get(assets::styles))
         .route("/assets/app.js", get(assets::app_js))
         .route("/api/v1/health", get(health))
+        .route("/api/v1/system/update", post(trigger_update))
         .route("/api/v1/status", get(status))
         .route("/api/v1/release", get(release::manifest))
         .route("/api/v1/release/{version}/{asset}", get(release::asset))
@@ -344,6 +349,7 @@ pub struct ServerOptions {
     pub reaper_interval: Duration,
     pub release_dir: Option<PathBuf>,
     pub drain_file: Option<PathBuf>,
+    pub update_trigger_file: Option<PathBuf>,
 }
 
 impl ServerOptions {
@@ -357,6 +363,7 @@ impl ServerOptions {
             mode: "coordinator".into(),
             release_dir: None,
             drain_file: None,
+            update_trigger_file: None,
             config,
             store,
             runs_dir,
@@ -415,6 +422,7 @@ pub async fn start_server(opts: ServerOptions) -> Result<ServerHandle, ServerErr
         .transpose()?
         .map(Arc::new);
     state.drain_file = opts.drain_file.map(Arc::new);
+    state.update_trigger_file = opts.update_trigger_file.map(Arc::new);
     if let Some(root) = opts.config_root {
         let allow_writes = opts.bind.ip().is_loopback() || state.server_token.is_some();
         let source = Arc::new(config::Source::new(root, allow_writes));
