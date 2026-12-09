@@ -449,9 +449,34 @@ async fn real_coordinator_worker_feature() {
             .any(|w| w.registration.worker_id == worker_id
                 && w.registration.tags.contains(&"fixture".to_owned()))
     );
-    let beats = std::iter::from_fn(|| updates.try_recv().ok())
-        .filter(|e| e.kind == "worker_heartbeat" && e.data["worker_id"] == worker_id)
-        .count();
+    let mut beats = 0usize;
+    loop {
+        match updates.try_recv() {
+            Ok(e) if e.kind == "worker_heartbeat" && e.data["worker_id"] == worker_id => {
+                beats += 1;
+            }
+            Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(
+                tokio::sync::broadcast::error::TryRecvError::Empty
+                | tokio::sync::broadcast::error::TryRecvError::Closed,
+            ) => break,
+        }
+    }
+    if beats < 2 {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while beats < 2 {
+                match updates.recv().await {
+                    Ok(e) if e.kind == "worker_heartbeat" && e.data["worker_id"] == worker_id => {
+                        beats += 1;
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+        .await
+        .expect("expected registration heartbeat and an active lease renewal");
+    }
     assert!(
         beats >= 2,
         "expected registration heartbeat and an active lease renewal"
