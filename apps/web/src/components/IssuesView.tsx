@@ -2215,10 +2215,65 @@ export function IssuesView({
                 </div>
               )}
 
-              {/* Activity section (matching T3 Code "Activity (N) ⌄" with comment cards + timeline events) */}
+              {/* Activity section (matching T3 Code "Activity (N) ⌄" ordered chronologically) */}
               {(() => {
                 const comments = detail?.comments ?? [];
-                const activityCount = comments.length + activeLinkedRuns.length + (activeIssue.state === 'closed' ? 1 : 0);
+                const forgeEvents = detail?.events ?? [];
+                const hasForgeClosedEvent = forgeEvents.some((e) => e.kind === 'closed');
+                type ActivityItem =
+                  | { kind: 'opened'; key: string; ts: number; order: number }
+                  | { kind: 'comment'; key: string; ts: number; order: number; comment: (typeof comments)[number] }
+                  | { kind: 'event'; key: string; ts: number; order: number; event: (typeof forgeEvents)[number] }
+                  | { kind: 'run'; key: string; ts: number; order: number; run: RunSummary }
+                  | { kind: 'closed'; key: string; ts: number; order: number };
+
+                const items: ActivityItem[] = [];
+                if (activeIssue.author) {
+                  items.push({
+                    kind: 'opened',
+                    key: 'opened',
+                    ts: parseTimestampMs(activeIssue.created_at) ?? 0,
+                    order: 0,
+                  });
+                }
+                for (const comment of comments) {
+                  items.push({
+                    kind: 'comment',
+                    key: `comment:${comment.id}`,
+                    ts: parseTimestampMs(comment.created_at) ?? 0,
+                    order: 1,
+                    comment,
+                  });
+                }
+                for (const event of forgeEvents) {
+                  items.push({
+                    kind: 'event',
+                    key: `event:${event.id}`,
+                    ts: parseTimestampMs(event.created_at) ?? 0,
+                    order: event.kind === 'closed' ? 2 : 1,
+                    event,
+                  });
+                }
+                for (const run of activeLinkedRuns) {
+                  items.push({
+                    kind: 'run',
+                    key: `run:${run.run_id}`,
+                    ts: parseTimestampMs(run.created_at ?? run.updated_at) ?? 0,
+                    order: 1,
+                    run,
+                  });
+                }
+                if (activeIssue.state === 'closed' && !hasForgeClosedEvent) {
+                  items.push({
+                    kind: 'closed',
+                    key: 'closed',
+                    ts: parseTimestampMs(activeIssue.updated_at) ?? Number.MAX_SAFE_INTEGER,
+                    order: 2,
+                  });
+                }
+                items.sort((a, b) => a.ts - b.ts || a.order - b.order);
+
+                const activityCount = items.length;
                 return (
                   <div className="mt-6 border-t border-line-subtle pt-4">
                     <button
@@ -2235,26 +2290,113 @@ export function IssuesView({
                     </button>
 
                     {activityOpen && (
-                      <div className="mt-3 space-y-3">
-                        {/* Comment cards */}
-                        {comments.map((comment) => (
-                          <div
-                            key={comment.id}
-                            className="rounded-lg border border-line-subtle bg-[#0a0a0a] p-4"
-                          >
-                            <div className="mb-2.5 flex items-center gap-1.5 text-xs text-fg-muted">
-                              {comment.author && <ActorAvatar actor={comment.author} size="size-4" />}
-                              <span className="font-medium text-fg">
-                                {comment.author ? comment.author.login : 'Comment'}
-                              </span>
-                              <span className="text-fg-faint">·</span>
-                              <span className="tnum text-fg-faint">
-                                {formatRelativeTime(comment.created_at)}
-                              </span>
-                            </div>
-                            <MarkdownBody text={comment.body} />
-                          </div>
-                        ))}
+                      <div className="mt-3 space-y-2.5 text-xs text-fg-muted">
+                        {items.map((item) => {
+                          if (item.kind === 'opened' && activeIssue.author) {
+                            return (
+                              <div key={item.key} className="flex items-center gap-2">
+                                <ActorAvatar actor={activeIssue.author} size="size-4" />
+                                <span className="font-medium text-fg">{activeIssue.author.login}</span>
+                                <span>opened this</span>
+                                <span className="text-fg-faint">·</span>
+                                <span className="tnum text-fg-faint">
+                                  {formatRelativeTime(activeIssue.created_at)}
+                                </span>
+                              </div>
+                            );
+                          }
+                          if (item.kind === 'comment') {
+                            const { comment } = item;
+                            return (
+                              <div
+                                key={item.key}
+                                className="rounded-lg border border-line-subtle bg-[#0a0a0a] p-4"
+                              >
+                                <div className="mb-2.5 flex items-center gap-1.5 text-xs text-fg-muted">
+                                  {comment.author && <ActorAvatar actor={comment.author} size="size-4" />}
+                                  <span className="font-medium text-fg">
+                                    {comment.author ? comment.author.login : 'Comment'}
+                                  </span>
+                                  <span className="text-fg-faint">·</span>
+                                  <span className="tnum text-fg-faint">
+                                    {formatRelativeTime(comment.created_at)}
+                                  </span>
+                                </div>
+                                <MarkdownBody text={comment.body} />
+                              </div>
+                            );
+                          }
+                          if (item.kind === 'event') {
+                            const { event } = item;
+                            const linkHref = event.link_url ? safeUrl(event.link_url) : null;
+                            return (
+                              <div key={item.key} className="flex flex-wrap items-center gap-1.5">
+                                {event.actor ? (
+                                  <>
+                                    <ActorAvatar actor={event.actor} size="size-4" />
+                                    <span className="font-medium text-fg">{event.actor.login}</span>
+                                    <span className="text-fg-faint">·</span>
+                                  </>
+                                ) : event.kind === 'closed' ? (
+                                  <IssueStateGlyph state="closed" />
+                                ) : null}
+                                <span>{event.text}</span>
+                                {event.link_label &&
+                                  (linkHref ? (
+                                    <a
+                                      href={linkHref}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="font-medium text-fg-secondary underline decoration-line-strong underline-offset-2 transition-colors hover:text-fg hover:decoration-fg"
+                                    >
+                                      {event.link_label}
+                                    </a>
+                                  ) : (
+                                    <span className="font-medium text-fg-secondary">{event.link_label}</span>
+                                  ))}
+                                <span className="text-fg-faint">·</span>
+                                <span className="tnum text-fg-faint">
+                                  {formatRelativeTime(event.created_at)}
+                                </span>
+                              </div>
+                            );
+                          }
+                          if (item.kind === 'run') {
+                            const { run } = item;
+                            const meta = statusMeta(run.status);
+                            return (
+                              <button
+                                key={item.key}
+                                type="button"
+                                onClick={() => onSelectRun(run.run_id)}
+                                className="flex w-full items-center gap-2 text-left transition-colors hover:text-fg"
+                              >
+                                <RunAvatar run={run} ringClass="ring-canvas" />
+                                <span className="font-medium capitalize text-fg">{run.builder}</span>
+                                <span className="truncate">
+                                  ran {run.blueprint || 'pipeline'} ({meta.label})
+                                </span>
+                                <span className="text-fg-faint">·</span>
+                                <span className="tnum shrink-0 text-fg-faint">
+                                  {formatRelativeTime(run.created_at ?? run.updated_at)}
+                                </span>
+                              </button>
+                            );
+                          }
+                          if (item.kind === 'closed') {
+                            return (
+                              <div key={item.key} className="flex items-center gap-2">
+                                <IssueStateGlyph state="closed" />
+                                <span>closed this</span>
+                                <span className="text-fg-faint">·</span>
+                                <span className="tnum text-fg-faint">
+                                  {formatRelativeTime(activeIssue.updated_at)}
+                                </span>
+                              </div>
+                            );
+                          }
+                          return null;
+                        })}
 
                         {comments.length === 0 && activeIssue.comment_count > 0 && externalHref && (
                           <a
@@ -2271,55 +2413,6 @@ export function IssuesView({
                             <ExternalLink className="size-3 text-fg-faint" aria-hidden="true" />
                           </a>
                         )}
-
-                        {/* Compact timeline events */}
-                        <div className="space-y-2.5 pt-1 text-xs text-fg-muted">
-                          {activeIssue.author && (
-                            <div className="flex items-center gap-2">
-                              <ActorAvatar actor={activeIssue.author} size="size-4" />
-                              <span className="font-medium text-fg">{activeIssue.author.login}</span>
-                              <span>opened this</span>
-                              <span className="text-fg-faint">·</span>
-                              <span className="tnum text-fg-faint">
-                                {formatRelativeTime(activeIssue.created_at)}
-                              </span>
-                            </div>
-                          )}
-                          {activeLinkedRuns
-                            .slice()
-                            .reverse()
-                            .map((run) => {
-                              const meta = statusMeta(run.status);
-                              return (
-                                <button
-                                  key={run.run_id}
-                                  type="button"
-                                  onClick={() => onSelectRun(run.run_id)}
-                                  className="flex w-full items-center gap-2 text-left transition-colors hover:text-fg"
-                                >
-                                  <RunAvatar run={run} ringClass="ring-canvas" />
-                                  <span className="font-medium capitalize text-fg">{run.builder}</span>
-                                  <span className="truncate">
-                                    ran {run.blueprint || 'pipeline'} ({meta.label})
-                                  </span>
-                                  <span className="text-fg-faint">·</span>
-                                  <span className="tnum shrink-0 text-fg-faint">
-                                    {formatRelativeTime(run.updated_at ?? run.created_at)}
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          {activeIssue.state === 'closed' && (
-                            <div className="flex items-center gap-2">
-                              <IssueStateGlyph state="closed" />
-                              <span>closed this</span>
-                              <span className="text-fg-faint">·</span>
-                              <span className="tnum text-fg-faint">
-                                {formatRelativeTime(activeIssue.updated_at)}
-                              </span>
-                            </div>
-                          )}
-                        </div>
                       </div>
                     )}
                   </div>

@@ -339,9 +339,20 @@ export interface IssueComment {
   url: string | null;
 }
 
+export interface IssueTimelineEvent {
+  id: string;
+  kind: string;
+  actor: IssueActor | null;
+  text: string;
+  link_label?: string | null;
+  link_url?: string | null;
+  created_at: string;
+}
+
 export interface IssueDetail extends IssueItem {
   body: string;
   comments: IssueComment[];
+  events?: IssueTimelineEvent[];
 }
 
 export interface RunSummary extends PlanResponse, Usage {

@@ -288,6 +288,20 @@ pub struct SyncedIssueComment {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedIssueEvent {
+    pub id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub actor: Option<IssueActor>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_url: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncedIssue {
     pub repo: String,
     pub tracker: String,
@@ -310,6 +324,8 @@ pub struct SyncedIssue {
     pub comment_count: u64,
     #[serde(default)]
     pub comments: Vec<SyncedIssueComment>,
+    #[serde(default)]
+    pub events: Vec<SyncedIssueEvent>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -349,6 +365,10 @@ impl RepoIssuesSnapshot {
                     && i.comments
                         .iter()
                         .all(|c| c.id.len() <= 64 && c.body.len() <= 16 * 1024)
+                    && i.events.len() <= 40
+                    && i.events
+                        .iter()
+                        .all(|e| e.id.len() <= 64 && e.text.len() <= 512)
             })
     }
 }

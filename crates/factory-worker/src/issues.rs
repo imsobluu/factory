@@ -6,7 +6,7 @@
 
 use factory_core::{
     GitHost, IssueActor, IssueLabel, RepoConfig, RepoIssuesSnapshot, SyncedIssue,
-    SyncedIssueComment,
+    SyncedIssueComment, SyncedIssueEvent,
 };
 use factory_sandbox::find_on_path;
 use serde_json::Value;
@@ -21,8 +21,10 @@ use tokio::{process::Command, sync::Semaphore, task::JoinSet};
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const COMMENT_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 const PER_PAGE: usize = 50;
-const COMMENTS_PER_ISSUE: usize = 20;
-const MAX_ISSUES_WITH_COMMENTS: usize = 20;
+const COMMENTS_PER_ISSUE: usize = 25;
+const EVENTS_PER_ISSUE: usize = 40;
+const TIMELINE_PER_PAGE: usize = 40;
+const MAX_ISSUES_WITH_TIMELINE: usize = 20;
 const COMMENT_CONCURRENCY: usize = 4;
 const MAX_BODY_BYTES: usize = 16 * 1024;
 const MAX_COMMENT_BYTES: usize = 8 * 1024;
@@ -220,6 +222,7 @@ fn parse_github_issue(repo: &str, remote: &RepoRemote, value: &Value) -> Option<
         labels,
         comment_count,
         comments: Vec::new(),
+        events: Vec::new(),
         created_at,
         updated_at,
     })
@@ -319,6 +322,7 @@ fn parse_gitlab_issue(repo: &str, remote: &RepoRemote, value: &Value) -> Option<
         labels,
         comment_count,
         comments: Vec::new(),
+        events: Vec::new(),
         created_at,
         updated_at,
     })
@@ -409,12 +413,153 @@ fn parse_gitlab_comment(value: &Value) -> Option<SyncedIssueComment> {
     })
 }
 
-async fn fetch_issue_comments(remote: &RepoRemote, number: u64) -> Vec<SyncedIssueComment> {
+fn parse_github_timeline(raw: &[Value]) -> (Vec<SyncedIssueComment>, Vec<SyncedIssueEvent>) {
+    let mut comments = Vec::new();
+    let mut events = Vec::new();
+    for (idx, value) in raw.iter().enumerate() {
+        let kind = value
+            .get("event")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match kind {
+            "commented" => {
+                if comments.len() < COMMENTS_PER_ISSUE
+                    && let Some(comment) = parse_github_comment(value)
+                {
+                    comments.push(comment);
+                }
+            }
+            "cross-referenced" if events.len() < EVENTS_PER_ISSUE => {
+                let actor = parse_actor(value.get("actor"), "login");
+                let created_at = value
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let source_issue = value.get("source").and_then(|s| s.get("issue"));
+                let number = source_issue
+                    .and_then(|i| i.get("number"))
+                    .and_then(Value::as_u64);
+                let repo_full = source_issue
+                    .and_then(|i| i.get("repository"))
+                    .and_then(|r| r.get("full_name"))
+                    .and_then(Value::as_str);
+                let link_label = match (repo_full, number) {
+                    (Some(repo), Some(num)) => Some(format!("{repo}#{num}")),
+                    (None, Some(num)) => Some(format!("#{num}")),
+                    _ => None,
+                };
+                let link_url = source_issue
+                    .and_then(|i| i.get("html_url"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("https://"))
+                    .map(str::to_owned);
+                if link_label.is_some() {
+                    let id = parse_comment_id(value.get("id"))
+                        .unwrap_or_else(|| format!("xref-{idx}-{created_at}"));
+                    events.push(SyncedIssueEvent {
+                        id: truncate_utf8(&id, 64),
+                        kind: "cross_referenced".to_owned(),
+                        actor,
+                        text: "referenced this from".to_owned(),
+                        link_label,
+                        link_url,
+                        created_at,
+                    });
+                }
+            }
+            "closed" | "reopened" if events.len() < EVENTS_PER_ISSUE => {
+                let actor = parse_actor(value.get("actor"), "login");
+                let created_at = value
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let id = parse_comment_id(value.get("id"))
+                    .unwrap_or_else(|| format!("{kind}-{idx}-{created_at}"));
+                let text = if kind == "closed" {
+                    "closed this".to_owned()
+                } else {
+                    "reopened this".to_owned()
+                };
+                events.push(SyncedIssueEvent {
+                    id: truncate_utf8(&id, 64),
+                    kind: kind.to_owned(),
+                    actor,
+                    text,
+                    link_label: None,
+                    link_url: None,
+                    created_at,
+                });
+            }
+            _ => {}
+        }
+    }
+    (comments, events)
+}
+
+fn parse_gitlab_notes(raw: &[Value]) -> (Vec<SyncedIssueComment>, Vec<SyncedIssueEvent>) {
+    let mut comments = Vec::new();
+    let mut events = Vec::new();
+    for value in raw {
+        let is_system = value
+            .get("system")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !is_system {
+            if comments.len() < COMMENTS_PER_ISSUE
+                && let Some(comment) = parse_gitlab_comment(value)
+            {
+                comments.push(comment);
+            }
+        } else if events.len() < EVENTS_PER_ISSUE
+            && let Some(id) = parse_comment_id(value.get("id"))
+        {
+            let body = truncate_utf8(
+                value
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim(),
+                512,
+            );
+            if !body.is_empty() {
+                let kind = if body == "closed" || body.starts_with("closed ") {
+                    "closed"
+                } else if body == "reopened" || body.starts_with("reopened ") {
+                    "reopened"
+                } else {
+                    "system"
+                };
+                events.push(SyncedIssueEvent {
+                    id,
+                    kind: kind.to_owned(),
+                    actor: parse_actor(value.get("author"), "username"),
+                    text: body,
+                    link_label: None,
+                    link_url: None,
+                    created_at: value
+                        .get("created_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                });
+            }
+        }
+    }
+    (comments, events)
+}
+
+async fn fetch_issue_timeline(
+    remote: &RepoRemote,
+    number: u64,
+) -> (Vec<SyncedIssueComment>, Vec<SyncedIssueEvent>) {
     match remote.host {
         GitHost::Github => {
             let bin = find_on_path("gh").unwrap_or_else(|| PathBuf::from("gh"));
             let endpoint = format!(
-                "repos/{}/issues/{number}/comments?per_page={COMMENTS_PER_ISSUE}",
+                "repos/{}/issues/{number}/timeline?per_page={TIMELINE_PER_PAGE}",
                 remote.scope
             );
             let mut cmd = Command::new(bin);
@@ -429,22 +574,17 @@ async fn fetch_issue_comments(remote: &RepoRemote, number: u64) -> Vec<SyncedIss
             match tokio::time::timeout(COMMENT_FETCH_TIMEOUT, cmd.output()).await {
                 Ok(Ok(out)) if out.status.success() => {
                     serde_json::from_slice::<Vec<Value>>(&out.stdout)
-                        .map(|raw| {
-                            raw.iter()
-                                .filter_map(parse_github_comment)
-                                .take(COMMENTS_PER_ISSUE)
-                                .collect()
-                        })
+                        .map(|raw| parse_github_timeline(&raw))
                         .unwrap_or_default()
                 }
-                _ => Vec::new(),
+                _ => (Vec::new(), Vec::new()),
             }
         }
         GitHost::Gitlab => {
             let bin = find_on_path("glab").unwrap_or_else(|| PathBuf::from("glab"));
             let encoded = encode_gitlab_project(&remote.scope);
             let endpoint = format!(
-                "projects/{encoded}/issues/{number}/notes?per_page={COMMENTS_PER_ISSUE}&sort=asc"
+                "projects/{encoded}/issues/{number}/notes?per_page={TIMELINE_PER_PAGE}&sort=asc"
             );
             let mut cmd = Command::new(bin);
             cmd.arg("api")
@@ -457,15 +597,10 @@ async fn fetch_issue_comments(remote: &RepoRemote, number: u64) -> Vec<SyncedIss
             match tokio::time::timeout(COMMENT_FETCH_TIMEOUT, cmd.output()).await {
                 Ok(Ok(out)) if out.status.success() => {
                     serde_json::from_slice::<Vec<Value>>(&out.stdout)
-                        .map(|raw| {
-                            raw.iter()
-                                .filter_map(parse_gitlab_comment)
-                                .take(COMMENTS_PER_ISSUE)
-                                .collect()
-                        })
+                        .map(|raw| parse_gitlab_notes(&raw))
                         .unwrap_or_default()
                 }
-                _ => Vec::new(),
+                _ => (Vec::new(), Vec::new()),
             }
         }
     }
@@ -475,8 +610,7 @@ async fn populate_issue_comments(remote: &RepoRemote, issues: &mut [SyncedIssue]
     let targets: Vec<(usize, u64)> = issues
         .iter()
         .enumerate()
-        .filter(|(_, issue)| issue.comment_count > 0)
-        .take(MAX_ISSUES_WITH_COMMENTS)
+        .take(MAX_ISSUES_WITH_TIMELINE)
         .map(|(idx, issue)| (idx, issue.number))
         .collect();
     if targets.is_empty() {
@@ -489,17 +623,18 @@ async fn populate_issue_comments(remote: &RepoRemote, issues: &mut [SyncedIssue]
         let remote = remote.clone();
         join_set.spawn(async move {
             let Ok(_permit) = sem.acquire_owned().await else {
-                return (idx, Vec::new());
+                return (idx, Vec::new(), Vec::new());
             };
-            let comments = fetch_issue_comments(&remote, number).await;
-            (idx, comments)
+            let (comments, events) = fetch_issue_timeline(&remote, number).await;
+            (idx, comments, events)
         });
     }
     while let Some(res) = join_set.join_next().await {
-        if let Ok((idx, comments)) = res
+        if let Ok((idx, comments, events)) = res
             && let Some(issue) = issues.get_mut(idx)
         {
             issue.comments = comments;
+            issue.events = events;
         }
     }
 }
@@ -701,5 +836,44 @@ mod tests {
             parsed_gl.author.as_ref().map(|a| a.login.as_str()),
             Some("kan.triyavan")
         );
+
+        let gh_timeline = vec![
+            json!({
+                "event": "commented",
+                "id": 100,
+                "body": "Follow-up",
+                "user": { "login": "imsobluu" },
+                "created_at": "2026-12-08T13:38:21Z"
+            }),
+            json!({
+                "event": "cross-referenced",
+                "actor": { "login": "imsobluu" },
+                "created_at": "2026-12-08T13:51:55Z",
+                "source": {
+                    "issue": {
+                        "number": 40,
+                        "html_url": "https://github.com/imsobluu/factory/pull/40",
+                        "repository": { "full_name": "imsobluu/factory" }
+                    }
+                }
+            }),
+            json!({
+                "event": "closed",
+                "id": 102,
+                "actor": { "login": "imsobluu" },
+                "created_at": "2026-12-08T14:02:20Z"
+            }),
+        ];
+        let (comments, events) = parse_github_timeline(&gh_timeline);
+        assert_eq!(comments.len(), 1);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, "cross_referenced");
+        assert_eq!(events[0].link_label.as_deref(), Some("imsobluu/factory#40"));
+        assert_eq!(events[1].kind, "closed");
+
+        let (gl_comments, gl_events) = parse_gitlab_notes(&[gl_system, gl_note]);
+        assert_eq!(gl_comments.len(), 1);
+        assert_eq!(gl_events.len(), 1);
+        assert_eq!(gl_events[0].kind, "closed");
     }
 }

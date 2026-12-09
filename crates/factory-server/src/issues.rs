@@ -319,6 +319,7 @@ pub(crate) async fn list(
                     if state == "all" || item.state == state {
                         let mut summary = item.clone();
                         summary.comments.clear();
+                        summary.events.clear();
                         issues.push(summary);
                     }
                 }
