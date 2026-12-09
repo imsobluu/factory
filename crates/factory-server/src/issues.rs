@@ -18,6 +18,8 @@ use std::{
 };
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(300);
+const ERROR_RETRY_INTERVAL: Duration = Duration::from_secs(15);
+const FAILED_WORKER_COOLDOWN: Duration = Duration::from_secs(60);
 const SYNC_LEASE_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug)]
@@ -25,6 +27,7 @@ struct RepoSlot {
     snapshot: Option<RepoIssuesSnapshot>,
     next_due: Instant,
     in_flight: Option<(String, Instant)>,
+    last_failed_worker: Option<(String, Instant)>,
     force_refresh: bool,
 }
 
@@ -123,12 +126,20 @@ impl IssuesStore {
                     snapshot: None,
                     next_due: now,
                     in_flight: None,
+                    last_failed_worker: None,
                     force_refresh: false,
                 });
             if let Some((_, leased_at)) = &slot.in_flight
                 && now.saturating_duration_since(*leased_at) >= SYNC_LEASE_TIMEOUT
             {
                 slot.in_flight = None;
+            }
+            if let Some((failed_id, failed_at)) = &slot.last_failed_worker {
+                if now.saturating_duration_since(*failed_at) >= FAILED_WORKER_COOLDOWN {
+                    slot.last_failed_worker = None;
+                } else if failed_id == worker_id && !slot.force_refresh {
+                    continue;
+                }
             }
             let needs_sync = slot.snapshot.is_none() || slot.force_refresh || now >= slot.next_due;
             if needs_sync && slot.in_flight.is_none() {
@@ -141,6 +152,7 @@ impl IssuesStore {
 
     pub(crate) fn ingest_snapshots(
         &mut self,
+        worker_id: &str,
         snapshots: Vec<RepoIssuesSnapshot>,
         now: Instant,
     ) -> usize {
@@ -156,10 +168,25 @@ impl IssuesStore {
                     snapshot: None,
                     next_due: now + SYNC_INTERVAL,
                     in_flight: None,
+                    last_failed_worker: None,
                     force_refresh: false,
                 });
-            slot.snapshot = Some(snapshot);
-            slot.next_due = now + SYNC_INTERVAL;
+            if snapshot.error.is_some() {
+                // Keep previously cached issues on transient worker errors and fail over quickly.
+                let had_good_issues = slot
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|prev| !prev.issues.is_empty());
+                if !had_good_issues {
+                    slot.snapshot = Some(snapshot);
+                }
+                slot.last_failed_worker = Some((worker_id.to_owned(), now));
+                slot.next_due = now + ERROR_RETRY_INTERVAL;
+            } else {
+                slot.snapshot = Some(snapshot);
+                slot.last_failed_worker = None;
+                slot.next_due = now + SYNC_INTERVAL;
+            }
             slot.in_flight = None;
             slot.force_refresh = false;
             stored += 1;
@@ -238,7 +265,7 @@ pub(crate) async fn upload_worker_issues(
     let stored = s
         .issues_store
         .lock()
-        .map(|mut store| store.ingest_snapshots(body.snapshots, Instant::now()))
+        .map(|mut store| store.ingest_snapshots(&worker_id, body.snapshots, Instant::now()))
         .unwrap_or(0);
     if stored > 0 {
         s.emit(
@@ -434,6 +461,37 @@ mod tests {
                     t0 + Duration::from_secs(5),
                 )
                 .is_empty()
+        );
+
+        // If mac-1 fails (e.g. off VPN), store cools down mac-1 and fails over to wsl-1.
+        let fail_snap = RepoIssuesSnapshot {
+            repo: "automation-studio".into(),
+            tracker: "gitlab".into(),
+            host: "gitlab-saas.shopeemobile.com".into(),
+            scope: "andrew.jetrin/automation-studio".into(),
+            fetched_at: 100,
+            issues: Vec::new(),
+            error: Some("dial tcp: i/o timeout".into()),
+        };
+        store.ingest_snapshots("mac-1", vec![fail_snap], t0 + Duration::from_secs(6));
+        assert!(
+            store
+                .on_heartbeat(
+                    "mac-1",
+                    &["node".into(), "python".into(), "gitlab".into()],
+                    &repos,
+                    t0 + Duration::from_secs(25),
+                )
+                .is_empty()
+        );
+        assert_eq!(
+            store.on_heartbeat(
+                "wsl-1",
+                &["node".into(), "python".into(), "gitlab".into()],
+                &repos,
+                t0 + Duration::from_secs(25),
+            ),
+            vec!["automation-studio".to_owned()]
         );
     }
 }

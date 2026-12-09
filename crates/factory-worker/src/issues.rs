@@ -330,12 +330,26 @@ fn parse_gitlab_issue(repo: &str, remote: &RepoRemote, value: &Value) -> Option<
 
 fn summarize_stderr(stderr: &[u8], fallback: &str) -> String {
     let text = String::from_utf8_lossy(stderr);
-    let line = text
+    let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or(fallback);
-    truncate_utf8(line, 256)
+        .filter(|l| !l.is_empty())
+        .collect();
+    // `glab` often prints a bare "ERROR" header on line 1 with the actual reason on line 2+.
+    let useful: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !l.eq_ignore_ascii_case("error") && !l.eq_ignore_ascii_case("error:"))
+        .take(2)
+        .collect();
+    let summary = if !useful.is_empty() {
+        useful.join(" — ")
+    } else if let Some(first) = lines.first() {
+        (*first).to_owned()
+    } else {
+        fallback.to_owned()
+    };
+    truncate_utf8(&summary, 256)
 }
 
 fn parse_comment_id(val: Option<&Value>) -> Option<String> {
@@ -875,5 +889,13 @@ mod tests {
         assert_eq!(gl_comments.len(), 1);
         assert_eq!(gl_events.len(), 1);
         assert_eq!(gl_events[0].kind, "closed");
+
+        assert_eq!(
+            summarize_stderr(
+                b"ERROR\n  dial tcp: lookup gitlab-saas: no such host\n",
+                "fallback"
+            ),
+            "dial tcp: lookup gitlab-saas: no such host"
+        );
     }
 }
