@@ -1,28 +1,35 @@
 import {
   ArrowLeft,
   ChartNoAxesColumn,
+  Check,
   ChevronRight,
   CircleDot,
+  Clock,
   Command,
   FileCode2,
   FolderGit2,
   GitBranch,
   Layers,
   ListFilter,
+  Loader2,
   PanelLeftClose,
   Plus,
   Search,
   Server,
   Settings,
   SquarePen,
+  Terminal,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { SseStatus } from '../api/sse';
-import { formatRelativeTime, formatUsd, normalizeKey, parseTimestampMs, shortId, statusMeta } from '../lib/format';
+import {
+  formatDurationMs, formatRelativeTime, formatUsd, normalizeKey, parseTimestampMs, shortId, statusMeta,
+} from '../lib/format';
 import { useFactory } from '../store/FactoryContext';
 import type { ActiveView, RunSummary } from '../types/factory';
+import { ProviderIcon } from './ProviderIcon';
 import { ResizablePane } from './ResizablePane';
 
 export interface SidebarProps {
@@ -463,37 +470,73 @@ function RunHoverCard({ run, top, left }: { run: RunSummary; top: number; left: 
   const title = runTitle(run);
   const branch = run.branch ?? run.proof_packet?.branch;
   const cost = Number.isFinite(Number(run.cost_usd)) ? run.cost_usd : run.usage?.cost_usd;
+  const started = parseTimestampMs(run.created_at);
+  const ended = parseTimestampMs(run.updated_at);
+  const duration = started && ended && ended >= started ? formatDurationMs(ended - started) : null;
+  const statusTone =
+    meta.group === 'pass'
+      ? 'text-[#34d399]'
+      : meta.key === 'running'
+        ? 'text-[#38bdf8]'
+        : meta.key === 'queued'
+          ? 'text-[#fbbf24]'
+          : meta.group === 'block' || meta.cls === 'badge-fail'
+            ? 'text-[#f87171]'
+            : 'text-fg-muted';
+
   return (
     <div
       role="tooltip"
       style={{ top, left }}
-      className="animate-pop-in pointer-events-none fixed z-50 w-72 rounded-lg border border-line bg-surface p-3.5 text-xs shadow-[var(--shadow-pop)]"
+      className="animate-pop-in pointer-events-none fixed z-50 w-80 rounded-xl border border-line bg-surface p-3.5 text-xs shadow-[var(--shadow-pop)]"
     >
-      <div className="flex items-start justify-between gap-2">
-        <p className="line-clamp-2 font-medium leading-snug text-fg">{title}</p>
-        <span className={`badge ${meta.cls} shrink-0`}>{meta.label}</span>
-      </div>
-      <div className="mt-2.5 space-y-1.5 text-[11.5px] text-fg-muted">
-        <div className="flex items-center gap-1.5">
-          <FolderGit2 size={12} className="shrink-0" aria-hidden="true" />
-          <span className="truncate text-fg-secondary">{run.repo}</span>
-          {run.blueprint && <span className="ml-auto capitalize text-fg-faint">{run.blueprint}</span>}
-        </div>
-        {branch && (
-          <div className="flex items-center gap-1.5">
-            <GitBranch size={12} className="shrink-0" aria-hidden="true" />
-            <span className="truncate font-mono text-[11px] text-fg-secondary">{branch}</span>
-          </div>
+      <p className="line-clamp-2 text-[13px] font-medium leading-snug text-fg">{title}</p>
+      <div className="mt-2 flex items-center gap-1.5 text-[12px] text-fg-muted">
+        <ProviderIcon provider={run.builder} className="size-3.5 shrink-0" />
+        <span className="capitalize text-fg-secondary">{run.builder}</span>
+        {run.blueprint && (
+          <>
+            <span className="text-fg-faint">·</span>
+            <span className="capitalize">{run.blueprint}</span>
+          </>
+        )}
+        {run.repo && (
+          <>
+            <span className="text-fg-faint">·</span>
+            <span className="truncate">{run.repo}</span>
+          </>
+        )}
+        {cost != null && Number.isFinite(cost) && cost > 0 && (
+          <>
+            <span className="text-fg-faint">·</span>
+            <span className="tnum">{formatUsd(cost)}</span>
+          </>
         )}
       </div>
-      <div className="mt-2.5 flex items-center justify-between border-t border-line-subtle pt-2 text-[11px] text-fg-faint">
-        <span className="metric">
-          {shortId(run.run_id)}
-          {cost != null && Number.isFinite(cost) ? ` · ${formatUsd(cost)}` : ''}
+      <div className="mt-2.5 flex items-center justify-between gap-2 text-[12.5px]">
+        <span className={`inline-flex items-center gap-1.5 font-medium ${statusTone}`}>
+          {meta.group === 'pass' ? (
+            <Check size={13} aria-hidden="true" />
+          ) : meta.key === 'running' ? (
+            <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+          ) : meta.key === 'queued' ? (
+            <Clock size={13} aria-hidden="true" />
+          ) : meta.group === 'block' || meta.cls === 'badge-fail' ? (
+            <X size={13} aria-hidden="true" />
+          ) : (
+            <span className={`dot ${runDotClass(run.status)}`} aria-hidden="true" />
+          )}
+          <span>{meta.label}</span>
         </span>
-        <span className="flex items-center gap-1">
-          <span className="kbd">J</span>
-          <span className="kbd">K</span>
+        <span className="tnum text-[12px] text-fg-muted">
+          {duration ?? compactRelative(run)}
+        </span>
+      </div>
+      <div className="mt-2 flex items-center gap-1.5 text-[11.5px] text-fg-faint">
+        <Terminal size={12} className="shrink-0" aria-hidden="true" />
+        <span className="truncate font-mono">
+          {branch || shortId(run.run_id)}
+          {run.phase && run.phase !== 'done' && run.phase !== 'failed' ? ` · ${String(run.phase).replace(/_/g, ' ')}` : ''}
         </span>
       </div>
     </div>
@@ -525,12 +568,20 @@ function RunRow({
       onMouseEnter={(event) => onHoverStart(run, event.currentTarget)}
       onMouseLeave={onHoverEnd}
       aria-current={selected ? 'true' : undefined}
-      className={`group relative flex h-8 w-full items-center gap-2 rounded-md pl-7 pr-2 text-left transition-colors ${
+      className={`group relative flex h-8 w-full items-center gap-2 rounded-md pl-6 pr-2 text-left transition-colors ${
         selected ? 'bg-active text-fg' : 'text-fg-secondary hover:bg-hover hover:text-fg'
       }`}
     >
-      <span className="grid w-2 shrink-0 place-items-center">
-        <span className={`dot ${runDotClass(run.status)}`} aria-label={meta.label} role="img" />
+      <span
+        className="relative inline-flex size-4.5 shrink-0 items-center justify-center"
+        aria-label={`${run.builder} · ${meta.label}`}
+        role="img"
+      >
+        <ProviderIcon provider={run.builder} className="size-4" />
+        <span
+          aria-hidden="true"
+          className={`dot ${runDotClass(run.status)} absolute -right-0.5 -top-0.5 size-1.5! ring-[1.5px] ring-sidebar`}
+        />
       </span>
       <span className={`min-w-0 flex-1 truncate text-[13px] ${selected ? 'font-medium' : ''}`}>{title}</span>
       <span className="tnum shrink-0 text-right text-[11px] text-fg-faint">

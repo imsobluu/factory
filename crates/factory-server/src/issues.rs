@@ -214,22 +214,6 @@ pub(crate) struct IssuesResponse {
     pub errors: Vec<IssueRepoError>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct IssueComment {
-    pub id: String,
-    pub author: Option<factory_core::IssueActor>,
-    pub body: String,
-    pub created_at: String,
-    pub url: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct IssueDetail {
-    #[serde(flatten)]
-    pub item: SyncedIssue,
-    pub comments: Vec<IssueComment>,
-}
-
 #[derive(Debug, Deserialize)]
 pub(crate) struct UploadIssuesBody {
     pub snapshots: Vec<RepoIssuesSnapshot>,
@@ -333,7 +317,9 @@ pub(crate) async fn list(
                 }
                 for item in &snapshot.issues {
                     if state == "all" || item.state == state {
-                        issues.push(item.clone());
+                        let mut summary = item.clone();
+                        summary.comments.clear();
+                        issues.push(summary);
                     }
                 }
             }
@@ -361,7 +347,7 @@ pub(crate) async fn list(
 pub(crate) async fn detail(
     State(s): State<AppState>,
     Path((repo, number)): Path<(String, u64)>,
-) -> Result<Json<IssueDetail>, ApiError> {
+) -> Result<Json<SyncedIssue>, ApiError> {
     if number == 0 {
         return Err(ApiError::bad_request("issue number must be positive"));
     }
@@ -377,10 +363,7 @@ pub(crate) async fn detail(
             "issue {repo}#{number} not in synced cache yet"
         )));
     };
-    Ok(Json(IssueDetail {
-        item,
-        comments: Vec::new(),
-    }))
+    Ok(Json(item))
 }
 
 #[cfg(test)]

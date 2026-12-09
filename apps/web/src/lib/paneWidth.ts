@@ -1,6 +1,7 @@
 export const paneWidths = {
   sidebar: { min: 200, max: 420, initial: 260, direction: 1 },
   inspector: { min: 280, max: 560, initial: 360, direction: -1 },
+  issueDetail: { min: 340, max: 960, initial: 540, direction: -1 },
 } as const;
 
 export type Pane = keyof typeof paneWidths;

@@ -301,6 +301,7 @@ export interface IssueItem {
   title: string;
   state: 'open' | 'closed';
   url: string;
+  body?: string;
   author: IssueActor | null;
   assignees: IssueActor[];
   labels: IssueLabel[];

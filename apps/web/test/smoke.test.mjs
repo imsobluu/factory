@@ -220,8 +220,8 @@ test('issues client carries state, sort and repo filters and renders IssuesView'
   ));
   assert.match(html, />Issues</);
   assert.match(html, /Search issues/);
-  assert.match(html, />Open</);
-  assert.match(html, />Closed</);
+  assert.match(html, />Sort</);
+  assert.match(html, />Filters</);
 });
 
 test('usage and limits requests carry filtering, authentication and cancellation', async (t) => {

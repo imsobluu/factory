@@ -1,4 +1,4 @@
-import { Check, ChevronDown, Gauge, TrendingDown, TrendingUp, X } from 'lucide-react';
+import { Check, ChevronDown, Gauge, PanelLeftOpen, RefreshCw, TrendingDown, TrendingUp, X } from 'lucide-react';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { formatTokens, formatUsd } from '../lib/format';
@@ -981,6 +981,16 @@ function PlanWindowBar({
   showLabel?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [flipUp, setFlipUp] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const openPopover = () => {
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (rect && typeof window !== 'undefined') {
+      const spaceBelow = window.innerHeight - rect.bottom;
+      setFlipUp(spaceBelow < 220 && rect.top > spaceBelow);
+    }
+    setOpen(true);
+  };
   const remaining = remainingPercent(win);
   const refillPercent = Math.max(0, 100 - remaining);
   const timeLeft = paceRemainingPercent(win, nowSec);
@@ -999,10 +1009,11 @@ function PlanWindowBar({
 
   return (
     <div
+      ref={containerRef}
       className="relative min-w-0"
-      onMouseEnter={() => setOpen(true)}
+      onMouseEnter={openPopover}
       onMouseLeave={() => setOpen(false)}
-      onFocus={() => setOpen(true)}
+      onFocus={openPopover}
       onBlur={() => setOpen(false)}
     >
       <div
@@ -1058,7 +1069,9 @@ function PlanWindowBar({
       {open && (
         <div
           role="tooltip"
-          className="animate-pop-in pointer-events-none absolute left-1/2 top-full z-40 mt-1.5 w-72 max-w-[calc(100vw-3rem)] -translate-x-1/2 rounded-lg border border-line bg-surface p-3.5 text-xs shadow-[var(--shadow-pop)]"
+          className={`animate-pop-in pointer-events-none absolute left-1/2 z-40 w-72 max-w-[calc(100vw-3rem)] -translate-x-1/2 rounded-lg border border-line bg-surface p-3.5 text-xs shadow-[var(--shadow-pop)] ${
+            flipUp ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
+          }`}
         >
           <div className="flex flex-col gap-2.5">
             <div className="flex min-w-0 items-center gap-2 text-sm font-medium text-fg">
@@ -1128,13 +1141,24 @@ function samePlanSnapshot(a: ProviderPlanLimits, b: ProviderPlanLimits): boolean
 
 function WorkersBadge({ workers }: { workers: string[] }) {
   const [open, setOpen] = useState(false);
+  const [flipUp, setFlipUp] = useState(false);
+  const badgeRef = useRef<HTMLSpanElement>(null);
+  const openBadge = () => {
+    const rect = badgeRef.current?.getBoundingClientRect();
+    if (rect && typeof window !== 'undefined') {
+      const spaceBelow = window.innerHeight - rect.bottom;
+      setFlipUp(spaceBelow < 180 && rect.top > spaceBelow);
+    }
+    setOpen(true);
+  };
   const summary = workers.length > 1 ? `${workers[0]} + ${workers.length - 1} more` : workers[0];
   return (
     <span
+      ref={badgeRef}
       className="relative ml-auto inline-flex"
-      onMouseEnter={() => setOpen(true)}
+      onMouseEnter={openBadge}
       onMouseLeave={() => setOpen(false)}
-      onFocus={() => setOpen(true)}
+      onFocus={openBadge}
       onBlur={() => setOpen(false)}
     >
       <span
@@ -1146,7 +1170,9 @@ function WorkersBadge({ workers }: { workers: string[] }) {
       {open && workers.length > 1 && (
         <div
           role="tooltip"
-          className="animate-pop-in pointer-events-none absolute right-0 top-full z-40 mt-1.5 w-max max-w-72 rounded-lg border border-line bg-surface p-2.5 text-xs shadow-[var(--shadow-pop)]"
+          className={`animate-pop-in pointer-events-none absolute right-0 z-40 w-max max-w-72 rounded-lg border border-line bg-surface p-2.5 text-xs shadow-[var(--shadow-pop)] ${
+            flipUp ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
+          }`}
         >
           <p className="mb-1.5 text-[11px] font-medium text-fg-muted">Signed in on {workers.length} workers</p>
           <ul className="space-y-1">
@@ -1489,10 +1515,22 @@ function filterUsageByProviders(report: UsageReport, hidden: ReadonlySet<AgentCl
   };
 }
 
-export function UsageView({ tab, onTab }: { tab: UsageTab; onTab: (tab: UsageTab) => void }) {
-  const { loadUsage, loadLimits, refreshLimits, usageRevision, limitsRevision, workers } = useFactory();
+export function UsageView({
+  tab,
+  onTab,
+  sidebarCollapsed = false,
+  onToggleSidebar,
+  isDesktop = false,
+}: {
+  tab: UsageTab;
+  onTab: (tab: UsageTab) => void;
+  sidebarCollapsed?: boolean;
+  onToggleSidebar?: () => void;
+  isDesktop?: boolean;
+}) {
+  const { loadUsage, loadLimits, refreshLimits, refresh, usageRevision, limitsRevision, workers } = useFactory();
   const [window, setWindow] = useState<UsageWindow>('7d');
-  const [refreshingLimits, setRefreshingLimits] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [hiddenProviders, setHiddenProviders] = useState<ReadonlySet<AgentCli>>(() => new Set());
   const [selectedEnvs, setSelectedEnvs] = useState<ReadonlySet<string> | null>(null);
   const limits = tab === 'limits';
@@ -1552,106 +1590,122 @@ export function UsageView({ tab, onTab }: { tab: UsageTab; onTab: (tab: UsageTab
         : filterUsageByProviders(current.usage, hiddenProviders))
     : undefined;
 
+  const insetLeft = isDesktop && sidebarCollapsed;
+
   return (
-    <div className="mx-auto flex max-w-6xl flex-col gap-6 px-4 py-6 sm:px-8 sm:py-8">
-      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-line-subtle pb-4">
-        <nav aria-label="Usage breadcrumb" className="flex min-w-0 flex-wrap items-center gap-1 text-sm">
-          <h1 className="pr-0.5 font-semibold tracking-tight text-fg">Usage</h1>
-          <span aria-hidden="true" className="select-none text-fg-faint">/</span>
-          <BreadcrumbMultiMenu
-            ariaLabel="Filter by environment"
-            allLabel="All environments"
-            label={selectedEnvLabel}
-            allSelected={allEnvsSelected}
-            isSelected={(id) => selectedEnvs === null || selectedEnvs.has(id)}
-            onToggleAll={(checked) => setSelectedEnvs(checked ? null : new Set())}
-            onToggleItem={(id, checked) => {
-              const next = new Set(selectedEnvs === null ? envOptions.map(([envId]) => envId) : selectedEnvs);
-              if (checked) next.add(id);
-              else next.delete(id);
-              setSelectedEnvs(next.size === envOptions.length ? null : next);
-            }}
-            options={envOptions.map(([id, info]) => ({
-              value: id,
-              label: info.label,
-              icon: <span className={`dot ${info.online ? 'dot-pass' : 'dot-muted'}`} />,
-            }))}
-          />
-          <span aria-hidden="true" className="select-none text-fg-faint">/</span>
-          <BreadcrumbMultiMenu
-            ariaLabel="Filter by provider"
-            allLabel="All providers"
-            label={selectedProviderLabel}
-            leading={selectedProviderMeta && <ProviderIcon provider={selectedProviderMeta.id} className="size-3.5" />}
-            allSelected={allProvidersSelected}
-            isSelected={(id) => !hiddenProviders.has(id)}
-            onToggleAll={(checked) => setHiddenProviders(checked ? new Set() : new Set(providers.map((p) => p.id)))}
-            onToggleItem={(id, checked) => {
-              const next = new Set(hiddenProviders);
-              if (checked) next.delete(id);
-              else next.add(id);
-              setHiddenProviders(next);
-            }}
-            options={providers.map(({ id, label }) => ({
-              value: id,
-              label,
-              icon: <ProviderIcon provider={id} className="size-3.5" />,
-            }))}
-          />
-        </nav>
-        <div className="flex flex-wrap items-center gap-2">
-          {!limits ? (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <header
+        data-tauri-drag-region
+        className={`flex h-[var(--topbar-height)] shrink-0 items-center justify-between gap-3 border-b border-line-subtle bg-canvas pr-3 ${
+          insetLeft ? 'pl-[var(--traffic-light-inset)]' : 'pl-3'
+        }`}
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
+          {sidebarCollapsed && onToggleSidebar && (
+            <button
+              type="button"
+              aria-label="Expand sidebar"
+              title="Expand sidebar"
+              onClick={onToggleSidebar}
+              className="grid size-7 shrink-0 place-items-center rounded-md text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+            >
+              <PanelLeftOpen size={15} />
+            </button>
+          )}
+          <nav aria-label="Usage breadcrumb" className="flex min-w-0 flex-wrap items-center gap-1 text-sm">
+            <h1 className="pr-0.5 font-semibold tracking-tight text-fg">Usage</h1>
+            <span aria-hidden="true" className="select-none text-fg-faint">/</span>
+            <BreadcrumbMultiMenu
+              ariaLabel="Filter by environment"
+              allLabel="All environments"
+              label={selectedEnvLabel}
+              allSelected={allEnvsSelected}
+              isSelected={(id) => selectedEnvs === null || selectedEnvs.has(id)}
+              onToggleAll={(checked) => setSelectedEnvs(checked ? null : new Set())}
+              onToggleItem={(id, checked) => {
+                const next = new Set(selectedEnvs === null ? envOptions.map(([envId]) => envId) : selectedEnvs);
+                if (checked) next.add(id);
+                else next.delete(id);
+                setSelectedEnvs(next.size === envOptions.length ? null : next);
+              }}
+              options={envOptions.map(([id, info]) => ({
+                value: id,
+                label: info.label,
+                icon: <span className={`dot ${info.online ? 'dot-pass' : 'dot-muted'}`} />,
+              }))}
+            />
+            <span aria-hidden="true" className="select-none text-fg-faint">/</span>
+            <BreadcrumbMultiMenu
+              ariaLabel="Filter by provider"
+              allLabel="All providers"
+              label={selectedProviderLabel}
+              leading={selectedProviderMeta && <ProviderIcon provider={selectedProviderMeta.id} className="size-3.5" />}
+              allSelected={allProvidersSelected}
+              isSelected={(id) => !hiddenProviders.has(id)}
+              onToggleAll={(checked) => setHiddenProviders(checked ? new Set() : new Set(providers.map((p) => p.id)))}
+              onToggleItem={(id, checked) => {
+                const next = new Set(hiddenProviders);
+                if (checked) next.delete(id);
+                else next.add(id);
+                setHiddenProviders(next);
+              }}
+              options={providers.map(({ id, label }) => ({
+                value: id,
+                label,
+                icon: <ProviderIcon provider={id} className="size-3.5" />,
+              }))}
+            />
+          </nav>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {!limits && (
             <div role="group" aria-label="Time window" className={segmentedGroup}>
               {windows.map((value) => (
                 <button key={value} type="button" className={choice} aria-pressed={window === value} onClick={() => setWindow(value)}>{value}</button>
               ))}
             </div>
-          ) : (
-            <button
-              type="button"
-              aria-busy={refreshingLimits}
-              onClick={() => {
-                if (refreshingLimits) return;
-                setRefreshingLimits(true);
-                void refreshLimits().finally(() => {
-                  globalThis.setTimeout(() => setRefreshingLimits(false), 1200);
-                });
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-md border border-line-subtle bg-input/50 px-2.5 py-1 text-xs font-medium text-fg-secondary transition-colors hover:bg-hover hover:text-fg ${refreshingLimits ? 'pointer-events-none opacity-50' : ''}`}
-              title="Trigger an immediate limits probe on one worker per account"
-            >
-              <svg
-                className={`size-3.5 ${refreshingLimits ? 'animate-spin' : ''}`}
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-                <path d="M21 3v6h-6" />
-              </svg>
-              <span>{refreshingLimits ? 'Refreshing…' : 'Refresh'}</span>
-            </button>
           )}
           <UsageTabs tab={tab} onTab={onTab} />
+          <button
+            type="button"
+            aria-label={limits ? 'Refresh limits' : 'Refresh usage'}
+            aria-busy={refreshing}
+            title={limits ? 'Refresh limits' : 'Refresh usage'}
+            onClick={() => {
+              if (refreshing) return;
+              setRefreshing(true);
+              if (limits) {
+                void refreshLimits().finally(() => {
+                  globalThis.setTimeout(() => setRefreshing(false), 1200);
+                });
+              } else {
+                refresh();
+                globalThis.setTimeout(() => setRefreshing(false), 700);
+              }
+            }}
+            className={`grid size-7 shrink-0 place-items-center rounded-md text-fg-muted transition-colors hover:bg-hover hover:text-fg ${refreshing ? 'pointer-events-none opacity-50' : ''}`}
+          >
+            <RefreshCw className={`size-3.5 ${refreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
+          </button>
         </div>
       </header>
-      {!current && <p role="status" className="text-sm text-fg-secondary">Loading {limits ? 'limits' : 'usage'}…</p>}
-      {current?.error && <p role="alert" className="text-sm text-block">{current.error}</p>}
-      {!limits && displayedUsage && (
-        <UsageDashboard report={displayedUsage} metric={tab} provider={singleProvider} />
-      )}
-      {limits && current?.limits && (
-        <LimitsDashboard
-          report={current.limits}
-          receivedAt={current.receivedAt}
-          selectedWorkers={selectedEnvs}
-          hiddenProviders={hiddenProviders}
-        />
-      )}
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto flex max-w-6xl flex-col gap-6 px-4 py-6 sm:px-8 sm:py-8">
+          {!current && <p role="status" className="text-sm text-fg-secondary">Loading {limits ? 'limits' : 'usage'}…</p>}
+          {current?.error && <p role="alert" className="text-sm text-block">{current.error}</p>}
+          {!limits && displayedUsage && (
+            <UsageDashboard report={displayedUsage} metric={tab} provider={singleProvider} />
+          )}
+          {limits && current?.limits && (
+            <LimitsDashboard
+              report={current.limits}
+              receivedAt={current.receivedAt}
+              selectedWorkers={selectedEnvs}
+              hiddenProviders={hiddenProviders}
+            />
+          )}
+        </div>
+      </div>
     </div>
   );
 }

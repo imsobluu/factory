@@ -4,19 +4,28 @@
 //! (so private GitHub repos and internal corporate GitLab hosts work without Coordinator tokens).
 //! Strictly obeys Hard Invariant #4: `gh` is never invoked for `host = "gitlab"`.
 
-use factory_core::{GitHost, IssueActor, IssueLabel, RepoConfig, RepoIssuesSnapshot, SyncedIssue};
+use factory_core::{
+    GitHost, IssueActor, IssueLabel, RepoConfig, RepoIssuesSnapshot, SyncedIssue,
+    SyncedIssueComment,
+};
 use factory_sandbox::find_on_path;
 use serde_json::Value;
 use std::{
     path::PathBuf,
     process::Stdio,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::process::Command;
+use tokio::{process::Command, sync::Semaphore, task::JoinSet};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+const COMMENT_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 const PER_PAGE: usize = 50;
+const COMMENTS_PER_ISSUE: usize = 20;
+const MAX_ISSUES_WITH_COMMENTS: usize = 20;
+const COMMENT_CONCURRENCY: usize = 4;
 const MAX_BODY_BYTES: usize = 16 * 1024;
+const MAX_COMMENT_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RepoRemote {
@@ -210,6 +219,7 @@ fn parse_github_issue(repo: &str, remote: &RepoRemote, value: &Value) -> Option<
         assignees,
         labels,
         comment_count,
+        comments: Vec::new(),
         created_at,
         updated_at,
     })
@@ -254,10 +264,25 @@ fn parse_gitlab_issue(repo: &str, remote: &RepoRemote, value: &Value) -> Option<
         .map(|arr| {
             arr.iter()
                 .filter_map(|v| {
-                    let name = v.as_str()?.trim();
-                    (!name.is_empty()).then(|| IssueLabel {
+                    if let Some(name) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        return Some(IssueLabel {
+                            name: name.to_owned(),
+                            color: None,
+                        });
+                    }
+                    let name = v.get("name").and_then(Value::as_str)?.trim();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let color = v
+                        .get("color")
+                        .and_then(Value::as_str)
+                        .map(|c| c.trim().trim_start_matches('#'))
+                        .filter(|c| c.len() == 6 && c.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .map(|c| format!("#{c}"));
+                    Some(IssueLabel {
                         name: name.to_owned(),
-                        color: None,
+                        color,
                     })
                 })
                 .take(32)
@@ -293,6 +318,7 @@ fn parse_gitlab_issue(repo: &str, remote: &RepoRemote, value: &Value) -> Option<
         assignees,
         labels,
         comment_count,
+        comments: Vec::new(),
         created_at,
         updated_at,
     })
@@ -306,6 +332,176 @@ fn summarize_stderr(stderr: &[u8], fallback: &str) -> String {
         .find(|l| !l.is_empty())
         .unwrap_or(fallback);
     truncate_utf8(line, 256)
+}
+
+fn parse_comment_id(val: Option<&Value>) -> Option<String> {
+    match val? {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.trim().is_empty() => Some(truncate_utf8(s.trim(), 64)),
+        _ => None,
+    }
+}
+
+fn parse_github_comment(value: &Value) -> Option<SyncedIssueComment> {
+    let id = parse_comment_id(value.get("id"))?;
+    let body = truncate_utf8(
+        value
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        MAX_COMMENT_BYTES,
+    );
+    if body.trim().is_empty() {
+        return None;
+    }
+    let author = parse_actor(value.get("user"), "login");
+    let created_at = value
+        .get("created_at")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let url = value
+        .get("html_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://"))
+        .map(str::to_owned);
+    Some(SyncedIssueComment {
+        id,
+        author,
+        body,
+        created_at,
+        url,
+    })
+}
+
+fn parse_gitlab_comment(value: &Value) -> Option<SyncedIssueComment> {
+    if value
+        .get("system")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let id = parse_comment_id(value.get("id"))?;
+    let body = truncate_utf8(
+        value
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        MAX_COMMENT_BYTES,
+    );
+    if body.trim().is_empty() {
+        return None;
+    }
+    let author = parse_actor(value.get("author"), "username");
+    let created_at = value
+        .get("created_at")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    Some(SyncedIssueComment {
+        id,
+        author,
+        body,
+        created_at,
+        url: None,
+    })
+}
+
+async fn fetch_issue_comments(remote: &RepoRemote, number: u64) -> Vec<SyncedIssueComment> {
+    match remote.host {
+        GitHost::Github => {
+            let bin = find_on_path("gh").unwrap_or_else(|| PathBuf::from("gh"));
+            let endpoint = format!(
+                "repos/{}/issues/{number}/comments?per_page={COMMENTS_PER_ISSUE}",
+                remote.scope
+            );
+            let mut cmd = Command::new(bin);
+            cmd.arg("api").arg(&endpoint);
+            if remote.domain != "github.com" {
+                cmd.arg("--hostname").arg(&remote.domain);
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            match tokio::time::timeout(COMMENT_FETCH_TIMEOUT, cmd.output()).await {
+                Ok(Ok(out)) if out.status.success() => {
+                    serde_json::from_slice::<Vec<Value>>(&out.stdout)
+                        .map(|raw| {
+                            raw.iter()
+                                .filter_map(parse_github_comment)
+                                .take(COMMENTS_PER_ISSUE)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            }
+        }
+        GitHost::Gitlab => {
+            let bin = find_on_path("glab").unwrap_or_else(|| PathBuf::from("glab"));
+            let encoded = encode_gitlab_project(&remote.scope);
+            let endpoint = format!(
+                "projects/{encoded}/issues/{number}/notes?per_page={COMMENTS_PER_ISSUE}&sort=asc"
+            );
+            let mut cmd = Command::new(bin);
+            cmd.arg("api")
+                .arg(&endpoint)
+                .env("GITLAB_HOST", &remote.domain)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            match tokio::time::timeout(COMMENT_FETCH_TIMEOUT, cmd.output()).await {
+                Ok(Ok(out)) if out.status.success() => {
+                    serde_json::from_slice::<Vec<Value>>(&out.stdout)
+                        .map(|raw| {
+                            raw.iter()
+                                .filter_map(parse_gitlab_comment)
+                                .take(COMMENTS_PER_ISSUE)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            }
+        }
+    }
+}
+
+async fn populate_issue_comments(remote: &RepoRemote, issues: &mut [SyncedIssue]) {
+    let targets: Vec<(usize, u64)> = issues
+        .iter()
+        .enumerate()
+        .filter(|(_, issue)| issue.comment_count > 0)
+        .take(MAX_ISSUES_WITH_COMMENTS)
+        .map(|(idx, issue)| (idx, issue.number))
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let sem = Arc::new(Semaphore::new(COMMENT_CONCURRENCY));
+    let mut join_set = JoinSet::new();
+    for (idx, number) in targets {
+        let sem = Arc::clone(&sem);
+        let remote = remote.clone();
+        join_set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return (idx, Vec::new());
+            };
+            let comments = fetch_issue_comments(&remote, number).await;
+            (idx, comments)
+        });
+    }
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((idx, comments)) = res
+            && let Some(issue) = issues.get_mut(idx)
+        {
+            issue.comments = comments;
+        }
+    }
 }
 
 /// Fetch up to 50 recent issues (`state=all`) for `repo_name` using `gh` (GitHub) or `glab` (GitLab).
@@ -355,7 +551,7 @@ pub(crate) async fn fetch_repo_issues(
             let bin = find_on_path("glab").unwrap_or_else(|| PathBuf::from("glab"));
             let encoded = encode_gitlab_project(&remote.scope);
             let endpoint = format!(
-                "projects/{encoded}/issues?state=all&order_by=updated_at&sort=desc&per_page={PER_PAGE}"
+                "projects/{encoded}/issues?state=all&order_by=updated_at&sort=desc&per_page={PER_PAGE}&with_labels_details=true"
             );
             let mut cmd = Command::new(bin);
             cmd.arg("api")
@@ -383,15 +579,18 @@ pub(crate) async fn fetch_repo_issues(
     };
 
     let snapshot = match result {
-        Ok(issues) => RepoIssuesSnapshot {
-            repo: repo_name.to_owned(),
-            tracker: tracker.to_owned(),
-            host: remote.domain,
-            scope: remote.scope,
-            fetched_at,
-            issues,
-            error: None,
-        },
+        Ok(mut issues) => {
+            populate_issue_comments(&remote, &mut issues).await;
+            RepoIssuesSnapshot {
+                repo: repo_name.to_owned(),
+                tracker: tracker.to_owned(),
+                host: remote.domain,
+                scope: remote.scope,
+                fetched_at,
+                issues,
+                error: None,
+            }
+        }
         Err(error) => RepoIssuesSnapshot {
             repo: repo_name.to_owned(),
             tracker: tracker.to_owned(),
@@ -459,6 +658,48 @@ mod tests {
         assert_eq!(
             encode_gitlab_project("andrew.jetrin/automation-studio"),
             "andrew.jetrin%2Fautomation-studio"
+        );
+    }
+
+    #[test]
+    fn parses_github_and_gitlab_comments_and_skips_gitlab_system_notes() {
+        let gh_comment = json!({
+            "id": 987654,
+            "body": "Looks good to me!",
+            "user": { "login": "imsobluu", "avatar_url": "https://avatars.githubusercontent.com/u/1" },
+            "created_at": "2026-12-08T12:00:00Z",
+            "html_url": "https://github.com/imsobluu/factory/issues/39#issuecomment-987654"
+        });
+        let parsed_gh = parse_github_comment(&gh_comment).expect("gh comment");
+        assert_eq!(parsed_gh.id, "987654");
+        assert_eq!(parsed_gh.body, "Looks good to me!");
+        assert_eq!(
+            parsed_gh.author.as_ref().map(|a| a.login.as_str()),
+            Some("imsobluu")
+        );
+
+        let gl_system = json!({
+            "id": 1,
+            "system": true,
+            "body": "closed",
+            "author": { "username": "andrew.jetrin" },
+            "created_at": "2026-12-08T12:00:00Z"
+        });
+        assert!(parse_gitlab_comment(&gl_system).is_none());
+
+        let gl_note = json!({
+            "id": 2,
+            "system": false,
+            "body": "Reproduced on staging",
+            "author": { "username": "kan.triyavan" },
+            "created_at": "2026-12-08T12:05:00Z"
+        });
+        let parsed_gl = parse_gitlab_comment(&gl_note).expect("gl note");
+        assert_eq!(parsed_gl.id, "2");
+        assert_eq!(parsed_gl.body, "Reproduced on staging");
+        assert_eq!(
+            parsed_gl.author.as_ref().map(|a| a.login.as_str()),
+            Some("kan.triyavan")
         );
     }
 }

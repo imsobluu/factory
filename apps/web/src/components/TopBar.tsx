@@ -1,5 +1,5 @@
 import {
-  ChevronRight, Command, PanelLeftOpen, PanelRightClose, PanelRightOpen, RotateCw, Square, SquarePen,
+  ChevronRight, Command, PanelLeftOpen, PanelRightClose, PanelRightOpen, Square, SquarePen,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -37,15 +37,12 @@ export function TopBar({
   onOpenNewRun, onOpenCommandPalette, isDesktop,
 }: TopBarProps) {
   const {
-    selectedRun, selectedRunLoading, refresh, triggerUpdate, cancel, workers, health, status, compactStats, globalStats, compactFilters,
+    selectedRun, selectedRunLoading, cancel, workers, status, compactStats, globalStats, compactFilters,
   } = useFactory();
-  const [refreshing, setRefreshing] = useState(false);
-  const [updateNotice, setUpdateNotice] = useState<string | null>(null);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const confirmTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const refreshTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const run = activeView === 'runs' ? selectedRun : null;
   const meta = run ? statusMeta(run.status) : null;
@@ -54,7 +51,6 @@ export function TopBar({
 
   useEffect(() => () => {
     clearTimeout(confirmTimer.current);
-    clearTimeout(refreshTimer.current);
   }, []);
 
   // Reset the two-step cancel confirmation whenever the selected run changes.
@@ -64,31 +60,6 @@ export function TopBar({
     setConfirmFor(runId);
     setConfirmCancel(false);
     setCancelError(null);
-  }
-
-  function handleRefresh() {
-    setRefreshing(true);
-    clearTimeout(refreshTimer.current);
-    if (health?.update_trigger_supported) {
-      setUpdateNotice('Checking for build…');
-      void triggerUpdate()
-        .then((res) => {
-          setUpdateNotice(res.triggered ? 'Pulling latest build…' : 'Check already in progress');
-        })
-        .catch(() => {
-          setUpdateNotice(null);
-          refresh();
-        })
-        .finally(() => {
-          refreshTimer.current = setTimeout(() => {
-            setRefreshing(false);
-            setUpdateNotice(null);
-          }, 4000);
-        });
-    } else {
-      refresh();
-      refreshTimer.current = setTimeout(() => setRefreshing(false), 700);
-    }
   }
 
   async function handleCancel() {
@@ -122,7 +93,6 @@ export function TopBar({
     ? workers.filter((worker) => normalizeKey(worker.status) === 'online').length
     : status?.workers_online ?? 0;
   const recurring = (compactStats ?? globalStats)?.top_recurring_findings?.length ?? 0;
-  const coordinatorBuild = status?.coordinator_build_id ?? health?.build_id;
 
   const insetLeft = isDesktop && sidebarCollapsed;
 
@@ -230,14 +200,6 @@ export function TopBar({
 
       {/* Actions */}
       <div className="flex shrink-0 items-center gap-1">
-        {coordinatorBuild && (
-          <span
-            className="metric mr-1 hidden text-[11px] text-fg-faint sm:inline"
-            title={`Coordinator build ${coordinatorBuild}`}
-          >
-            {coordinatorBuild.slice(0, 7)}
-          </span>
-        )}
         {cancelError && (
           <span role="alert" className="mr-1 max-w-56 truncate text-[11.5px] text-block" title={cancelError}>
             {cancelError}
@@ -259,17 +221,6 @@ export function TopBar({
             {cancelling ? 'Cancelling…' : confirmCancel ? 'Confirm cancel' : 'Cancel'}
           </button>
         )}
-        {updateNotice && (
-          <span role="status" className="mr-1 text-[11.5px] text-fg-muted">
-            {updateNotice}
-          </span>
-        )}
-        <GhostIcon
-          label={health?.update_trigger_supported ? 'Check for latest build' : 'Refresh'}
-          onClick={handleRefresh}
-        >
-          <RotateCw size={14} className={refreshing ? 'animate-spin [animation-duration:700ms]' : ''} />
-        </GhostIcon>
         {activeView === 'runs' && (
           <GhostIcon
             label={inspectorOpen ? 'Hide inspector' : 'Show inspector'}

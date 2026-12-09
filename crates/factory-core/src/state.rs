@@ -276,6 +276,18 @@ pub struct IssueLabel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedIssueComment {
+    pub id: String,
+    #[serde(default)]
+    pub author: Option<IssueActor>,
+    #[serde(default)]
+    pub body: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncedIssue {
     pub repo: String,
     pub tracker: String,
@@ -296,6 +308,8 @@ pub struct SyncedIssue {
     pub labels: Vec<IssueLabel>,
     #[serde(default)]
     pub comment_count: u64,
+    #[serde(default)]
+    pub comments: Vec<SyncedIssueComment>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -331,6 +345,10 @@ impl RepoIssuesSnapshot {
                     && matches!(i.state.as_str(), "open" | "closed")
                     && i.labels.len() <= 32
                     && i.assignees.len() <= 16
+                    && i.comments.len() <= 25
+                    && i.comments
+                        .iter()
+                        .all(|c| c.id.len() <= 64 && c.body.len() <= 16 * 1024)
             })
     }
 }

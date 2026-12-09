@@ -1,4 +1,4 @@
-import { Check, Eye, EyeOff, KeyRound, Monitor, Moon, Server, Sun, X } from 'lucide-react';
+import { Check, Eye, EyeOff, KeyRound, Monitor, Moon, RotateCw, Server, Sun, X } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react';
 import { DEFAULT_COORDINATOR_URL, getDesktopEnv, isMacPlatform, normalizeCoordinatorUrl } from '../lib/desktop';
@@ -32,10 +32,45 @@ function SettingsDialog({
   theme,
   onChangeTheme,
 }: SettingsModalProps) {
-  const { authToken, setAuthToken, runtimeToken, authRequired } = useFactory();
+  const { authToken, setAuthToken, runtimeToken, authRequired, health, status, refresh, triggerUpdate } = useFactory();
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
   const firstFieldRef = useRef<HTMLInputElement>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateNotice, setUpdateNotice] = useState<string | null>(null);
+  const updateTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const coordinatorBuild = status?.coordinator_build_id ?? health?.build_id;
+
+  useEffect(() => () => clearTimeout(updateTimer.current), []);
+
+  function handleCheckUpdate() {
+    setCheckingUpdate(true);
+    clearTimeout(updateTimer.current);
+    if (health?.update_trigger_supported) {
+      setUpdateNotice('Checking for build…');
+      void triggerUpdate()
+        .then((res) => {
+          setUpdateNotice(res.triggered ? 'Pulling latest build…' : 'Check already in progress');
+        })
+        .catch(() => {
+          setUpdateNotice('Update check failed');
+          refresh();
+        })
+        .finally(() => {
+          updateTimer.current = setTimeout(() => {
+            setCheckingUpdate(false);
+            setUpdateNotice(null);
+          }, 4000);
+        });
+    } else {
+      refresh();
+      setUpdateNotice('Refreshed');
+      updateTimer.current = setTimeout(() => {
+        setCheckingUpdate(false);
+        setUpdateNotice(null);
+      }, 1500);
+    }
+  }
 
   // Token
   const [tokenDraft, setTokenDraft] = useState('');
@@ -309,6 +344,28 @@ function SettingsDialog({
                 <div className="pt-3">{coordinatorSection}</div>
               </details>
             )}
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-3">
+              <div>
+                <p className="text-[12.5px] text-fg">Coordinator build</p>
+                <p className="metric text-[11.5px] text-fg-muted" title={coordinatorBuild ?? undefined}>
+                  {coordinatorBuild ? coordinatorBuild.slice(0, 7) : 'Unknown'}
+                  {updateNotice ? ` · ${updateNotice}` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-busy={checkingUpdate}
+                onClick={handleCheckUpdate}
+                className={`inline-flex h-7 items-center gap-1.5 rounded-md border border-line-subtle bg-input px-2.5 text-[11.5px] font-medium text-fg-secondary transition-colors hover:border-line hover:bg-hover hover:text-fg ${checkingUpdate ? 'pointer-events-none opacity-60' : ''}`}
+              >
+                <RotateCw
+                  size={12}
+                  aria-hidden="true"
+                  className={checkingUpdate ? 'animate-spin [animation-duration:700ms]' : ''}
+                />
+                {health?.update_trigger_supported ? 'Check for update' : 'Refresh'}
+              </button>
+            </div>
           </Section>
 
           {/* Workspace */}

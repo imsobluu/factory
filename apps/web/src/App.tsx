@@ -89,7 +89,7 @@ function WorkspaceShell({
   } = useFactory();
 
   const [activeView, setActiveView] = useState<ActiveView>('runs');
-  const [usageTab, setUsageTab] = useState<UsageTab>('cost');
+  const [usageTab, setUsageTab] = useState<UsageTab>('limits');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1180 : true,
@@ -269,16 +269,18 @@ function WorkspaceShell({
       />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <TopBar
-          activeView={activeView}
-          sidebarCollapsed={sidebarCollapsed}
-          onToggleSidebar={() => setSidebarCollapsed((prev) => !prev)}
-          inspectorOpen={inspectorOpen}
-          onToggleInspector={() => setInspectorOpen((prev) => !prev)}
-          onOpenNewRun={() => openNewRun(null)}
-          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-          isDesktop={isDesktop}
-        />
+        {activeView !== 'usage' && activeView !== 'issues' && (
+          <TopBar
+            activeView={activeView}
+            sidebarCollapsed={sidebarCollapsed}
+            onToggleSidebar={() => setSidebarCollapsed((prev) => !prev)}
+            inspectorOpen={inspectorOpen}
+            onToggleInspector={() => setInspectorOpen((prev) => !prev)}
+            onOpenNewRun={() => openNewRun(null)}
+            onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+            isDesktop={isDesktop}
+          />
+        )}
 
         {showBanner && (
           <div
@@ -310,7 +312,11 @@ function WorkspaceShell({
         )}
 
         <div className="flex min-h-0 flex-1 overflow-hidden">
-          <main className="min-w-0 flex-1 overflow-y-auto bg-canvas">
+          <main
+            className={`min-w-0 flex-1 bg-canvas ${
+              activeView === 'usage' || activeView === 'issues' ? 'flex flex-col overflow-hidden' : 'overflow-y-auto'
+            }`}
+          >
             {activeView === 'runs' && (
               <RunThreadView
                 onOpenNewRun={() => openNewRun(null)}
@@ -321,12 +327,23 @@ function WorkspaceShell({
               <IssuesView
                 onRunIssue={(draft) => openNewRun(draft)}
                 onSelectRun={handleSelectRunFromPalette}
+                sidebarCollapsed={sidebarCollapsed}
+                onToggleSidebar={() => setSidebarCollapsed((prev) => !prev)}
+                isDesktop={isDesktop}
               />
             )}
             {activeView === 'fleet' && (
               <FleetView onOpenNewRun={() => openNewRun(null)} />
             )}
-            {activeView === 'usage' && <UsageView tab={usageTab} onTab={setUsageTab} />}
+            {activeView === 'usage' && (
+              <UsageView
+                tab={usageTab}
+                onTab={setUsageTab}
+                sidebarCollapsed={sidebarCollapsed}
+                onToggleSidebar={() => setSidebarCollapsed((prev) => !prev)}
+                isDesktop={isDesktop}
+              />
+            )}
             <ConfigView key={coordinatorUrl} active={activeView === 'config'} />
             {activeView === 'compaction' && (
               <CompactionView

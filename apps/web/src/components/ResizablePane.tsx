@@ -40,7 +40,13 @@ export function ResizablePane({ pane, label, className, collapsed, children }: R
         data-dragging={dragging || undefined}
         role="separator"
         tabIndex={0}
-        aria-label={pane === 'sidebar' ? 'Resize sidebar' : 'Resize run inspector'}
+        aria-label={
+          pane === 'sidebar'
+            ? 'Resize sidebar'
+            : pane === 'issueDetail'
+              ? 'Resize issue details'
+              : 'Resize run inspector'
+        }
         aria-orientation="vertical"
         aria-controls={id}
         aria-valuemin={min}
