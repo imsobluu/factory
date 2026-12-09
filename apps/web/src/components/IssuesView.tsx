@@ -777,7 +777,7 @@ export function IssuesView({
       },
     );
     return () => controller.abort();
-  }, [loadIssueDetail, selected, panelOpen, detailRefreshTick]);
+  }, [loadIssueDetail, selected, panelOpen, detailRefreshTick, usageRevision]);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -2062,7 +2062,10 @@ export function IssuesView({
                   )}
                   <button
                     type="button"
-                    onClick={() => setDetailRefreshTick((t) => t + 1)}
+                    onClick={() => {
+                      handleRefresh();
+                      setDetailRefreshTick((t) => t + 1);
+                    }}
                     aria-label="Refresh issue"
                     title="Refresh issue"
                     className="grid size-7 place-items-center rounded-md text-fg-muted transition-colors hover:bg-hover hover:text-fg"

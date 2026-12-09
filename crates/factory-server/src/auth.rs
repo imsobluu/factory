@@ -16,9 +16,9 @@ const PUBLIC: [&str; 4] = [
     "/api/v1/health",
 ];
 
-/// `ui/app.js` needs `'self'` scripts/styles/fetch and `blob:`/`data:` images (evidence thumbnails).
+/// `ui/app.js` needs `'self'` scripts/styles/fetch and `https:`/`blob:`/`data:` images (forge avatars & evidence thumbnails).
 /// Its `node.style[...]` writes are CSSOM and need no `'unsafe-inline'`.
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; \
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https: blob: data:; \
     connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 /// Fail-closed bearer check (everything outside `PUBLIC` needs the token) plus security headers.

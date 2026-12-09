@@ -300,7 +300,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/workers/{worker_id}/heartbeat", post(heartbeat))
         .route(
             "/api/v1/workers/{worker_id}/issues",
-            post(issues::upload_worker_issues),
+            post(issues::upload_worker_issues).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route("/api/v1/workers/{worker_id}/claim", post(claim))
         .route("/api/v1/runs", get(list_runs).post(create_run))
