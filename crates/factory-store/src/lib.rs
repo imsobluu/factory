@@ -1,11 +1,14 @@
 //! Bundled SQLite coordinator store. Each mutation is a short, synchronous transaction.
 mod db;
 mod limits;
+mod providers;
 mod queue;
+mod secrets;
 mod usage;
 
 pub use factory_core::TranscriptUsageRecord;
 pub use limits::LimitsReport;
+pub use secrets::{SecretStoreError, ServerSecretStore};
 pub use usage::{TranscriptTarget, UsageReport, UsageWindow};
 
 use db::*;

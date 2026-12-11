@@ -83,3 +83,20 @@ CREATE TABLE IF NOT EXISTS transcript_usage (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS transcript_usage_created ON transcript_usage(created_at);
 CREATE INDEX IF NOT EXISTS transcript_usage_run ON transcript_usage(run_id);
+CREATE TABLE IF NOT EXISTS provider_instances (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    label TEXT NOT NULL,
+    auth_kind TEXT NOT NULL,
+    account_fingerprint TEXT,
+    display_identity TEXT,
+    priority INTEGER NOT NULL DEFAULT 100,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+    expires_at INTEGER,
+    cooldown_until INTEGER,
+    last_error TEXT,
+    last_refreshed_at INTEGER,
+    created_at INTEGER NOT NULL DEFAULT(unixepoch()),
+    updated_at INTEGER NOT NULL DEFAULT(unixepoch())
+) STRICT;
+CREATE INDEX IF NOT EXISTS provider_instances_lookup ON provider_instances(provider, enabled, priority);

@@ -1231,3 +1231,454 @@ fn rejected_completion_never_partially_records_turns() {
     assert_eq!(store.turns(run.run_id).unwrap().len(), 2);
     assert_eq!(done.proof_packet.unwrap().cost.total_usd, 0.5);
 }
+
+#[test]
+fn server_secret_store_round_trip_permissions_and_delete() {
+    let tmp = tempdir().unwrap();
+    let secrets_dir = tmp.path().join("secrets");
+    let store = ServerSecretStore::new(&secrets_dir);
+
+    assert_eq!(store.dir(), secrets_dir.as_path());
+    let expected_codex_path = secrets_dir.join(format!("{}.bin", sha256(b"codex:acct-1")));
+    let expected_claude_path = secrets_dir.join(format!("{}.bin", sha256(b"claude:acct-1")));
+    assert_eq!(
+        store.secret_path(AgentCli::Codex, "acct-1"),
+        expected_codex_path
+    );
+    assert_eq!(
+        store.secret_path(AgentCli::Claude, "acct-1"),
+        expected_claude_path
+    );
+    assert_ne!(expected_codex_path, expected_claude_path);
+
+    // Reading/deleting before directory exists does not create the directory.
+    assert!(store.get(AgentCli::Codex, "acct-1").unwrap().is_none());
+    assert!(!store.delete(AgentCli::Codex, "acct-1").unwrap());
+    assert!(!secrets_dir.exists());
+
+    // Invalid IDs are rejected.
+    for bad_id in ["", "../escape", "bad/id", "has space"] {
+        assert!(matches!(
+            store.get(AgentCli::Codex, bad_id),
+            Err(SecretStoreError::InvalidInstanceId(_))
+        ));
+        assert!(matches!(
+            store.delete(AgentCli::Codex, bad_id),
+            Err(SecretStoreError::InvalidInstanceId(_))
+        ));
+    }
+
+    let api_key_payload = ProviderSecretPayload::ApiKey {
+        api_key: "sk-test-api-key-123".into(),
+        base_url: Some("https://api.openai.com/v1".into()),
+    };
+    store
+        .put(AgentCli::Codex, "acct-1", &api_key_payload)
+        .unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::symlink_metadata(&secrets_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let file_mode = std::fs::symlink_metadata(&expected_codex_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+    }
+
+    // No temp files left behind.
+    let entries: Vec<_> = std::fs::read_dir(&secrets_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries.len(), 1);
+
+    let loaded = store.get(AgentCli::Codex, "acct-1").unwrap().unwrap();
+    match loaded {
+        ProviderSecretPayload::ApiKey { api_key, base_url } => {
+            assert_eq!(api_key, "sk-test-api-key-123");
+            assert_eq!(base_url.as_deref(), Some("https://api.openai.com/v1"));
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // Overwrite atomically with an OAuth payload.
+    let mut extra = BTreeMap::new();
+    extra.insert("scope".into(), "openid".into());
+    let oauth_payload = ProviderSecretPayload::OAuth {
+        access_token: "at-123".into(),
+        refresh_token: Some("rt-456".into()),
+        id_token: Some("id-789".into()),
+        account_id: Some("acct-xyz".into()),
+        expires_at: Some(9_999_999),
+        extra,
+    };
+    store
+        .put(AgentCli::Codex, "acct-1", &oauth_payload)
+        .unwrap();
+    match store.get(AgentCli::Codex, "acct-1").unwrap().unwrap() {
+        ProviderSecretPayload::OAuth {
+            access_token,
+            refresh_token,
+            id_token,
+            account_id,
+            expires_at,
+            extra,
+        } => {
+            assert_eq!(access_token, "at-123");
+            assert_eq!(refresh_token.as_deref(), Some("rt-456"));
+            assert_eq!(id_token.as_deref(), Some("id-789"));
+            assert_eq!(account_id.as_deref(), Some("acct-xyz"));
+            assert_eq!(expires_at, Some(9_999_999));
+            assert_eq!(extra.get("scope").map(String::as_str), Some("openid"));
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    assert!(store.delete(AgentCli::Codex, "acct-1").unwrap());
+    assert!(!store.delete(AgentCli::Codex, "acct-1").unwrap());
+    assert!(store.get(AgentCli::Codex, "acct-1").unwrap().is_none());
+    assert!(!expected_codex_path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn server_secret_store_rejects_symlinks_for_dir_and_files() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempdir().unwrap();
+    let real_dir = tmp.path().join("real-secrets");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    let symlink_dir = tmp.path().join("link-secrets");
+    symlink(&real_dir, &symlink_dir).unwrap();
+
+    let payload = ProviderSecretPayload::ApiKey {
+        api_key: "sk-secret".into(),
+        base_url: None,
+    };
+
+    let dir_store = ServerSecretStore::new(&symlink_dir);
+    assert!(matches!(
+        dir_store.put(AgentCli::Codex, "a1", &payload),
+        Err(SecretStoreError::SymlinkRejected(_))
+    ));
+    assert!(matches!(
+        dir_store.get(AgentCli::Codex, "a1"),
+        Err(SecretStoreError::SymlinkRejected(_))
+    ));
+    assert!(matches!(
+        dir_store.delete(AgentCli::Codex, "a1"),
+        Err(SecretStoreError::SymlinkRejected(_))
+    ));
+
+    // Symlink at the target .bin path inside a valid directory.
+    let safe_dir = tmp.path().join("safe-secrets");
+    std::fs::create_dir_all(&safe_dir).unwrap();
+    let victim = tmp.path().join("victim.txt");
+    std::fs::write(&victim, b"do-not-touch").unwrap();
+
+    let file_store = ServerSecretStore::new(&safe_dir);
+    let target_bin = file_store.secret_path(AgentCli::Claude, "sym-1");
+    symlink(&victim, &target_bin).unwrap();
+
+    assert!(matches!(
+        file_store.put(AgentCli::Claude, "sym-1", &payload),
+        Err(SecretStoreError::SymlinkRejected(_))
+    ));
+    assert!(matches!(
+        file_store.get(AgentCli::Claude, "sym-1"),
+        Err(SecretStoreError::SymlinkRejected(_))
+    ));
+    assert!(matches!(
+        file_store.delete(AgentCli::Claude, "sym-1"),
+        Err(SecretStoreError::SymlinkRejected(_))
+    ));
+    assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-touch");
+}
+
+fn provider_record(
+    id: &str,
+    provider: AgentCli,
+    auth_kind: AccountKind,
+    priority: i32,
+    created_at: i64,
+) -> ProviderInstanceRecord {
+    ProviderInstanceRecord {
+        id: id.into(),
+        provider,
+        label: format!("Label {id}"),
+        auth_kind,
+        account_fingerprint: Some(format!("fp-{id}")),
+        display_identity: Some(format!("{id}@example.com")),
+        priority,
+        enabled: true,
+        expires_at: None,
+        cooldown_until: None,
+        last_error: None,
+        last_refreshed_at: None,
+        created_at,
+        updated_at: created_at,
+    }
+}
+
+#[test]
+fn provider_instances_migrate_crud_ordering_and_health() {
+    let f = Fixture::new();
+    // Simulate an existing v1 database without provider_instances.
+    f.store
+        .connection()
+        .unwrap()
+        .execute("DROP TABLE provider_instances", [])
+        .unwrap();
+    let store = SqliteStore::open(&f.path).unwrap();
+    assert_eq!(
+        store
+            .connection()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+
+    assert!(store.list_provider_instances().unwrap().is_empty());
+    assert!(store.get_provider_instance("missing").unwrap().is_none());
+
+    // Invalid ID or blank label rejected.
+    let mut bad = provider_record("bad id", AgentCli::Codex, AccountKind::ApiKey, 10, 100);
+    assert!(store.upsert_provider_instance(&bad).is_err());
+    bad.id = "valid-id".into();
+    bad.label = "   ".into();
+    assert!(store.upsert_provider_instance(&bad).is_err());
+
+    let c2 = provider_record("codex-b", AgentCli::Codex, AccountKind::OAuth, 50, 200);
+    let c1 = provider_record("codex-a", AgentCli::Codex, AccountKind::ApiKey, 10, 300);
+    let c3 = provider_record("codex-c", AgentCli::Codex, AccountKind::OAuth, 50, 100);
+    let cl = provider_record("claude-1", AgentCli::Claude, AccountKind::ApiKey, 20, 150);
+    for rec in [&c2, &c1, &c3, &cl] {
+        store.upsert_provider_instance(rec).unwrap();
+    }
+
+    // Ordered by provider ASC ("claude" < "codex"), priority ASC, created_at ASC.
+    let listed: Vec<_> = store
+        .list_provider_instances()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(listed, ["claude-1", "codex-a", "codex-c", "codex-b"]);
+    assert_eq!(
+        store.get_provider_instance("codex-a").unwrap(),
+        Some(c1.clone())
+    );
+
+    // Upsert updates existing row while preserving created_at.
+    let mut updated_c1 = c1.clone();
+    updated_c1.label = "Codex Primary".into();
+    updated_c1.priority = 5;
+    updated_c1.created_at = 999;
+    updated_c1.updated_at = 400;
+    store.upsert_provider_instance(&updated_c1).unwrap();
+    let fetched = store.get_provider_instance("codex-a").unwrap().unwrap();
+    assert_eq!(fetched.label, "Codex Primary");
+    assert_eq!(fetched.priority, 5);
+    assert_eq!(fetched.created_at, 300);
+    assert_eq!(fetched.updated_at, 400);
+
+    // Partial update & validation.
+    assert!(
+        store
+            .update_provider_instance("codex-a", Some("  "), None, None)
+            .is_err()
+    );
+    assert!(
+        store
+            .update_provider_instance("missing", Some("X"), None, None)
+            .unwrap()
+            .is_none()
+    );
+    let patched = store
+        .update_provider_instance("codex-a", Some("Renamed"), Some(15), Some(false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(patched.label, "Renamed");
+    assert_eq!(patched.priority, 15);
+    assert!(!patched.enabled);
+
+    // Cooldown & health tracking.
+    assert!(
+        !store
+            .record_provider_cooldown("missing", 5000, Some("429"))
+            .unwrap()
+    );
+    assert!(
+        store
+            .record_provider_cooldown("codex-b", 5000, Some("429 rate limit"))
+            .unwrap()
+    );
+    let cooled = store.get_provider_instance("codex-b").unwrap().unwrap();
+    assert_eq!(cooled.cooldown_until, Some(5000));
+    assert_eq!(cooled.last_error.as_deref(), Some("429 rate limit"));
+
+    // Record health without clearing cooldown.
+    assert!(
+        store
+            .record_provider_health("codex-b", Some("still failing"), 4500, false)
+            .unwrap()
+    );
+    let health1 = store.get_provider_instance("codex-b").unwrap().unwrap();
+    assert_eq!(health1.cooldown_until, Some(5000));
+    assert_eq!(health1.last_error.as_deref(), Some("still failing"));
+    assert_eq!(health1.last_refreshed_at, Some(4500));
+
+    // Record health clearing cooldown and error.
+    assert!(
+        !store
+            .record_provider_health("missing", None, 4600, true)
+            .unwrap()
+    );
+    assert!(
+        store
+            .record_provider_health("codex-b", None, 4600, true)
+            .unwrap()
+    );
+    let health2 = store.get_provider_instance("codex-b").unwrap().unwrap();
+    assert_eq!(health2.cooldown_until, None);
+    assert_eq!(health2.last_error, None);
+    assert_eq!(health2.last_refreshed_at, Some(4600));
+
+    // Delete.
+    assert!(store.delete_provider_instance("codex-b").unwrap());
+    assert!(!store.delete_provider_instance("codex-b").unwrap());
+    assert!(store.get_provider_instance("codex-b").unwrap().is_none());
+}
+
+#[test]
+fn select_provider_instance_filters_priority_cooldown_expiry_and_tried_ids() {
+    let f = Fixture::new();
+    let store = &f.store;
+    let now = 2000;
+
+    // 1. Disabled high-priority instance -> skipped.
+    let mut disabled = provider_record("p-disabled", AgentCli::Codex, AccountKind::ApiKey, 1, 10);
+    disabled.enabled = false;
+    store.upsert_provider_instance(&disabled).unwrap();
+
+    // 2. Active cooldown instance -> skipped until cooldown expires.
+    let mut cooling = provider_record("p-cooling", AgentCli::Codex, AccountKind::ApiKey, 2, 10);
+    cooling.cooldown_until = Some(now + 60);
+    store.upsert_provider_instance(&cooling).unwrap();
+
+    // 3. Expired OAuth instance -> skipped.
+    let mut expired_oauth = provider_record(
+        "p-expired-oauth",
+        AgentCli::Codex,
+        AccountKind::OAuth,
+        3,
+        10,
+    );
+    expired_oauth.expires_at = Some(now);
+    store.upsert_provider_instance(&expired_oauth).unwrap();
+
+    // 4. Cooldown already elapsed -> eligible (priority 10).
+    let mut elapsed_cool = provider_record(
+        "p-elapsed-cool",
+        AgentCli::Codex,
+        AccountKind::OAuth,
+        10,
+        100,
+    );
+    elapsed_cool.cooldown_until = Some(now);
+    elapsed_cool.expires_at = Some(now + 100);
+    store.upsert_provider_instance(&elapsed_cool).unwrap();
+
+    // 5. Same priority (10) created earlier -> beats p-elapsed-cool!
+    let mut earlier = provider_record("p-earlier", AgentCli::Codex, AccountKind::ApiKey, 10, 50);
+    // API keys do not expire via OAuth expires_at check.
+    earlier.expires_at = Some(now - 500);
+    store.upsert_provider_instance(&earlier).unwrap();
+
+    // 6. Lower priority fallback (priority 20).
+    let fallback = provider_record("p-fallback", AgentCli::Codex, AccountKind::OAuth, 20, 10);
+    store.upsert_provider_instance(&fallback).unwrap();
+
+    // 7. Different provider should never be picked for Codex.
+    let claude = provider_record("c-only", AgentCli::Claude, AccountKind::ApiKey, 0, 1);
+    store.upsert_provider_instance(&claude).unwrap();
+
+    // First selection: p-earlier (priority 10, created_at 50).
+    let pick1 = store
+        .select_provider_instance(AgentCli::Codex, &[], now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pick1.id, "p-earlier");
+
+    // Skip p-earlier -> p-elapsed-cool.
+    let pick2 = store
+        .select_provider_instance(AgentCli::Codex, &["p-earlier".into()], now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pick2.id, "p-elapsed-cool");
+
+    // Skip both -> p-fallback.
+    let pick3 = store
+        .select_provider_instance(
+            AgentCli::Codex,
+            &["p-earlier".into(), "p-elapsed-cool".into()],
+            now,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(pick3.id, "p-fallback");
+
+    // Skip all eligible -> None.
+    assert!(
+        store
+            .select_provider_instance(
+                AgentCli::Codex,
+                &[
+                    "p-earlier".into(),
+                    "p-elapsed-cool".into(),
+                    "p-fallback".into(),
+                ],
+                now,
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    // Once time advances past cooling.cooldown_until, p-cooling (priority 2) wins.
+    let pick_later = store
+        .select_provider_instance(AgentCli::Codex, &[], now + 60)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pick_later.id, "p-cooling");
+}
+
+#[test]
+fn has_active_lease_for_run_checks_worker_and_expiration() {
+    let f = Fixture::new();
+    let (run, lease) = f.claimed();
+    let run_id = run.run_id.to_string();
+
+    assert!(f.store.has_active_lease_for_run(&run_id, "w").unwrap());
+    assert!(
+        !f.store
+            .has_active_lease_for_run(&run_id, "other-worker")
+            .unwrap()
+    );
+    assert!(
+        !f.store
+            .has_active_lease_for_run(&Uuid::new_v4().to_string(), "w")
+            .unwrap()
+    );
+
+    f.expire(&lease);
+    assert!(!f.store.has_active_lease_for_run(&run_id, "w").unwrap());
+}
