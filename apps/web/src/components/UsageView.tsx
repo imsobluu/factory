@@ -8,6 +8,8 @@ import type {
   UsageProvider, UsageReport, UsageTab, UsageTotals, UsageWindow,
 } from '../types/factory';
 import { ProviderIcon } from './ProviderIcon';
+import { SidebarTooltip } from './sidebar/SidebarTooltip';
+import { WorkspacePageHeader } from './WorkspacePageHeader';
 
 const windows: UsageWindow[] = ['24h', '7d', '30d', '90d'];
 export const usageTabs = [
@@ -655,7 +657,7 @@ function ModelDetailDialog({
       role="dialog"
       aria-modal="true"
       aria-label={row.name ?? 'Unknown model'}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-overlay)] p-4 backdrop-blur-xs"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -1400,7 +1402,7 @@ function BreadcrumbMultiMenu<T extends string>({
         <div
           role="menu"
           aria-label={ariaLabel}
-          className="animate-pop-in absolute left-0 top-full z-40 mt-1 min-w-52 rounded-lg border border-line bg-surface p-1 shadow-[var(--shadow-pop)]"
+          className="dropdown-glass animate-pop-in absolute left-0 top-full z-40 mt-1 min-w-52 rounded-lg p-1 shadow-lg"
         >
           <button
             type="button"
@@ -1587,93 +1589,89 @@ export function UsageView({
     : undefined;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <header
-        data-tauri-drag-region
-        className={`flex h-[var(--topbar-height)] shrink-0 items-center justify-between gap-3 border-b border-line-subtle bg-canvas pr-3 ${
-          sidebarCollapsed
-            ? 'pl-[var(--workspace-titlebar-content-left)]'
-            : 'pl-[var(--workspace-titlebar-content-left)] md:pl-3'
-        }`}
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas">
+      <WorkspacePageHeader
+        sidebarCollapsed={sidebarCollapsed}
+        actions={
+          <div className="flex shrink-0 items-center gap-1.5">
+            {!limits && (
+              <div role="group" aria-label="Time window" className={segmentedGroup}>
+                {windows.map((value) => (
+                  <button key={value} type="button" className={choice} aria-pressed={window === value} onClick={() => setWindow(value)}>{value}</button>
+                ))}
+              </div>
+            )}
+            <UsageTabs tab={tab} onTab={onTab} />
+            <SidebarTooltip label={limits ? 'Refresh limits' : 'Refresh usage'} side="bottom">
+              <button
+                type="button"
+                aria-label={limits ? 'Refresh limits' : 'Refresh usage'}
+                aria-busy={refreshing}
+                onClick={() => {
+                  if (refreshing) return;
+                  setRefreshing(true);
+                  if (limits) {
+                    void refreshLimits().finally(() => {
+                      globalThis.setTimeout(() => setRefreshing(false), 1200);
+                    });
+                  } else {
+                    refresh();
+                    globalThis.setTimeout(() => setRefreshing(false), 700);
+                  }
+                }}
+                className={`grid size-7 shrink-0 place-items-center rounded-[var(--control-radius)] text-fg-muted transition-colors hover:bg-hover hover:text-fg ${refreshing ? 'pointer-events-none opacity-50' : ''}`}
+              >
+                <RefreshCw className={`size-3.5 ${refreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
+              </button>
+            </SidebarTooltip>
+          </div>
+        }
       >
-        <div className="flex min-w-0 items-center gap-2">
-          <nav aria-label="Usage breadcrumb" className="flex min-w-0 flex-wrap items-center gap-1 text-sm">
-            <h1 className="pr-0.5 font-semibold tracking-tight text-fg">Usage</h1>
-            <span aria-hidden="true" className="select-none text-fg-faint">/</span>
-            <BreadcrumbMultiMenu
-              ariaLabel="Filter by environment"
-              allLabel="All environments"
-              label={selectedEnvLabel}
-              allSelected={allEnvsSelected}
-              isSelected={(id) => selectedEnvs === null || selectedEnvs.has(id)}
-              onToggleAll={(checked) => setSelectedEnvs(checked ? null : new Set())}
-              onToggleItem={(id, checked) => {
-                const next = new Set(selectedEnvs === null ? envOptions.map(([envId]) => envId) : selectedEnvs);
-                if (checked) next.add(id);
-                else next.delete(id);
-                setSelectedEnvs(next.size === envOptions.length ? null : next);
-              }}
-              options={envOptions.map(([id, info]) => ({
-                value: id,
-                label: info.label,
-                icon: <span className={`dot ${info.online ? 'dot-pass' : 'dot-muted'}`} />,
-              }))}
-            />
-            <span aria-hidden="true" className="select-none text-fg-faint">/</span>
-            <BreadcrumbMultiMenu
-              ariaLabel="Filter by provider"
-              allLabel="All providers"
-              label={selectedProviderLabel}
-              leading={selectedProviderMeta && <ProviderIcon provider={selectedProviderMeta.id} className="size-3.5" />}
-              allSelected={allProvidersSelected}
-              isSelected={(id) => !hiddenProviders.has(id)}
-              onToggleAll={(checked) => setHiddenProviders(checked ? new Set() : new Set(providers.map((p) => p.id)))}
-              onToggleItem={(id, checked) => {
-                const next = new Set(hiddenProviders);
-                if (checked) next.delete(id);
-                else next.add(id);
-                setHiddenProviders(next);
-              }}
-              options={providers.map(({ id, label }) => ({
-                value: id,
-                label,
-                icon: <ProviderIcon provider={id} className="size-3.5" />,
-              }))}
-            />
-          </nav>
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          {!limits && (
-            <div role="group" aria-label="Time window" className={segmentedGroup}>
-              {windows.map((value) => (
-                <button key={value} type="button" className={choice} aria-pressed={window === value} onClick={() => setWindow(value)}>{value}</button>
-              ))}
-            </div>
-          )}
-          <UsageTabs tab={tab} onTab={onTab} />
-          <button
-            type="button"
-            aria-label={limits ? 'Refresh limits' : 'Refresh usage'}
-            aria-busy={refreshing}
-            title={limits ? 'Refresh limits' : 'Refresh usage'}
-            onClick={() => {
-              if (refreshing) return;
-              setRefreshing(true);
-              if (limits) {
-                void refreshLimits().finally(() => {
-                  globalThis.setTimeout(() => setRefreshing(false), 1200);
-                });
-              } else {
-                refresh();
-                globalThis.setTimeout(() => setRefreshing(false), 700);
-              }
+        <nav aria-label="Usage breadcrumb" className="flex min-w-0 flex-wrap items-center gap-1 text-sm">
+          <h1 data-tauri-drag-region className="pr-0.5 font-semibold tracking-tight text-fg">Usage</h1>
+          <span aria-hidden="true" className="select-none text-fg-faint">/</span>
+          <BreadcrumbMultiMenu
+            ariaLabel="Filter by environment"
+            allLabel="All environments"
+            label={selectedEnvLabel}
+            allSelected={allEnvsSelected}
+            isSelected={(id) => selectedEnvs === null || selectedEnvs.has(id)}
+            onToggleAll={(checked) => setSelectedEnvs(checked ? null : new Set())}
+            onToggleItem={(id, checked) => {
+              const next = new Set(selectedEnvs === null ? envOptions.map(([envId]) => envId) : selectedEnvs);
+              if (checked) next.add(id);
+              else next.delete(id);
+              setSelectedEnvs(next.size === envOptions.length ? null : next);
             }}
-            className={`grid size-7 shrink-0 place-items-center rounded-md text-fg-muted transition-colors hover:bg-hover hover:text-fg ${refreshing ? 'pointer-events-none opacity-50' : ''}`}
-          >
-            <RefreshCw className={`size-3.5 ${refreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
-          </button>
-        </div>
-      </header>
+            options={envOptions.map(([id, info]) => ({
+              value: id,
+              label: info.label,
+              icon: <span className={`dot ${info.online ? 'dot-pass' : 'dot-muted'}`} />,
+            }))}
+          />
+          <span aria-hidden="true" className="select-none text-fg-faint">/</span>
+          <BreadcrumbMultiMenu
+            ariaLabel="Filter by provider"
+            allLabel="All providers"
+            label={selectedProviderLabel}
+            leading={selectedProviderMeta && <ProviderIcon provider={selectedProviderMeta.id} className="size-3.5" />}
+            allSelected={allProvidersSelected}
+            isSelected={(id) => !hiddenProviders.has(id)}
+            onToggleAll={(checked) => setHiddenProviders(checked ? new Set() : new Set(providers.map((p) => p.id)))}
+            onToggleItem={(id, checked) => {
+              const next = new Set(hiddenProviders);
+              if (checked) next.delete(id);
+              else next.add(id);
+              setHiddenProviders(next);
+            }}
+            options={providers.map(({ id, label }) => ({
+              value: id,
+              label,
+              icon: <ProviderIcon provider={id} className="size-3.5" />,
+            }))}
+          />
+        </nav>
+      </WorkspacePageHeader>
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-6xl flex-col gap-6 px-4 py-6 sm:px-8 sm:py-8">
           {!current && <p role="status" className="text-sm text-fg-secondary">Loading {limits ? 'limits' : 'usage'}…</p>}

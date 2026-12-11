@@ -62,22 +62,22 @@ export function FleetView({ onOpenNewRun, sidebarCollapsed = false }: FleetViewP
       />
 
       <div className="sidebar-scroll-fade min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto w-full max-w-5xl space-y-6 px-6 py-5">
+        <div className="mx-auto w-full max-w-5xl space-y-6 px-5 py-6 sm:px-8">
 
-      {/* Flat hairline 5-column KPI strip (T3 Code Totals style) */}
-      <dl className="grid grid-cols-2 divide-y divide-line-subtle overflow-hidden rounded-xl border border-line-subtle bg-surface sm:grid-cols-3 lg:grid-cols-5 lg:divide-x lg:divide-y-0">
+      {/* Unboxed flat hairline 5-column KPI strip (matching UsageView Totals style) */}
+      <dl className="tnum grid grid-cols-2 gap-x-6 gap-y-4 border-b border-line-subtle pb-5 sm:grid-cols-3 lg:grid-cols-5">
         {metrics.map(({ label, value, icon: Icon }) => (
-          <div key={label} className="px-4 py-3.5">
-            <dt className="flex items-center gap-1.5 text-[11.5px] text-fg-muted">
+          <div key={label} className="flex min-w-0 flex-col gap-1">
+            <dt className="flex items-center gap-1.5 text-xs text-fg-muted">
               <Icon size={13} aria-hidden="true" />
               {label}
             </dt>
-            <dd className="metric mt-2 text-2xl font-medium tracking-tight text-fg">{value ?? '—'}</dd>
+            <dd className="metric text-2xl font-semibold tracking-tight text-fg">{value ?? '—'}</dd>
           </div>
         ))}
       </dl>
 
-      <section className="overflow-hidden rounded-xl border border-line-subtle bg-surface">
+      <section className="overflow-hidden rounded-xl border border-sidebar-border bg-surface">
         <h2 className="flex items-center gap-2 border-b border-line-subtle px-4 py-2.5 text-xs font-medium uppercase tracking-[0.06em] text-fg-muted">
           <Server size={13} aria-hidden="true" />
           Coordinator
@@ -110,7 +110,7 @@ export function FleetView({ onOpenNewRun, sidebarCollapsed = false }: FleetViewP
           {workers.map((worker) => (
             <article
               key={worker.worker_id}
-              className="min-w-0 space-y-4 rounded-xl border border-line-subtle bg-surface p-4"
+              className="min-w-0 space-y-4 rounded-xl border border-sidebar-border bg-surface p-4"
             >
               <header className="flex items-start justify-between gap-3">
                 <div className="flex min-w-0 items-start gap-2.5">

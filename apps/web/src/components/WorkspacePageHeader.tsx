@@ -1,4 +1,4 @@
-// Unified borderless WorkspacePageHeader adapted from pingdotgg/t3code (MIT) WorkspacePageHeader.tsx.
+// Unified borderless WorkspacePageHeader matching workspace topbar geometry and padding transitions.
 import type { ReactNode } from 'react';
 
 export function WorkspacePageHeader({
@@ -7,30 +7,34 @@ export function WorkspacePageHeader({
   sidebarCollapsed = false,
   actions,
   children,
+  className,
 }: {
-  readonly title: string;
+  readonly title?: string;
   readonly subtitle?: string;
   readonly sidebarCollapsed?: boolean;
   readonly actions?: ReactNode;
   readonly children?: ReactNode;
+  readonly className?: string;
 }) {
   return (
     <header
       data-tauri-drag-region
       data-slot="workspace-page-header"
-      className={`flex h-[var(--topbar-height)] min-h-[var(--topbar-height)] max-h-[var(--topbar-height)] shrink-0 items-center justify-between gap-3 bg-canvas pr-4 sm:pr-6 ${
+      className={`flex h-[var(--topbar-height)] min-h-[var(--topbar-height)] max-h-[var(--topbar-height)] shrink-0 items-center justify-between gap-3 bg-canvas pr-4 sm:pr-5 transition-[padding-left,padding-right] duration-200 ease-out ${
         sidebarCollapsed
           ? 'pl-[var(--workspace-titlebar-content-left)]'
-          : 'pl-[var(--workspace-titlebar-content-left)] md:pl-6'
-      }`}
+          : 'pl-[var(--workspace-titlebar-content-left)] md:pl-5'
+      }${className ? ` ${className}` : ''}`}
     >
-      <div data-tauri-drag-region className="flex min-w-0 items-baseline gap-2.5">
-        <h1
-          data-tauri-drag-region
-          className="truncate text-[14px] font-semibold tracking-tight text-fg"
-        >
-          {title}
-        </h1>
+      <div data-tauri-drag-region className="flex min-w-0 items-center gap-2.5">
+        {title && (
+          <h1
+            data-tauri-drag-region
+            className="truncate text-[14px] font-semibold tracking-tight text-fg"
+          >
+            {title}
+          </h1>
+        )}
         {subtitle && (
           <span
             data-tauri-drag-region

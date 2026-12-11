@@ -32,7 +32,8 @@ export interface RunThreadViewProps {
   onJumpToCompaction: (repo?: string) => void;
 }
 
-const surfaceRow = 'rounded-xl border border-sidebar-border bg-elevated/60';
+const surfaceRow = 'rounded-xl border border-sidebar-border bg-surface';
+const segmentedTrack = 'inline-flex items-center gap-0.5 rounded-lg bg-input p-0.5';
 const pill =
   'inline-flex items-center gap-1.5 rounded-md border border-sidebar-border bg-input px-2 py-0.5 text-xs font-medium text-fg-secondary';
 const passTone = 'text-pass';
@@ -134,7 +135,7 @@ function BlueprintStrip({ run, events, proof }: { run: RunSummary; events: Event
   return (
     <section
       aria-label="Blueprint stages"
-      className="overflow-x-auto rounded-xl border border-sidebar-border bg-elevated/45 px-3 py-2.5"
+      className={`overflow-x-auto ${surfaceRow} px-3 py-2.5`}
     >
       <ol className="flex w-max min-w-full items-center gap-2">
         {stages.map(([stage, label], index) => {
@@ -204,7 +205,7 @@ function Verification({ run, detail, proof }: { run: RunSummary; detail: RunDeta
         <h2 className="text-xs font-medium uppercase tracking-[0.06em] text-fg-muted">Verification &amp; Holdout</h2>
         {checked && <span className="metric text-xs text-fg-faint">{verify.mode}</span>}
       </div>
-      <dl className="grid divide-y divide-line-subtle overflow-hidden rounded-lg border border-line-subtle bg-surface sm:grid-cols-5 sm:divide-x sm:divide-y-0">
+      <dl className={`grid divide-y divide-line-subtle overflow-hidden ${surfaceRow} sm:grid-cols-5 sm:divide-x sm:divide-y-0`}>
         {checks.map(([label, value, tone]) => (
           <div key={label} className="flex items-center justify-between gap-2 px-3 py-2.5 sm:flex-col sm:items-start sm:gap-1">
             <dt className="text-[11px] text-fg-muted">{label}</dt>
@@ -232,7 +233,7 @@ function Verification({ run, detail, proof }: { run: RunSummary; detail: RunDeta
         </details>
       )}
       {(holdout?.symptom_summary || (holdout?.duration_ms ?? 0) > 0) && (
-        <div className="space-y-1.5 rounded-lg border border-line-subtle bg-surface p-3 text-xs">
+        <div className={`space-y-1.5 ${surfaceRow} p-3 text-xs`}>
           <p className="font-medium text-fg-secondary">
             {holdout?.symptom_summary ? 'Holdout symptom' : 'Holdout duration'}
             {!!holdout?.duration_ms && (
@@ -287,7 +288,7 @@ function Timeline({ events, turns }: { events: Event[]; turns: Turn[] }) {
   const [mode, setMode] = useState<'Events' | 'Agent Turns'>('Events');
   return (
     <div className="space-y-3">
-      <div role="group" aria-label="Timeline view" className="inline-flex items-center gap-0.5 rounded-lg border border-line-subtle bg-surface p-0.5">
+      <div role="group" aria-label="Timeline view" className={segmentedTrack}>
         {(['Events', 'Agent Turns'] as const).map((value, index) => {
           const active = mode === value;
           return (
@@ -296,9 +297,7 @@ function Timeline({ events, turns }: { events: Event[]; turns: Turn[] }) {
               type="button"
               onClick={() => setMode(value)}
               aria-pressed={active}
-              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                active ? 'bg-active text-fg' : 'text-fg-muted hover:text-fg-secondary'
-              }`}
+              className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors ${tabTone(active)}`}
             >
               {value}
               <span className="tnum text-[11px] text-fg-faint">{index === 0 ? events.length : turns.length}</span>
@@ -308,7 +307,7 @@ function Timeline({ events, turns }: { events: Event[]; turns: Turn[] }) {
       </div>
       {mode === 'Events' ? (
         events.length ? (
-          <ol className="divide-y divide-line-subtle overflow-hidden rounded-lg border border-line-subtle bg-surface">
+          <ol className={`divide-y divide-line-subtle overflow-hidden ${surfaceRow}`}>
             {events.map((event) => (
               <li key={event.sequence}>
                 <details className="group">
@@ -341,7 +340,7 @@ function Timeline({ events, turns }: { events: Event[]; turns: Turn[] }) {
 export function AgentTurnRows({ turns }: { turns: Turn[] }) {
   if (!turns.length) return <p className="text-sm text-fg-muted">No agent turns yet.</p>;
   return (
-    <ol className="divide-y divide-line-subtle overflow-hidden rounded-lg border border-line-subtle bg-surface">
+    <ol className={`divide-y divide-line-subtle overflow-hidden ${surfaceRow}`}>
       {turns.map((turn) => {
         const verdict = turn.status ?? turn.verdict;
         return (
@@ -459,7 +458,7 @@ function ReviewFindings({
         </section>
       )}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div role="group" aria-label="Finding severity" className="inline-flex items-center gap-0.5 rounded-lg border border-line-subtle bg-surface p-0.5">
+        <div role="group" aria-label="Finding severity" className={segmentedTrack}>
           {filters.map((value, index) => {
             const active = filter === value;
             return (
@@ -468,9 +467,7 @@ function ReviewFindings({
                 type="button"
                 onClick={() => setFilter(value)}
                 aria-pressed={active}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                  active ? 'bg-active text-fg' : 'text-fg-muted hover:text-fg-secondary'
-                }`}
+                className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors ${tabTone(active)}`}
               >
                 {value}
                 <span className="tnum text-[11px] text-fg-faint">{[findings.length, blocks, findings.length - blocks][index]}</span>
@@ -519,98 +516,59 @@ function ReviewFindings({
 }
 
 function SelectedThread({ run, onJumpToCompaction }: { run: RunSummary } & Pick<RunThreadViewProps, 'onJumpToCompaction'>) {
-  const { selectedDetail: detail, selectedProof, selectedRunLoading, selectedRunError, cancel } = useFactory();
+  const { selectedDetail: detail, selectedProof, selectedRunLoading, selectedRunError } = useFactory();
   const proof = selectedProof ?? detail?.proof_packet ?? run.proof_packet;
   const status = statusMeta(run.status);
   const risk = riskMeta(run.risk_tier);
-  const statusTone =
-    status.key === 'pass'
-      ? passTone
-      : status.key === 'running'
-        ? 'text-running'
-        : status.key === 'queued'
-          ? 'text-queued'
-          : status.cls === 'badge-neutral'
-            ? muted
-            : failTone;
+  const topBarBranch = run.branch ?? run.proof_packet?.branch ?? null;
   const branch = proof?.branch ?? run.branch ?? run.options.execution.branch;
+  const extraBranch = branch && branch !== topBarBranch ? branch : null;
   const pr = safeUrl(proof?.pr_url);
   const routing = proof?.builder_routing;
   const command =
     status.key === 'pass' && /^[a-z0-9][a-z0-9_-]*$/i.test(run.run_id) ? `factory land ${run.run_id}` : null;
   const events = [...(detail?.events ?? [])].sort((a, b) => a.sequence - b.sequence);
   const [tab, setTab] = useState<'Timeline' | 'Review Findings'>('Timeline');
-  const [cancelState, setCancelState] = useState<'idle' | 'pending' | 'sent'>('idle');
-  const [cancelError, setCancelError] = useState<string | null>(null);
-
-  async function cancelRun() {
-    setCancelState('pending');
-    setCancelError(null);
-    try {
-      await cancel(run.run_id);
-      setCancelState('sent');
-    } catch (reason) {
-      setCancelError(reason instanceof Error ? reason.message : 'Unable to cancel this run.');
-      setCancelState('idle');
-    }
-  }
 
   return (
-    <div className="mx-auto max-w-3xl space-y-6 px-6 py-7">
+    <div className="mx-auto max-w-[var(--chat-content-max-width)] space-y-6 px-5 py-7 sm:px-6">
       <header className="space-y-3">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[13px] font-medium text-fg-secondary">{run.repo}</span>
           <span className={`${pill} capitalize`}>{run.blueprint}</span>
           <span className={pill} title={risk.title}>
             {risk.label}
           </span>
-          <span className={`${pill} ${statusTone}`}>
-            <span className="size-1.5 rounded-full bg-current" aria-hidden />
-            {status.label}
-          </span>
           {proof && <CopyButton value={JSON.stringify(proof, null, 2)} label="Copy Proof Packet JSON" />}
-          {status.isActive && (
-            <button
-              type="button"
-              disabled={cancelState !== 'idle'}
-              onClick={cancelRun}
-              className="ml-auto rounded-md border border-line-subtle px-2.5 py-1 text-xs font-medium text-fg-secondary transition-colors hover:bg-hover enabled:hover:text-block disabled:opacity-50"
-            >
-              {cancelState === 'pending'
-                ? 'Cancelling…'
-                : cancelState === 'sent'
-                  ? 'Cancellation requested'
-                  : 'Cancel Run'}
-            </button>
-          )}
         </div>
         <h1 className="text-[18px] font-medium leading-relaxed tracking-tight whitespace-pre-wrap break-words text-fg">
           {run.task || (run.issue != null ? `Issue ${run.issue}` : run.run_id)}
         </h1>
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-fg-muted">
-          {run.task && run.issue != null && (
-            <span>
-              Issue {typeof run.issue === 'number' ? '#' : ''}
-              {run.issue}
-            </span>
-          )}
-          {branch && (
-            <span className="inline-flex min-w-0 items-center gap-1.5 font-mono break-all">
-              <GitBranch size={13} className="shrink-0" aria-hidden />
-              {branch}
-            </span>
-          )}
-          {pr && (
-            <a
-              href={pr}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 text-fg-secondary transition-colors hover:text-fg hover:underline"
-            >
-              Open PR / MR <ExternalLink size={12} aria-hidden />
-            </a>
-          )}
-        </div>
+        {(run.task && run.issue != null || extraBranch || pr) && (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-fg-muted">
+            {run.task && run.issue != null && (
+              <span>
+                Issue {typeof run.issue === 'number' ? '#' : ''}
+                {run.issue}
+              </span>
+            )}
+            {extraBranch && (
+              <span className="inline-flex min-w-0 items-center gap-1.5 font-mono break-all">
+                <GitBranch size={13} className="shrink-0" aria-hidden />
+                {extraBranch}
+              </span>
+            )}
+            {pr && (
+              <a
+                href={pr}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-fg-secondary transition-colors hover:text-fg hover:underline"
+              >
+                Open PR / MR <ExternalLink size={12} aria-hidden />
+              </a>
+            )}
+          </div>
+        )}
         {routing ? (
           <div className="metric flex flex-wrap gap-x-3 gap-y-1 text-[11.5px] break-all text-fg-muted">
             <span>Builder {routing.cli}</span>
@@ -629,16 +587,11 @@ function SelectedThread({ run, onJumpToCompaction }: { run: RunSummary } & Pick<
           )
         )}
         {command && (
-          <div className="inline-flex max-w-full items-center gap-2 rounded-lg border border-line-subtle bg-surface pl-3 pr-1 py-0.5 text-xs text-fg-secondary">
+          <div className="inline-flex max-w-full items-center gap-2 rounded-lg border border-sidebar-border bg-surface py-0.5 pr-1 pl-3 text-xs text-fg-secondary">
             <Terminal size={13} className="shrink-0 text-fg-faint" aria-hidden />
             <code className="min-w-0 break-all">{command}</code>
             <CopyButton value={command} label="Copy factory land command" />
           </div>
-        )}
-        {cancelError && (
-          <p role="alert" className="text-sm text-block">
-            {cancelError}
-          </p>
         )}
       </header>
       <BlueprintStrip run={run} events={events} proof={proof} />
@@ -646,7 +599,7 @@ function SelectedThread({ run, onJumpToCompaction }: { run: RunSummary } & Pick<
       <div
         role="group"
         aria-label="Run thread sections"
-        className="inline-flex w-fit items-center gap-0.5 rounded-lg border border-sidebar-border bg-elevated/50 p-0.5"
+        className={`${segmentedTrack} w-fit`}
       >
         {(['Timeline', 'Review Findings'] as const).map((value) => (
           <button
@@ -654,7 +607,7 @@ function SelectedThread({ run, onJumpToCompaction }: { run: RunSummary } & Pick<
             type="button"
             aria-pressed={tab === value}
             onClick={() => setTab(value)}
-            className={`cursor-pointer rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${tabTone(tab === value)}`}
+            className={`inline-flex h-7 cursor-pointer items-center rounded-md px-3 text-xs font-medium transition-colors ${tabTone(tab === value)}`}
           >
             {value}
           </button>

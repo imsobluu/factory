@@ -5,6 +5,7 @@ import { safeUrl } from '../lib/safeUrl';
 import { useFactory } from '../store/FactoryContext';
 import type { EvidenceItem, ProofPacketBody, RunDetail, RunSummary } from '../types/factory';
 import { ResizablePane } from './ResizablePane';
+import { SidebarTooltip } from './sidebar/SidebarTooltip';
 
 export interface RunInspectorProps {
   open: boolean;
@@ -29,9 +30,8 @@ type InspectorDetail = RunDetail &
   };
 
 const tabs = ['Diff & Files', 'Evidence', 'Metadata'] as const;
-const sectionCard = 'rounded-lg border border-sidebar-border/80 bg-canvas/55 p-3';
 const iconButton =
-  'grid size-7 cursor-pointer place-items-center rounded-md text-fg-muted transition-colors hover:bg-hover hover:text-fg';
+  'grid size-7 cursor-pointer place-items-center rounded-[var(--control-radius)] text-fg-muted transition-colors hover:bg-hover hover:text-fg';
 const parityTone = { pass: 'text-pass', fail: 'text-block', pending: 'text-fg-muted' };
 
 export function treeParity(
@@ -58,11 +58,16 @@ export function treeParity(
 
 export function CopyButton({ value, label }: { value: string; label: string }) {
   const [result, setResult] = useState<'copied' | 'failed' | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => () => clearTimeout(timer.current), []);
 
   async function copy() {
     try {
       await navigator.clipboard.writeText(value);
       setResult('copied');
+      clearTimeout(timer.current);
+      timer.current = setTimeout(() => setResult(null), 1800);
     } catch {
       setResult('failed');
     }
@@ -70,9 +75,11 @@ export function CopyButton({ value, label }: { value: string; label: string }) {
 
   return (
     <span className="inline-flex shrink-0 items-center gap-1">
-      <button type="button" onClick={copy} title={label} className={iconButton} aria-label={label}>
-        {result === 'copied' ? <Check size={13} className="text-pass" aria-hidden /> : <Copy size={13} aria-hidden />}
-      </button>
+      <SidebarTooltip label={result === 'copied' ? 'Copied' : label} side="top">
+        <button type="button" onClick={copy} className={iconButton} aria-label={label}>
+          {result === 'copied' ? <Check size={13} className="text-pass" aria-hidden /> : <Copy size={13} aria-hidden />}
+        </button>
+      </SidebarTooltip>
       <span role="status" className={result === 'failed' ? 'text-xs text-block' : 'sr-only'}>
         {result === 'copied' ? 'Copied' : result === 'failed' ? 'Copy failed' : ''}
       </span>
@@ -123,8 +130,8 @@ function DiffFiles({
   if (parity.headTree) shas.push(['HEAD tree', parity.headTree]);
 
   return (
-    <>
-      <section className={sectionCard} aria-label="Changed files">
+    <div className="divide-y divide-sidebar-border/70">
+      <section className="py-3 first:pt-1 last:pb-1" aria-label="Changed files">
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-xs font-medium uppercase tracking-[0.06em] text-fg-muted">
             Changed files{files.length > 0 ? ` (${files.length})` : ''}
@@ -154,7 +161,7 @@ function DiffFiles({
         {stat ? (
           <details className="mt-2 text-xs text-fg-muted">
             <summary className="cursor-pointer transition-colors hover:text-fg">Git diff stat</summary>
-            <pre className="mt-2 overflow-x-auto rounded-md border border-line-subtle bg-canvas p-2.5 text-fg-secondary">
+            <pre className="mt-2 overflow-x-auto rounded-lg border border-sidebar-border bg-input/60 p-2.5 text-fg-secondary">
               {stat}
             </pre>
           </details>
@@ -162,7 +169,7 @@ function DiffFiles({
           files.length === 0 && <p className="mt-2 text-xs text-fg-muted">No diff recorded.</p>
         )}
       </section>
-      <section className={sectionCard} aria-label="Tree provenance">
+      <section className="py-3 first:pt-1 last:pb-1" aria-label="Tree provenance">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-xs font-medium uppercase tracking-[0.06em] text-fg-muted">Tree parity</h3>
           <span className={`text-xs font-medium ${parity.tone}`}>{parity.label}</span>
@@ -196,7 +203,7 @@ function DiffFiles({
           )}
         </div>
       </section>
-    </>
+    </div>
   );
 }
 
@@ -268,22 +275,22 @@ function Artifact({ runId, item }: { runId: string; item: EvidenceItem }) {
 
   const size = formatBytes(item.size_bytes ?? data?.bytes);
   return (
-    <li className="overflow-hidden rounded-lg border border-line-subtle bg-surface">
+    <li className="py-2 first:pt-1 last:pb-1">
       <button
         type="button"
         onClick={openPreview}
-        className="block w-full text-left transition-colors hover:bg-hover"
+        className="block w-full overflow-hidden rounded-lg text-left transition-colors hover:bg-hover"
         aria-label={`Preview ${item.filename}`}
       >
         {image &&
           (data?.image && data.url ? (
-            <img src={data.url} alt={item.caption || item.filename} className="h-36 w-full bg-canvas object-contain" />
+            <img src={data.url} alt={item.caption || item.filename} className="h-36 w-full rounded-lg border border-sidebar-border/60 bg-canvas object-contain" />
           ) : (
-            <span className="flex h-28 items-center justify-center gap-2 bg-canvas text-xs text-fg-muted">
+            <span className="flex h-28 items-center justify-center gap-2 rounded-lg border border-sidebar-border/60 bg-input/60 text-xs text-fg-muted">
               <Image size={16} aria-hidden /> {error || data ? 'Preview unavailable' : 'Loading image…'}
             </span>
           ))}
-        <span className="flex items-start gap-2 p-3">
+        <span className="flex items-start gap-2 px-1.5 py-2">
           {!image && <File size={15} className="mt-0.5 shrink-0 text-fg-faint" aria-hidden />}
           <span className="min-w-0">
             <span className="block text-[13px] font-medium break-all text-fg">{item.filename}</span>
@@ -307,24 +314,27 @@ function Artifact({ runId, item }: { runId: string; item: EvidenceItem }) {
           </h3>
           <div className="flex shrink-0 items-center gap-1">
             {data?.url && (
-              <a
-                href={data.url}
-                download={item.filename}
-                aria-label="Download evidence"
-                title="Download evidence"
+              <SidebarTooltip label="Download evidence" side="bottom">
+                <a
+                  href={data.url}
+                  download={item.filename}
+                  aria-label="Download evidence"
+                  className={iconButton}
+                >
+                  <Download size={15} aria-hidden />
+                </a>
+              </SidebarTooltip>
+            )}
+            <SidebarTooltip label="Close preview" side="bottom">
+              <button
+                type="button"
+                onClick={() => dialog.current?.close()}
+                aria-label="Close preview"
                 className={iconButton}
               >
-                <Download size={15} aria-hidden />
-              </a>
-            )}
-            <button
-              type="button"
-              onClick={() => dialog.current?.close()}
-              aria-label="Close preview"
-              className={iconButton}
-            >
-              <X size={15} aria-hidden />
-            </button>
+                <X size={15} aria-hidden />
+              </button>
+            </SidebarTooltip>
           </div>
         </div>
         <div className="space-y-3 p-4">
@@ -412,9 +422,9 @@ function Metadata({
     ['Budget', budget == null ? '—' : formatUsd(budget)],
   ];
   return (
-    <dl className={`${sectionCard} divide-y divide-line-subtle py-1`}>
+    <dl className="divide-y divide-sidebar-border/70">
       {rows.map(([label, value]) => (
-        <div key={label} className="grid grid-cols-[auto_minmax(0,1fr)] gap-3 py-2 text-xs">
+        <div key={label} className="grid grid-cols-[auto_minmax(0,1fr)] gap-3 py-2 text-xs first:pt-1">
           <dt className="text-fg-muted">{label}</dt>
           <dd className="metric text-right break-all text-fg-secondary">{value}</dd>
         </div>
@@ -450,73 +460,91 @@ export function RunInspector({ open, onClose }: RunInspectorProps) {
   }
 
   return (
-    <ResizablePane
-      pane="inspector"
-      label="Run inspector"
-      className="flex min-h-0 max-w-full shrink-0 flex-col bg-canvas py-2 pr-2.5 pl-1 text-fg"
-    >
+    <>
       <div
-        data-thread-details-card=""
-        className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-sidebar-border bg-elevated/65 shadow-xs"
+        aria-hidden="true"
+        onClick={onClose}
+        className="fixed inset-0 z-30 bg-[var(--bg-overlay)] backdrop-blur-[2px] lg:hidden"
+      />
+      <ResizablePane
+        pane="inspector"
+        label="Run inspector"
+        noSeam
+        className="max-lg:fixed max-lg:inset-y-0 max-lg:right-0 max-lg:z-40 max-lg:w-[min(24rem,calc(100vw-1.5rem))]! max-lg:pt-[calc(var(--topbar-height)+0.25rem)] flex min-h-0 max-w-full shrink-0 flex-col bg-transparent py-2 pr-2.5 pl-1 text-fg"
       >
-        <div className="flex h-10 shrink-0 items-center justify-between gap-2 px-3">
-          <h2 className="flex items-center gap-2 text-xs font-semibold tracking-tight text-fg">
-            <GitCompare size={13} className="text-fg-muted" aria-hidden />
-            Run Details
-          </h2>
-          <button type="button" onClick={onClose} aria-label="Close inspector" title="Close inspector" className={iconButton}>
-            <X size={14} aria-hidden />
-          </button>
-        </div>
-        <div className="shrink-0 px-3 pb-2.5">
-          <div
-            role="group"
-            aria-label="Inspector sections"
-            className="grid grid-cols-3 gap-0.5 rounded-lg border border-sidebar-border/80 bg-canvas/70 p-0.5"
-          >
-            {tabs.map((value) => {
-              const active = tab === value;
-              return (
-                <button
-                  type="button"
-                  key={value}
-                  aria-pressed={active}
-                  onClick={() => setTab(value)}
-                  className={`cursor-pointer rounded-md px-2 py-1 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
-                    active ? 'bg-active text-fg shadow-xs' : 'text-fg-muted hover:text-fg-secondary'
-                  }`}
-                >
-                  {value}
-                </button>
-              );
-            })}
+        <div
+          data-thread-details-card=""
+          className="dropdown-glass isolate flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl shadow-sm max-lg:shadow-xl"
+        >
+          <div className="flex h-10 shrink-0 items-center justify-between gap-2 px-3.5">
+            <h2 className="flex items-center gap-2 text-xs font-semibold tracking-tight text-fg">
+              <GitCompare size={13} className="text-fg-muted" aria-hidden />
+              Run Details
+            </h2>
+            <SidebarTooltip
+              side="bottom"
+              label={
+                <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                  <span>Close inspector</span>
+                  <span className="kbd">⌘I</span>
+                </span>
+              }
+            >
+              <button type="button" onClick={onClose} aria-label="Close inspector" className={iconButton}>
+                <X size={14} aria-hidden />
+              </button>
+            </SidebarTooltip>
+          </div>
+          <div className="shrink-0 px-3.5 pb-2.5">
+            <div
+              role="group"
+              aria-label="Inspector sections"
+              className="grid grid-cols-3 gap-0.5 rounded-lg bg-input p-0.5"
+            >
+              {tabs.map((value) => {
+                const active = tab === value;
+                return (
+                  <button
+                    type="button"
+                    key={value}
+                    aria-pressed={active}
+                    onClick={() => setTab(value)}
+                    className={`inline-flex h-7 cursor-pointer items-center justify-center rounded-md px-2 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
+                      active ? 'bg-active text-fg shadow-xs' : 'text-fg-muted hover:text-fg'
+                    }`}
+                  >
+                    {value}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <div className="sidebar-scroll-fade min-h-0 flex-1 overflow-y-auto px-3.5 pb-3.5">
+            {!selectedRun ? (
+              <p className="py-4 text-center text-xs text-fg-muted">Select a run to inspect its proof.</p>
+            ) : (
+              <>
+                {tab === 'Diff & Files' && <DiffFiles run={selectedRun} detail={detail} proof={proof} />}
+                {tab === 'Evidence' &&
+                  (evidenceItems.size ? (
+                    <ul className="divide-y divide-sidebar-border/70">
+                      {[...evidenceItems.values()].map((item) => (
+                        <Artifact
+                          key={JSON.stringify([selectedRun.run_id, item.filename, item.sha256, item.media_type, item.mime_type])}
+                          runId={selectedRun.run_id}
+                          item={item}
+                        />
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="py-4 text-center text-xs text-fg-muted">No evidence attached.</p>
+                  ))}
+                {tab === 'Metadata' && <Metadata run={selectedRun} detail={detail} proof={proof} />}
+              </>
+            )}
           </div>
         </div>
-        <div className="sidebar-scroll-fade min-h-0 flex-1 space-y-3 overflow-y-auto px-3 pb-3">
-          {!selectedRun ? (
-            <p className="py-4 text-center text-xs text-fg-muted">Select a run to inspect its proof.</p>
-          ) : (
-            <>
-              {tab === 'Diff & Files' && <DiffFiles run={selectedRun} detail={detail} proof={proof} />}
-              {tab === 'Evidence' &&
-                (evidenceItems.size ? (
-                  <ul className="space-y-2.5">
-                    {[...evidenceItems.values()].map((item) => (
-                      <Artifact
-                        key={JSON.stringify([selectedRun.run_id, item.filename, item.sha256, item.media_type, item.mime_type])}
-                        runId={selectedRun.run_id}
-                        item={item}
-                      />
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="py-4 text-center text-xs text-fg-muted">No evidence attached.</p>
-                ))}
-              {tab === 'Metadata' && <Metadata run={selectedRun} detail={detail} proof={proof} />}
-            </>
-          )}
-        </div>
-      </div>
-    </ResizablePane>
+      </ResizablePane>
+    </>
   );
 }

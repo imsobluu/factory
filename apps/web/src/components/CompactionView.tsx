@@ -41,7 +41,7 @@ function groupFindings(rows: (RecurringFindingView & { category?: string })[], r
 }
 
 const selectClass =
-  'h-8 rounded-md border border-line-subtle bg-input px-2.5 text-xs text-fg transition-colors hover:border-line focus:border-line-strong';
+  'h-7 rounded-lg border border-sidebar-border bg-input px-2.5 text-xs text-fg transition-colors hover:border-line focus:border-line-strong';
 
 export function CompactionView({ initialRepo, sidebarCollapsed = false, onEnqueueCompact }: CompactionViewProps) {
   const { compactStats, compactFilters, setCompactFilters, status, runs, findings } = useFactory();
@@ -82,58 +82,60 @@ export function CompactionView({ initialRepo, sidebarCollapsed = false, onEnqueu
         title="Compaction"
         subtitle="Turn recurring review findings into deterministic repository checks."
         sidebarCollapsed={sidebarCollapsed}
+        actions={
+          <div className="flex items-center gap-2">
+            <label className="inline-flex items-center gap-1.5 text-xs text-fg-muted">
+              <span className="sr-only">Repository</span>
+              <select
+                className={selectClass}
+                value={repo}
+                onChange={(event) => setCompactFilters({ repo: event.target.value, days })}
+              >
+                <option value="">All repositories</option>
+                {repos.map((name) => (
+                  <option key={name}>{name}</option>
+                ))}
+              </select>
+            </label>
+            <div
+              role="group"
+              aria-label="Time window"
+              className="inline-flex items-center gap-0.5 rounded-lg bg-input p-0.5"
+            >
+              {[7, 30, 90].map((value) => {
+                const active = days === value;
+                return (
+                  <button
+                    key={value}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setCompactFilters({ repo, days: value })}
+                    className={`inline-flex h-6 cursor-pointer items-center justify-center rounded-md px-2.5 text-xs font-medium transition-colors ${
+                      active ? 'bg-active text-fg shadow-xs' : 'text-fg-muted hover:text-fg'
+                    }`}
+                  >
+                    {value}d
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        }
       />
 
       <div className="sidebar-scroll-fade min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto w-full max-w-5xl space-y-6 px-6 py-5">
-          <div className="flex flex-wrap items-center justify-end gap-2">
-          <label className="inline-flex items-center gap-1.5 text-xs text-fg-muted">
-            <span className="sr-only">Repository</span>
-            <select
-              className={selectClass}
-              value={repo}
-              onChange={(event) => setCompactFilters({ repo: event.target.value, days })}
-            >
-              <option value="">All repositories</option>
-              {repos.map((name) => (
-                <option key={name}>{name}</option>
-              ))}
-            </select>
-          </label>
-          <div
-            role="group"
-            aria-label="Time window"
-            className="inline-flex items-center gap-0.5 rounded-lg border border-line-subtle bg-surface p-0.5"
-          >
-            {[7, 30, 90].map((value) => {
-              const active = days === value;
-              return (
-                <button
-                  key={value}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => setCompactFilters({ repo, days: value })}
-                  className={`h-7 rounded-md px-2.5 text-xs font-medium transition-colors ${
-                    active ? 'bg-active text-fg' : 'text-fg-muted hover:text-fg-secondary'
-                  }`}
-                >
-                  {value}d
-                </button>
-              );
-            })}
-          </div>
-        </div>
+        <div className="mx-auto w-full max-w-5xl space-y-6 px-5 py-6 sm:px-8">
 
-      <dl className="grid grid-cols-2 divide-y divide-line-subtle overflow-hidden rounded-xl border border-line-subtle bg-surface sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+      <dl className="tnum grid grid-cols-2 gap-x-6 gap-y-4 border-b border-line-subtle pb-5 sm:grid-cols-4">
         {metrics.map(([label, value]) => (
-          <div key={label} className="px-4 py-3.5">
-            <dt className="text-[11.5px] text-fg-muted">{label}</dt>
-            <dd className="metric mt-2 text-2xl font-medium tracking-tight text-fg">{value ?? '—'}</dd>
+          <div key={label} className="flex min-w-0 flex-col gap-1">
+            <dt className="text-xs text-fg-muted">{label}</dt>
+            <dd className="metric text-2xl font-semibold tracking-tight text-fg">{value ?? '—'}</dd>
           </div>
         ))}
       </dl>
 
-      <section className="overflow-hidden rounded-xl border border-line-subtle bg-surface">
+      <section className="overflow-hidden rounded-xl border border-sidebar-border bg-surface">
         <h2 className="flex items-center gap-2 border-b border-line-subtle px-4 py-2.5 text-xs font-medium uppercase tracking-[0.06em] text-fg-muted">
           <ListFilter size={13} aria-hidden="true" />
           Recurring BLOCK findings
@@ -166,7 +168,7 @@ export function CompactionView({ initialRepo, sidebarCollapsed = false, onEnqueu
                 )}
                 <button
                   type="button"
-                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-line-subtle bg-elevated px-2.5 text-xs font-medium text-fg-secondary transition-colors hover:border-line hover:bg-hover hover:text-fg"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-sidebar-border bg-input px-2.5 text-xs font-medium text-fg-secondary transition-colors hover:border-line hover:bg-hover hover:text-fg"
                   onClick={() =>
                     onEnqueueCompact({
                       repo: group.repo || undefined,
@@ -194,7 +196,7 @@ export function CompactionView({ initialRepo, sidebarCollapsed = false, onEnqueu
       </section>
 
       {stats && (
-        <section className="overflow-hidden rounded-xl border border-line-subtle bg-surface">
+        <section className="overflow-hidden rounded-xl border border-sidebar-border bg-surface">
           <h2 className="border-b border-line-subtle px-4 py-2.5 text-xs font-medium uppercase tracking-[0.06em] text-fg-muted">
             Review outcomes
           </h2>

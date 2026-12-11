@@ -4,11 +4,12 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
-  formatDurationMs, formatUsd, normalizeKey, parseTimestampMs, shortId, statusMeta,
+  formatDurationMs, formatUsd, parseTimestampMs, shortId, statusMeta,
 } from '../lib/format';
 import { useFactory } from '../store/FactoryContext';
 import type { ActiveView } from '../types/factory';
 import { ProjectMonogram } from './sidebar/ProjectMonogram';
+import { SidebarTooltip } from './sidebar/SidebarTooltip';
 
 export interface TopBarProps {
   activeView: ActiveView;
@@ -31,9 +32,7 @@ function useNow(enabled: boolean) {
 export function TopBar({
   activeView, sidebarCollapsed, inspectorOpen, onToggleInspector,
 }: TopBarProps) {
-  const {
-    selectedRun, selectedRunLoading, cancel, workers, status, compactStats, globalStats, compactFilters,
-  } = useFactory();
+  const { selectedRun, selectedRunLoading, cancel } = useFactory();
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
@@ -84,24 +83,19 @@ export function TopBar({
   const cost = run ? (Number.isFinite(Number(run.cost_usd)) ? run.cost_usd : run.usage?.cost_usd) : null;
   const budget = run?.options?.budget?.max_budget_usd ?? null;
 
-  const onlineWorkers = workers.length
-    ? workers.filter((worker) => normalizeKey(worker.status) === 'online').length
-    : status?.workers_online ?? 0;
-  const recurring = (compactStats ?? globalStats)?.top_recurring_findings?.length ?? 0;
-
   return (
     <header
       data-tauri-drag-region
+      data-chat-header=""
       data-slot="chat-header"
-      className={`flex h-[var(--topbar-height)] shrink-0 items-center gap-2 bg-canvas pr-3 ${
+      className={`flex h-[var(--topbar-height)] min-h-[var(--topbar-height)] max-h-[var(--topbar-height)] shrink-0 items-center gap-2 bg-canvas pr-4 sm:pr-5 transition-[padding-left,padding-right] duration-200 ease-out ${
         sidebarCollapsed
           ? 'pl-[var(--workspace-titlebar-content-left)]'
-          : 'pl-[var(--workspace-titlebar-content-left)] md:pl-4'
+          : 'pl-[var(--workspace-titlebar-content-left)] md:pl-5'
       }`}
     >
-
       {/* Breadcrumb */}
-      <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2.5 pl-1">
+      <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2.5">
         {activeView === 'runs' && (
           run ? (
             <>
@@ -149,44 +143,10 @@ export function TopBar({
         {activeView === 'new-run' && (
           <span data-tauri-drag-region className="sr-only">New run</span>
         )}
-        {activeView === 'issues' && (
-          <span data-tauri-drag-region className="text-[13px] font-medium text-fg">Issues</span>
-        )}
-        {activeView === 'fleet' && (
-          <>
-            <span data-tauri-drag-region className="text-[13px] font-medium text-fg">Fleet</span>
-            <span data-tauri-drag-region className="flex items-center gap-1.5 text-[11.5px] text-fg-muted">
-              <span className={`dot ${onlineWorkers > 0 ? 'dot-pass' : 'dot-muted'}`} />
-              <span className="tnum">{onlineWorkers} online</span>
-              {workers.length > 0 && <span className="tnum text-fg-faint">· {workers.length} workers</span>}
-              {status && (
-                <span className="tnum text-fg-faint">
-                  · {status.active_runs} active · {status.queued_runs} queued
-                </span>
-              )}
-            </span>
-          </>
-        )}
-        {activeView === 'usage' && (
-          <span data-tauri-drag-region className="text-[13px] font-medium text-fg">Usage</span>
-        )}
-        {activeView === 'config' && (
-          <span data-tauri-drag-region className="text-[13px] font-medium text-fg">Coordinator Config</span>
-        )}
-        {activeView === 'compaction' && (
-          <>
-            <span data-tauri-drag-region className="text-[13px] font-medium text-fg">Compaction</span>
-            <span data-tauri-drag-region className="tnum text-[11.5px] text-fg-muted">
-              {recurring} recurring BLOCK{recurring === 1 ? '' : 's'}
-              <span className="text-fg-faint"> · last {compactFilters.days}d</span>
-              {compactFilters.repo && <span className="text-fg-faint"> · {compactFilters.repo}</span>}
-            </span>
-          </>
-        )}
       </div>
 
       {/* Actions */}
-      <div className="flex shrink-0 items-center gap-1">
+      <div className="flex shrink-0 items-center gap-1.5">
         {cancelError && (
           <span role="alert" className="mr-1 max-w-56 truncate text-[11.5px] text-block" title={cancelError}>
             {cancelError}
@@ -198,10 +158,10 @@ export function TopBar({
             onClick={() => void handleCancel()}
             disabled={cancelling}
             aria-label={confirmCancel ? 'Confirm cancel run' : 'Cancel run'}
-            className={`mr-1 flex h-7 items-center gap-1.5 rounded-md border px-2 text-[12px] font-medium transition-colors disabled:opacity-50 ${
+            className={`mr-0.5 flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors disabled:opacity-50 ${
               confirmCancel
                 ? 'border-[var(--status-block-border)] bg-[var(--status-block-bg)] text-block'
-                : 'border-line-subtle text-fg-secondary hover:border-line hover:bg-hover hover:text-fg'
+                : 'border-sidebar-border text-fg-secondary hover:border-line hover:bg-hover hover:text-fg'
             }`}
           >
             <Square size={10} className={confirmCancel ? 'fill-current' : ''} />
@@ -209,13 +169,23 @@ export function TopBar({
           </button>
         )}
         {activeView === 'runs' && (
-          <GhostIcon
-            label={inspectorOpen ? 'Hide inspector' : 'Show inspector'}
-            onClick={onToggleInspector}
-            pressed={inspectorOpen}
+          <SidebarTooltip
+            side="bottom"
+            label={
+              <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                <span>{inspectorOpen ? 'Hide inspector' : 'Show inspector'}</span>
+                <span className="kbd">⌘I</span>
+              </span>
+            }
           >
-            {inspectorOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
-          </GhostIcon>
+            <GhostIcon
+              label={inspectorOpen ? 'Hide inspector' : 'Show inspector'}
+              onClick={onToggleInspector}
+              pressed={inspectorOpen}
+            >
+              {inspectorOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
+            </GhostIcon>
+          </SidebarTooltip>
         )}
       </div>
     </header>
@@ -239,7 +209,6 @@ function GhostIcon({
       onClick={onClick}
       aria-label={label}
       aria-pressed={pressed}
-      title={label}
       className={`grid size-7 place-items-center rounded-[var(--control-radius)] transition-colors ${
         pressed ? 'bg-active text-fg' : 'text-fg-muted hover:bg-hover hover:text-fg'
       }`}

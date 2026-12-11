@@ -6,11 +6,11 @@ import type { ConfigDiagnostic, ConfigValidation, EditableConfig } from '../type
 import { WorkspacePageHeader } from './WorkspacePageHeader';
 
 const secondaryBtn =
-  'h-8 rounded-md border border-line-subtle px-3 text-xs font-medium text-fg-secondary transition-colors hover:border-line hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-45';
+  'h-8 rounded-lg border border-sidebar-border px-3 text-xs font-medium text-fg-secondary transition-colors hover:border-line hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-45';
 const primaryBtn =
-  'h-8 rounded-md bg-accent px-3.5 text-xs font-semibold text-accent-fg transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40';
+  'h-8 rounded-lg bg-accent px-3.5 text-xs font-semibold text-accent-fg transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40';
 const fieldInput =
-  'w-full rounded-md border border-line-subtle bg-input px-2.5 py-1.5 text-[13px] text-fg transition-colors hover:border-line focus:border-line-strong disabled:opacity-55';
+  'w-full rounded-lg border border-sidebar-border bg-input px-2.5 py-1.5 text-[13px] text-fg transition-colors hover:border-line focus:border-line-strong disabled:opacity-55';
 
 interface StructuredEditorProps {
   draft: string;
@@ -51,7 +51,7 @@ export function StructuredEditor({ draft, onChange }: StructuredEditorProps) {
             key={title}
             id={sectionAnchor(title)}
             open={index === 0}
-            className="rounded-xl border border-line-subtle bg-surface"
+            className="overflow-hidden rounded-xl border border-sidebar-border bg-surface"
           >
             <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 text-[13.5px] font-semibold tracking-tight text-fg transition-colors hover:bg-hover [&::-webkit-details-marker]:hidden">
               <span>{title}</span>
@@ -59,9 +59,9 @@ export function StructuredEditor({ draft, onChange }: StructuredEditorProps) {
                 {groups.length} {groups.length === 1 ? 'entry' : 'entries'}
               </span>
             </summary>
-            <div className="space-y-4 border-t border-line-subtle p-4">
+            <div className="divide-y divide-sidebar-border/70 border-t border-sidebar-border">
               {groups.map((group) => (
-                <section key={group.id} className="rounded-lg border border-line-subtle bg-canvas/50 p-3.5">
+                <section key={group.id} className="p-4">
                   <h3 className="mb-3 break-all font-mono text-xs font-medium text-fg-secondary">{group.title}</h3>
                   <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
                     {group.fields.map((field) => {
@@ -122,18 +122,20 @@ export function StructuredEditor({ draft, onChange }: StructuredEditorProps) {
                 </section>
               ))}
               {index === 0 && config.addRoute && (
-                <button
-                  type="button"
-                  className={secondaryBtn}
-                  onClick={() => {
-                    const newline = draft.includes('\r\n') ? '\r\n' : '\n';
-                    onChange(draft + newline + '[[builder.routes]]' + newline);
-                  }}
-                >
-                  Add route
-                </button>
+                <div className="p-4">
+                  <button
+                    type="button"
+                    className={secondaryBtn}
+                    onClick={() => {
+                      const newline = draft.includes('\r\n') ? '\r\n' : '\n';
+                      onChange(draft + newline + '[[builder.routes]]' + newline);
+                    }}
+                  >
+                    Add route
+                  </button>
+                </div>
               )}
-              {!groups.length && <p className="text-xs text-fg-muted">No entries configured.</p>}
+              {!groups.length && <p className="p-4 text-xs text-fg-muted">No entries configured.</p>}
             </div>
           </details>
         ))}
@@ -181,6 +183,8 @@ export function ConfigView({ active, sidebarCollapsed = false }: { active: boole
   const [notice, setNotice] = useState('');
   const [validation, setValidation] = useState<ValidationResult>();
   const [validateClick, setValidateClick] = useState(0);
+  const [confirmReload, setConfirmReload] = useState(false);
+  const confirmReloadTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const lock = useRef(false);
   const attempted = useRef<typeof client>(null);
 
@@ -188,6 +192,15 @@ export function ConfigView({ active, sidebarCollapsed = false }: { active: boole
   const busy = operation !== undefined;
   const currentValidation = validation?.draft === draft && validation.base === saved ? validation.result : undefined;
   const diff = useMemo(() => (showDiff && saved ? configDiff(saved.toml, draft) : []), [showDiff, saved, draft]);
+
+  useEffect(() => () => clearTimeout(confirmReloadTimer.current), []);
+
+  useEffect(() => {
+    if (!dirty && confirmReload) {
+      clearTimeout(confirmReloadTimer.current);
+      setConfirmReload(false);
+    }
+  }, [dirty, confirmReload]);
 
   const run = useCallback(
     async (kind: 'reload' | 'save', candidate?: { draft: string; etag: string }) => {
@@ -257,6 +270,18 @@ export function ConfigView({ active, sidebarCollapsed = false }: { active: boole
     setNotice('');
   }
 
+  function handleReloadClick() {
+    if (dirty && !confirmReload) {
+      setConfirmReload(true);
+      clearTimeout(confirmReloadTimer.current);
+      confirmReloadTimer.current = setTimeout(() => setConfirmReload(false), 3500);
+      return;
+    }
+    clearTimeout(confirmReloadTimer.current);
+    setConfirmReload(false);
+    void run('reload');
+  }
+
   return (
     <div hidden={!active} className={active ? 'flex h-full min-h-0 flex-col bg-canvas text-fg' : 'hidden'}>
       <WorkspacePageHeader
@@ -267,21 +292,24 @@ export function ConfigView({ active, sidebarCollapsed = false }: { active: boole
           client ? (
             <button
               type="button"
-              className={secondaryBtn}
+              aria-label={confirmReload ? 'Confirm reload from disk' : 'Reload from disk'}
+              className={
+                confirmReload
+                  ? 'h-8 rounded-lg border border-[var(--status-block-border)] bg-[var(--status-block-bg)] px-3 text-xs font-medium text-block transition-colors disabled:cursor-not-allowed disabled:opacity-45'
+                  : secondaryBtn
+              }
               disabled={busy}
-              onClick={() => {
-                if (!dirty || window.confirm('Discard unsaved configuration changes and reload?')) void run('reload');
-              }}
+              onClick={handleReloadClick}
             >
-              {operation === 'reload' ? 'Loading…' : 'Reload from disk'}
+              {operation === 'reload' ? 'Loading…' : confirmReload ? 'Confirm reload' : 'Reload from disk'}
             </button>
           ) : undefined
         }
       />
       <div className="sidebar-scroll-fade min-h-0 flex-1 overflow-y-auto">
-      <section className="mx-auto max-w-5xl space-y-5 px-6 py-5">
+      <section className="mx-auto max-w-5xl space-y-5 px-5 py-6 sm:px-8">
         {!client && (
-          <p className="rounded-lg border border-line-subtle bg-surface px-4 py-3 text-sm text-fg-secondary">
+          <p className="rounded-xl border border-sidebar-border bg-surface px-4 py-3 text-sm text-fg-secondary">
             Exit demo mode to open the Coordinator configuration.
           </p>
         )}
@@ -297,7 +325,7 @@ export function ConfigView({ active, sidebarCollapsed = false }: { active: boole
         {client && saved && (
           <>
             <div className="flex flex-wrap items-center gap-2 border-b border-line-subtle pb-3">
-              <div className="inline-flex items-center gap-0.5 rounded-lg border border-line-subtle bg-surface p-0.5">
+              <div className="inline-flex items-center gap-0.5 rounded-lg bg-input p-0.5">
                 {(['structured', 'raw'] as const).map((item) => {
                   const selected = mode === item;
                   return (
@@ -306,8 +334,8 @@ export function ConfigView({ active, sidebarCollapsed = false }: { active: boole
                       key={item}
                       aria-pressed={selected}
                       onClick={() => setMode(item)}
-                      className={`h-7 rounded-md px-2.5 text-xs font-medium transition-colors ${
-                        selected ? 'bg-active text-fg' : 'text-fg-muted hover:text-fg-secondary'
+                      className={`inline-flex h-7 cursor-pointer items-center rounded-md px-2.5 text-xs font-medium transition-colors ${
+                        selected ? 'bg-active text-fg shadow-xs' : 'text-fg-muted hover:text-fg'
                       }`}
                     >
                       {item === 'raw' ? 'Raw TOML' : 'Structured'}

@@ -37,6 +37,8 @@ import { safeUrl } from '../lib/safeUrl';
 import { useFactory } from '../store/FactoryContext';
 import { ProviderIcon } from './ProviderIcon';
 import { ResizablePane } from './ResizablePane';
+import { SidebarTooltip } from './sidebar/SidebarTooltip';
+import { WorkspacePageHeader } from './WorkspacePageHeader';
 import type {
   BlueprintKind,
   IssueActor,
@@ -140,9 +142,9 @@ function inferBlueprint(issue: IssueItem): BlueprintKind {
 
 function IssueStateGlyph({ state, className = 'size-4' }: { state: 'open' | 'closed'; className?: string }) {
   if (state === 'closed') {
-    return <CheckCircle2 aria-label="Closed" className={`${className} shrink-0 text-[#a855f7]`} />;
+    return <CheckCircle2 aria-label="Closed" className={`${className} shrink-0 text-purple-500`} />;
   }
-  return <CircleDot aria-label="Open" className={`${className} shrink-0 text-[#3fb950]`} />;
+  return <CircleDot aria-label="Open" className={`${className} shrink-0 text-pass`} />;
 }
 
 function TrackerIcon({ tracker, className = 'size-3.5' }: { tracker: IssueTrackerKind; className?: string }) {
@@ -262,19 +264,19 @@ function RunTooltipCard({
   const duration = started && ended && ended >= started ? formatDurationMs(ended - started) : null;
   const statusTone =
     meta.group === 'pass'
-      ? 'text-[#34d399]'
+      ? 'text-pass'
       : meta.key === 'running'
-        ? 'text-[#38bdf8]'
+        ? 'text-running'
         : meta.key === 'queued'
-          ? 'text-[#fbbf24]'
+          ? 'text-queued'
           : meta.group === 'block' || meta.cls === 'badge-fail'
-            ? 'text-[#f87171]'
+            ? 'text-block'
             : 'text-fg-muted';
 
   return (
     <div
       role="tooltip"
-      className={`animate-pop-in pointer-events-none absolute right-0 z-50 w-76 rounded-xl border border-line bg-surface p-3.5 text-left text-xs shadow-[var(--shadow-pop)] ${
+      className={`dropdown-glass animate-pop-in pointer-events-none absolute right-0 z-50 w-76 rounded-xl p-3.5 text-left text-xs shadow-lg ${
         flipUp ? 'bottom-full mb-2' : 'top-full mt-2'
       }`}
     >
@@ -418,17 +420,19 @@ function CodeBlockCard({ lang, code }: { lang: string; code: string }) {
   };
 
   return (
-    <div className="overflow-hidden rounded-lg border border-line-subtle bg-[#0d0d0d]">
+    <div className="overflow-hidden rounded-lg border border-sidebar-border bg-elevated">
       <div className="flex items-center justify-between px-3.5 py-2 text-[11px] text-fg-faint">
         <span className="font-mono">{lang || 'text'}</span>
-        <button
-          type="button"
-          onClick={handleCopy}
-          aria-label="Copy code"
-          className="grid size-6 place-items-center rounded text-fg-faint transition-colors hover:bg-hover hover:text-fg"
-        >
-          {copied ? <Check className="size-3.5 text-pass" /> : <Copy className="size-3.5" />}
-        </button>
+        <SidebarTooltip label={copied ? 'Copied' : 'Copy code'} side="top">
+          <button
+            type="button"
+            onClick={handleCopy}
+            aria-label="Copy code"
+            className="grid size-6 place-items-center rounded text-fg-faint transition-colors hover:bg-hover hover:text-fg"
+          >
+            {copied ? <Check className="size-3.5 text-pass" /> : <Copy className="size-3.5" />}
+          </button>
+        </SidebarTooltip>
       </div>
       <pre className="overflow-x-auto px-3.5 pb-3 pt-0.5 font-mono text-[12.5px] leading-relaxed text-fg-secondary">
         <code>{code}</code>
@@ -453,7 +457,7 @@ function renderInlineMarkdown(text: string): ReactNode[] {
       nodes.push(
         <code
           key={key++}
-          className="rounded bg-white/[0.08] px-1.5 py-0.5 font-mono text-[12px] text-fg"
+          className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[12px] text-fg"
         >
           {token.slice(1, -1)}
         </code>,
@@ -1041,41 +1045,35 @@ export function IssuesView({
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
-      {/* Main Issues column (T3 Code WorkspacePageHeader + WorkspacePageContainer) */}
+      {/* Main Issues column (WorkspacePageHeader + body) */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
-        <header
-          data-tauri-drag-region
-          className={`flex h-[var(--topbar-height)] shrink-0 items-center justify-between gap-2 border-b border-line-subtle bg-canvas pr-2 ${
-            sidebarCollapsed
-              ? 'pl-[var(--workspace-titlebar-content-left)]'
-              : 'pl-[var(--workspace-titlebar-content-left)] md:pl-4'
-          }`}
-        >
-          <div className="flex min-w-0 items-center gap-2">
-            <nav aria-label="Issues breadcrumb" className="flex min-w-0 items-center text-sm">
-              <h1 className="truncate font-semibold tracking-tight text-fg">Issues</h1>
-            </nav>
-          </div>
-          <div className="flex shrink-0 items-center gap-1">
-            <button
-              type="button"
-              aria-label={panelOpen ? 'Close issue panel' : 'Open issue panel'}
-              title={selected ? (panelOpen ? 'Hide detail panel' : 'Show detail panel') : 'Select an issue first'}
-              onClick={() => {
-                if (selected) setPanelOpen((v) => !v);
-              }}
-              className={`grid size-7 place-items-center rounded-md transition-colors ${
-                !selected
-                  ? 'cursor-default text-fg-faint/50'
-                  : panelOpen
-                    ? 'bg-active text-fg'
-                    : 'text-fg-muted hover:bg-hover hover:text-fg'
-              }`}
+        <WorkspacePageHeader
+          title="Issues"
+          sidebarCollapsed={sidebarCollapsed}
+          actions={
+            <SidebarTooltip
+              side="bottom"
+              label={selected ? (panelOpen ? 'Hide detail panel' : 'Show detail panel') : 'Select an issue first'}
             >
-              {panelOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
-            </button>
-          </div>
-        </header>
+              <button
+                type="button"
+                aria-label={panelOpen ? 'Close issue panel' : 'Open issue panel'}
+                onClick={() => {
+                  if (selected) setPanelOpen((v) => !v);
+                }}
+                className={`grid size-7 place-items-center rounded-[var(--control-radius)] transition-colors ${
+                  !selected
+                    ? 'cursor-default text-fg-faint/50'
+                    : panelOpen
+                      ? 'bg-active text-fg'
+                      : 'text-fg-muted hover:bg-hover hover:text-fg'
+                }`}
+              >
+                {panelOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
+              </button>
+            </SidebarTooltip>
+          }
+        />
 
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex w-full max-w-5xl flex-col gap-4 px-4 py-5 sm:px-8 sm:py-6">
@@ -1122,7 +1120,7 @@ export function IssuesView({
                 {openMenu === 'sort' && (
                   <div
                     role="menu"
-                    className="animate-pop-in absolute right-0 top-full z-30 mt-1.5 w-48 rounded-lg border border-line bg-surface p-1 shadow-[var(--shadow-pop)]"
+                    className="dropdown-glass animate-pop-in absolute right-0 top-full z-30 mt-1.5 w-48 rounded-lg p-1 shadow-lg"
                   >
                     {SORT_OPTIONS.map(({ value, label, Icon }) => {
                       const active = sort === value;
@@ -1177,7 +1175,7 @@ export function IssuesView({
                 {openMenu === 'filters' && (
                   <div
                     role="menu"
-                    className="animate-pop-in absolute right-0 top-full z-30 mt-1.5 w-60 rounded-lg border border-line bg-surface p-1 text-xs shadow-[var(--shadow-pop)]"
+                    className="dropdown-glass animate-pop-in absolute right-0 top-full z-30 mt-1.5 w-60 rounded-lg p-1 text-xs shadow-lg"
                   >
                     {/* State submenu */}
                     <div className="relative" onMouseEnter={() => openSubmenu('state')}>
@@ -1194,7 +1192,7 @@ export function IssuesView({
                         <ChevronRight className="size-3 text-fg-faint" aria-hidden="true" />
                       </button>
                       {activeSubmenu === 'state' && (
-                        <div className="animate-pop-in absolute right-full top-0 z-40 mr-1 w-44 rounded-lg border border-line bg-surface p-1 shadow-[var(--shadow-pop)]">
+                        <div className="dropdown-glass animate-pop-in absolute right-full top-0 z-40 mr-1 w-44 rounded-lg p-1 shadow-lg">
                           {STATE_OPTIONS.map(({ value, label, Icon }) => {
                             const active = state === value;
                             return (
@@ -1236,7 +1234,7 @@ export function IssuesView({
                           <ChevronRight className="size-3 text-fg-faint" aria-hidden="true" />
                         </button>
                         {activeSubmenu === 'projects' && (
-                          <div className="animate-pop-in absolute right-full top-0 z-40 mr-1 w-56 rounded-lg border border-line bg-surface p-1 shadow-[var(--shadow-pop)]">
+                          <div className="dropdown-glass animate-pop-in absolute right-full top-0 z-40 mr-1 w-56 rounded-lg p-1 shadow-lg">
                             {allRepos.length > 6 && (
                               <div className="mb-1 px-1 pt-0.5">
                                 <input
@@ -1314,7 +1312,7 @@ export function IssuesView({
                         <ChevronRight className="size-3 text-fg-faint" aria-hidden="true" />
                       </button>
                       {activeSubmenu === 'labels' && (
-                        <div className="animate-pop-in absolute right-full top-0 z-40 mr-1 w-56 rounded-lg border border-line bg-surface p-1 shadow-[var(--shadow-pop)]">
+                        <div className="dropdown-glass animate-pop-in absolute right-full top-0 z-40 mr-1 w-56 rounded-lg p-1 shadow-lg">
                           <div className="mb-1 px-1 pt-0.5">
                             <input
                               type="search"
@@ -1389,7 +1387,7 @@ export function IssuesView({
                         <ChevronRight className="size-3 text-fg-faint" aria-hidden="true" />
                       </button>
                       {activeSubmenu === 'assignee' && (
-                        <div className="animate-pop-in absolute right-full top-0 z-40 mr-1 w-56 rounded-lg border border-line bg-surface p-1 shadow-[var(--shadow-pop)]">
+                        <div className="dropdown-glass animate-pop-in absolute right-full top-0 z-40 mr-1 w-56 rounded-lg p-1 shadow-lg">
                           <div className="mb-1 px-1 pt-0.5">
                             <input
                               type="search"
@@ -1460,7 +1458,7 @@ export function IssuesView({
                         <ChevronRight className="size-3 text-fg-faint" aria-hidden="true" />
                       </button>
                       {activeSubmenu === 'author' && (
-                        <div className="animate-pop-in absolute right-full top-0 z-40 mr-1 w-56 rounded-lg border border-line bg-surface p-1 shadow-[var(--shadow-pop)]">
+                        <div className="dropdown-glass animate-pop-in absolute right-full top-0 z-40 mr-1 w-56 rounded-lg p-1 shadow-lg">
                           <div className="mb-1 px-1 pt-0.5">
                             <input
                               type="search"
@@ -1550,7 +1548,7 @@ export function IssuesView({
                 {openMenu === 'views' && (
                   <div
                     role="menu"
-                    className="animate-pop-in absolute right-0 top-full z-30 mt-1.5 w-56 rounded-lg border border-line bg-surface p-1 text-xs shadow-[var(--shadow-pop)]"
+                    className="dropdown-glass animate-pop-in absolute right-0 top-full z-30 mt-1.5 w-56 rounded-lg p-1 text-xs shadow-lg"
                   >
                     {savedViews.map((view) => {
                       const isActive = selectedView?.id === view.id && !viewModified;
@@ -1677,7 +1675,7 @@ export function IssuesView({
                   {openMenu === 'host' && (
                     <div
                       role="menu"
-                      className="animate-pop-in absolute right-0 top-full z-30 mt-1.5 w-64 rounded-lg border border-line bg-surface p-1 shadow-[var(--shadow-pop)]"
+                      className="dropdown-glass animate-pop-in absolute right-0 top-full z-30 mt-1.5 w-64 rounded-lg p-1 shadow-lg"
                     >
                       <button
                         type="button"
@@ -1725,19 +1723,20 @@ export function IssuesView({
                 </div>
               )}
 
-              {/* Outlined icon-only Refresh button (matching T3 Code) */}
-              <button
-                type="button"
-                aria-label="Refresh issues"
-                aria-busy={loading}
-                title="Refresh issues"
-                onClick={handleRefresh}
-                className={`grid size-8 shrink-0 place-items-center rounded-lg border border-line-subtle text-fg-muted transition-colors hover:bg-hover hover:text-fg ${
-                  loading ? 'pointer-events-none opacity-60' : ''
-                }`}
-              >
-                <RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
-              </button>
+              {/* Outlined icon-only Refresh button */}
+              <SidebarTooltip label="Refresh issues" side="bottom">
+                <button
+                  type="button"
+                  aria-label="Refresh issues"
+                  aria-busy={loading}
+                  onClick={handleRefresh}
+                  className={`grid size-8 shrink-0 place-items-center rounded-lg border border-line-subtle text-fg-muted transition-colors hover:bg-hover hover:text-fg ${
+                    loading ? 'pointer-events-none opacity-60' : ''
+                  }`}
+                >
+                  <RefreshCw className={`size-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+                </button>
+              </SidebarTooltip>
             </div>
 
             {/* Active filter chips */}
@@ -1982,14 +1981,27 @@ export function IssuesView({
           <ResizablePane
             pane="issueDetail"
             label="Issue details"
-            className="flex max-w-[70vw] shrink-0 flex-col border-l border-line-subtle bg-canvas"
+            className="flex max-w-[70vw] shrink-0 flex-col bg-canvas"
           >
-            {/* Minimal T3 Code Header: state glyph + #number */}
-            <div className="flex h-[var(--topbar-height)] shrink-0 items-center justify-between gap-2 border-b border-line-subtle px-5">
-              <div className="flex min-w-0 items-center gap-2 text-xs font-medium text-fg">
+            {/* Borderless detail panel header with drag region and close button */}
+            <div
+              data-tauri-drag-region
+              className="flex h-[var(--topbar-height)] min-h-[var(--topbar-height)] max-h-[var(--topbar-height)] shrink-0 items-center justify-between gap-2 px-5"
+            >
+              <div data-tauri-drag-region className="flex min-w-0 items-center gap-2 text-xs font-medium text-fg">
                 <IssueStateGlyph state={activeIssue.state} />
-                <span className="tnum font-mono">{activeIssue.display_key}</span>
+                <span data-tauri-drag-region className="tnum font-mono">{activeIssue.display_key}</span>
               </div>
+              <SidebarTooltip label="Close issue details" side="bottom">
+                <button
+                  type="button"
+                  onClick={() => setPanelOpen(false)}
+                  aria-label="Close issue details"
+                  className="grid size-7 place-items-center rounded-[var(--control-radius)] text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+                >
+                  <X className="size-3.5" aria-hidden="true" />
+                </button>
+              </SidebarTooltip>
             </div>
 
             <div className="flex-1 overflow-y-auto px-6 py-5">
@@ -2025,41 +2037,43 @@ export function IssuesView({
                         task: `Resolve ${activeIssue.display_key}: ${activeIssue.title}`,
                       })
                     }
-                    className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line bg-input/40 px-2.5 text-xs font-medium text-fg-secondary transition-colors hover:bg-hover hover:text-fg"
+                    className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-sidebar-border bg-input px-2.5 text-xs font-medium text-fg-secondary transition-colors hover:border-line hover:bg-hover hover:text-fg"
                   >
                     <Play className="size-3" aria-hidden="true" />
                     <span>Run</span>
                   </button>
                   {externalHref && (
+                    <SidebarTooltip label={copiedLink ? 'Copied' : 'Copy link'} side="bottom">
+                      <button
+                        type="button"
+                        onClick={handleCopyIssueLink}
+                        aria-label="Copy issue link"
+                        className="grid size-7 place-items-center rounded-[var(--control-radius)] text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+                      >
+                        {copiedLink ? (
+                          <Check className="size-3.5 text-pass" aria-hidden="true" />
+                        ) : (
+                          <Link2 className="size-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                    </SidebarTooltip>
+                  )}
+                  <SidebarTooltip label="Refresh issue" side="bottom">
                     <button
                       type="button"
-                      onClick={handleCopyIssueLink}
-                      aria-label="Copy issue link"
-                      title={copiedLink ? 'Copied' : 'Copy link'}
-                      className="grid size-7 place-items-center rounded-md text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+                      onClick={() => {
+                        handleRefresh();
+                        setDetailRefreshTick((t) => t + 1);
+                      }}
+                      aria-label="Refresh issue"
+                      className="grid size-7 place-items-center rounded-[var(--control-radius)] text-fg-muted transition-colors hover:bg-hover hover:text-fg"
                     >
-                      {copiedLink ? (
-                        <Check className="size-3.5 text-pass" aria-hidden="true" />
-                      ) : (
-                        <Link2 className="size-3.5" aria-hidden="true" />
-                      )}
+                      <RefreshCw
+                        className={`size-3.5 ${detailLoading ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      handleRefresh();
-                      setDetailRefreshTick((t) => t + 1);
-                    }}
-                    aria-label="Refresh issue"
-                    title="Refresh issue"
-                    className="grid size-7 place-items-center rounded-md text-fg-muted transition-colors hover:bg-hover hover:text-fg"
-                  >
-                    <RefreshCw
-                      className={`size-3.5 ${detailLoading ? 'animate-spin' : ''}`}
-                      aria-hidden="true"
-                    />
-                  </button>
+                  </SidebarTooltip>
                 </div>
               </div>
 
@@ -2295,7 +2309,7 @@ export function IssuesView({
                             return (
                               <div
                                 key={item.key}
-                                className="rounded-lg border border-line-subtle bg-[#0a0a0a] p-4"
+                                className="rounded-xl border border-sidebar-border bg-surface p-4"
                               >
                                 <div className="mb-2.5 flex items-center gap-1.5 text-xs text-fg-muted">
                                   {comment.author && <ActorAvatar actor={comment.author} size="size-4" />}
@@ -2414,7 +2428,7 @@ export function IssuesView({
           role="dialog"
           aria-modal="true"
           aria-label={viewEditor.id ? 'Rename issue view' : 'Save issue view'}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-overlay)] p-4 backdrop-blur-[3px]"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setViewEditor(null);
           }}
@@ -2466,7 +2480,7 @@ export function IssuesView({
               <button
                 type="submit"
                 disabled={Boolean(viewNameError)}
-                className="h-7 rounded-md bg-fg px-3 text-xs font-medium text-canvas transition-opacity hover:opacity-90 disabled:opacity-40"
+                className="h-7 rounded-lg bg-accent px-3 text-xs font-medium text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-40"
               >
                 {viewEditor.id ? 'Rename' : 'Save view'}
               </button>
