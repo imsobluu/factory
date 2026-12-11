@@ -130,6 +130,35 @@ pub struct ModelPrice {
     pub output_per_mtok: f64,
 }
 
+/// Execution transport mode for agent builder turns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderTransportMode {
+    /// One-shot headless CLI execution (`codex exec`, `claude -p`, `agy -p`).
+    #[default]
+    Cli,
+    /// Prefer native structured RPC drivers (`codex app-server`, `claude stream-json`, `agy acp`),
+    /// falling back to one-shot CLI if RPC startup fails before turn execution.
+    RpcWithFallback,
+    /// Require native structured RPC drivers (fail closed if RPC startup fails).
+    Rpc,
+}
+
+impl ProviderTransportMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Cli
+    }
+
+    pub fn parse_override(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cli" => Some(Self::Cli),
+            "rpc_with_fallback" | "rpc-with-fallback" | "auto" => Some(Self::RpcWithFallback),
+            "rpc" => Some(Self::Rpc),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FactoryDefaults {
@@ -160,6 +189,8 @@ pub struct FactoryDefaults {
     pub failed_worktree_retention_hours: u32,
     #[serde(default, skip_serializing_if = "SchedulingConfig::is_default")]
     pub scheduling: SchedulingConfig,
+    #[serde(default, skip_serializing_if = "ProviderTransportMode::is_default")]
+    pub provider_transport: ProviderTransportMode,
 }
 
 const fn worktree_gc_enabled() -> bool {
