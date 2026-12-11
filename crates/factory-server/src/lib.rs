@@ -5,6 +5,7 @@ mod config;
 mod holdouts;
 mod intake;
 mod issues;
+mod providers;
 mod reaper;
 mod release;
 mod routes;
@@ -21,13 +22,13 @@ use axum::{
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{any, get, patch, post},
 };
 use factory_core::{
     AgentCli, ConfigError, FactoryConfig, MAX_CATALOG_BYTES, ProviderPlanLimits, ReleaseManifest,
     sha256,
 };
-use factory_store::{SqliteStore, StoreError};
+use factory_store::{ServerSecretStore, SqliteStore, StoreError};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -168,6 +169,18 @@ pub struct AppState {
     claim_gate: Arc<RwLock<()>>,
     plan_limits_clock: Arc<Mutex<PlanLimitsClock>>,
     issues_store: Arc<Mutex<issues::IssuesStore>>,
+    pub secrets: Arc<ServerSecretStore>,
+    relay_client: Result<reqwest::Client, Arc<str>>,
+    pub(crate) lease_tokens: Arc<providers::LeaseTokenStore>,
+}
+
+fn default_secrets_dir(runs_dir: &std::path::Path) -> PathBuf {
+    let base = if runs_dir.file_name().is_some_and(|name| name == "runs") {
+        runs_dir.parent().unwrap_or(runs_dir)
+    } else {
+        runs_dir
+    };
+    base.join("state").join("secrets")
 }
 
 impl AppState {
@@ -178,6 +191,11 @@ impl AppState {
         server_token: Option<String>,
         mode: impl Into<Arc<str>>,
     ) -> Self {
+        let secrets_dir = default_secrets_dir(&runs_dir);
+        let relay_client = factory_proxy::build_relay_client().map_err(|e| {
+            tracing::error!(error = %e, "failed to initialize provider relay HTTP client");
+            Arc::<str>::from(e.to_string())
+        });
         Self {
             store,
             config: Arc::new(
@@ -204,7 +222,19 @@ impl AppState {
             claim_gate: Arc::default(),
             plan_limits_clock: Arc::default(),
             issues_store: Arc::default(),
+            secrets: Arc::new(ServerSecretStore::new(secrets_dir)),
+            relay_client,
+            lease_tokens: Arc::default(),
         }
+    }
+
+    pub(crate) fn relay_client(&self) -> Result<&reqwest::Client, ApiError> {
+        self.relay_client.as_ref().map_err(|_| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "provider relay HTTP client unavailable",
+            )
+        })
     }
 
     pub(crate) fn issues_heartbeat(&self, worker_id: &str, worker_tags: &[String]) -> Vec<String> {
@@ -295,6 +325,31 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/config/raw", get(config::raw))
         .route("/api/v1/config/validate", post(config::validate))
         .route("/api/v1/holdouts/{repo}", get(holdouts::get))
+        .route(
+            "/api/v1/providers",
+            get(providers::list).post(providers::create),
+        )
+        .route(
+            "/api/v1/providers/{id}",
+            patch(providers::patch).delete(providers::delete),
+        )
+        .route(
+            "/api/v1/providers/{id}/test",
+            post(providers::test_provider),
+        )
+        .route(
+            "/api/v1/worker/leases/{run_id}/credentials",
+            post(providers::lease_credentials),
+        )
+        .route(
+            "/api/v1/worker/leases/{run_id}/quota-hit",
+            post(providers::lease_quota_hit),
+        )
+        .route(
+            "/api/v1/worker/proxy/{provider}/{*path}",
+            any(providers::proxy_relay)
+                .layer(DefaultBodyLimit::max(providers::MAX_RELAY_REQUEST_BYTES)),
+        )
         .route("/api/v1/workers", get(workers))
         .route("/api/v1/workers/register", post(register_worker))
         .route("/api/v1/workers/{worker_id}/heartbeat", post(heartbeat))
@@ -424,6 +479,7 @@ pub async fn start_server(opts: ServerOptions) -> Result<ServerHandle, ServerErr
     state.drain_file = opts.drain_file.map(Arc::new);
     state.update_trigger_file = opts.update_trigger_file.map(Arc::new);
     if let Some(root) = opts.config_root {
+        state.secrets = Arc::new(ServerSecretStore::new(root.join("state").join("secrets")));
         let allow_writes = opts.bind.ip().is_loopback() || state.server_token.is_some();
         let source = Arc::new(config::Source::new(root, allow_writes));
         source.reload(&state)?;

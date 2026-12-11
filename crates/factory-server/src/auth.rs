@@ -21,12 +21,24 @@ const PUBLIC: [&str; 4] = [
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https: blob: data:; \
     connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+/// Paths that authenticate via lease-scoped `fpl_<uuid>` tokens rather than `FACTORY_SERVER_TOKEN`.
+fn is_lease_relay_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/worker/proxy/") else {
+        return false;
+    };
+    let Some((provider, subpath)) = rest.split_once('/') else {
+        return false;
+    };
+    matches!(provider, "openai" | "anthropic" | "gemini") && !subpath.is_empty()
+}
+
 /// Fail-closed bearer check (everything outside `PUBLIC` needs the token) plus security headers.
 pub(crate) async fn guard(State(s): State<AppState>, req: Request, next: Next) -> Response {
     let public =
         matches!(*req.method(), Method::GET | Method::HEAD) && PUBLIC.contains(&req.uri().path());
+    let lease_relay = is_lease_relay_path(req.uri().path());
     let mut resp = match &s.server_token {
-        Some(token) if !public && !authorized(req.headers(), token) => {
+        Some(token) if !public && !lease_relay && !authorized(req.headers(), token) => {
             let mut r = ApiError::new(StatusCode::UNAUTHORIZED, "missing or invalid bearer token")
                 .into_response();
             r.headers_mut()

@@ -1987,3 +1987,646 @@ fn plan_limits_clock_elects_single_worker_per_account_and_supports_refresh() {
             .is_empty()
     );
 }
+
+#[derive(Debug, Clone)]
+struct RecordedUpstreamReq {
+    method: String,
+    path_and_query: String,
+    authorization: Option<String>,
+    x_api_key: Option<String>,
+    anthropic_version: Option<String>,
+    body: String,
+}
+
+async fn spawn_mock_provider_upstream(
+    valid_keys: Arc<std::sync::Mutex<Vec<String>>>,
+    recorded: Arc<std::sync::Mutex<Vec<RecordedUpstreamReq>>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::{
+        body::Bytes,
+        http::{HeaderMap, Method, Uri},
+        routing::any,
+    };
+
+    let app = axum::Router::new().fallback(any(
+        move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+            let valid_keys = valid_keys.clone();
+            let recorded = recorded.clone();
+            async move {
+                let auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let x_api_key = headers
+                    .get("x-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let anthropic_version = headers
+                    .get("anthropic-version")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let body_str = String::from_utf8_lossy(&body).into_owned();
+                recorded.lock().unwrap().push(RecordedUpstreamReq {
+                    method: method.to_string(),
+                    path_and_query: uri
+                        .path_and_query()
+                        .map(|pq| pq.as_str().to_owned())
+                        .unwrap_or_else(|| uri.path().to_owned()),
+                    authorization: auth.clone(),
+                    x_api_key: x_api_key.clone(),
+                    anthropic_version,
+                    body: body_str,
+                });
+
+                let supplied_key = auth
+                    .as_deref()
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .or(x_api_key.as_deref())
+                    .unwrap_or_default()
+                    .to_owned();
+                let allowed = valid_keys.lock().unwrap().contains(&supplied_key);
+                if uri.path() == "/v1/models" {
+                    if allowed {
+                        return (
+                            axum::http::StatusCode::OK,
+                            axum::Json(json!({ "data": [{ "id": "gpt-5" }] })),
+                        );
+                    }
+                    return (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        axum::Json(json!({
+                            "error": { "message": format!("Invalid API key provided: {supplied_key}") }
+                        })),
+                    );
+                }
+                if !allowed {
+                    return (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        axum::Json(json!({ "error": { "message": "unauthorized" } })),
+                    );
+                }
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(json!({
+                        "ok": true,
+                        "path": uri.path(),
+                        "echo": String::from_utf8_lossy(&body),
+                    })),
+                )
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock upstream");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn provider_api_key_crud_validation_test_and_delete_removes_secret() {
+    let valid_keys = Arc::new(std::sync::Mutex::new(vec!["sk-test-0000001234".to_owned()]));
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (upstream_url, upstream_task) =
+        spawn_mock_provider_upstream(valid_keys.clone(), recorded.clone()).await;
+
+    let fx = Fx::start(Some("coord-tok"), |_| {}).await;
+    let mut events = fx.handle.as_ref().unwrap().state.events.subscribe();
+
+    // Unauthenticated provider list is rejected.
+    let unauth = fx
+        .http
+        .get(format!("{}/api/v1/providers", fx.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), Status::UNAUTHORIZED);
+
+    let (status, initial) = fx.get("/api/v1/providers").await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(initial["providers"], json!([]));
+
+    // Off-host cleartext HTTP base URL is rejected.
+    let (status, _) = fx
+        .post(
+            "/api/v1/providers",
+            json!({
+                "provider": "codex",
+                "label": "Bad URL",
+                "api_key": "sk-test-0000001234",
+                "base_url": "http://example.com",
+                "validate": false
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::BAD_REQUEST);
+
+    // Invalid key fails validation with 422 and never leaks raw key in error text.
+    let bad_key = "sk-test-0000009999";
+    let (status, rejected) = fx
+        .post(
+            "/api/v1/providers",
+            json!({
+                "provider": "codex",
+                "label": "Rejected Key",
+                "api_key": bad_key,
+                "base_url": upstream_url
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::UNPROCESSABLE_ENTITY, "{rejected}");
+    let err_msg = rejected["error"].as_str().unwrap_or("");
+    assert!(!err_msg.contains(bad_key), "raw key leaked: {err_msg}");
+    assert!(err_msg.contains("REDACTED") || err_msg.contains("rejected"));
+
+    // Valid key is validated, persisted, masked, and broadcasts providers_updated.
+    let good_key = "sk-test-0000001234";
+    let (status, created) = fx
+        .post(
+            "/api/v1/providers",
+            json!({
+                "provider": "codex",
+                "label": "Primary OpenAI",
+                "api_key": good_key,
+                "base_url": upstream_url,
+                "priority": 10
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED, "{created}");
+    let serialized_created = serde_json::to_string(&created).unwrap();
+    assert!(!serialized_created.contains(good_key));
+    let id = created["provider"]["id"].as_str().unwrap().to_owned();
+    assert!(id.starts_with("codex_"));
+    assert_eq!(created["provider"]["label"], "Primary OpenAI");
+    assert_eq!(created["provider"]["priority"], 10);
+    assert_eq!(created["provider"]["enabled"], true);
+    assert_eq!(created["provider"]["status"], "connected");
+    assert_eq!(created["provider"]["display_identity"], "sk-...1234");
+    assert!(
+        created["provider"]["account_fingerprint"]
+            .as_str()
+            .unwrap()
+            .starts_with("acct_")
+    );
+
+    let secret_path = fx
+        .handle
+        .as_ref()
+        .unwrap()
+        .state
+        .secrets
+        .secret_path(AgentCli::Codex, &id);
+    assert!(secret_path.is_file(), "secret file should exist on disk");
+
+    let ev = events.try_recv().expect("providers_updated event");
+    assert_eq!(ev.kind, "providers_updated");
+    assert_eq!(ev.data["type"], "provider_created");
+    assert!(!ev.data.to_string().contains(good_key));
+
+    // GET lists the instance.
+    let (status, listed) = fx.get("/api/v1/providers").await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(listed["providers"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["providers"][0]["id"], id);
+
+    // PATCH updates label, priority, and enabled; missing id returns 404.
+    let patch_resp = fx
+        .req(reqwest::Method::PATCH, &format!("/api/v1/providers/{id}"))
+        .json(&json!({ "label": "Renamed OpenAI", "priority": 5, "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), Status::OK);
+    let patched: Value = patch_resp.json().await.unwrap();
+    assert_eq!(patched["provider"]["label"], "Renamed OpenAI");
+    assert_eq!(patched["provider"]["priority"], 5);
+    assert_eq!(patched["provider"]["enabled"], false);
+    assert_eq!(patched["provider"]["status"], "disabled");
+
+    let missing_patch = fx
+        .req(
+            reqwest::Method::PATCH,
+            "/api/v1/providers/codex_doesnotexist",
+        )
+        .json(&json!({ "priority": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_patch.status(), Status::NOT_FOUND);
+
+    // Re-enable before testing health endpoint.
+    let reenable = fx
+        .req(reqwest::Method::PATCH, &format!("/api/v1/providers/{id}"))
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reenable.status(), Status::OK);
+
+    // POST /test succeeds while key is accepted, then records error when revoked upstream.
+    let (status, test_ok) = fx
+        .post(&format!("/api/v1/providers/{id}/test"), Value::Null)
+        .await;
+    assert_eq!(status, Status::OK, "{test_ok}");
+    assert_eq!(test_ok["ok"], true);
+    assert_eq!(test_ok["provider"]["status"], "connected");
+
+    valid_keys.lock().unwrap().clear();
+    let (status, test_fail) = fx
+        .post(&format!("/api/v1/providers/{id}/test"), Value::Null)
+        .await;
+    assert_eq!(status, Status::OK, "{test_fail}");
+    assert_eq!(test_fail["ok"], false);
+    assert_eq!(test_fail["provider"]["status"], "error");
+    assert!(!test_fail.to_string().contains(good_key));
+
+    // DELETE removes both DB metadata and secret file on disk.
+    let del_resp = fx
+        .req(reqwest::Method::DELETE, &format!("/api/v1/providers/{id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), Status::OK);
+    let del_body: Value = del_resp.json().await.unwrap();
+    assert_eq!(del_body["deleted"], true);
+    assert!(!secret_path.exists(), "secret file must be deleted");
+
+    let del_again = fx
+        .req(reqwest::Method::DELETE, &format!("/api/v1/providers/{id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_again.status(), Status::OK);
+    assert_eq!(del_again.json::<Value>().await.unwrap()["deleted"], false);
+
+    upstream_task.abort();
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn lease_credentials_and_proxy_relay_enforce_leases_tokens_and_key_injection() {
+    let openai_key = "sk-test-0000009999";
+    let claude_key = "sk-ant-0000008888";
+    let valid_keys = Arc::new(std::sync::Mutex::new(vec![
+        openai_key.to_owned(),
+        claude_key.to_owned(),
+    ]));
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (upstream_url, upstream_task) =
+        spawn_mock_provider_upstream(valid_keys, recorded.clone()).await;
+
+    let fx = Fx::start(Some("coord-secret"), |_| {}).await;
+    fx.register("worker-a", &["rust"]).await;
+    fx.register("worker-b", &["rust"]).await;
+
+    let run = fx
+        .enqueue(json!({ "repo": "factory", "task": "Relay integration test" }))
+        .await;
+    let run_id = run["run_id"].as_str().unwrap().to_owned();
+    let (status, claimed) = fx.post("/api/v1/workers/worker-a/claim", json!({})).await;
+    assert_eq!(status, Status::OK, "{claimed}");
+
+    // Non-lease worker is rejected with 403.
+    let (status, _) = fx
+        .post(
+            &format!("/api/v1/worker/leases/{run_id}/credentials"),
+            json!({ "worker_id": "worker-b", "provider": "codex" }),
+        )
+        .await;
+    assert_eq!(status, Status::FORBIDDEN);
+
+    // Active lease holder gets 204 when no providers are configured.
+    let empty_resp = fx
+        .req(
+            reqwest::Method::POST,
+            &format!("/api/v1/worker/leases/{run_id}/credentials"),
+        )
+        .json(&json!({ "worker_id": "worker-a", "provider": "codex" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), Status::NO_CONTENT);
+
+    // Create Codex and Claude providers pointing at the mock upstream.
+    let (status, codex_prov) = fx
+        .post(
+            "/api/v1/providers",
+            json!({
+                "provider": "codex",
+                "label": "Codex Relay",
+                "api_key": openai_key,
+                "base_url": upstream_url,
+                "validate": false
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED, "{codex_prov}");
+    let codex_id = codex_prov["provider"]["id"].as_str().unwrap().to_owned();
+
+    let (status, claude_prov) = fx
+        .post(
+            "/api/v1/providers",
+            json!({
+                "provider": "claude",
+                "label": "Claude Relay",
+                "api_key": claude_key,
+                "base_url": upstream_url,
+                "validate": false
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED, "{claude_prov}");
+    let claude_id = claude_prov["provider"]["id"].as_str().unwrap().to_owned();
+
+    // Active lease holder receives CoordinatorProxy grants with fpl_ lease tokens.
+    let (status, codex_grant) = fx
+        .post(
+            &format!("/api/v1/worker/leases/{run_id}/credentials"),
+            json!({ "worker_id": "worker-a", "provider": "codex" }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{codex_grant}");
+    assert_eq!(codex_grant["kind"], "coordinator_proxy");
+    assert_eq!(codex_grant["instance_id"], codex_id);
+    assert_eq!(codex_grant["relay_path"], "/api/v1/worker/proxy/openai");
+    let codex_token = codex_grant["lease_token"].as_str().unwrap().to_owned();
+    assert!(codex_token.starts_with("fpl_"));
+
+    let (status, claude_grant) = fx
+        .post(
+            &format!("/api/v1/worker/leases/{run_id}/credentials"),
+            json!({ "worker_id": "worker-a", "provider": "claude" }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{claude_grant}");
+    assert_eq!(claude_grant["kind"], "coordinator_proxy");
+    assert_eq!(claude_grant["instance_id"], claude_id);
+    assert_eq!(claude_grant["relay_path"], "/api/v1/worker/proxy/anthropic");
+    let claude_token = claude_grant["lease_token"].as_str().unwrap().to_owned();
+    assert!(claude_token.starts_with("fpl_"));
+
+    // Relay forwards OpenAI request using ONLY the fpl_ lease token (no FACTORY_SERVER_TOKEN).
+    let openai_resp = fx
+        .http
+        .post(format!(
+            "{}/api/v1/worker/proxy/openai/v1/responses?stream=false",
+            fx.base
+        ))
+        .bearer_auth(&codex_token)
+        .json(&json!({ "model": "gpt-5", "input": "hello" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(openai_resp.status(), Status::OK);
+    let openai_body: Value = openai_resp.json().await.unwrap();
+    assert_eq!(openai_body["ok"], true);
+    assert_eq!(openai_body["path"], "/v1/responses");
+
+    {
+        let reqs = recorded.lock().unwrap();
+        let last = reqs.last().expect("recorded openai req");
+        assert_eq!(last.method, "POST");
+        assert_eq!(last.path_and_query, "/v1/responses?stream=false");
+        assert!(last.body.contains("\"hello\""));
+        assert_eq!(
+            last.authorization.as_deref(),
+            Some(format!("Bearer {openai_key}").as_str())
+        );
+        assert!(
+            !last
+                .authorization
+                .as_deref()
+                .unwrap_or("")
+                .contains(&codex_token)
+        );
+    }
+
+    // Relay forwards Anthropic request using x-api-key: fpl_... (no FACTORY_SERVER_TOKEN).
+    let claude_resp = fx
+        .http
+        .post(format!(
+            "{}/api/v1/worker/proxy/anthropic/v1/messages",
+            fx.base
+        ))
+        .header("x-api-key", &claude_token)
+        .json(&json!({ "model": "claude-sonnet-4-5", "messages": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(claude_resp.status(), Status::OK);
+    {
+        let reqs = recorded.lock().unwrap();
+        let last = reqs.last().expect("recorded anthropic req");
+        assert_eq!(last.path_and_query, "/v1/messages");
+        assert_eq!(last.x_api_key.as_deref(), Some(claude_key));
+        assert_eq!(
+            last.anthropic_version.as_deref(),
+            Some(factory_proxy::DEFAULT_ANTHROPIC_VERSION)
+        );
+    }
+
+    // Missing or invalid lease token -> 401.
+    let no_tok = fx
+        .http
+        .post(format!(
+            "{}/api/v1/worker/proxy/openai/v1/responses",
+            fx.base
+        ))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_tok.status(), Status::UNAUTHORIZED);
+
+    let bad_tok = fx
+        .http
+        .post(format!(
+            "{}/api/v1/worker/proxy/openai/v1/responses",
+            fx.base
+        ))
+        .bearer_auth("fpl_00000000-0000-0000-0000-000000000000")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_tok.status(), Status::UNAUTHORIZED);
+
+    // Provider mismatch (Codex token against Anthropic relay) -> 401.
+    let wrong_provider = fx
+        .http
+        .post(format!(
+            "{}/api/v1/worker/proxy/anthropic/v1/messages",
+            fx.base
+        ))
+        .header("x-api-key", &codex_token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_provider.status(), Status::UNAUTHORIZED);
+
+    // Disallowed upstream endpoint -> 403.
+    let forbidden_endpoint = fx
+        .http
+        .post(format!("{}/api/v1/worker/proxy/openai/v1/files", fx.base))
+        .bearer_auth(&codex_token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_endpoint.status(), Status::FORBIDDEN);
+
+    // Revoking the run lease (via cancel) makes the active fpl_ lease token fail with 403.
+    let (status, _) = fx
+        .post(&format!("/api/v1/runs/{run_id}/cancel"), Value::Null)
+        .await;
+    assert_eq!(status, Status::OK);
+
+    let revoked = fx
+        .http
+        .post(format!(
+            "{}/api/v1/worker/proxy/openai/v1/responses",
+            fx.base
+        ))
+        .bearer_auth(&codex_token)
+        .json(&json!({ "model": "gpt-5", "input": "after-cancel" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), Status::FORBIDDEN);
+
+    upstream_task.abort();
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn quota_hit_cooldown_rotates_next_credential_request_to_second_instance() {
+    let fx = Fx::start(Some("coord-secret"), |_| {}).await;
+    fx.register("worker-a", &["rust"]).await;
+    fx.register("worker-b", &["rust"]).await;
+
+    let run = fx
+        .enqueue(json!({ "repo": "factory", "task": "Quota rotation test" }))
+        .await;
+    let run_id = run["run_id"].as_str().unwrap().to_owned();
+    let (status, _) = fx.post("/api/v1/workers/worker-a/claim", json!({})).await;
+    assert_eq!(status, Status::OK);
+
+    let (status, first) = fx
+        .post(
+            "/api/v1/providers",
+            json!({
+                "provider": "codex",
+                "label": "Codex Primary",
+                "api_key": "sk-test-0000001111",
+                "priority": 10,
+                "validate": false
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED, "{first}");
+    let primary_id = first["provider"]["id"].as_str().unwrap().to_owned();
+
+    let (status, second) = fx
+        .post(
+            "/api/v1/providers",
+            json!({
+                "provider": "codex",
+                "label": "Codex Secondary",
+                "api_key": "sk-test-0000002222",
+                "priority": 20,
+                "validate": false
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED, "{second}");
+    let secondary_id = second["provider"]["id"].as_str().unwrap().to_owned();
+
+    // First grant picks the higher-priority primary instance.
+    let (status, grant1) = fx
+        .post(
+            &format!("/api/v1/worker/leases/{run_id}/credentials"),
+            json!({ "worker_id": "worker-a", "provider": "codex" }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{grant1}");
+    assert_eq!(grant1["instance_id"], primary_id);
+
+    // Non-lease worker cannot report quota hits.
+    let (status, _) = fx
+        .post(
+            &format!("/api/v1/worker/leases/{run_id}/quota-hit"),
+            json!({
+                "worker_id": "worker-b",
+                "instance_id": primary_id,
+                "cooldown_sec": 120,
+                "reason": "429 too many requests"
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::FORBIDDEN);
+
+    // Active lease holder records cooldown on primary.
+    let (status, hit) = fx
+        .post(
+            &format!("/api/v1/worker/leases/{run_id}/quota-hit"),
+            json!({
+                "worker_id": "worker-a",
+                "instance_id": primary_id,
+                "cooldown_sec": 120,
+                "reason": "429 rate limit exceeded"
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{hit}");
+    assert_eq!(hit["ok"], true);
+
+    // Provider summary reflects active cooldown.
+    let (status, list) = fx.get("/api/v1/providers").await;
+    assert_eq!(status, Status::OK);
+    let primary_summary = list["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == primary_id)
+        .unwrap();
+    assert_eq!(primary_summary["status"], "cooldown");
+    assert!(
+        primary_summary["cooldown_remaining_sec"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+
+    // Next credential request automatically rotates to secondary.
+    let (status, grant2) = fx
+        .post(
+            &format!("/api/v1/worker/leases/{run_id}/credentials"),
+            json!({ "worker_id": "worker-a", "provider": "codex" }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{grant2}");
+    assert_eq!(grant2["instance_id"], secondary_id);
+
+    // Once secondary is also in tried_instance_ids, Coordinator returns 204.
+    let exhausted = fx
+        .req(
+            reqwest::Method::POST,
+            &format!("/api/v1/worker/leases/{run_id}/credentials"),
+        )
+        .json(&json!({
+            "worker_id": "worker-a",
+            "provider": "codex",
+            "tried_instance_ids": [secondary_id]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exhausted.status(), Status::NO_CONTENT);
+
+    fx.stop().await;
+}
