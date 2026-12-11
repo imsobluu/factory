@@ -1,9 +1,11 @@
 use crate::{
     accounts::{
-        AccountAccess, AccountPolicy, AccountState, resolve_coordinator_auth, sanitize_quota_reason,
+        AccountAccess, AccountPolicy, AccountState, TurnAuth, resolve_coordinator_auth,
+        sanitize_quota_reason,
     },
-    builder::run_builder_turn_with_auth,
+    builder::{RpcRuntimeOptions, run_builder_turn_with_auth_and_rpc},
     coordinator_auth::{COORDINATOR_QUOTA_COOLDOWN_SEC, LeaseCredentialProvider},
+    providers::{RpcEventSink, RpcTurnEvent, SandboxProcessLauncher, resolve_transport_mode},
     remote::RemoteAttempt,
     repro::assertion,
     *,
@@ -21,12 +23,81 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::task::JoinSet;
 
 const MAX_LOCAL_TRANSCRIPT_BYTES: usize = 16 * 1024 * 1024;
+const RPC_EVENT_THROTTLE: Duration = Duration::from_millis(500);
+const RPC_EVENT_MAX_PER_TURN: usize = 64;
+
+struct RpcEventThrottle {
+    last_emitted: Option<Instant>,
+    emitted_count: usize,
+}
+
+fn build_rpc_event_sink(
+    auth: Option<&TurnAuth<'_>>,
+    proxy: Option<&ProxyServer>,
+) -> (RpcEventSink, tokio::sync::mpsc::Receiver<String>) {
+    let mut redactions = Vec::new();
+    if let Some(auth) = auth {
+        redactions.extend(auth.redactions.iter().filter(|s| !s.is_empty()).cloned());
+        for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "FACTORY_PROXY_NONCE"] {
+            if let Some(val) = auth.env.get(key)
+                && !val.is_empty()
+            {
+                redactions.push(val.clone());
+            }
+        }
+    }
+    if let Some(proxy) = proxy {
+        let nonce = proxy.handle().nonce;
+        if !nonce.is_empty() {
+            redactions.push(nonce);
+        }
+    }
+    build_rpc_event_sink_with_limits(redactions, RPC_EVENT_THROTTLE, RPC_EVENT_MAX_PER_TURN)
+}
+
+fn build_rpc_event_sink_with_limits(
+    redactions: Vec<String>,
+    throttle: Duration,
+    max_events: usize,
+) -> (RpcEventSink, tokio::sync::mpsc::Receiver<String>) {
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(max_events.max(1));
+    let state = Mutex::new(RpcEventThrottle {
+        last_emitted: None,
+        emitted_count: 0,
+    });
+    let sink: RpcEventSink = Arc::new(move |event: RpcTurnEvent| {
+        let Some(mut line) = event.format_log_line() else {
+            return;
+        };
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.emitted_count >= max_events {
+                return;
+            }
+            let now = Instant::now();
+            if let Some(last) = guard.last_emitted
+                && now.duration_since(last) < throttle
+            {
+                return;
+            }
+            guard.last_emitted = Some(now);
+            guard.emitted_count += 1;
+        }
+        for secret in &redactions {
+            if !secret.is_empty() && line.contains(secret.as_str()) {
+                line = line.replace(secret.as_str(), "[redacted]");
+            }
+        }
+        let _ = tx.try_send(line);
+    });
+    (sink, rx)
+}
 
 fn save_turn_transcript(
     run_dir: &Path,
@@ -894,25 +965,52 @@ impl Task<'_> {
                     .activate_default(cli, self.proxy.is_some())
             });
             let id = Uuid::new_v4();
-            let result = run_builder_turn_with_auth(
-                &BuilderTurnOptions {
-                    cli,
-                    prompt: &prompt,
-                    model,
-                    effort,
-                    budget: run.options.budget,
-                    spent_usd: spent,
-                    spec: &self.spec,
-                    proxy_server: self.proxy.as_deref(),
-                    pricing: &pricing,
-                    tool_env: &self.backend.env,
-                    log_path: &self.dir.join(format!("turn-{id}.log")),
-                    timeout: self.opts.timeout,
-                },
-                self.backend.inner.as_ref(),
-                auth.as_ref(),
-            )
-            .await?;
+            let transport = resolve_transport_mode(self.opts.config.factory.provider_transport);
+            let log_path = self.dir.join(format!("turn-{id}.log"));
+            let builder_opts = BuilderTurnOptions {
+                cli,
+                prompt: &prompt,
+                model,
+                effort,
+                budget: run.options.budget,
+                spent_usd: spent,
+                spec: &self.spec,
+                proxy_server: self.proxy.as_deref(),
+                pricing: &pricing,
+                tool_env: &self.backend.env,
+                log_path: &log_path,
+                timeout: self.opts.timeout,
+            };
+            let result = if transport == ProviderTransportMode::Cli {
+                run_builder_turn_with_auth_and_rpc(
+                    &builder_opts,
+                    self.backend.inner.as_ref(),
+                    auth.as_ref(),
+                    None,
+                )
+                .await?
+            } else {
+                let (sink, mut rx) = build_rpc_event_sink(auth.as_ref(), self.proxy.as_deref());
+                let launcher = SandboxProcessLauncher;
+                let rpc_opts = RpcRuntimeOptions {
+                    transport,
+                    launcher: &launcher,
+                    event_sink: Some(sink),
+                };
+                let turn_fut = Box::pin(run_builder_turn_with_auth_and_rpc(
+                    &builder_opts,
+                    self.backend.inner.as_ref(),
+                    auth.as_ref(),
+                    Some(rpc_opts),
+                ));
+                let drain_fut = async {
+                    while let Some(line) = rx.recv().await {
+                        let _ = self.event(phase, &line);
+                    }
+                };
+                let (res, ()) = tokio::join!(turn_fut, drain_fut);
+                res?
+            };
             if result.launched {
                 self.record_turn_with_transcript(
                     &Turn {
@@ -3546,5 +3644,43 @@ mod reviewer_fallback_tests {
             ),
             vec![AgentCli::Codex, AgentCli::Claude]
         );
+    }
+
+    #[test]
+    fn rpc_event_sink_throttles_caps_redacts_and_skips_deltas() {
+        // 1. Throttling + secret redaction + ignoring AssistantDelta/Usage.
+        let (sink, mut rx) = build_rpc_event_sink_with_limits(
+            vec!["dummy-secret-0001".into()],
+            Duration::from_secs(60),
+            64,
+        );
+        sink(RpcTurnEvent::AssistantDelta("streaming text".into()));
+        sink(RpcTurnEvent::Usage(UsageMetrics::default()));
+        sink(RpcTurnEvent::Status(
+            "running with dummy-secret-0001".into(),
+        ));
+        // Second event within 60s throttle window must be dropped.
+        sink(RpcTurnEvent::ToolActivity {
+            tool: "Bash".into(),
+            detail: Some("cargo test".into()),
+        });
+        drop(sink);
+        let first = rx.try_recv().expect("first status event emitted");
+        assert_eq!(first, "[rpc] running with [redacted]");
+        assert!(rx.try_recv().is_err(), "throttled event must be dropped");
+
+        // 2. Per-turn cap bounds event count even without throttling.
+        let (sink, mut rx) = build_rpc_event_sink_with_limits(Vec::new(), Duration::ZERO, 3);
+        for idx in 0..10 {
+            sink(RpcTurnEvent::Status(format!("step {idx}")));
+        }
+        drop(sink);
+        let mut received = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            received.push(line);
+        }
+        assert_eq!(received.len(), 3);
+        assert_eq!(received[0], "[rpc] step 0");
+        assert_eq!(received[2], "[rpc] step 2");
     }
 }
