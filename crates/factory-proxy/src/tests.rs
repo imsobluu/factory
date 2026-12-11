@@ -726,3 +726,616 @@ async fn streaming_chat_completions_request_usage() {
     );
     p.shutdown().await;
 }
+
+#[test]
+fn validate_upstream_url_enforces_scheme_host_and_no_credentials() {
+    for valid in [
+        "http://127.0.0.1:8080",
+        "http://127.0.0.1:8080/api/v1/relay/codex/",
+        "http://localhost:9000/relay",
+        "http://[::1]:8080/relay",
+        "https://coordinator.example.com/api/v1/relay/claude",
+    ] {
+        let normalized = validate_upstream_url(valid).expect(valid);
+        assert!(!normalized.ends_with('/'), "{normalized}");
+    }
+    for invalid in [
+        "",
+        "   ",
+        "http://example.com/relay",
+        "http://192.168.1.5:8080/relay",
+        "http://localhost.evil.com/relay",
+        "http://127.0.0.1.evil.com/relay",
+        "http://127.0.0.2:8080/relay",
+        "https://user:pass@example.com/relay",
+        "https://user@example.com/relay",
+        "https://@example.com/relay",
+        "http://user:pass@127.0.0.1:8080/relay",
+        "ftp://127.0.0.1:8080/relay",
+        "file:///etc/passwd",
+        "https://example.com/relay?key=secret",
+        "https://example.com/relay#frag",
+        "https://example.com/relay\nX-Inject: 1",
+    ] {
+        assert!(
+            matches!(
+                validate_upstream_url(invalid),
+                Err(ProxyError::InvalidUpstream(_))
+            ),
+            "expected InvalidUpstream for {invalid:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn open_session_with_upstream_routes_to_mock_relay_with_lease_token_and_budget() {
+    let default_seen = Seen::default();
+    let default_upstream = mock_upstream(default_seen.clone()).await;
+    let relay_seen = Seen::default();
+    let relay_base = format!(
+        "{}/api/v1/relay/codex",
+        mock_upstream(relay_seen.clone()).await
+    );
+    let (proxy, _) = start(&default_upstream, Some(0.5)).await;
+
+    // Invalid upstream overrides fail closed.
+    assert!(matches!(
+        proxy.open_session_with_upstream(
+            Provider::OpenAi,
+            "acct-bad",
+            "fpl_unused".into(),
+            Some("http://evil.example.com/relay".into()),
+            false,
+        ),
+        Err(ProxyError::InvalidUpstream(_))
+    ));
+
+    let lease_token = "fpl_11111111-2222-3333-4444-555555555555";
+    let session = proxy
+        .open_session_with_upstream(
+            Provider::OpenAi,
+            "coord-acct-1",
+            lease_token.into(),
+            Some(format!("{relay_base}/")),
+            false,
+        )
+        .expect("valid relay session");
+    assert_eq!(session.upstream_override(), Some(relay_base.as_str()));
+
+    let env = session.sandbox_env_overrides();
+    assert!(!env.contains_key("FACTORY_MCP_URL"));
+    assert!(
+        !env.values()
+            .any(|v| v.contains(lease_token) || v.contains("/api/v1/relay")),
+        "sandbox env must never expose lease token or relay URL"
+    );
+
+    let client = reqwest::Client::new();
+    // Non-allowlisted endpoint is still blocked before hitting the relay.
+    let blocked = client
+        .post(url(&proxy, "/openai/v1/files"))
+        .bearer_auth(&env["OPENAI_API_KEY"])
+        .body("{}")
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    assert!(relay_seen.0.lock().expect("lock").is_empty());
+
+    // Allowed inference request goes to `{relay_base}/v1/chat/completions?foo=1` with lease token.
+    let ok = client
+        .post(format!("{}/chat/completions?foo=1", env["OPENAI_BASE_URL"]))
+        .bearer_auth(&env["OPENAI_API_KEY"])
+        .json(&json!({"model": "gpt-5-mini", "messages": []}))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    assert!(
+        default_seen.0.lock().expect("lock").is_empty(),
+        "default upstream must not be contacted when session overrides upstream"
+    );
+    let recorded = relay_seen.0.lock().expect("lock").clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].0,
+        "/api/v1/relay/codex/v1/chat/completions?foo=1"
+    );
+    assert_eq!(
+        recorded[0].1[header::AUTHORIZATION],
+        format!("Bearer {lease_token}").as_str()
+    );
+    assert!(
+        !format!("{:?}", recorded[0].1).contains(&env["OPENAI_API_KEY"]),
+        "sandbox nonce must not leak to relay"
+    );
+
+    // Budget metering still enforces the $0.50 cap on the overridden session.
+    assert!(session.usage().cost_usd >= 0.5);
+    let over_budget = client
+        .post(format!("{}/chat/completions", env["OPENAI_BASE_URL"]))
+        .bearer_auth(&env["OPENAI_API_KEY"])
+        .json(&json!({"model": "gpt-5-mini", "messages": []}))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(over_budget.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(relay_seen.0.lock().expect("lock").len(), 1);
+
+    // Anthropic session override injects x-api-key lease token as well.
+    let claude_seen = Seen::default();
+    let claude_relay = format!(
+        "{}/api/v1/relay/claude",
+        mock_upstream(claude_seen.clone()).await
+    );
+    let (claude_proxy, _) = start(&default_upstream, None).await;
+    let claude_session = claude_proxy
+        .open_session_with_upstream(
+            Provider::Anthropic,
+            "coord-claude-1",
+            lease_token.into(),
+            Some(claude_relay),
+            true,
+        )
+        .expect("valid claude relay session");
+    let claude_env = claude_session.sandbox_env_overrides();
+    let claude_resp = client
+        .post(format!("{}/v1/messages", claude_env["ANTHROPIC_BASE_URL"]))
+        .header("x-api-key", &claude_env["ANTHROPIC_API_KEY"])
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({"model": "claude-opus-5-5", "messages": []}))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(claude_resp.status(), StatusCode::OK);
+    let claude_recorded = claude_seen.0.lock().expect("lock").clone();
+    assert_eq!(claude_recorded.len(), 1);
+    assert_eq!(claude_recorded[0].0, "/api/v1/relay/claude/v1/messages");
+    assert_eq!(claude_recorded[0].1["x-api-key"], lease_token);
+
+    claude_proxy.shutdown().await;
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn relay_provider_request_enforces_allowlist_strips_auth_blocks_redirects_and_streams_sse() {
+    use factory_core::AgentCli;
+
+    let seen = Seen::default();
+    let thief = Seen::default();
+    let thief_url = mock_upstream(thief.clone()).await;
+
+    // Mock upstream that echoes headers/cookies check, sets ratelimit + set-cookie, and streams SSE
+    // incrementally using a channel to verify non-buffering streaming.
+    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let chunk_rx = Arc::new(tokio::sync::Mutex::new(Some(chunk_rx)));
+    let seen_for_app = seen.clone();
+    let upstream_url = serve_mock(Router::new().fallback(any(
+        move |uri: Uri, headers: HeaderMap, body: Bytes| {
+            let seen = seen_for_app.clone();
+            let chunk_rx = chunk_rx.clone();
+            let thief_url = thief_url.clone();
+            async move {
+                seen.0
+                    .lock()
+                    .expect("lock")
+                    .push((uri.to_string(), headers.clone(), body));
+                let mode = headers
+                    .get("x-test-mode")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if mode == "redirect" {
+                    return (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(header::LOCATION, format!("{thief_url}/steal"))],
+                    )
+                        .into_response();
+                }
+                if mode == "sse-stream" {
+                    let rx = chunk_rx
+                        .lock()
+                        .await
+                        .take()
+                        .expect("single stream test consumer");
+                    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                        let item = rx.recv().await?;
+                        Some((item, rx))
+                    });
+                    return (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE.as_str(), "text/event-stream"),
+                            ("x-ratelimit-remaining-requests", "42"),
+                            ("anthropic-ratelimit-tokens-remaining", "9000"),
+                            ("retry-after", "3"),
+                            ("set-cookie", "session=secret-cookie"),
+                        ],
+                        axum::body::Body::from_stream(stream),
+                    )
+                        .into_response();
+                }
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE.as_str(), "application/json"),
+                        ("x-ratelimit-remaining-requests", "9"),
+                        ("retry-after", "2"),
+                        ("set-cookie", "leak=nope"),
+                    ],
+                    r#"{"ok":true}"#,
+                )
+                    .into_response()
+            }
+        },
+    )))
+    .await;
+
+    let client = build_relay_client().expect("relay client");
+
+    // Verify Debug redacts api_key.
+    let target_codex = RelayTarget {
+        provider: AgentCli::Codex,
+        api_key: REAL_OPENAI.into(),
+        custom_base_url: Some(upstream_url.clone()),
+    };
+    let debug = format!("{target_codex:?}");
+    assert!(debug.contains("[REDACTED]") && !debug.contains(REAL_OPENAI));
+
+    // 1. Disallowed endpoints and path traversals are rejected before reaching upstream.
+    for (provider, method, path, expected) in [
+        (
+            AgentCli::Codex,
+            axum::http::Method::POST,
+            "v1/files",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            AgentCli::Codex,
+            axum::http::Method::DELETE,
+            "v1/responses",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            AgentCli::Claude,
+            axum::http::Method::POST,
+            "v1/messages/batches",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            AgentCli::Antigravity,
+            axum::http::Method::POST,
+            "v1beta/files",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            AgentCli::Antigravity,
+            axum::http::Method::DELETE,
+            "v1beta/models/gemini-2.5-pro",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            AgentCli::Antigravity,
+            axum::http::Method::POST,
+            "v1beta/models/gemini-2.5-pro/permissions:create",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            AgentCli::Codex,
+            axum::http::Method::GET,
+            "v1/../admin",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            AgentCli::Antigravity,
+            axum::http::Method::GET,
+            "v1beta/models/%2e%2e/files",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let t = RelayTarget {
+            provider,
+            api_key: REAL_OPENAI.into(),
+            custom_base_url: Some(upstream_url.clone()),
+        };
+        let resp = relay_provider_request(
+            &client,
+            &t,
+            method,
+            path,
+            None,
+            &HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), expected, "{provider:?} {path}");
+    }
+    assert!(
+        seen.0.lock().expect("lock").is_empty(),
+        "rejected requests must never reach upstream"
+    );
+
+    // 2. Auth/cookie/host/connection-nominated hop headers are stripped and real key injected.
+    let mut dirty = HeaderMap::new();
+    dirty.insert(
+        header::AUTHORIZATION,
+        "Bearer fpl_worker_lease".parse().unwrap(),
+    );
+    dirty.insert("x-api-key", "fpl_worker_lease".parse().unwrap());
+    dirty.insert("x-goog-api-key", "fpl_worker_lease".parse().unwrap());
+    dirty.insert(header::COOKIE, "sid=bad".parse().unwrap());
+    dirty.insert(header::HOST, "evil.host".parse().unwrap());
+    dirty.insert(header::CONNECTION, "x-hop-secret".parse().unwrap());
+    dirty.insert("x-hop-secret", "drop-me".parse().unwrap());
+    dirty.insert("x-custom-ok", "keep-me".parse().unwrap());
+
+    for (provider, api_key, method, path, query, expected_hdr, expected_val) in [
+        (
+            AgentCli::Codex,
+            REAL_OPENAI,
+            axum::http::Method::POST,
+            "v1/responses",
+            Some("a=1"),
+            header::AUTHORIZATION.as_str(),
+            format!("Bearer {REAL_OPENAI}"),
+        ),
+        (
+            AgentCli::Claude,
+            REAL_ANTHROPIC,
+            axum::http::Method::POST,
+            "v1/messages",
+            None,
+            "x-api-key",
+            REAL_ANTHROPIC.to_owned(),
+        ),
+        (
+            AgentCli::Antigravity,
+            "AIza-real-gemini-key",
+            axum::http::Method::POST,
+            "v1beta/models/gemini-2.5-pro:generateContent",
+            Some("alt=sse"),
+            "x-goog-api-key",
+            "AIza-real-gemini-key".to_owned(),
+        ),
+    ] {
+        let t = RelayTarget {
+            provider,
+            api_key: api_key.into(),
+            custom_base_url: Some(upstream_url.clone()),
+        };
+        let resp = relay_provider_request(
+            &client,
+            &t,
+            method,
+            path,
+            query,
+            &dirty,
+            Bytes::from_static(b"{}"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{provider:?}");
+        assert_eq!(resp.headers()["x-ratelimit-remaining-requests"], "9");
+        assert_eq!(resp.headers()["retry-after"], "2");
+        assert!(resp.headers().get("set-cookie").is_none());
+
+        let last = seen.0.lock().expect("lock").last().cloned().expect("seen");
+        assert_eq!(last.1[expected_hdr], expected_val.as_str());
+        assert_eq!(last.1["x-custom-ok"], "keep-me");
+        assert!(last.1.get(header::COOKIE).is_none());
+        assert!(last.1.get("x-hop-secret").is_none());
+        assert!(
+            !format!("{:?}", last.1).contains("fpl_worker_lease"),
+            "incoming worker lease token must never leak upstream"
+        );
+        if provider == AgentCli::Claude {
+            assert_eq!(last.1["anthropic-version"], DEFAULT_ANTHROPIC_VERSION);
+        }
+    }
+
+    // 3. Upstream redirects are never followed.
+    let mut redir_headers = HeaderMap::new();
+    redir_headers.insert("x-test-mode", "redirect".parse().unwrap());
+    let redir_resp = relay_provider_request(
+        &client,
+        &target_codex,
+        axum::http::Method::POST,
+        "v1/chat/completions",
+        None,
+        &redir_headers,
+        Bytes::from_static(b"{}"),
+    )
+    .await;
+    assert_eq!(redir_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert!(
+        thief.0.lock().expect("lock").is_empty(),
+        "real key leaked via redirect"
+    );
+
+    // 4. SSE responses stream incrementally without waiting for stream completion.
+    let mut sse_headers = HeaderMap::new();
+    sse_headers.insert("x-test-mode", "sse-stream".parse().unwrap());
+    chunk_tx
+        .send(Ok(Bytes::from_static(b"data: {\"chunk\":1}\n\n")))
+        .await
+        .expect("send chunk 1");
+    let sse_resp = relay_provider_request(
+        &client,
+        &target_codex,
+        axum::http::Method::POST,
+        "v1/responses",
+        None,
+        &sse_headers,
+        Bytes::from_static(b"{}"),
+    )
+    .await;
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert_eq!(
+        sse_resp.headers()[header::CONTENT_TYPE],
+        "text/event-stream"
+    );
+    assert_eq!(sse_resp.headers()["x-ratelimit-remaining-requests"], "42");
+    assert_eq!(
+        sse_resp.headers()["anthropic-ratelimit-tokens-remaining"],
+        "9000"
+    );
+    assert_eq!(sse_resp.headers()["retry-after"], "3");
+    assert!(sse_resp.headers().get("set-cookie").is_none());
+
+    let mut data_stream = sse_resp.into_body().into_data_stream();
+    use futures_util::StreamExt;
+    let first = tokio::time::timeout(Duration::from_secs(2), data_stream.next())
+        .await
+        .expect("chunk 1 arrived without buffering entire stream")
+        .expect("some")
+        .expect("ok");
+    assert_eq!(first, Bytes::from_static(b"data: {\"chunk\":1}\n\n"));
+
+    chunk_tx
+        .send(Ok(Bytes::from_static(b"data: [DONE]\n\n")))
+        .await
+        .expect("send chunk 2");
+    drop(chunk_tx);
+    let second = tokio::time::timeout(Duration::from_secs(2), data_stream.next())
+        .await
+        .expect("chunk 2")
+        .expect("some")
+        .expect("ok");
+    assert_eq!(second, Bytes::from_static(b"data: [DONE]\n\n"));
+}
+
+#[tokio::test]
+async fn validate_provider_api_key_checks_all_providers_and_redacts_secrets_on_error() {
+    use factory_core::AgentCli;
+
+    let thief = Seen::default();
+    let thief_url = mock_upstream(thief.clone()).await;
+    let seen = Seen::default();
+    let seen_for_app = seen.clone();
+    let mock_url = serve_mock(
+        Router::new().fallback(any(move |uri: Uri, headers: HeaderMap| {
+            let seen = seen_for_app.clone();
+            let thief_url = thief_url.clone();
+            async move {
+                seen.0
+                    .lock()
+                    .expect("lock")
+                    .push((uri.to_string(), headers.clone(), Bytes::new()));
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                let x_api = headers
+                    .get("x-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                let goog = headers
+                    .get("x-goog-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if auth.contains("redirect") {
+                    return (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(header::LOCATION, format!("{thief_url}/steal"))],
+                    )
+                        .into_response();
+                }
+                if auth == format!("Bearer {REAL_OPENAI}") && uri.path() == "/v1/models" {
+                    return (StatusCode::OK, axum::Json(json!({"data": []}))).into_response();
+                }
+                if x_api == REAL_ANTHROPIC
+                    && headers
+                        .get("anthropic-version")
+                        .and_then(|v| v.to_str().ok())
+                        == Some(DEFAULT_ANTHROPIC_VERSION)
+                    && uri.path() == "/v1/models"
+                {
+                    return (StatusCode::OK, axum::Json(json!({"data": []}))).into_response();
+                }
+                if goog == "AIza-valid-gemini" && uri.path() == "/v1beta/models" {
+                    return (StatusCode::OK, axum::Json(json!({"models": []}))).into_response();
+                }
+                // Deliberately echo the provided secret back in the upstream error body to verify
+                // redaction.
+                let echoed = if !auth.is_empty() {
+                    auth.trim_start_matches("Bearer ")
+                } else if !x_api.is_empty() {
+                    x_api
+                } else {
+                    goog
+                };
+                (
+                    StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({
+                        "error": {"message": format!("invalid api key: {echoed}")}
+                    })),
+                )
+                    .into_response()
+            }
+        })),
+    )
+    .await;
+
+    let client = build_relay_client().expect("relay client");
+
+    assert_eq!(
+        validate_provider_api_key(&client, AgentCli::Codex, REAL_OPENAI, Some(&mock_url))
+            .await
+            .expect("openai ok"),
+        Some("Valid OpenAI API key".into())
+    );
+    assert_eq!(
+        validate_provider_api_key(&client, AgentCli::Claude, REAL_ANTHROPIC, Some(&mock_url))
+            .await
+            .expect("anthropic ok"),
+        Some("Valid Anthropic API key".into())
+    );
+    assert_eq!(
+        validate_provider_api_key(
+            &client,
+            AgentCli::Antigravity,
+            "AIza-valid-gemini",
+            Some(&mock_url)
+        )
+        .await
+        .expect("gemini ok"),
+        Some("Valid Gemini API key".into())
+    );
+
+    // 401 error never contains the raw secret even when echoed by upstream.
+    let bad_secret = "sk-secret-must-never-appear-in-error";
+    let err = validate_provider_api_key(&client, AgentCli::Codex, bad_secret, Some(&mock_url))
+        .await
+        .expect_err("expected 401");
+    assert!(err.contains("401"), "{err}");
+    assert!(err.contains("[REDACTED]"), "{err}");
+    assert!(!err.contains(bad_secret), "raw secret leaked: {err}");
+
+    // Redirects are refused and never followed.
+    let redir_secret = "sk-redirect-secret";
+    let redir_err =
+        validate_provider_api_key(&client, AgentCli::Codex, redir_secret, Some(&mock_url))
+            .await
+            .expect_err("expected redirect error");
+    assert!(redir_err.contains("307"), "{redir_err}");
+    assert!(!redir_err.contains(redir_secret));
+    assert!(thief.0.lock().expect("lock").is_empty());
+
+    // Empty key and invalid custom base URL fail cleanly before any request.
+    let before = seen.0.lock().expect("lock").len();
+    assert!(
+        validate_provider_api_key(&client, AgentCli::Codex, "   ", Some(&mock_url))
+            .await
+            .is_err()
+    );
+    assert!(
+        validate_provider_api_key(
+            &client,
+            AgentCli::Codex,
+            REAL_OPENAI,
+            Some("http://evil.example.com")
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(seen.0.lock().expect("lock").len(), before);
+}

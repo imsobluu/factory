@@ -45,6 +45,8 @@ pub enum ProxyError {
     Bind(#[from] std::io::Error),
     #[error("building upstream client: {0}")]
     Client(#[from] reqwest::Error),
+    #[error("invalid upstream URL: {0}")]
+    InvalidUpstream(String),
     #[error(transparent)]
     Scope(#[from] crate::mcp::ScopeError),
 }
@@ -128,6 +130,7 @@ struct SessionState {
     provider: Provider,
     allow_mcp: bool,
     api_key: String,
+    upstream_override: Option<String>,
     meter: Mutex<Ledger>,
     quota_limited: AtomicBool,
 }
@@ -323,7 +326,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         && std::hint::black_box(a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y))) == 0
 }
 
-fn error(status: StatusCode, kind: &str, message: &str) -> Response {
+pub(crate) fn error(status: StatusCode, kind: &str, message: &str) -> Response {
     (
         status,
         Json(json!({"error": {"type": kind, "message": message}})),
@@ -344,7 +347,7 @@ const HOP_BY_HOP: &[&str] = &[
     "content-length",
 ];
 
-fn forwardable(name: &HeaderName) -> bool {
+pub(crate) fn forwardable(name: &HeaderName) -> bool {
     !HOP_BY_HOP.contains(&name.as_str())
 }
 
@@ -444,7 +447,7 @@ impl Drop for SseMeter {
 
 /// Exact upstream endpoints the host key may be attached to. Everything else (files, batches,
 /// fine-tuning, admin, deletes) is refused before credentials are added.
-fn allowed_endpoint(provider: Provider, method: &Method, path: &str) -> bool {
+pub(crate) fn allowed_endpoint(provider: Provider, method: &Method, path: &str) -> bool {
     let post = *method == Method::POST;
     let get = *method == Method::GET;
     match provider {
@@ -505,10 +508,16 @@ async fn forward(
             &state.anthropic_api_key,
         ),
     };
-    let key = match &session {
-        Some(session) if session.provider == provider => Some(&session.api_key),
-        Some(_) => None,
-        None => key.as_ref(),
+    let (upstream, key) = match &session {
+        Some(session) if session.provider == provider => (
+            session
+                .upstream_override
+                .as_deref()
+                .unwrap_or(upstream.as_str()),
+            Some(&session.api_key),
+        ),
+        Some(_) => (upstream.as_str(), None),
+        None => (upstream.as_str(), key.as_ref()),
     };
     let Some(key) = key else {
         return error(
@@ -557,7 +566,7 @@ async fn forward(
         if forwardable(name)
             && !matches!(
                 n,
-                "authorization" | "x-api-key" | "accept-encoding" | "cookie"
+                "authorization" | "x-api-key" | "x-goog-api-key" | "accept-encoding" | "cookie"
             )
         {
             out_headers.append(name.clone(), value.clone());
@@ -767,6 +776,10 @@ impl ProxySession {
         env
     }
 
+    pub fn upstream_override(&self) -> Option<&str> {
+        self.state.upstream_override.as_deref()
+    }
+
     pub fn quota_limited(&self) -> bool {
         self.state.quota_limited.load(Ordering::Relaxed)
     }
@@ -909,12 +922,42 @@ impl ProxyServer {
         ))
     }
 
+    /// Open a session backed by explicit credentials and an optional validated upstream base URL
+    /// override (e.g. a Coordinator relay URL with a short-lived `fpl_<uuid>` lease token).
+    pub fn open_session_with_upstream(
+        &self,
+        provider: Provider,
+        account_id: impl Into<String>,
+        api_key: String,
+        upstream_override: Option<String>,
+        allow_mcp: bool,
+    ) -> Result<ProxySession, ProxyError> {
+        let upstream_override = match upstream_override {
+            Some(url) => Some(crate::relay::validate_upstream_url(&url)?),
+            None => None,
+        };
+        let account_id = account_id.into();
+        let account_id = (!account_id.is_empty()).then_some(account_id);
+        Ok(self.session_with_upstream(provider, api_key, allow_mcp, account_id, upstream_override))
+    }
+
     pub(crate) fn session(
         &self,
         provider: Provider,
         api_key: String,
         allow_mcp: bool,
         account_id: Option<String>,
+    ) -> ProxySession {
+        self.session_with_upstream(provider, api_key, allow_mcp, account_id, None)
+    }
+
+    fn session_with_upstream(
+        &self,
+        provider: Provider,
+        api_key: String,
+        allow_mcp: bool,
+        account_id: Option<String>,
+        upstream_override: Option<String>,
     ) -> ProxySession {
         let handle = ProxyHandle {
             listen_addr: self.handle.listen_addr,
@@ -925,6 +968,7 @@ impl ProxyServer {
             provider,
             allow_mcp,
             api_key,
+            upstream_override,
             meter: Mutex::default(),
             quota_limited: AtomicBool::new(false),
         });
