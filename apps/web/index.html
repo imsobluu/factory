@@ -4,6 +4,23 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Factory — Proof Packet Inspector</title>
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem('factory_theme');
+          var resolved =
+            pref === 'light'
+              ? 'light'
+              : pref === 'system' &&
+                  window.matchMedia &&
+                  window.matchMedia('(prefers-color-scheme: light)').matches
+                ? 'light'
+                : 'dark';
+          document.documentElement.dataset.theme = resolved;
+          document.documentElement.style.colorScheme = resolved;
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

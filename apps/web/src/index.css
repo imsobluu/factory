@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(:not([data-theme="light"], [data-theme="light"] *)));
 @custom-variant light (&:where([data-theme="light"], [data-theme="light"] *));
 
 /* ──────────────────────────────────────────────────────────────────────────
@@ -33,10 +34,12 @@
   --sidebar-content-inset: 0.5rem;
   --sidebar-row-content-inset: 0.625rem;
   --sidebar-control-gap: 0.5rem;
+  --workspace-titlebar-control-size: 1.75rem;
   /* Center the 1rem toggle glyph on the sidebar's 1.5rem icon column (Search and footer). */
-  --workspace-controls-left-inset: calc(var(--sidebar-content-inset) + 0.5rem - (1.75rem - 1rem) / 2);
+  --workspace-controls-left-inset: calc(
+    var(--sidebar-content-inset) + 0.5rem - (var(--workspace-titlebar-control-size) - 1rem) / 2
+  );
   --workspace-controls-left: var(--workspace-controls-left-inset);
-  --workspace-titlebar-content-left: calc(var(--workspace-controls-left) + 1.75rem + 0.5rem);
 
   /* Hairlines */
   --border-subtle: rgba(255, 255, 255, 0.06);
@@ -79,7 +82,13 @@
   --radius-md: 6px;
   --radius-lg: 8px;
   --topbar-height: 52px;
-  --traffic-light-inset: 78px;
+  --traffic-light-inset: 90px;
+
+  /* Glass & surface texture */
+  --glass-blur: 16px;
+  --glass-saturation: 1.08;
+  --surface-grain: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.035'/%3E%3C/svg%3E");
+  --surface-grain-size: 256px 256px;
 
   --factory-font-sans: -apple-system, BlinkMacSystemFont, "Inter Variable", "Inter", "Segoe UI", system-ui, sans-serif;
   --factory-font-mono: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
@@ -94,10 +103,21 @@
   --shadow-composer: none;
   --chat-content-max-width: 46rem;
 
-  /* Scrollbar (T3 Code dark) */
-  --scrollbar-track-color: rgb(255 255 255 / 24%);
+  /* Scrollbar (T3 Code dark: >= 3:1 WCAG 1.4.11 contrast on #000) */
+  --app-scrollbar-width: 6px;
+  --scrollbar-track-color: rgb(255 255 255 / 36%);
   --scrollbar-thumb: rgb(255 255 255 / 36%);
   --scrollbar-thumb-hover: rgb(255 255 255 / 45%);
+}
+
+/* Recompute titlebar content inset whenever a shell overrides --workspace-controls-left
+   (e.g. macOS desktop traffic lights), while still resolving on :root for standalone SSR. */
+:root,
+[data-workspace-shell],
+[style*="--workspace-controls-left"] {
+  --workspace-titlebar-content-left: calc(
+    var(--workspace-controls-left) + var(--workspace-titlebar-control-size, 1.75rem) + 0.5rem
+  );
 }
 
 /* T3 Code light theme tokens (adapted from pingdotgg/t3code, MIT) */
@@ -108,20 +128,23 @@
   --bg-sidebar: #fafafa;
   --bg-surface: #ffffff;
   --bg-elevated: #f4f4f5;
-  --bg-hover: rgb(0 0 0 / 4%);
-  --bg-active: rgb(0 0 0 / 6.5%);
-  --bg-input: rgb(0 0 0 / 2.5%);
+  --bg-hover: rgb(15 23 42 / 4.5%);
+  --bg-active: rgb(15 23 42 / 9%);
+  --bg-input: rgb(15 23 42 / 3.5%);
   --bg-overlay: rgb(0 0 0 / 28%);
 
   /* T3 Code sidebar hierarchy ([data-app-sidebar] light) */
   --sidebar-fg: #18181b;
   --sidebar-muted: #71717a;
   --sidebar-icon-color: color-mix(in srgb, var(--sidebar-muted) 85%, var(--bg-sidebar));
-  --sidebar-row-hover: rgb(0 0 0 / 3.5%);
-  --sidebar-row-active: #ffffff;
-  --sidebar-row-selected: #ffffff;
+  --sidebar-row-hover: rgb(15 23 42 / 4.5%);
+  --sidebar-row-active: rgb(15 23 42 / 8.5%);
+  --sidebar-row-selected: rgb(15 23 42 / 6.5%);
   --sidebar-border: #e4e4e7;
   --secondary-label: #71717a;
+
+  --glass-blur: 12px;
+  --glass-saturation: 1.14;
 
   --border-subtle: rgb(0 0 0 / 7%);
   --border-default: #e4e4e7;
@@ -209,6 +232,12 @@
 
   --font-sans: var(--factory-font-sans);
   --font-mono: var(--factory-font-mono);
+
+  /* Motion & duty-cycled status animations (T3 Code parity) */
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --animate-skeleton: skeleton 2.4s infinite;
+  --animate-status-pulse: status-pulse 2s infinite;
+  --animate-status-ping: status-ping 2s infinite;
 }
 
 /* ── Base ─────────────────────────────────────────────────────────────── */
@@ -223,7 +252,7 @@
     background: var(--bg-canvas);
     color: var(--text-primary);
     font-family: var(--factory-font-sans);
-    font-size: 14px;
+    font-size: 16px;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
@@ -233,7 +262,15 @@
     margin: 0;
     overflow: hidden;
     background: var(--bg-canvas);
+    background-image: var(--surface-grain);
+    background-repeat: repeat;
+    background-size: var(--surface-grain-size);
     color: var(--text-primary);
+  }
+
+  /* Lighter default Lucide stroke weight in the base layer so stroke-* utilities still win. */
+  :where(svg.lucide[stroke-width="2"]) {
+    stroke-width: 1.75;
   }
 
   ::selection {
@@ -269,50 +306,54 @@
     font-family: var(--factory-font-mono);
   }
 
-  /* Keyboard focus only: quiet two-tone ring. */
+  /* Keyboard focus only: inset ring stays inside overflow-hidden/scrollport edges and preserves border-radius. */
   :focus {
     outline: none;
   }
 
   :focus-visible {
     outline: 2px solid var(--focus-ring);
-    outline-offset: 1px;
-    border-radius: var(--radius-sm);
+    outline-offset: -2px;
   }
 
-  input:focus-visible,
-  textarea:focus-visible,
-  select:focus-visible {
-    outline-offset: 0;
-  }
-
-  /* Slim, unobtrusive scrollbars (T3 Code proportions) */
+  /* Slim, unobtrusive scrollbars (T3 Code proportions).
+     Keep parent scrollbar styles off iframe owners to avoid WebKit resize loops (webkit.org/b/324485). */
   * {
     scrollbar-width: thin;
-    scrollbar-color: var(--scrollbar-track-color) transparent;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
   }
 
-  *::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
+  :where(:not(iframe))::-webkit-scrollbar {
+    width: var(--app-scrollbar-width);
+    height: var(--app-scrollbar-width);
   }
 
-  *::-webkit-scrollbar-track {
+  :where(:not(iframe))::-webkit-scrollbar-track {
     background: transparent;
   }
 
-  *::-webkit-scrollbar-thumb {
+  :where(:not(iframe))::-webkit-scrollbar-thumb {
     background-color: var(--scrollbar-thumb);
     border-radius: 999px;
   }
 
-  *::-webkit-scrollbar-thumb:hover {
+  :where(:not(iframe))::-webkit-scrollbar-thumb:hover {
     background-color: var(--scrollbar-thumb-hover);
   }
 
-  *::-webkit-scrollbar-corner {
+  :where(:not(iframe))::-webkit-scrollbar-corner {
     background: transparent;
   }
+}
+
+/* Suppress all transitions during theme switches so surfaces snap cleanly without flashing. */
+.no-transitions,
+.no-transitions *,
+.no-transitions *::before,
+.no-transitions *::after {
+  transition: none !important;
+  transition-duration: 0s !important;
+  animation-duration: 0s !important;
 }
 
 /* ── Tauri desktop drag regions ───────────────────────────────────────── */
@@ -332,10 +373,13 @@
 .resizable-pane {
   position: relative;
   width: var(--pane-width);
+  transition: width 200ms var(--ease-drawer);
 }
 
 .resizable-pane[aria-hidden="true"] {
   width: 0;
+  overflow: hidden;
+  pointer-events: none;
 }
 
 .resizable-pane:has(> .pane-resize-handle[data-dragging]) {
@@ -373,6 +417,12 @@
   left: auto;
 }
 
+.pane-resize-handle[data-no-seam]:not([data-no-seam="false"]):not(:hover, [data-dragging], :focus-visible)::after,
+.resizable-pane[data-no-seam]:not([data-no-seam="false"])
+  > .pane-resize-handle:not(:hover, [data-dragging], :focus-visible)::after {
+  background: transparent;
+}
+
 .pane-resize-handle:is(:hover, [data-dragging])::after {
   background: var(--border-strong);
 }
@@ -400,35 +450,203 @@
   border: 1px solid var(--border-subtle);
 }
 
+@utility workspace-titlebar-inset {
+  padding-left: calc(
+    var(--workspace-controls-left) + var(--workspace-titlebar-control-size, 1.75rem) + 0.5rem
+  );
+}
+
+@utility surface-grain {
+  background-image: var(--surface-grain);
+  background-repeat: repeat;
+  background-size: var(--surface-grain-size);
+}
+
 @utility surface-glass {
   background: color-mix(in srgb, var(--bg-surface) 90%, transparent);
-  backdrop-filter: blur(16px) saturate(1.08);
+  -webkit-backdrop-filter: blur(var(--glass-blur, 16px)) saturate(var(--glass-saturation, 1.08));
+  backdrop-filter: blur(var(--glass-blur, 16px)) saturate(var(--glass-saturation, 1.08));
+
+  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+    background: var(--bg-surface) !important;
+  }
+}
+
+@utility dialog-glass {
+  background: color-mix(in srgb, var(--bg-canvas) 82%, transparent);
+  -webkit-backdrop-filter: blur(12px) saturate(1.14);
+  backdrop-filter: blur(12px) saturate(1.14);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow:
+    inset 0 1px rgb(255 255 255 / 4%),
+    0 24px 72px -20px rgb(0 0 0 / 90%);
+
+  @variant light {
+    background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+    border-color: rgb(15 23 42 / 10%);
+    box-shadow:
+      inset 0 1px rgb(255 255 255 / 70%),
+      0 24px 64px -24px rgb(0 0 0 / 28%);
+  }
+
+  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+    background: var(--bg-surface) !important;
+  }
+}
+
+@utility dialog-backdrop {
+  background: color-mix(in srgb, var(--bg-canvas) 64%, transparent);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+
+  @variant light {
+    background: color-mix(in srgb, var(--bg-canvas) 60%, transparent);
+  }
 }
 
 @utility dropdown-glass {
   background: color-mix(in srgb, var(--bg-surface) 84%, transparent);
-  backdrop-filter: blur(16px) saturate(1.08);
+  -webkit-backdrop-filter: blur(var(--glass-blur, 16px)) saturate(var(--glass-saturation, 1.08));
+  backdrop-filter: blur(var(--glass-blur, 16px)) saturate(var(--glass-saturation, 1.08));
   border: 1px solid var(--sidebar-border);
+
+  @variant light {
+    background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+    border-color: rgb(15 23 42 / 10%);
+    box-shadow:
+      0 14px 36px -16px rgb(15 23 42 / 22%),
+      0 2px 8px -2px rgb(15 23 42 / 8%);
+  }
+
+  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+    background: var(--bg-surface) !important;
+  }
 }
 
+/* Dynamic scroll-edge fade: never clips resting rows or fades scrollbar thumbs.
+   Activated only when the scroll container sets data-scroll-fade="top" | "bottom" | "both". */
 @utility sidebar-scroll-fade {
-  mask-image: linear-gradient(
-    to bottom,
-    transparent 0,
-    #000 0.75rem,
-    #000 calc(100% - 0.75rem),
-    transparent 100%
-  );
-  -webkit-mask-image: linear-gradient(
-    to bottom,
-    transparent 0,
-    #000 0.75rem,
-    #000 calc(100% - 0.75rem),
-    transparent 100%
-  );
+  --scroll-fade-size: 1.25rem;
+}
+
+:is(.sidebar-scroll-fade, [data-scroll-fade])[data-scroll-fade="top"],
+:is(.sidebar-scroll-fade, [data-scroll-fade])[data-scroll-fade="bottom"],
+:is(.sidebar-scroll-fade, [data-scroll-fade])[data-scroll-fade="both"] {
+  --scroll-fade-size: 1.25rem;
+  -webkit-mask-position: left, right;
+  mask-position: left, right;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-size:
+    calc(100% - var(--app-scrollbar-width, 6px)) 100%,
+    var(--app-scrollbar-width, 6px) 100%;
+  mask-size:
+    calc(100% - var(--app-scrollbar-width, 6px)) 100%,
+    var(--app-scrollbar-width, 6px) 100%;
+}
+
+:is(.sidebar-scroll-fade, [data-scroll-fade])[data-scroll-fade="top"] {
+  -webkit-mask-image:
+    linear-gradient(
+      to bottom,
+      transparent 0,
+      rgb(0 0 0 / 12%) calc(var(--scroll-fade-size) * 0.14),
+      rgb(0 0 0 / 34%) calc(var(--scroll-fade-size) * 0.32),
+      rgb(0 0 0 / 64%) calc(var(--scroll-fade-size) * 0.56),
+      rgb(0 0 0 / 88%) calc(var(--scroll-fade-size) * 0.8),
+      black var(--scroll-fade-size),
+      black 100%
+    ),
+    linear-gradient(black, black);
+  mask-image:
+    linear-gradient(
+      to bottom,
+      transparent 0,
+      rgb(0 0 0 / 12%) calc(var(--scroll-fade-size) * 0.14),
+      rgb(0 0 0 / 34%) calc(var(--scroll-fade-size) * 0.32),
+      rgb(0 0 0 / 64%) calc(var(--scroll-fade-size) * 0.56),
+      rgb(0 0 0 / 88%) calc(var(--scroll-fade-size) * 0.8),
+      black var(--scroll-fade-size),
+      black 100%
+    ),
+    linear-gradient(black, black);
+}
+
+:is(.sidebar-scroll-fade, [data-scroll-fade])[data-scroll-fade="bottom"] {
+  -webkit-mask-image:
+    linear-gradient(
+      to top,
+      transparent 0,
+      rgb(0 0 0 / 12%) calc(var(--scroll-fade-size) * 0.14),
+      rgb(0 0 0 / 34%) calc(var(--scroll-fade-size) * 0.32),
+      rgb(0 0 0 / 64%) calc(var(--scroll-fade-size) * 0.56),
+      rgb(0 0 0 / 88%) calc(var(--scroll-fade-size) * 0.8),
+      black var(--scroll-fade-size),
+      black 100%
+    ),
+    linear-gradient(black, black);
+  mask-image:
+    linear-gradient(
+      to top,
+      transparent 0,
+      rgb(0 0 0 / 12%) calc(var(--scroll-fade-size) * 0.14),
+      rgb(0 0 0 / 34%) calc(var(--scroll-fade-size) * 0.32),
+      rgb(0 0 0 / 64%) calc(var(--scroll-fade-size) * 0.56),
+      rgb(0 0 0 / 88%) calc(var(--scroll-fade-size) * 0.8),
+      black var(--scroll-fade-size),
+      black 100%
+    ),
+    linear-gradient(black, black);
+}
+
+:is(.sidebar-scroll-fade, [data-scroll-fade])[data-scroll-fade="both"] {
+  -webkit-mask-image:
+    linear-gradient(
+      to bottom,
+      transparent 0,
+      rgb(0 0 0 / 12%) calc(var(--scroll-fade-size) * 0.14),
+      rgb(0 0 0 / 34%) calc(var(--scroll-fade-size) * 0.32),
+      rgb(0 0 0 / 64%) calc(var(--scroll-fade-size) * 0.56),
+      rgb(0 0 0 / 88%) calc(var(--scroll-fade-size) * 0.8),
+      black var(--scroll-fade-size),
+      black calc(100% - var(--scroll-fade-size)),
+      rgb(0 0 0 / 88%) calc(100% - var(--scroll-fade-size) * 0.8),
+      rgb(0 0 0 / 64%) calc(100% - var(--scroll-fade-size) * 0.56),
+      rgb(0 0 0 / 34%) calc(100% - var(--scroll-fade-size) * 0.32),
+      rgb(0 0 0 / 12%) calc(100% - var(--scroll-fade-size) * 0.14),
+      transparent 100%
+    ),
+    linear-gradient(black, black);
+  mask-image:
+    linear-gradient(
+      to bottom,
+      transparent 0,
+      rgb(0 0 0 / 12%) calc(var(--scroll-fade-size) * 0.14),
+      rgb(0 0 0 / 34%) calc(var(--scroll-fade-size) * 0.32),
+      rgb(0 0 0 / 64%) calc(var(--scroll-fade-size) * 0.56),
+      rgb(0 0 0 / 88%) calc(var(--scroll-fade-size) * 0.8),
+      black var(--scroll-fade-size),
+      black calc(100% - var(--scroll-fade-size)),
+      rgb(0 0 0 / 88%) calc(100% - var(--scroll-fade-size) * 0.8),
+      rgb(0 0 0 / 64%) calc(100% - var(--scroll-fade-size) * 0.56),
+      rgb(0 0 0 / 34%) calc(100% - var(--scroll-fade-size) * 0.32),
+      rgb(0 0 0 / 12%) calc(100% - var(--scroll-fade-size) * 0.14),
+      transparent 100%
+    ),
+    linear-gradient(black, black);
+}
+
+@utility scrollbar-hidden {
+  --app-scrollbar-width: 0px;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar {
+    display: none;
+  }
 }
 
 @utility no-scrollbar {
+  --app-scrollbar-width: 0px;
   scrollbar-width: none;
 
   &::-webkit-scrollbar {
@@ -444,14 +662,20 @@
   min-width: 1.25rem;
   height: 1.125rem;
   padding: 0 0.3rem;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-default);
   border-radius: 4px;
-  background: rgba(255, 255, 255, 0.03);
-  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-secondary);
   font-family: var(--factory-font-sans);
   font-size: 10.5px;
   font-weight: 500;
   line-height: 1;
+
+  @variant light {
+    border-color: var(--border-default);
+    background: rgb(15 23 42 / 5%);
+    color: var(--text-secondary);
+  }
 }
 
 /* ── Status pills (class names come from lib/format.ts statusMeta/riskMeta) ── */
@@ -554,7 +778,7 @@
     border-radius: inherit;
     border: 1px solid var(--status-running);
     opacity: 0;
-    animation: factory-ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
+    animation: factory-ping 2s infinite;
   }
 
   .dot-queued {
@@ -569,14 +793,65 @@
 
 @keyframes factory-ping {
   0% {
-    transform: scale(0.6);
-    opacity: 0.7;
+    transform: scale(0.75);
+    opacity: 0.85;
+    animation-timing-function: steps(8);
   }
 
-  80%,
+  40%,
   100% {
-    transform: scale(1.5);
+    transform: scale(1.6);
     opacity: 0;
+  }
+}
+
+@keyframes skeleton {
+  0%,
+  42% {
+    opacity: 1;
+    animation-timing-function: steps(4);
+  }
+
+  50%,
+  92% {
+    opacity: 0.55;
+    animation-timing-function: steps(4);
+  }
+
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes status-pulse {
+  0%,
+  40% {
+    opacity: 1;
+    animation-timing-function: steps(6);
+  }
+
+  50%,
+  90% {
+    opacity: 0.5;
+    animation-timing-function: steps(6);
+  }
+
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes status-ping {
+  0% {
+    opacity: 0.9;
+    scale: 0.75;
+    animation-timing-function: steps(8);
+  }
+
+  40%,
+  100% {
+    opacity: 0;
+    scale: 2;
   }
 }
 

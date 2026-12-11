@@ -32,11 +32,28 @@ export function resolveTheme(pref: ThemePreference, systemPrefersLight?: boolean
   return 'dark';
 }
 
+let transitionResetFrame: number | null = null;
+
 export function applyTheme(pref: ThemePreference): ResolvedTheme {
   const resolved = resolveTheme(pref);
   if (typeof document !== 'undefined') {
-    document.documentElement.dataset.theme = resolved;
-    document.documentElement.style.colorScheme = resolved;
+    const root = document.documentElement;
+    root.classList.add('no-transitions');
+    root.dataset.theme = resolved;
+    root.style.colorScheme = resolved;
+    // Force layout reflow so the theme swap commits while transitions are suppressed.
+    void root.offsetHeight;
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      if (transitionResetFrame !== null && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(transitionResetFrame);
+      }
+      transitionResetFrame = window.requestAnimationFrame(() => {
+        transitionResetFrame = null;
+        root.classList.remove('no-transitions');
+      });
+    } else {
+      root.classList.remove('no-transitions');
+    }
   }
   return resolved;
 }
