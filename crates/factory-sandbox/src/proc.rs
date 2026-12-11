@@ -1,15 +1,16 @@
 //! Process-group spawning with bounded output and full-group reaping.
-use factory_core::SandboxError;
+use crate::{LinuxBwrapBackend, MacOsSeatbeltBackend, SANDBOX_EXEC, bwrap_args, seatbelt_profile};
+use factory_core::{SandboxError, SandboxMode, SandboxSpec, SandboxedCommand};
 use std::{
     collections::BTreeMap,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     path::Path,
-    process::{Output, Stdio},
+    process::{ExitStatus, Output, Stdio},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::Command,
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
 };
 
 /// Default capture bound for each of stdout and stderr.
@@ -220,6 +221,140 @@ pub async fn run_process_group(
         status,
         stdout: collect(out).await,
         stderr: collect(err).await,
+    })
+}
+
+/// A live process spawned inside the fail-closed OS sandbox (or explicit `SandboxMode::Disabled`)
+/// with bidirectional piped stdio for structured RPC protocols (`codex app-server`,
+/// `claude stream-json`, `agy acp`).
+///
+/// Dropping `SandboxedChild` reaps the entire process group and any `setsid()` descendants.
+pub struct SandboxedChild {
+    child: Child,
+    #[cfg(unix)]
+    guard: GroupGuard,
+    pub stdin: Option<ChildStdin>,
+    pub stdout: Option<ChildStdout>,
+    pub stderr: Option<ChildStderr>,
+}
+
+impl SandboxedChild {
+    /// Wait for the child to exit naturally, then clean up any remaining group members.
+    pub async fn wait(&mut self) -> Result<ExitStatus, SandboxError> {
+        let status = self.child.wait().await?;
+        #[cfg(unix)]
+        {
+            self.guard.live = false;
+            self.guard.signal(libc::SIGKILL, &[]);
+        }
+        Ok(status)
+    }
+
+    /// Gracefully terminate the child process group (`SIGTERM`, brief grace, then `SIGKILL`)
+    /// including any `setsid()` descendants, and reap the leader.
+    pub async fn terminate(&mut self) -> Result<(), SandboxError> {
+        let _ = self.stdin.take();
+        #[cfg(unix)]
+        let tree = self.guard.tree();
+        #[cfg(unix)]
+        self.guard.signal(libc::SIGTERM, &tree);
+        if tokio::time::timeout(TERM_GRACE, self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.start_kill();
+            #[cfg(unix)]
+            self.guard.signal(libc::SIGKILL, &tree);
+            let _ = tokio::time::timeout(DRAIN_GRACE, self.child.wait()).await;
+        }
+        #[cfg(unix)]
+        {
+            self.guard.live = false;
+            self.guard.signal(libc::SIGKILL, &tree);
+        }
+        Ok(())
+    }
+
+    /// Best-effort PID of the sandbox wrapper / child leader.
+    pub fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
+}
+
+/// Spawn a bidirectional streaming command inside the host's native fail-closed OS sandbox
+/// (macOS Seatbelt or Linux `bwrap`) for `SandboxMode::Strict`, or directly ONLY when
+/// `spec.policy.mode == SandboxMode::Disabled`. Never silently degrades strict isolation.
+pub fn spawn_sandboxed_process(
+    spec: &SandboxSpec,
+    command: &SandboxedCommand,
+) -> Result<SandboxedChild, SandboxError> {
+    let (program, args): (OsString, Vec<OsString>) = match spec.policy.mode {
+        SandboxMode::Disabled => {
+            tracing::warn!(
+                program = %command.program.display(),
+                "spawning streaming RPC process WITHOUT sandbox (explicit opt-out)"
+            );
+            (
+                command.program.as_os_str().to_os_string(),
+                command.args.iter().map(OsString::from).collect(),
+            )
+        }
+        SandboxMode::Strict if cfg!(target_os = "macos") => {
+            let _ = MacOsSeatbeltBackend::new()?;
+            let profile = seatbelt_profile(spec)?;
+            let mut argv = vec![
+                OsString::from("-p"),
+                OsString::from(profile),
+                OsString::from("--"),
+                command.program.as_os_str().to_os_string(),
+            ];
+            argv.extend(command.args.iter().map(OsString::from));
+            (OsString::from(SANDBOX_EXEC), argv)
+        }
+        SandboxMode::Strict if cfg!(target_os = "linux") => {
+            let _ = LinuxBwrapBackend::new()?;
+            let bwrap = crate::find_on_path("bwrap").ok_or_else(|| {
+                SandboxError::Unavailable("bwrap (bubblewrap) is not installed".into())
+            })?;
+            let argv = bwrap_args(spec, command)?;
+            (bwrap.into_os_string(), argv)
+        }
+        SandboxMode::Strict => {
+            return Err(SandboxError::Unavailable(format!(
+                "streaming strict sandbox is unavailable on {}; pass --unsafe-no-sandbox to opt out explicitly",
+                std::env::consts::OS
+            )));
+        }
+    };
+
+    let mut cmd = Command::new(&program);
+    cmd.args(&args)
+        .current_dir(&command.cwd)
+        .env_clear()
+        .envs(&command.env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn()?;
+    #[cfg(unix)]
+    let guard = GroupGuard {
+        pid: child.id(),
+        live: true,
+    };
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    Ok(SandboxedChild {
+        child,
+        #[cfg(unix)]
+        guard,
+        stdin,
+        stdout,
+        stderr,
     })
 }
 
@@ -475,5 +610,56 @@ mod tests {
             .expect("int");
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!alive(pid), "straggler {pid} survived");
+    }
+
+    #[tokio::test]
+    async fn streaming_sandboxed_process_exchanges_lines_and_terminates_cleanly() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let dir = tempfile::tempdir().expect("tmp");
+        let wt = dir.path().canonicalize().expect("canon");
+        let mode = if crate::is_native_sandbox_available() {
+            SandboxMode::Strict
+        } else {
+            SandboxMode::Disabled
+        };
+        let spec = SandboxSpec {
+            worktree: wt.clone(),
+            policy: factory_core::SandboxPolicy {
+                mode,
+                readable: Vec::new(),
+                writable: Vec::new(),
+                deny_read: Vec::new(),
+                deny_write: Vec::new(),
+                network: factory_core::SandboxNetwork::Denied,
+            },
+        };
+        let cmd = SandboxedCommand {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "while IFS= read -r line; do printf 'echo:%s\\n' \"$line\"; done".into(),
+            ],
+            cwd: wt,
+            env: env(),
+            stdin: None,
+            timeout: Duration::from_secs(10),
+        };
+        let mut child = spawn_sandboxed_process(&spec, &cmd).expect("spawn");
+        let mut stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        let mut lines = BufReader::new(stdout).lines();
+
+        stdin.write_all(b"ping\n").await.expect("write ping");
+        stdin.flush().await.expect("flush ping");
+        let first = lines.next_line().await.expect("read").expect("line");
+        assert_eq!(first, "echo:ping");
+
+        stdin.write_all(b"pong\n").await.expect("write pong");
+        stdin.flush().await.expect("flush pong");
+        let second = lines.next_line().await.expect("read").expect("line");
+        assert_eq!(second, "echo:pong");
+
+        child.terminate().await.expect("terminate");
     }
 }

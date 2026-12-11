@@ -18,6 +18,8 @@ pub use env::{
 pub use hydrate::{
     BuildSemaphore, HydrateResult, HydrateSandbox, build_tool_env, hydrate_worktree,
 };
-pub use proc::{DEFAULT_MAX_OUTPUT_BYTES, run_process_group};
+pub use proc::{
+    DEFAULT_MAX_OUTPUT_BYTES, SandboxedChild, run_process_group, spawn_sandboxed_process,
+};
 pub use seatbelt::{MacOsSeatbeltBackend, SANDBOX_EXEC, seatbelt_profile};
 pub use windows::WindowsRestrictedBackend;

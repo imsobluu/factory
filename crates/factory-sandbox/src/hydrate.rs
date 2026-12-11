@@ -315,6 +315,7 @@ mod tests {
             worktree_retention_hours: 24,
             failed_worktree_retention_hours: 72,
             scheduling: Default::default(),
+            provider_transport: Default::default(),
         }
     }
 
