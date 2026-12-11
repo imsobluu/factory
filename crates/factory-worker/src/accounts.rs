@@ -1,4 +1,8 @@
-use crate::{Result, WorkerError, builder::base_env};
+use crate::{
+    Result, WorkerError,
+    builder::base_env,
+    coordinator_auth::{LeaseCredentialProvider, join_coordinator_relay},
+};
 use factory_core::*;
 use factory_proxy::{Provider, ProxyServer, ProxySession};
 use std::{
@@ -258,6 +262,11 @@ fn profile_settings(cli: AgentCli, root: &Path) -> Vec<PathBuf> {
 }
 
 impl AccountPolicy {
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self(BTreeMap::new())
+    }
+
     pub(crate) fn new(config: &FactoryConfig, spec: &mut SandboxSpec) -> Result<Option<Self>> {
         if config.accounts.is_empty() {
             return Ok(None);
@@ -493,6 +502,210 @@ fn path_env(path: &Path) -> Result<String> {
     path.to_str()
         .map(str::to_owned)
         .ok_or_else(|| WorkerError::Invalid("non-UTF-8 provider profile path".into()))
+}
+
+const MAX_COORDINATOR_GRANT_ATTEMPTS: usize = 16;
+
+pub(crate) fn sanitize_quota_reason(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(200).collect())
+    }
+}
+
+pub(crate) struct CoordinatorProxyGrant {
+    pub(crate) instance_id: String,
+    pub(crate) lease_token: String,
+    pub(crate) upstream: String,
+}
+
+pub(crate) fn prepare_coordinator_proxy_turn_auth<'a>(
+    state: &'a AccountState,
+    cli: AgentCli,
+    grant: CoordinatorProxyGrant,
+    base: &SandboxSpec,
+    proxy: &ProxyServer,
+    allow_mcp: bool,
+) -> Result<TurnAuth<'a>> {
+    let provider = match cli {
+        AgentCli::Codex => Provider::OpenAi,
+        AgentCli::Claude => Provider::Anthropic,
+        AgentCli::Antigravity => {
+            return Err(WorkerError::Invalid(
+                "coordinator proxy sessions are only supported for Codex and Claude".into(),
+            ));
+        }
+    };
+    let id = format!("coord:{}", grant.instance_id);
+    let session = proxy.open_session_with_upstream(
+        provider,
+        id.clone(),
+        grant.lease_token,
+        Some(grant.upstream),
+        allow_mcp,
+    )?;
+    let mut spec = base.clone();
+    let mut env = base_env();
+    let scratch = tempfile::tempdir()?;
+    let scratch_path = scratch.path().canonicalize()?;
+    spec.policy.writable.push(scratch_path.clone());
+    for key in AgentCli::ALL.into_iter().filter_map(AgentCli::profile_env) {
+        env.insert(key.into(), path_env(&scratch_path)?);
+    }
+    spec.policy.network = proxy.sandbox_network();
+    spec.policy
+        .deny_read
+        .extend(["auth.json", ".credentials.json"].map(|name| scratch_path.join(name)));
+    env.extend(session.sandbox_env_overrides());
+    Ok(TurnAuth {
+        active: state.activate(cli, AccountKind::ApiKey, &id),
+        id,
+        env,
+        spec,
+        session: Some(session),
+        scratch,
+    })
+}
+
+fn sanitized_worker_error(err: WorkerError) -> String {
+    match err {
+        WorkerError::Http(e) | WorkerError::Proxy(factory_proxy::ProxyError::Client(e)) => {
+            e.without_url().to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_coordinator_proxy_auth<'a>(
+    provider: &dyn LeaseCredentialProvider,
+    run_id: &str,
+    state: &'a AccountState,
+    cli: AgentCli,
+    tried_ids: &mut Vec<String>,
+    base_spec: &SandboxSpec,
+    proxy: &ProxyServer,
+    allow_mcp: bool,
+) -> Option<(String, TurnAuth<'a>)> {
+    if cli == AgentCli::Antigravity {
+        return None;
+    }
+    for _ in 0..MAX_COORDINATOR_GRANT_ATTEMPTS {
+        let grant = match provider
+            .request_lease_credentials(run_id, cli, tried_ids)
+            .await
+        {
+            Ok(Some(grant)) => grant,
+            Ok(None) => return None,
+            Err(err) => {
+                let detail = sanitized_worker_error(err);
+                tracing::warn!(
+                    run_id,
+                    provider = ?cli,
+                    error = %detail,
+                    "coordinator lease credential fetch failed; falling back to local credentials"
+                );
+                return None;
+            }
+        };
+        match grant {
+            LeaseCredentialGrant::CoordinatorProxy {
+                instance_id,
+                provider: grant_provider,
+                relay_path,
+                lease_token,
+                ..
+            } => {
+                if instance_id.is_empty() || tried_ids.contains(&instance_id) {
+                    tracing::warn!(
+                        run_id,
+                        instance_id = %instance_id,
+                        "coordinator returned duplicate or empty instance id; falling back to local credentials"
+                    );
+                    return None;
+                }
+                if grant_provider != cli {
+                    tracing::warn!(
+                        run_id,
+                        expected = ?cli,
+                        actual = ?grant_provider,
+                        instance_id = %instance_id,
+                        "coordinator returned mismatched provider grant; skipping instance"
+                    );
+                    tried_ids.push(instance_id);
+                    continue;
+                }
+                if lease_token.trim().is_empty() {
+                    tracing::warn!(
+                        run_id,
+                        instance_id = %instance_id,
+                        "coordinator returned empty lease token; skipping instance"
+                    );
+                    tried_ids.push(instance_id);
+                    continue;
+                }
+                let upstream = match join_coordinator_relay(
+                    provider.coordinator_base_url(),
+                    &relay_path,
+                ) {
+                    Ok(url) => url,
+                    Err(err) => {
+                        let detail = sanitized_worker_error(err);
+                        tracing::warn!(
+                            run_id,
+                            instance_id = %instance_id,
+                            error = %detail,
+                            "coordinator returned invalid relay path; falling back to local credentials"
+                        );
+                        return None;
+                    }
+                };
+                match prepare_coordinator_proxy_turn_auth(
+                    state,
+                    cli,
+                    CoordinatorProxyGrant {
+                        instance_id: instance_id.clone(),
+                        lease_token,
+                        upstream,
+                    },
+                    base_spec,
+                    proxy,
+                    allow_mcp,
+                ) {
+                    Ok(auth) => return Some((instance_id, auth)),
+                    Err(err) => {
+                        let detail = sanitized_worker_error(err);
+                        tracing::warn!(
+                            run_id,
+                            instance_id = %instance_id,
+                            error = %detail,
+                            "failed to open coordinator proxy session; falling back to local credentials"
+                        );
+                        return None;
+                    }
+                }
+            }
+            LeaseCredentialGrant::ManagedAccessToken { instance_id, .. } => {
+                if instance_id.is_empty() || tried_ids.contains(&instance_id) {
+                    return None;
+                }
+                tracing::warn!(
+                    run_id,
+                    instance_id = %instance_id,
+                    provider = ?cli,
+                    "managed OAuth access token grant not yet supported; skipping instance"
+                );
+                tried_ids.push(instance_id);
+            }
+        }
+    }
+    None
 }
 
 #[test]

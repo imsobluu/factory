@@ -834,6 +834,14 @@ async fn handle_claim(
         cancel: rx,
         spent_elsewhere: (spent - previous.as_ref().map_or(0., |r| r.usage.cost_usd)).max(0.),
     };
+    let lease_credentials: Arc<dyn crate::coordinator_auth::LeaseCredentialProvider> = Arc::new(
+        crate::coordinator_auth::HttpLeaseCredentialProvider::with_client(
+            c.client.clone(),
+            c.base.as_str(),
+            c.cfg.worker_id.clone(),
+            c.cfg.token.clone(),
+        )?,
+    );
     let opts = RunTaskOptions::new(
         c.cfg.factory_root.clone(),
         c.cfg.config.clone(),
@@ -842,6 +850,7 @@ async fn handle_claim(
     let opts = RunTaskOptions {
         worker_id: c.cfg.worker_id.clone(),
         account_state: c.account_state.clone(),
+        lease_credentials: Some(lease_credentials),
         ..opts
     };
     // Renew before starting local work. The coordinator's TTL avoids client wall-clock skew.

@@ -1,6 +1,7 @@
 //! Local and pull-based execution of Factory blueprints.
 mod accounts;
 pub mod builder;
+pub mod coordinator_auth;
 mod gc;
 mod health;
 #[cfg(unix)]
@@ -15,6 +16,10 @@ mod upgrade;
 
 pub use accounts::mask_provider_profiles;
 pub use builder::*;
+pub use coordinator_auth::{
+    COORDINATOR_QUOTA_COOLDOWN_SEC, HttpLeaseCredentialProvider, LeaseCredentialProvider,
+    join_coordinator_relay,
+};
 pub use remote::*;
 pub use repro::*;
 pub use runner::*;

@@ -1,6 +1,10 @@
 use crate::{
-    accounts::{AccountAccess, AccountPolicy, AccountState},
+    accounts::{
+        AccountAccess, AccountPolicy, AccountState, resolve_coordinator_proxy_auth,
+        sanitize_quota_reason,
+    },
     builder::run_builder_turn_with_auth,
+    coordinator_auth::{COORDINATOR_QUOTA_COOLDOWN_SEC, LeaseCredentialProvider},
     remote::RemoteAttempt,
     repro::assertion,
     *,
@@ -59,6 +63,7 @@ pub struct RunTaskOptions {
     pub effort: Option<String>,
     pub timeout: Duration,
     pub(crate) account_state: Arc<AccountState>,
+    pub lease_credentials: Option<Arc<dyn LeaseCredentialProvider>>,
 }
 impl RunTaskOptions {
     pub fn new(factory_root: PathBuf, config: Arc<FactoryConfig>, request: NewRun) -> Self {
@@ -73,6 +78,7 @@ impl RunTaskOptions {
             effort: None,
             timeout: Duration::from_secs(900),
             account_state: Arc::default(),
+            lease_credentials: None,
         }
     }
 
@@ -521,7 +527,7 @@ pub(crate) async fn execute(
         }
     };
     proof.status = status;
-    if !opts.config.accounts.is_empty() {
+    if !opts.config.accounts.is_empty() || opts.lease_credentials.is_some() {
         proof.account_events = store
             .events(id)?
             .into_iter()
@@ -665,9 +671,37 @@ struct Task<'a> {
     remote: Option<&'a RemoteAttempt>,
     backend: BuildBackend,
     spec: SandboxSpec,
-    proxy: Option<ProxyServer>,
+    proxy: Option<Arc<ProxyServer>>,
     accounts: Option<AccountPolicy>,
     routing: BuilderRouting,
+}
+async fn report_coordinator_quota_hit(
+    provider: &dyn LeaseCredentialProvider,
+    run_id: &str,
+    instance_id: &str,
+    reason: Option<&str>,
+) {
+    let reason = reason.and_then(sanitize_quota_reason);
+    if let Err(err) = provider
+        .report_quota_hit(
+            run_id,
+            instance_id,
+            Some(COORDINATOR_QUOTA_COOLDOWN_SEC),
+            reason.as_deref(),
+        )
+        .await
+    {
+        let detail = match err {
+            WorkerError::Http(e) => e.without_url().to_string(),
+            other => other.to_string(),
+        };
+        tracing::warn!(
+            run_id,
+            instance_id,
+            error = %detail,
+            "failed to report coordinator quota hit"
+        );
+    }
 }
 fn spent_usd(store: &WorkerStore, id: Uuid, remote: Option<&RemoteAttempt>) -> Result<f64> {
     let run = store
@@ -777,7 +811,10 @@ impl Task<'_> {
         let model = self.routing.model.as_deref();
         let effort = self.routing.effort_for(phase);
         let pricing = PricingTable::from_config(&self.opts.config.pricing);
+        let run_id_str = self.lease.run_id.to_string();
         let mut tried = BTreeSet::new();
+        let mut tried_coordinator_ids: Vec<String> = Vec::new();
+        let mut coordinator_exhausted = false;
         loop {
             let spent = self.spent()?;
             if !run.options.budget.allows_turn(spent) {
@@ -790,15 +827,50 @@ impl Task<'_> {
             } else {
                 self.event(phase, "builder turn")?;
             }
-            let auth = if let Some(accounts) = &self.accounts
+            let mut coordinator_instance_id = None;
+            let mut auth = None;
+            if !coordinator_exhausted
+                && cli != AgentCli::Antigravity
+                && let (Some(cred_provider), Some(proxy)) = (
+                    self.opts.lease_credentials.as_deref(),
+                    self.proxy.as_deref(),
+                )
+            {
+                if let Some((instance_id, turn_auth)) = resolve_coordinator_proxy_auth(
+                    cred_provider,
+                    &run_id_str,
+                    &self.opts.account_state,
+                    cli,
+                    &mut tried_coordinator_ids,
+                    &self.spec,
+                    proxy,
+                    true,
+                )
+                .await
+                {
+                    self.account_event(
+                        phase,
+                        &format!(
+                            "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for builder",
+                            turn_auth.id
+                        ),
+                    )?;
+                    coordinator_instance_id = Some(instance_id);
+                    auth = Some(turn_auth);
+                } else {
+                    coordinator_exhausted = true;
+                }
+            }
+            if auth.is_none()
+                && let Some(accounts) = &self.accounts
                 && cli != AgentCli::Antigravity
             {
-                let Some(auth) = accounts.prepare(
+                let Some(turn_auth) = accounts.prepare(
                     &self.opts.account_state,
                     cli,
                     &mut tried,
                     &self.spec,
-                    self.proxy.as_ref(),
+                    self.proxy.as_deref(),
                     AccountAccess {
                         capped: run.options.budget.max_budget_usd.is_some(),
                         allow_mcp: true,
@@ -814,13 +886,11 @@ impl Task<'_> {
                     phase,
                     &format!(
                         "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for builder",
-                        auth.id
+                        turn_auth.id
                     ),
                 )?;
-                Some(auth)
-            } else {
-                None
-            };
+                auth = Some(turn_auth);
+            }
             let _default_account = auth.is_none().then(|| {
                 self.opts
                     .account_state
@@ -836,7 +906,7 @@ impl Task<'_> {
                     budget: run.options.budget,
                     spent_usd: spent,
                     spec: &self.spec,
-                    proxy_server: self.proxy.as_ref(),
+                    proxy_server: self.proxy.as_deref(),
                     pricing: &pricing,
                     tool_env: &self.backend.env,
                     log_path: &self.dir.join(format!("turn-{id}.log")),
@@ -866,6 +936,29 @@ impl Task<'_> {
                 self.opts
                     .account_state
                     .note_default_quota(cli, self.proxy.is_some());
+            }
+            if result.quota_limited
+                && let (Some(cred_provider), Some(instance_id)) = (
+                    self.opts.lease_credentials.as_deref(),
+                    coordinator_instance_id,
+                )
+            {
+                report_coordinator_quota_hit(
+                    cred_provider,
+                    &run_id_str,
+                    &instance_id,
+                    Some(result.last_message.as_str()),
+                )
+                .await;
+                self.account_event(
+                    phase,
+                    &format!(
+                        "{ACCOUNT_EVENT_PREFIX}{cli:?}/coord:{instance_id} cooldown for {COORDINATOR_QUOTA_COOLDOWN_SEC}s (builder)"
+                    ),
+                )?;
+                tried_coordinator_ids.push(instance_id);
+                self.check_branch()?;
+                continue;
             }
             if result.quota_limited
                 && let (Some(accounts), Some(auth)) = (&self.accounts, auth)
@@ -1067,7 +1160,7 @@ async fn pipeline(
             cfg.tools.push(Arc::new(FeatureMapTool::new(f.path())));
             frozen = Some(f);
         }
-        Some(ProxyServer::start(cfg).await?)
+        Some(Arc::new(ProxyServer::start(cfg).await?))
     } else {
         None
     };
@@ -1089,7 +1182,9 @@ async fn pipeline(
         routing,
     };
     let result = phases(&task, proof, map.as_ref(), resume).await;
-    if let Some(proxy) = task.proxy {
+    if let Some(proxy) = task.proxy
+        && let Ok(proxy) = Arc::try_unwrap(proxy)
+    {
         proxy.shutdown().await;
     }
     drop(frozen);
@@ -1592,7 +1687,7 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                 state: &t.opts.account_state,
                 spec: &t.spec,
                 backend: t.backend.inner.as_ref(),
-                proxy: t.proxy.as_ref(),
+                proxy: t.proxy.as_deref(),
                 config,
                 task: Some(t),
             }
@@ -1648,7 +1743,10 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
         let diff = diff.clone();
         let images = images.clone();
         let evidence = evidence.clone();
-        let proxy_parent = t.proxy.as_ref().map(ProxyServer::handle);
+        let proxy_server = t.proxy.clone();
+        let proxy_parent = t.proxy.as_deref().map(ProxyServer::handle);
+        let lease_credentials = t.opts.lease_credentials.clone();
+        let run_id_str = t.lease.run_id.to_string();
         let spec = t.spec.clone();
         let pricing = PricingTable::from_config(&t.opts.config.pricing);
         let account_state = t.opts.account_state.clone();
@@ -1656,11 +1754,7 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
             let mut recorded_turns = Vec::new();
             let mut failover_notes = Vec::new();
             let mut final_result = None;
-            for (idx, &cli) in candidates.iter().enumerate() {
-                let upstream = proxy_parent
-                    .as_ref()
-                    .filter(|_| cli != AgentCli::Antigravity);
-                let _account = account_state.activate_default(cli, upstream.is_some());
+            'candidates: for (idx, &cli) in candidates.iter().enumerate() {
                 let mut attempt_cfg = role_review_cfg.clone();
                 if idx > 0
                     && let Some(rc) = attempt_cfg.roles.get_mut(&role)
@@ -1668,20 +1762,6 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                     // Avoid forwarding a model ID pinned for a different provider CLI.
                     rc.model = None;
                 }
-                // Per-role meters forward to the run-wide proxy so concurrent requests share its cap.
-                let meter = if let Some(parent) = upstream {
-                    let mut cfg =
-                        ProxyConfigRuntime::new((std::net::Ipv4Addr::LOCALHOST, 0).into());
-                    cfg.openai_upstream = format!("http://{}/openai", parent.listen_addr);
-                    cfg.anthropic_upstream = format!("http://{}/anthropic", parent.listen_addr);
-                    cfg.openai_api_key = Some(parent.nonce.clone());
-                    cfg.anthropic_api_key = Some(parent.nonce.clone());
-                    cfg.pricing = pricing.clone();
-                    Some(ProxyServer::start(cfg).await?)
-                } else {
-                    None
-                };
-                let scratch = tempfile::tempdir()?;
                 let review_opts = ReviewGateOptions {
                     worktree_dir: &dir,
                     repo_config: &repo,
@@ -1696,6 +1776,132 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                     evidence_images: &images,
                     env: BTreeMap::new(),
                 };
+                let rc = attempt_cfg.roles.get(&role);
+                let next_cli = candidates.get(idx + 1).copied();
+                let mut tried_coordinator_ids: Vec<String> = Vec::new();
+                if cli != AgentCli::Antigravity
+                    && let (Some(cred_provider), Some(proxy)) =
+                        (lease_credentials.as_deref(), proxy_server.as_deref())
+                {
+                    loop {
+                        let Some((instance_id, auth)) = resolve_coordinator_proxy_auth(
+                            cred_provider,
+                            &run_id_str,
+                            account_state.as_ref(),
+                            cli,
+                            &mut tried_coordinator_ids,
+                            &spec,
+                            proxy,
+                            false,
+                        )
+                        .await
+                        else {
+                            break;
+                        };
+                        failover_notes.push(format!(
+                            "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for reviewer {role:?}",
+                            auth.id
+                        ));
+                        let (result, mut telemetry, quota_limited) =
+                            factory_verify::run_review_role_with_optional_sandbox(
+                                &review_opts,
+                                &item,
+                                cli,
+                                Some(&auth.spec),
+                                auth.env.clone(),
+                            )
+                            .await?;
+                        let session = auth.session.as_ref();
+                        let (model, effort) = session
+                            .map(factory_proxy::ProxySession::last_settings)
+                            .unwrap_or_default();
+                        telemetry.fill_settings(model.as_deref(), effort.as_deref());
+                        telemetry.fill_settings(
+                            rc.and_then(|c| c.model.as_deref()),
+                            rc.and_then(|c| c.effort.as_deref()),
+                        );
+                        let model = telemetry
+                            .model
+                            .or_else(|| crate::plan_limits::cached_default_model(cli))
+                            .unwrap_or_else(|| "unknown".into());
+                        let usage = session
+                            .map(factory_proxy::ProxySession::usage)
+                            .unwrap_or_else(|| {
+                                telemetry
+                                    .usage
+                                    .as_ref()
+                                    .map(|tokens| pricing.cli_usage(&model, tokens))
+                                    .unwrap_or_default()
+                            });
+                        let findings = result
+                            .review
+                            .as_ref()
+                            .map(|s| s.findings.clone())
+                            .unwrap_or_default();
+                        let turn = Turn {
+                            turn_id: Uuid::new_v4(),
+                            role: TurnRole::Reviewer(role),
+                            cli,
+                            model,
+                            effort: telemetry.effort,
+                            verdict: result.review.as_ref().map(|r| r.verdict),
+                            usage,
+                        };
+                        recorded_turns.push((turn, findings, telemetry.transcript));
+                        let quota_hit = result.review.is_none()
+                            && session.map_or(quota_limited, |p| {
+                                p.quota_limited() || quota_limited
+                            });
+                        let error_detail = result.error.clone();
+                        final_result = Some(result);
+                        if quota_hit {
+                            report_coordinator_quota_hit(
+                                cred_provider,
+                                &run_id_str,
+                                &instance_id,
+                                error_detail.as_deref(),
+                            )
+                            .await;
+                            failover_notes.push(format!(
+                                "{ACCOUNT_EVENT_PREFIX}{cli:?}/coord:{instance_id} cooldown for {COORDINATOR_QUOTA_COOLDOWN_SEC}s (reviewer {role:?})"
+                            ));
+                            tried_coordinator_ids.push(instance_id);
+                            continue;
+                        }
+                        break 'candidates;
+                    }
+                    let has_local_key = cli
+                        .api_key_env()
+                        .and_then(|k| std::env::var(k).ok())
+                        .is_some_and(|v| !v.is_empty());
+                    if !tried_coordinator_ids.is_empty() && !has_local_key {
+                        if let Some(fallback) = next_cli {
+                            failover_notes.push(format!(
+                                "Reviewer {role:?} exhausted coordinator instances on {cli:?}; failing over to {fallback:?}"
+                            ));
+                            continue 'candidates;
+                        }
+                        break 'candidates;
+                    }
+                }
+                let upstream = proxy_parent
+                    .as_ref()
+                    .filter(|_| cli != AgentCli::Antigravity);
+                let _account = account_state.activate_default(cli, upstream.is_some());
+                // Per-role meters forward to the run-wide proxy so concurrent requests share its cap.
+                let meter = if let Some(parent) = upstream {
+                    let mut cfg =
+                        ProxyConfigRuntime::new((std::net::Ipv4Addr::LOCALHOST, 0).into());
+                    cfg.openai_upstream = format!("http://{}/openai", parent.listen_addr);
+                    cfg.anthropic_upstream = format!("http://{}/anthropic", parent.listen_addr);
+                    cfg.openai_api_key = Some(parent.nonce.clone());
+                    cfg.anthropic_api_key = Some(parent.nonce.clone());
+                    cfg.pricing = pricing.clone();
+                    Some(ProxyServer::start(cfg).await?)
+                } else {
+                    None
+                };
+                let scratch = tempfile::tempdir()?;
                 let (result, mut telemetry, quota_limited) =
                     factory_verify::run_review_role_with_optional_sandbox(
                         &review_opts,
@@ -1705,7 +1911,6 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                         crate::builder::cli_env(cli, meter.as_ref(), scratch.path()),
                     )
                     .await?;
-                let rc = attempt_cfg.roles.get(&role);
                 let (model, effort) = meter
                     .as_ref()
                     .map(ProxyServer::last_settings)
@@ -1744,7 +1949,6 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                     usage,
                 };
                 recorded_turns.push((turn, findings, telemetry.transcript));
-                let next_cli = candidates.get(idx + 1).copied();
                 final_result = Some(result);
                 if quota_limited && let Some(fallback) = next_cli {
                     failover_notes.push(format!(
@@ -1879,6 +2083,9 @@ impl PooledReview<'_> {
                 &available,
             );
             let mut tried = BTreeSet::new();
+            let mut tried_coordinator_ids: Vec<String> = Vec::new();
+            let mut coordinator_exhausted = false;
+            let run_id_str = self.task.map(|task| task.lease.run_id.to_string());
             let context = format!("{cli:?} reviewer {role:?}");
             loop {
                 if let Some(task) = self.task
@@ -1886,41 +2093,71 @@ impl PooledReview<'_> {
                 {
                     return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
                 }
-                let auth = if cli == AgentCli::Antigravity {
+                let mut coordinator_instance_id = None;
+                let mut auth = None;
+                if cli == AgentCli::Antigravity {
                     if capped {
                         return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
                     }
-                    None
                 } else {
-                    let Some(auth) = self.accounts.prepare(
-                        self.state,
-                        cli,
-                        &mut tried,
-                        self.spec,
-                        self.proxy,
-                        AccountAccess {
-                            capped,
-                            allow_mcp: false,
-                        },
-                    )?
-                    else {
-                        let message =
-                            format!("{ACCOUNT_EVENT_PREFIX}{context} has no eligible account");
-                        self.event(&message)?;
-                        results.push(ReviewerSummary {
-                            role,
+                    if !coordinator_exhausted
+                        && let (Some(task), Some(proxy), Some(run_id)) =
+                            (self.task, self.proxy, run_id_str.as_deref())
+                        && let Some(cred_provider) = task.opts.lease_credentials.as_deref()
+                    {
+                        if let Some((instance_id, turn_auth)) = resolve_coordinator_proxy_auth(
+                            cred_provider,
+                            run_id,
+                            self.state,
                             cli,
-                            review: None,
-                            error: Some(message),
-                        });
-                        break;
-                    };
-                    self.event(&format!(
-                        "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for reviewer {role:?}",
-                        auth.id
-                    ))?;
-                    Some(auth)
-                };
+                            &mut tried_coordinator_ids,
+                            self.spec,
+                            proxy,
+                            false,
+                        )
+                        .await
+                        {
+                            self.event(&format!(
+                                "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for reviewer {role:?}",
+                                turn_auth.id
+                            ))?;
+                            coordinator_instance_id = Some(instance_id);
+                            auth = Some(turn_auth);
+                        } else {
+                            coordinator_exhausted = true;
+                        }
+                    }
+                    if auth.is_none() {
+                        let Some(turn_auth) = self.accounts.prepare(
+                            self.state,
+                            cli,
+                            &mut tried,
+                            self.spec,
+                            self.proxy,
+                            AccountAccess {
+                                capped,
+                                allow_mcp: false,
+                            },
+                        )?
+                        else {
+                            let message =
+                                format!("{ACCOUNT_EVENT_PREFIX}{context} has no eligible account");
+                            self.event(&message)?;
+                            results.push(ReviewerSummary {
+                                role,
+                                cli,
+                                review: None,
+                                error: Some(message),
+                            });
+                            break;
+                        };
+                        self.event(&format!(
+                            "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for reviewer {role:?}",
+                            turn_auth.id
+                        ))?;
+                        auth = Some(turn_auth);
+                    }
+                }
                 let _default_account = auth
                     .is_none()
                     .then(|| self.state.activate_default(cli, false));
@@ -1979,8 +2216,28 @@ impl PooledReview<'_> {
                 if auth.is_none() && quota {
                     self.state.note_default_quota(cli, false);
                 }
+                let quota_hit =
+                    session.map_or(quota, |p| result.review.is_none() && p.quota_limited());
+                if quota_hit
+                    && let (Some(task), Some(run_id), Some(instance_id)) =
+                        (self.task, run_id_str.as_deref(), coordinator_instance_id)
+                    && let Some(cred_provider) = task.opts.lease_credentials.as_deref()
+                {
+                    report_coordinator_quota_hit(
+                        cred_provider,
+                        run_id,
+                        &instance_id,
+                        result.error.as_deref(),
+                    )
+                    .await;
+                    self.event(&format!(
+                        "{ACCOUNT_EVENT_PREFIX}{cli:?}/coord:{instance_id} cooldown for {COORDINATOR_QUOTA_COOLDOWN_SEC}s (reviewer {role:?})"
+                    ))?;
+                    tried_coordinator_ids.push(instance_id);
+                    continue;
+                }
                 if let Some(auth) = auth.as_ref()
-                    && session.map_or(quota, |p| result.review.is_none() && p.quota_limited())
+                    && quota_hit
                 {
                     let seconds = self.accounts.cooldown(auth);
                     self.event(&format!("{ACCOUNT_EVENT_PREFIX}{cli:?}/{} cooldown for {seconds}s (reviewer {role:?})", auth.id))?;
@@ -2147,7 +2404,9 @@ pub(crate) async fn exercise_account_failover(
         },
         spec,
         accounts,
-        proxy: Some(ProxyServer::start(ProxyConfigRuntime::new(opts.config.proxy.bind)).await?),
+        proxy: Some(Arc::new(
+            ProxyServer::start(ProxyConfigRuntime::new(opts.config.proxy.bind)).await?,
+        )),
         routing: opts.builder_routing(|_| true),
     };
     assert_eq!(
@@ -2167,6 +2426,505 @@ pub(crate) async fn exercise_account_failover(
                 .then_some(event.message)
         })
         .collect())
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn coordinator_proxy_builder_and_reviewer_rotate_on_quota_and_fallback_when_none() {
+    use axum::{
+        Json, Router,
+        extract::State,
+        http::{HeaderMap, StatusCode, header},
+        response::{IntoResponse, Response},
+        routing::post,
+    };
+    use std::{
+        os::unix::process::ExitStatusExt,
+        pin::Pin,
+        process::{ExitStatus, Output},
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    #[derive(Default)]
+    struct RelayLog {
+        openai_auths: Mutex<Vec<Option<String>>>,
+        anthropic_keys: Mutex<Vec<Option<String>>>,
+        fallback_auths: Mutex<Vec<Option<String>>>,
+    }
+
+    async fn relay_openai(State(log): State<Arc<RelayLog>>, headers: HeaderMap) -> Response {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        log.openai_auths.lock().unwrap().push(auth.clone());
+        match auth.as_deref() {
+            Some("Bearer fpl_codex_1") => (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "error": {"type": "rate_limit_error", "message": "quota exceeded"}
+                })),
+            )
+                .into_response(),
+            Some("Bearer fpl_codex_2") => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "id": "resp_coord_2",
+                    "model": "gpt-coord-2",
+                    "usage": {"input_tokens": 10, "output_tokens": 5}
+                })),
+            )
+                .into_response(),
+            _ => StatusCode::UNAUTHORIZED.into_response(),
+        }
+    }
+
+    async fn relay_anthropic(State(log): State<Arc<RelayLog>>, headers: HeaderMap) -> Response {
+        let key = headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        log.anthropic_keys.lock().unwrap().push(key.clone());
+        match key.as_deref() {
+            Some("fpl_claude_1") => (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "error": {"type": "rate_limit_error", "message": "claude quota exceeded"}
+                })),
+            )
+                .into_response(),
+            Some("fpl_claude_2") => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "id": "msg_coord_2",
+                    "model": "claude-coord-2",
+                    "usage": {"input_tokens": 12, "output_tokens": 4}
+                })),
+            )
+                .into_response(),
+            _ => StatusCode::UNAUTHORIZED.into_response(),
+        }
+    }
+
+    async fn fallback_openai(State(log): State<Arc<RelayLog>>, headers: HeaderMap) -> Response {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        log.fallback_auths.lock().unwrap().push(auth.clone());
+        match auth.as_deref() {
+            Some("Bearer host-fallback-key") => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "id": "resp_fallback",
+                    "model": "gpt-fallback",
+                    "usage": {"input_tokens": 6, "output_tokens": 3}
+                })),
+            )
+                .into_response(),
+            _ => StatusCode::UNAUTHORIZED.into_response(),
+        }
+    }
+
+    let relay_log = Arc::new(RelayLog::default());
+    let app = Router::new()
+        .route(
+            "/api/v1/worker/proxy/openai/v1/responses",
+            post(relay_openai),
+        )
+        .route(
+            "/api/v1/worker/proxy/anthropic/v1/messages",
+            post(relay_anthropic),
+        )
+        .route("/fallback/v1/responses", post(fallback_openai))
+        .with_state(relay_log.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = listener.local_addr().unwrap();
+    let relay_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let coordinator_base = format!("http://{relay_addr}");
+
+    struct RecordedQuotaHit {
+        instance_id: String,
+        cooldown_sec: Option<u64>,
+    }
+
+    struct MockCoordCreds {
+        base_url: String,
+        return_none: AtomicBool,
+        requests: Mutex<Vec<(String, AgentCli, Vec<String>)>>,
+        quota_hits: Mutex<Vec<RecordedQuotaHit>>,
+    }
+
+    impl LeaseCredentialProvider for MockCoordCreds {
+        fn request_lease_credentials<'a>(
+            &'a self,
+            run_id: &'a str,
+            provider: AgentCli,
+            tried_instance_ids: &'a [String],
+        ) -> Pin<Box<dyn Future<Output = Result<Option<LeaseCredentialGrant>>> + Send + 'a>>
+        {
+            let run_id = run_id.to_owned();
+            let tried = tried_instance_ids.to_vec();
+            Box::pin(async move {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((run_id, provider, tried.clone()));
+                if self.return_none.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                let candidates: &[(&str, &str, &str)] = match provider {
+                    AgentCli::Codex => &[
+                        (
+                            "coord-codex-1",
+                            "/api/v1/worker/proxy/openai",
+                            "fpl_codex_1",
+                        ),
+                        (
+                            "coord-codex-2",
+                            "/api/v1/worker/proxy/openai",
+                            "fpl_codex_2",
+                        ),
+                    ],
+                    AgentCli::Claude => &[
+                        (
+                            "coord-claude-1",
+                            "/api/v1/worker/proxy/anthropic",
+                            "fpl_claude_1",
+                        ),
+                        (
+                            "coord-claude-2",
+                            "/api/v1/worker/proxy/anthropic",
+                            "fpl_claude_2",
+                        ),
+                    ],
+                    AgentCli::Antigravity => &[],
+                };
+                for &(id, path, tok) in candidates {
+                    if !tried.iter().any(|t| t == id) {
+                        return Ok(Some(LeaseCredentialGrant::CoordinatorProxy {
+                            instance_id: id.into(),
+                            provider,
+                            relay_path: path.into(),
+                            lease_token: tok.into(),
+                            expires_at: 2_000_000_000,
+                        }));
+                    }
+                }
+                Ok(None)
+            })
+        }
+
+        fn report_quota_hit<'a>(
+            &'a self,
+            _run_id: &'a str,
+            instance_id: &'a str,
+            cooldown_sec: Option<u64>,
+            _reason: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+            let entry = RecordedQuotaHit {
+                instance_id: instance_id.to_owned(),
+                cooldown_sec,
+            };
+            Box::pin(async move {
+                self.quota_hits.lock().unwrap().push(entry);
+                Ok(())
+            })
+        }
+
+        fn coordinator_base_url(&self) -> &str {
+            &self.base_url
+        }
+    }
+
+    struct ProxyCallingBackend {
+        client: reqwest::Client,
+    }
+
+    impl SandboxBackend for ProxyCallingBackend {
+        fn platform(&self) -> SandboxPlatform {
+            SandboxPlatform::MacOsSeatbelt
+        }
+
+        fn run<'a>(
+            &'a self,
+            spec: &'a SandboxSpec,
+            cmd: SandboxedCommand,
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<Output, SandboxError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                assert_eq!(spec.policy.mode, SandboxMode::Strict);
+                assert!(matches!(spec.policy.network, SandboxNetwork::ProxyOnly(_)));
+                let nonce = cmd.env.get("FACTORY_PROXY_NONCE").cloned().unwrap();
+                assert!(nonce.starts_with("fpx_"));
+                for leaked in [
+                    "fpl_codex_1",
+                    "fpl_codex_2",
+                    "fpl_claude_1",
+                    "fpl_claude_2",
+                    "host-fallback-key",
+                ] {
+                    assert!(
+                        cmd.env.values().all(|v| !v.contains(leaked)),
+                        "lease or host secret leaked into sandbox env: {leaked}"
+                    );
+                }
+                if cmd.program == Path::new("codex") {
+                    assert!(cmd.env.contains_key("FACTORY_MCP_URL"));
+                    let base = &cmd.env["OPENAI_BASE_URL"];
+                    assert!(base.starts_with("http://127.0.0.1:") && base.ends_with("/openai/v1"));
+                    assert_eq!(cmd.env["OPENAI_API_KEY"], nonce);
+                    let resp = self
+                        .client
+                        .post(format!("{base}/responses"))
+                        .bearer_auth(&nonce)
+                        .json(&serde_json::json!({"model": "gpt-5", "input": "hi"}))
+                        .send()
+                        .await
+                        .unwrap();
+                    if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                        return Ok(Output {
+                            status: ExitStatus::from_raw(1 << 8),
+                            stdout: Vec::new(),
+                            stderr: b"rate limit exceeded".to_vec(),
+                        });
+                    }
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    Ok(Output {
+                        status: ExitStatus::from_raw(0),
+                        stdout: b"patched".to_vec(),
+                        stderr: Vec::new(),
+                    })
+                } else {
+                    assert_eq!(cmd.program, Path::new("claude"));
+                    assert!(
+                        !cmd.env.contains_key("FACTORY_MCP_URL"),
+                        "reviewer sessions must have allow_mcp = false"
+                    );
+                    assert!(
+                        cmd.args
+                            .windows(2)
+                            .any(|w| w[0] == "--setting-sources" && w[1] == "user"),
+                        "claude reviewer must pass --setting-sources user"
+                    );
+                    let base = &cmd.env["ANTHROPIC_BASE_URL"];
+                    assert!(base.starts_with("http://127.0.0.1:") && base.ends_with("/anthropic"));
+                    assert_eq!(cmd.env["ANTHROPIC_API_KEY"], nonce);
+                    let resp = self
+                        .client
+                        .post(format!("{base}/v1/messages"))
+                        .header("x-api-key", &nonce)
+                        .json(&serde_json::json!({"model": "claude-sonnet-4-5", "messages": []}))
+                        .send()
+                        .await
+                        .unwrap();
+                    if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                        return Ok(Output {
+                            status: ExitStatus::from_raw(1 << 8),
+                            stdout: Vec::new(),
+                            stderr: b"rate limit exceeded".to_vec(),
+                        });
+                    }
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    Ok(Output {
+                        status: ExitStatus::from_raw(0),
+                        stdout: br#"{"verdict":"PASS","summary":"looks good","findings":[]}"#
+                            .to_vec(),
+                        stderr: Vec::new(),
+                    })
+                }
+            })
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let repo_dir = root.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    git(&repo_dir, &["init", "-qb", "main"]).unwrap();
+    git(&repo_dir, &["config", "user.name", "fixture"]).unwrap();
+    git(&repo_dir, &["config", "user.email", "fixture@example.com"]).unwrap();
+    fs::write(repo_dir.join("file.txt"), "base\n").unwrap();
+    git(&repo_dir, &["add", "-A"]).unwrap();
+    git(&repo_dir, &["commit", "-qm", "init"]).unwrap();
+
+    let mut cfg = FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap();
+    let rc = cfg.repos.get_mut("factory").unwrap();
+    rc.path = repo_dir.clone();
+    rc.remote_pattern = None;
+    cfg.proxy.enabled = true;
+    cfg.proxy.bind = ([127, 0, 0, 1], 0).into();
+    cfg.review
+        .roles
+        .retain(|role, _| *role == ReviewRole::Change);
+
+    let store = factory_store::SqliteStore::open(root.path().join("state.db")).unwrap();
+    let run = NewRun::new(
+        "factory",
+        "test coordinator credentials",
+        BlueprintKind::Feature,
+        RiskTier::T0,
+        AgentCli::Codex,
+    );
+    let mock_creds = Arc::new(MockCoordCreds {
+        base_url: coordinator_base.clone(),
+        return_none: AtomicBool::new(false),
+        requests: Mutex::default(),
+        quota_hits: Mutex::default(),
+    });
+    let mut opts = RunTaskOptions::new(root.path().to_owned(), Arc::new(cfg), run.clone());
+    opts.lease_credentials = Some(mock_creds.clone());
+
+    let worktree = repo_dir.canonicalize().unwrap();
+    let spec = SandboxSpec {
+        policy: build_default_policy(
+            &worktree,
+            &[],
+            Some(root.path()),
+            None,
+            &[],
+            SandboxMode::Strict,
+            SandboxNetwork::Denied,
+        ),
+        worktree: worktree.clone(),
+    };
+    store
+        .register_local_worker(&crate::remote::registration(&opts.worker_id, &opts.config))
+        .unwrap();
+    let lease = store
+        .start_local_attempt(&run, &opts.worker_id, 60, false)
+        .unwrap();
+    let meta = WorktreeMeta {
+        run_id: run.run_id,
+        repo_name: run.repo.clone(),
+        repo_dir: worktree.clone(),
+        worktree_dir: worktree.clone(),
+        branch: git(&worktree, &["branch", "--show-current"]).unwrap(),
+        base_sha: git(&worktree, &["rev-parse", "HEAD"]).unwrap(),
+        meta_path: root.path().join("fixture-meta"),
+    };
+    let mut proxy_cfg = ProxyConfigRuntime::new(([127, 0, 0, 1], 0).into());
+    proxy_cfg.openai_upstream = format!("{coordinator_base}/fallback");
+    proxy_cfg.openai_api_key = Some("host-fallback-key".into());
+    let proxy = Arc::new(ProxyServer::start(proxy_cfg).await.unwrap());
+    let repo_cfg = lookup(&opts).unwrap();
+    let task = Task {
+        opts: &opts,
+        store: &store,
+        lease: &lease,
+        dir: root.path(),
+        repo: repo_cfg,
+        meta,
+        remote: None,
+        backend: BuildBackend {
+            inner: Box::new(ProxyCallingBackend {
+                client: reqwest::Client::new(),
+            }),
+            env: BTreeMap::new(),
+        },
+        spec: spec.clone(),
+        accounts: None,
+        proxy: Some(proxy.clone()),
+        routing: opts.builder_routing(|_| true),
+    };
+
+    // 1. Builder turn rotates from coord-codex-1 (429) -> coord-codex-2 (200)
+    assert_eq!(
+        task.turn(RunPhase::Building, "fix bug".into())
+            .await
+            .unwrap(),
+        "patched"
+    );
+    {
+        let auths = relay_log.openai_auths.lock().unwrap();
+        assert_eq!(
+            *auths,
+            vec![
+                Some("Bearer fpl_codex_1".into()),
+                Some("Bearer fpl_codex_2".into()),
+            ]
+        );
+        let reqs = mock_creds.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].1, AgentCli::Codex);
+        assert!(reqs[0].2.is_empty());
+        assert_eq!(reqs[1].2, vec!["coord-codex-1"]);
+        let hits = mock_creds.quota_hits.lock().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].instance_id, "coord-codex-1");
+        assert_eq!(hits[0].cooldown_sec, Some(COORDINATOR_QUOTA_COOLDOWN_SEC));
+    }
+    let turns = store.turns(run.run_id).unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].model, "gpt-coord-2");
+    assert_eq!(turns[1].usage.input_tokens, 10);
+    assert_eq!(turns[1].usage.output_tokens, 5);
+
+    // 2. Fallback to local proxy env when Coordinator returns None
+    mock_creds.return_none.store(true, Ordering::Relaxed);
+    assert_eq!(
+        task.turn(RunPhase::Building, "fallback turn".into())
+            .await
+            .unwrap(),
+        "patched"
+    );
+    assert_eq!(
+        *relay_log.fallback_auths.lock().unwrap(),
+        vec![Some("Bearer host-fallback-key".into())]
+    );
+
+    // 3. Reviewer uses CoordinatorProxy with allow_mcp = false & rotates on quota hit
+    mock_creds.return_none.store(false, Ordering::Relaxed);
+    let diff = collect_diff_context(&worktree, Some("HEAD"), "main", "origin").unwrap();
+    let review_opts = ReviewGateOptions {
+        worktree_dir: &worktree,
+        repo_config: repo_cfg,
+        review_config: &opts.config.review,
+        diff: &diff,
+        builder_cli: Some(AgentCli::Codex),
+        override_cli: Some(AgentCli::Claude),
+        full: false,
+        ui: false,
+        no_ui: false,
+        evidence_root: None,
+        evidence_images: &[],
+        env: BTreeMap::new(),
+    };
+    let empty_policy = AccountPolicy::empty_for_test();
+    let (summary, _cost) = PooledReview {
+        opts: &review_opts,
+        accounts: &empty_policy,
+        state: &opts.account_state,
+        spec: &spec,
+        backend: task.backend.inner.as_ref(),
+        proxy: task.proxy.as_deref(),
+        config: &opts.config,
+        task: Some(&task),
+    }
+    .run()
+    .await
+    .unwrap();
+    assert!(summary.ok);
+    assert_eq!(
+        *relay_log.anthropic_keys.lock().unwrap(),
+        vec![Some("fpl_claude_1".into()), Some("fpl_claude_2".into())]
+    );
+    {
+        let hits = mock_creds.quota_hits.lock().unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[1].instance_id, "coord-claude-1");
+        assert_eq!(hits[1].cooldown_sec, Some(COORDINATOR_QUOTA_COOLDOWN_SEC));
+    }
+
+    drop(task);
+    if let Ok(proxy) = Arc::try_unwrap(proxy) {
+        proxy.shutdown().await;
+    }
+    relay_server.abort();
 }
 
 fn commit_message(title: &str, turns: &[Turn], review: &ReviewSummary) -> String {
