@@ -1060,14 +1060,18 @@ async fn run_daemon(
         .into_iter()
         .filter_map(|(cli, found)| found.then_some(cli))
         .collect::<Vec<_>>();
+    let cli_auth_providers = crate::cli_auth_worker::detect_cli_auth_providers();
     let shutdown_rx = shutdown_tx.subscribe();
     let slots = Arc::new(BuildSemaphore::from_defaults(&config.factory));
     let mut jobs = tokio::task::JoinSet::new();
+    let mut auth_jobs = tokio::task::JoinSet::new();
     let mut sweep: Option<tokio::task::JoinHandle<Result<()>>> = None;
     let daemon = async {
         let mut sampler = ResourceSampler::default();
         let mut next_sample = tokio::time::Instant::now();
         let mut registered = false;
+        let mut auth_jobs_supported = !cli_auth_providers.is_empty();
+        let mut next_auth_job_poll = tokio::time::Instant::now();
         let mut account_telemetry = false;
         let mut plan_limits_telemetry = false;
         let mut model_catalog_telemetry = false;
@@ -1228,6 +1232,43 @@ async fn run_daemon(
                     beat.transcript_storage,
                     std::sync::atomic::Ordering::Relaxed,
                 );
+                while auth_jobs.try_join_next().is_some() {}
+                if auth_jobs_supported
+                    && auth_jobs.len() < crate::cli_auth_worker::MAX_CONCURRENT_AUTH_JOBS
+                    && now >= next_auth_job_poll
+                    && !*shutdown_rx.borrow()
+                {
+                    next_auth_job_poll = now + crate::cli_auth_worker::AUTH_JOB_POLL_INTERVAL;
+                    match crate::cli_auth_worker::claim_auth_job(
+                        &c.client,
+                        &c.base,
+                        cfg.token.as_deref(),
+                        &cfg.worker_id,
+                        &cli_auth_providers,
+                    )
+                    .await
+                    {
+                        crate::cli_auth_worker::AuthJobClaimOutcome::Claimed(job) => {
+                            let client = c.client.clone();
+                            let base_url = c.base.as_str().to_owned();
+                            let token = cfg.token.clone();
+                            let worker_id = cfg.worker_id.clone();
+                            auth_jobs.spawn(async move {
+                                crate::cli_auth_worker::run_delegated_cli_auth_job(
+                                    client, base_url, token, worker_id, job, None,
+                                )
+                                .await;
+                            });
+                        }
+                        crate::cli_auth_worker::AuthJobClaimOutcome::NoneAvailable => {}
+                        crate::cli_auth_worker::AuthJobClaimOutcome::Unsupported => {
+                            auth_jobs_supported = false;
+                        }
+                        crate::cli_auth_worker::AuthJobClaimOutcome::Error(err) => {
+                            tracing::debug!(error = %err, "delegated auth job claim failed");
+                        }
+                    }
+                }
                 if sweep.as_ref().is_some_and(|job| !job.is_finished()) {
                     return Ok(false);
                 }
@@ -1388,6 +1429,8 @@ async fn run_daemon(
         }
     };
     shutdown_tx.send_replace(true);
+    auth_jobs.abort_all();
+    while auth_jobs.join_next().await.is_some() {}
     if let Some(job) = sweep {
         let _ = job.await;
     }

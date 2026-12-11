@@ -1,6 +1,7 @@
 //! Local and pull-based execution of Factory blueprints.
 mod accounts;
 pub mod builder;
+mod cli_auth_worker;
 pub mod coordinator_auth;
 mod gc;
 mod health;

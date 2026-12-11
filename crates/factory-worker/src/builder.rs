@@ -1132,8 +1132,10 @@ mod tests {
             ManagedAccessTokenGrant {
                 instance_id: "inst-c1".into(),
                 access_token: codex_token.into(),
+                id_token: None,
                 account_id: None,
                 email: None,
+                token_mode: None,
                 expires_at: 1_800_000_000,
             },
             &spec,
@@ -1178,8 +1180,10 @@ mod tests {
             ManagedAccessTokenGrant {
                 instance_id: "inst-a1".into(),
                 access_token: agy_token.into(),
+                id_token: None,
                 account_id: None,
                 email: Some("dev@example.com".into()),
+                token_mode: None,
                 expires_at: 1_800_000_000,
             },
             &spec,
@@ -1225,6 +1229,118 @@ mod tests {
             .unwrap();
         assert_eq!(capped.status, RunStatus::BudgetExceeded);
         assert!(!capped.launched);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_codex_chatgpt_auth_json_builder_turn_passes_file_store_once_and_redacts_tokens()
+     {
+        use crate::accounts::{
+            AccountState, ManagedAccessTokenGrant, prepare_managed_oauth_turn_auth,
+        };
+        use std::{os::unix::process::ExitStatusExt, process::Output};
+
+        struct ChatGptInspectBackend {
+            stdout: String,
+        }
+
+        impl SandboxBackend for ChatGptInspectBackend {
+            fn platform(&self) -> SandboxPlatform {
+                SandboxPlatform::MacOsSeatbelt
+            }
+
+            fn run<'a>(
+                &'a self,
+                spec: &'a SandboxSpec,
+                cmd: SandboxedCommand,
+            ) -> std::pin::Pin<
+                Box<dyn Future<Output = std::result::Result<Output, SandboxError>> + Send + 'a>,
+            > {
+                Box::pin(async move {
+                    assert_eq!(spec.policy.mode, SandboxMode::Strict);
+                    assert_eq!(cmd.program, Path::new("codex"));
+                    let store_count = cmd
+                        .args
+                        .iter()
+                        .filter(|a| a.as_str() == "cli_auth_credentials_store=\"file\"")
+                        .count();
+                    assert_eq!(
+                        store_count, 1,
+                        "expected cli_auth_credentials_store=file once, got args: {:?}",
+                        cmd.args
+                    );
+                    assert!(
+                        !cmd.args.iter().any(|a| a.contains("openai_token_sharing")),
+                        "chatgpt_auth_json must not pass openai_token_sharing"
+                    );
+                    Ok(Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout: self.stdout.as_bytes().to_vec(),
+                        stderr: Vec::new(),
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let spec = SandboxSpec {
+            worktree: dir.path().to_owned(),
+            policy: factory_sandbox::build_default_policy(
+                dir.path(),
+                &[],
+                None,
+                None,
+                &[],
+                SandboxMode::Strict,
+                SandboxNetwork::Denied,
+            ),
+        };
+        let state = AccountState::default();
+        let pricing = PricingTable::default();
+        let access_token = "oauth-test-chatgpt-builder-access-01";
+        let id_token = "oauth-test-chatgpt-builder-id-01";
+        let auth = prepare_managed_oauth_turn_auth(
+            &state,
+            AgentCli::Codex,
+            ManagedAccessTokenGrant {
+                instance_id: "inst-chatgpt-1".into(),
+                access_token: access_token.into(),
+                id_token: Some(id_token.into()),
+                account_id: Some("acct-chatgpt-1".into()),
+                email: Some("dev@example.com".into()),
+                token_mode: Some("chatgpt_auth_json".into()),
+                expires_at: 1_800_000_000,
+            },
+            &spec,
+        )
+        .unwrap();
+        let log_path = dir.path().join("codex-chatgpt.log");
+        let opts = BuilderTurnOptions {
+            cli: AgentCli::Codex,
+            prompt: "apply patch",
+            model: Some("gpt-5"),
+            effort: Some("medium"),
+            budget: BudgetPolicy::default(),
+            spent_usd: 0.,
+            spec: &spec,
+            proxy_server: None,
+            pricing: &pricing,
+            tool_env: &BTreeMap::new(),
+            log_path: &log_path,
+            timeout: Duration::from_secs(5),
+        };
+        let backend = ChatGptInspectBackend {
+            stdout: format!("done access={access_token} id={id_token}"),
+        };
+        let res = run_builder_turn_with_auth(&opts, &backend, Some(&auth))
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Pass);
+        assert!(!res.last_message.contains(access_token));
+        assert!(!res.last_message.contains(id_token));
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(!log_text.contains(access_token));
+        assert!(!log_text.contains(id_token));
     }
 
     #[test]
@@ -1721,8 +1837,10 @@ sleep 5
                 ManagedAccessTokenGrant {
                     instance_id: "inst-rpc-1".into(),
                     access_token: oauth_token.into(),
+                    id_token: None,
                     account_id: None,
                     email: None,
+                    token_mode: None,
                     expires_at: 1_800_000_000,
                 },
                 &spec,

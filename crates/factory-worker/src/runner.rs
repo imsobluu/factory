@@ -3239,8 +3239,10 @@ async fn managed_oauth_builder_rotates_on_quota_hit_without_local_proxy() {
                             instance_id: id.into(),
                             provider,
                             access_token: tok.into(),
+                            id_token: None,
                             account_id: None,
                             email: Some("dev@example.com".into()),
+                            token_mode: None,
                             expires_at: 1_800_000_000,
                         }));
                     }
@@ -3527,8 +3529,10 @@ async fn coordinator_quota_exhaustion_reports_resets_at_and_defers_run() {
                         instance_id: id.into(),
                         provider,
                         access_token: tok.into(),
+                        id_token: None,
                         account_id: None,
                         email: Some("dev@example.com".into()),
+                        token_mode: None,
                         expires_at: 2_000_000_000,
                     }),
                 )

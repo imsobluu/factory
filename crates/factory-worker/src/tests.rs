@@ -836,14 +836,17 @@ async fn remote_fixture(
             let mut bytes = vec![0; size];
             io.read_exact(&mut bytes).await.unwrap();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
-            let value = match request
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .rsplit('/')
-                .next()
-                .unwrap()
-            {
+            let path = request.split_whitespace().nth(1).unwrap();
+            if path.starts_with("/api/v1/worker/auth-jobs/") {
+                io.get_mut()
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                continue;
+            }
+            let value = match path.rsplit('/').next().unwrap() {
                 "register" => {
                     coordinator
                         .register_worker(&serde_json::from_value(body).unwrap())

@@ -612,8 +612,10 @@ pub(crate) fn prepare_coordinator_proxy_turn_auth<'a>(
 pub(crate) struct ManagedAccessTokenGrant {
     pub(crate) instance_id: String,
     pub(crate) access_token: String,
+    pub(crate) id_token: Option<String>,
     pub(crate) account_id: Option<String>,
     pub(crate) email: Option<String>,
+    pub(crate) token_mode: Option<String>,
     pub(crate) expires_at: i64,
 }
 
@@ -685,6 +687,15 @@ pub(crate) fn prepare_managed_oauth_turn_auth<'a>(
             "managed OAuth access token must be non-empty and free of control characters".into(),
         ));
     }
+    if grant
+        .id_token
+        .as_deref()
+        .is_some_and(|t| t.chars().any(|c| c.is_control()))
+    {
+        return Err(WorkerError::Invalid(
+            "managed OAuth id token must be free of control characters".into(),
+        ));
+    }
 
     let scratch = tempfile::tempdir()?;
     set_private_dir_perms(scratch.path())?;
@@ -694,21 +705,67 @@ pub(crate) fn prepare_managed_oauth_turn_auth<'a>(
     let mut extra_cli_args = Vec::new();
     let mut broker = None;
     let mut redactions = vec![grant.access_token.clone()];
-    let _ = &grant.account_id;
+    if let Some(ref id_token) = grant.id_token {
+        let trimmed = id_token.trim();
+        if !trimmed.is_empty() {
+            redactions.push(trimmed.to_owned());
+            if trimmed != id_token {
+                redactions.push(id_token.clone());
+            }
+        }
+    }
 
     match cli {
         AgentCli::Codex => {
-            let guard = ManagedTokenBrokerGuard::start(grant.access_token)?;
-            factory_sandbox::configure_managed_codex(
-                &mut spec,
-                &mut env,
-                &scratch_path,
-                Some(guard.socket_dir().to_path_buf()),
-            )?;
-            let exe = std::env::current_exe()?;
-            extra_cli_args = codex_managed_cli_args(&exe, guard.socket_path(), guard.nonce())?;
-            redactions.push(guard.nonce().to_owned());
-            broker = Some(guard);
+            if grant.token_mode.as_deref() == Some("chatgpt_auth_json") {
+                let mut tokens = serde_json::Map::new();
+                tokens.insert(
+                    "access_token".into(),
+                    serde_json::Value::String(grant.access_token),
+                );
+                if let Some(id_token) = grant
+                    .id_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    tokens.insert(
+                        "id_token".into(),
+                        serde_json::Value::String(id_token.to_owned()),
+                    );
+                }
+                if let Some(account_id) = grant
+                    .account_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    tokens.insert(
+                        "account_id".into(),
+                        serde_json::Value::String(account_id.to_owned()),
+                    );
+                }
+                let payload = serde_json::json!({
+                    "auth_mode": "chatgpt",
+                    "tokens": serde_json::Value::Object(tokens),
+                });
+                let bytes = serde_json::to_vec(&payload)?;
+                write_private_file(&scratch_path.join("auth.json"), &bytes)?;
+                factory_sandbox::configure_managed_codex(&mut spec, &mut env, &scratch_path, None)?;
+                extra_cli_args = vec!["-c".into(), "cli_auth_credentials_store=\"file\"".into()];
+            } else {
+                let guard = ManagedTokenBrokerGuard::start(grant.access_token)?;
+                factory_sandbox::configure_managed_codex(
+                    &mut spec,
+                    &mut env,
+                    &scratch_path,
+                    Some(guard.socket_dir().to_path_buf()),
+                )?;
+                let exe = std::env::current_exe()?;
+                extra_cli_args = codex_managed_cli_args(&exe, guard.socket_path(), guard.nonce())?;
+                redactions.push(guard.nonce().to_owned());
+                broker = Some(guard);
+            }
         }
         AgentCli::Claude => {
             let payload = serde_json::json!({
@@ -900,8 +957,10 @@ pub(crate) async fn resolve_coordinator_auth<'a>(
                 instance_id,
                 provider: grant_provider,
                 access_token,
+                id_token,
                 account_id,
                 email,
+                token_mode,
                 expires_at,
             } => {
                 if instance_id.is_empty() || tried_ids.contains(&instance_id) {
@@ -923,7 +982,12 @@ pub(crate) async fn resolve_coordinator_auth<'a>(
                     tried_ids.push(instance_id);
                     continue;
                 }
-                if access_token.trim().is_empty() || access_token.chars().any(|c| c.is_control()) {
+                if access_token.trim().is_empty()
+                    || access_token.chars().any(|c| c.is_control())
+                    || id_token
+                        .as_deref()
+                        .is_some_and(|t| t.chars().any(|c| c.is_control()))
+                {
                     tracing::warn!(
                         run_id,
                         instance_id = %instance_id,
@@ -959,8 +1023,10 @@ pub(crate) async fn resolve_coordinator_auth<'a>(
                     ManagedAccessTokenGrant {
                         instance_id: instance_id.clone(),
                         access_token,
+                        id_token,
                         account_id,
                         email,
+                        token_mode,
                         expires_at,
                     },
                     base_spec,
@@ -1185,8 +1251,10 @@ mod managed_oauth_tests {
                 instance_id: "inst-codex-1".into(),
                 provider: AgentCli::Codex,
                 access_token: token.into(),
+                id_token: None,
                 account_id: Some("acct-1".into()),
                 email: Some("dev@example.com".into()),
+                token_mode: None,
                 expires_at: 1_800_000_000,
             }],
         };
@@ -1262,6 +1330,106 @@ mod managed_oauth_tests {
     }
 
     #[tokio::test]
+    async fn resolve_coordinator_auth_managed_codex_chatgpt_auth_json_writes_private_ephemeral_file()
+     {
+        let wt = tempfile::tempdir().unwrap();
+        let spec = strict_spec(wt.path());
+        let state = AccountState::default();
+        let access_token = "oauth-test-chatgpt-access-0001";
+        let id_token = "oauth-test-chatgpt-id-0001";
+        let provider = StaticGrantsProvider {
+            grants: vec![LeaseCredentialGrant::ManagedAccessToken {
+                instance_id: "inst-codex-device-1".into(),
+                provider: AgentCli::Codex,
+                access_token: access_token.into(),
+                id_token: Some(id_token.into()),
+                account_id: Some("acct-chatgpt-42".into()),
+                email: Some("dev@example.com".into()),
+                token_mode: Some("chatgpt_auth_json".into()),
+                expires_at: 1_800_000_000,
+            }],
+        };
+
+        let mut tried = Vec::new();
+        let (instance_id, auth) = resolve_coordinator_auth(
+            &provider,
+            "run-codex-chatgpt",
+            &state,
+            AgentCli::Codex,
+            &mut tried,
+            &spec,
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(instance_id, "inst-codex-device-1");
+        assert_eq!(auth.id, "coord:inst-codex-device-1");
+        assert!(auth.managed_oauth);
+        assert!(auth._broker.is_none());
+        assert!(auth.session.is_none());
+        assert!(matches!(
+            auth.spec.policy.network,
+            SandboxNetwork::AllowOutbound
+        ));
+        assert!(host_home_denies_path(&auth.spec, ".codex"));
+        assert_eq!(
+            auth.extra_cli_args,
+            vec![
+                "-c".to_owned(),
+                "cli_auth_credentials_store=\"file\"".to_owned()
+            ]
+        );
+        assert!(auth.redactions.iter().any(|s| s == access_token));
+        assert!(auth.redactions.iter().any(|s| s == id_token));
+
+        let scratch_real = auth.scratch.path().canonicalize().unwrap();
+        assert_eq!(
+            std::fs::metadata(&scratch_real)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            auth.env.get("CODEX_HOME").map(Path::new),
+            Some(scratch_real.as_path())
+        );
+
+        let auth_json_path = scratch_real.join("auth.json");
+        assert_eq!(
+            std::fs::metadata(&auth_json_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let raw = std::fs::read_to_string(&auth_json_path).unwrap();
+        assert!(!raw.contains("refresh_token") && !raw.contains("refreshToken"));
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["auth_mode"].as_str(), Some("chatgpt"));
+        assert_eq!(
+            parsed["tokens"]["access_token"].as_str(),
+            Some(access_token)
+        );
+        assert_eq!(parsed["tokens"]["id_token"].as_str(), Some(id_token));
+        assert_eq!(
+            parsed["tokens"]["account_id"].as_str(),
+            Some("acct-chatgpt-42")
+        );
+
+        drop(auth);
+        assert!(
+            !auth_json_path.exists(),
+            "ephemeral auth.json must be wiped on drop"
+        );
+    }
+
+    #[tokio::test]
     async fn resolve_coordinator_auth_managed_claude_writes_private_credentials_without_refresh() {
         let wt = tempfile::tempdir().unwrap();
         let spec = strict_spec(wt.path());
@@ -1272,8 +1440,10 @@ mod managed_oauth_tests {
                 instance_id: "inst-claude-1".into(),
                 provider: AgentCli::Claude,
                 access_token: token.into(),
+                id_token: None,
                 account_id: Some("acct-2".into()),
                 email: Some("dev@example.com".into()),
+                token_mode: None,
                 expires_at: 1_800_000_000,
             }],
         };
@@ -1329,8 +1499,10 @@ mod managed_oauth_tests {
                 instance_id: "inst-agy-1".into(),
                 provider: AgentCli::Antigravity,
                 access_token: token.into(),
+                id_token: None,
                 account_id: None,
                 email: Some("dev@example.com".into()),
+                token_mode: None,
                 expires_at: 1_800_000_000,
             }],
         };
@@ -1406,8 +1578,10 @@ mod managed_oauth_tests {
                 instance_id: "inst-codex-non-strict".into(),
                 provider: AgentCli::Codex,
                 access_token: "oauth-test-access-0004".into(),
+                id_token: None,
                 account_id: None,
                 email: None,
+                token_mode: None,
                 expires_at: 1_800_000_000,
             }],
         };
