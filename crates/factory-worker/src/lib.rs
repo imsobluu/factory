@@ -55,6 +55,8 @@ pub enum WorkerError {
     Invalid(String),
     #[error("run stopped: {0:?}")]
     Stopped(factory_core::RunStatus),
+    #[error("run deferred for quota reset at {retry_after}: {reason}")]
+    QuotaDeferred { retry_after: i64, reason: String },
 }
 
 pub(crate) fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {

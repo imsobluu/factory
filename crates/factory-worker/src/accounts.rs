@@ -1136,6 +1136,7 @@ mod managed_oauth_tests {
             _run_id: &'a str,
             _instance_id: &'a str,
             _cooldown_sec: Option<u64>,
+            _resets_at: Option<i64>,
             _reason: Option<&'a str>,
         ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
             Box::pin(async move { Ok(()) })

@@ -234,6 +234,8 @@ struct Heartbeat {
     #[serde(default)]
     plan_limits_telemetry: bool,
     #[serde(default)]
+    model_catalog_telemetry: bool,
+    #[serde(default)]
     probe_plan_limits: Option<Vec<AgentCli>>,
     #[serde(default)]
     sync_issues_repos: Vec<String>,
@@ -338,6 +340,7 @@ impl Coordinator {
         resources: Option<WorkerResources>,
         accounts: Option<Vec<AccountTelemetry>>,
         plan_limits: Option<Vec<ProviderPlanLimits>>,
+        model_catalogs: Option<Vec<ProviderModelCatalog>>,
     ) -> Result<Heartbeat> {
         #[derive(Serialize)]
         struct Body<'a> {
@@ -348,6 +351,8 @@ impl Coordinator {
             accounts: Option<Vec<AccountTelemetry>>,
             #[serde(skip_serializing_if = "Option::is_none")]
             plan_limits: Option<Vec<ProviderPlanLimits>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            model_catalogs: Option<Vec<ProviderModelCatalog>>,
         }
         let reply: Heartbeat = self
             .post(
@@ -357,6 +362,7 @@ impl Coordinator {
                     resources,
                     accounts,
                     plan_limits,
+                    model_catalogs,
                 },
             )
             .await?
@@ -851,12 +857,13 @@ async fn handle_claim(
         worker_id: c.cfg.worker_id.clone(),
         account_state: c.account_state.clone(),
         lease_credentials: Some(lease_credentials),
+        lease_token: Some(lease.token),
         ..opts
     };
     // Renew before starting local work. The coordinator's TTL avoids client wall-clock skew.
     let start = tokio::time::Instant::now();
     let ttl = Duration::from_secs(
-        c.beat(Some(lease), None, None, None)
+        c.beat(Some(lease), None, None, None, None)
             .await?
             .lease_ttl_sec
             .into(),
@@ -894,7 +901,7 @@ async fn handle_claim(
         let renew = async {
             tokio::time::sleep(delay).await;
             let sent = tokio::time::Instant::now();
-            c.beat(Some(lease), None, None, None)
+            c.beat(Some(lease), None, None, None, None)
                 .await
                 .map(|reply| (sent, Duration::from_secs(reply.lease_ttl_sec.into())))
         };
@@ -911,8 +918,21 @@ async fn handle_claim(
                 break c.complete(&claim, store.as_ref()).await;
             }
             result = &mut job, if !finished => {
-                if let Err(error) = result? {
-                    tracing::error!(run_id = %id, %error, "local run failed");
+                match result? {
+                    Ok(()) => {}
+                    Err(WorkerError::QuotaDeferred { retry_after, reason }) => {
+                        tracing::info!(
+                            run_id = %id,
+                            retry_after,
+                            %reason,
+                            "run deferred for quota auto-resume"
+                        );
+                        finished = true;
+                        break Ok(());
+                    }
+                    Err(error) => {
+                        tracing::error!(run_id = %id, %error, "local run failed");
+                    }
                 }
                 finished = true;
                 delay = Duration::ZERO;
@@ -1050,6 +1070,7 @@ async fn run_daemon(
         let mut registered = false;
         let mut account_telemetry = false;
         let mut plan_limits_telemetry = false;
+        let mut model_catalog_telemetry = false;
         let mut coordinator_plan_limits_clock = false;
         let mut pending_plan_limits_probe: Vec<AgentCli> = Vec::new();
         let mut pending_issues_repos: Vec<String> = Vec::new();
@@ -1099,7 +1120,10 @@ async fn run_daemon(
                     }
                     next_plan_limits_probe = now + Duration::from_secs(300);
                 }
-                if plan_limits_telemetry && plan_limits_job.is_none() && !installed.is_empty() {
+                if (plan_limits_telemetry || model_catalog_telemetry)
+                    && plan_limits_job.is_none()
+                    && !installed.is_empty()
+                {
                     let to_probe = if cached_plan_limits.is_none() {
                         // Startup probe so the Coordinator learns installed providers & account IDs.
                         installed.clone()
@@ -1159,12 +1183,23 @@ async fn run_daemon(
                 let plan_limits = plan_limits_telemetry
                     .then(|| cached_plan_limits.clone())
                     .flatten();
-                let mut beat = c.beat(None, resources.clone(), accounts, plan_limits).await;
-                if (account_telemetry || plan_limits_telemetry)
+                let model_catalogs = model_catalog_telemetry
+                    .then(crate::plan_limits::cached_model_catalogs)
+                    .filter(|catalogs| !catalogs.is_empty());
+                let mut beat = c
+                    .beat(
+                        None,
+                        resources.clone(),
+                        accounts,
+                        plan_limits,
+                        model_catalogs,
+                    )
+                    .await;
+                if (account_telemetry || plan_limits_telemetry || model_catalog_telemetry)
                     && matches!(&beat, Err(WorkerError::Http(e)) if e.status() == Some(StatusCode::BAD_REQUEST))
                 {
                     // A Coordinator rollback can restore the strict legacy heartbeat body.
-                    beat = c.beat(None, resources, None, None).await;
+                    beat = c.beat(None, resources, None, None, None).await;
                 }
                 health_tx.send_modify(|health| match &beat {
                     Ok(reply) => health.record_heartbeat(reply.lease_ttl_sec),
@@ -1173,6 +1208,7 @@ async fn run_daemon(
                 let beat = beat?;
                 account_telemetry = beat.account_telemetry;
                 plan_limits_telemetry = beat.plan_limits_telemetry;
+                model_catalog_telemetry = beat.model_catalog_telemetry;
                 if let Some(requested) = beat.probe_plan_limits {
                     coordinator_plan_limits_clock = true;
                     for cli in requested {
@@ -1451,6 +1487,95 @@ mod health_tests {
         assert_eq!(account["kind"], "oauth");
         assert_eq!(account["status"], "standby");
         assert!(!second["accounts"].to_string().contains("fixture-profile"));
+        stop.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn heartbeat_includes_model_catalogs_only_when_telemetry_enabled() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::Value;
+        use tokio::{net::TcpListener, sync::oneshot};
+
+        crate::plan_limits::record_model_catalog(ProviderModelCatalog {
+            provider: AgentCli::Codex,
+            models: vec![ProviderModelInfo {
+                id: "gpt-5.4-fixture".into(),
+                display_name: Some("GPT-5.4 Fixture".into()),
+                is_default: true,
+                supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                default_effort: Some("medium".into()),
+            }],
+            updated_at: 1_796_700_000,
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let config = FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let routes = Router::new()
+            .route(
+                "/api/v1/workers/register",
+                post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/api/v1/workers/fixture-models/claim",
+                post(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/api/v1/workers/fixture-models/heartbeat",
+                post(move |Json(body): Json<Value>| {
+                    let send = send.clone();
+                    async move {
+                        send.send(body).unwrap();
+                        Json(json!({
+                            "leases": [],
+                            "lost_run_ids": [],
+                            "lease_ttl_sec": 90,
+                            "model_catalog_telemetry": true
+                        }))
+                    }
+                }),
+            );
+        let server_task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let (stop, stopped) = oneshot::channel();
+        let worker = tokio::spawn(run_remote_worker(
+            RemoteWorkerConfig {
+                server,
+                token: None,
+                worker_id: "fixture-models".into(),
+                factory_root: temp.path().to_owned(),
+                config: Arc::new(config),
+                poll_interval: Duration::from_millis(20),
+                upgrade_executable: None,
+                extra_tags: vec![],
+                health_bind: None,
+            },
+            Arc::new(SqliteStore::open(temp.path().join("state.sqlite")).unwrap()),
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+            (
+                received.recv().await.unwrap(),
+                received.recv().await.unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(first.get("model_catalogs").is_none());
+        let catalogs = second["model_catalogs"]
+            .as_array()
+            .expect("model_catalogs array on second heartbeat");
+        assert!(catalogs.iter().any(|c| {
+            c["provider"] == "codex"
+                && c["models"]
+                    .as_array()
+                    .is_some_and(|ms| ms.iter().any(|m| m["id"] == "gpt-5.4-fixture"))
+        }));
         stop.send(()).unwrap();
         worker.await.unwrap().unwrap();
         server_task.abort();

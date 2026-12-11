@@ -5,7 +5,10 @@ use crate::{
     },
     builder::{RpcRuntimeOptions, run_builder_turn_with_auth_and_rpc},
     coordinator_auth::{COORDINATOR_QUOTA_COOLDOWN_SEC, LeaseCredentialProvider},
-    providers::{RpcEventSink, RpcTurnEvent, SandboxProcessLauncher, resolve_transport_mode},
+    providers::{
+        RpcEventSink, RpcProcessLauncher, RpcTurnEvent, SandboxProcessLauncher,
+        resolve_transport_mode,
+    },
     remote::RemoteAttempt,
     repro::assertion,
     *,
@@ -24,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::task::JoinSet;
 
@@ -134,6 +137,7 @@ pub struct RunTaskOptions {
     pub timeout: Duration,
     pub(crate) account_state: Arc<AccountState>,
     pub lease_credentials: Option<Arc<dyn LeaseCredentialProvider>>,
+    pub lease_token: Option<Uuid>,
 }
 impl RunTaskOptions {
     pub fn new(factory_root: PathBuf, config: Arc<FactoryConfig>, request: NewRun) -> Self {
@@ -149,6 +153,7 @@ impl RunTaskOptions {
             timeout: Duration::from_secs(900),
             account_state: Arc::default(),
             lease_credentials: None,
+            lease_token: None,
         }
     }
 
@@ -593,6 +598,15 @@ pub(crate) async fn execute(
         match result {
             Ok(status) => (status, None),
             Err(WorkerError::Stopped(status)) => (status, None),
+            Err(WorkerError::QuotaDeferred {
+                retry_after,
+                reason,
+            }) => {
+                return Err(WorkerError::QuotaDeferred {
+                    retry_after,
+                    reason,
+                });
+            }
             Err(e) => (RunStatus::InfraError, Some(infra_error_detail(e))),
         }
     };
@@ -744,11 +758,30 @@ struct Task<'a> {
     proxy: Option<Arc<ProxyServer>>,
     accounts: Option<AccountPolicy>,
     routing: BuilderRouting,
+    rpc_launcher: Option<Arc<dyn RpcProcessLauncher>>,
+}
+fn now_epoch_sec() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+fn merge_future_reset_at(current: Option<i64>, candidate: Option<i64>, now: i64) -> Option<i64> {
+    let current = current.filter(|&ts| ts > now);
+    let candidate = candidate.filter(|&ts| ts > now);
+    match (current, candidate) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 async fn report_coordinator_quota_hit(
     provider: &dyn LeaseCredentialProvider,
     run_id: &str,
     instance_id: &str,
+    cooldown_sec: Option<u64>,
+    resets_at: Option<i64>,
     reason: Option<&str>,
 ) {
     let reason = reason.and_then(sanitize_quota_reason);
@@ -756,7 +789,8 @@ async fn report_coordinator_quota_hit(
         .report_quota_hit(
             run_id,
             instance_id,
-            Some(COORDINATOR_QUOTA_COOLDOWN_SEC),
+            cooldown_sec.or(Some(COORDINATOR_QUOTA_COOLDOWN_SEC)),
+            resets_at,
             reason.as_deref(),
         )
         .await
@@ -875,6 +909,46 @@ impl Task<'_> {
         }
         Ok(())
     }
+    async fn try_defer_for_quota(
+        &self,
+        run_id_str: &str,
+        latest_quota_reset_at: Option<i64>,
+        last_quota_reason: Option<&str>,
+    ) -> Option<WorkerError> {
+        let (Some(cred_provider), Some(lease_token)) = (
+            self.opts.lease_credentials.as_deref(),
+            self.opts.lease_token,
+        ) else {
+            return None;
+        };
+        let now = now_epoch_sec();
+        let retry_after = latest_quota_reset_at.filter(|&ts| ts > now)?;
+        let reason = last_quota_reason
+            .and_then(sanitize_quota_reason)
+            .unwrap_or_else(|| "provider quota exhausted".into());
+        match cred_provider
+            .defer_run_for_quota(run_id_str, lease_token, retry_after, Some(&reason))
+            .await
+        {
+            Ok(()) => Some(WorkerError::QuotaDeferred {
+                retry_after,
+                reason,
+            }),
+            Err(err) => {
+                let detail = match err {
+                    WorkerError::Http(e) => e.without_url().to_string(),
+                    other => other.to_string(),
+                };
+                tracing::warn!(
+                    run_id = run_id_str,
+                    retry_after,
+                    error = %detail,
+                    "failed to defer run for quota reset; falling through to turn failure"
+                );
+                None
+            }
+        }
+    }
     async fn turn(&self, phase: RunPhase, prompt: String) -> Result<String> {
         let run = &self.opts.request;
         let cli = self.routing.cli;
@@ -885,6 +959,9 @@ impl Task<'_> {
         let mut tried = BTreeSet::new();
         let mut tried_coordinator_ids: Vec<String> = Vec::new();
         let mut coordinator_exhausted = false;
+        let mut latest_quota_reset_at: Option<i64> = None;
+        let mut last_quota_reason: Option<String> = None;
+        let mut had_quota_hit = false;
         loop {
             let spent = self.spent()?;
             if !run.options.budget.allows_turn(spent) {
@@ -945,6 +1022,17 @@ impl Task<'_> {
                     },
                 )?
                 else {
+                    if had_quota_hit
+                        && let Some(deferred) = self
+                            .try_defer_for_quota(
+                                &run_id_str,
+                                latest_quota_reset_at,
+                                last_quota_reason.as_deref(),
+                            )
+                            .await
+                    {
+                        return Err(deferred);
+                    }
                     let message =
                         format!("{ACCOUNT_EVENT_PREFIX}{cli:?} builder has no eligible account");
                     self.account_event(phase, &message)?;
@@ -958,6 +1046,30 @@ impl Task<'_> {
                     ),
                 )?;
                 auth = Some(turn_auth);
+            }
+            if auth.is_none()
+                && coordinator_exhausted
+                && had_quota_hit
+                && !tried_coordinator_ids.is_empty()
+            {
+                let has_local_fallback = self.proxy.is_some()
+                    && cli
+                        .api_key_env()
+                        .and_then(|k| std::env::var(k).ok())
+                        .is_some_and(|v| !v.is_empty());
+                if !has_local_fallback {
+                    if let Some(deferred) = self
+                        .try_defer_for_quota(
+                            &run_id_str,
+                            latest_quota_reset_at,
+                            last_quota_reason.as_deref(),
+                        )
+                        .await
+                    {
+                        return Err(deferred);
+                    }
+                    return Err(WorkerError::Stopped(RunStatus::Error));
+                }
             }
             let _default_account = auth.is_none().then(|| {
                 self.opts
@@ -991,10 +1103,12 @@ impl Task<'_> {
                 .await?
             } else {
                 let (sink, mut rx) = build_rpc_event_sink(auth.as_ref(), self.proxy.as_deref());
-                let launcher = SandboxProcessLauncher;
+                let default_launcher = SandboxProcessLauncher;
+                let launcher: &dyn RpcProcessLauncher =
+                    self.rpc_launcher.as_deref().unwrap_or(&default_launcher);
                 let rpc_opts = RpcRuntimeOptions {
                     transport,
-                    launcher: &launcher,
+                    launcher,
                     event_sink: Some(sink),
                 };
                 let turn_fut = Box::pin(run_builder_turn_with_auth_and_rpc(
@@ -1027,6 +1141,15 @@ impl Task<'_> {
                 )
                 .await?;
             }
+            if result.quota_limited {
+                had_quota_hit = true;
+                let now = now_epoch_sec();
+                latest_quota_reset_at =
+                    merge_future_reset_at(latest_quota_reset_at, result.quota_reset_at, now);
+                if let Some(reason) = sanitize_quota_reason(&result.last_message) {
+                    last_quota_reason = Some(reason);
+                }
+            }
             if result.quota_limited && auth.is_none() {
                 self.opts
                     .account_state
@@ -1038,17 +1161,24 @@ impl Task<'_> {
                     coordinator_instance_id,
                 )
             {
+                let now = now_epoch_sec();
+                let cooldown_sec = match result.quota_reset_at {
+                    Some(ts) if ts > now => (ts - now).clamp(30, 86_400) as u64,
+                    _ => COORDINATOR_QUOTA_COOLDOWN_SEC,
+                };
                 report_coordinator_quota_hit(
                     cred_provider,
                     &run_id_str,
                     &instance_id,
+                    Some(cooldown_sec),
+                    result.quota_reset_at,
                     Some(result.last_message.as_str()),
                 )
                 .await;
                 self.account_event(
                     phase,
                     &format!(
-                        "{ACCOUNT_EVENT_PREFIX}{cli:?}/coord:{instance_id} cooldown for {COORDINATOR_QUOTA_COOLDOWN_SEC}s (builder)"
+                        "{ACCOUNT_EVENT_PREFIX}{cli:?}/coord:{instance_id} cooldown for {cooldown_sec}s (builder)"
                     ),
                 )?;
                 tried_coordinator_ids.push(instance_id);
@@ -1070,6 +1200,18 @@ impl Task<'_> {
                 continue;
             }
             if result.status != RunStatus::Pass {
+                if result.quota_limited
+                    && result.status != RunStatus::BudgetExceeded
+                    && let Some(deferred) = self
+                        .try_defer_for_quota(
+                            &run_id_str,
+                            latest_quota_reset_at,
+                            last_quota_reason.as_deref(),
+                        )
+                        .await
+                {
+                    return Err(deferred);
+                }
                 return Err(WorkerError::Stopped(result.status));
             }
             self.check_branch()?;
@@ -1275,6 +1417,7 @@ async fn pipeline(
         proxy,
         accounts,
         routing,
+        rpc_launcher: None,
     };
     let result = phases(&task, proof, map.as_ref(), resume).await;
     if let Some(proxy) = task.proxy
@@ -1967,6 +2110,8 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                                 cred_provider,
                                 &run_id_str,
                                 &instance_id,
+                                Some(COORDINATOR_QUOTA_COOLDOWN_SEC),
+                                None,
                                 error_detail.as_deref(),
                             )
                             .await;
@@ -2339,6 +2484,8 @@ impl PooledReview<'_> {
                         cred_provider,
                         run_id,
                         &instance_id,
+                        Some(COORDINATOR_QUOTA_COOLDOWN_SEC),
+                        None,
                         result.error.as_deref(),
                     )
                     .await;
@@ -2520,6 +2667,7 @@ pub(crate) async fn exercise_account_failover(
             ProxyServer::start(ProxyConfigRuntime::new(opts.config.proxy.bind)).await?,
         )),
         routing: opts.builder_routing(|_| true),
+        rpc_launcher: None,
     };
     assert_eq!(
         task.turn(RunPhase::Building, "fixture".into()).await?,
@@ -2737,6 +2885,7 @@ async fn coordinator_proxy_builder_and_reviewer_rotate_on_quota_and_fallback_whe
             _run_id: &'a str,
             instance_id: &'a str,
             cooldown_sec: Option<u64>,
+            _resets_at: Option<i64>,
             _reason: Option<&'a str>,
         ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
             let entry = RecordedQuotaHit {
@@ -2942,6 +3091,7 @@ async fn coordinator_proxy_builder_and_reviewer_rotate_on_quota_and_fallback_whe
         accounts: None,
         proxy: Some(proxy.clone()),
         routing: opts.builder_routing(|_| true),
+        rpc_launcher: None,
     };
 
     // 1. Builder turn rotates from coord-codex-1 (429) -> coord-codex-2 (200)
@@ -3104,6 +3254,7 @@ async fn managed_oauth_builder_rotates_on_quota_hit_without_local_proxy() {
             _run_id: &'a str,
             instance_id: &'a str,
             cooldown_sec: Option<u64>,
+            _resets_at: Option<i64>,
             _reason: Option<&'a str>,
         ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
             let id = instance_id.to_owned();
@@ -3286,6 +3437,7 @@ async fn managed_oauth_builder_rotates_on_quota_hit_without_local_proxy() {
             accounts: None,
             proxy: None,
             routing: opts.builder_routing(|_| true),
+            rpc_launcher: None,
         };
         assert_eq!(
             task.turn(RunPhase::Building, "apply change".into())
@@ -3317,6 +3469,460 @@ async fn managed_oauth_builder_rotates_on_quota_hit_without_local_proxy() {
             ),
         ]
     );
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn coordinator_quota_exhaustion_reports_resets_at_and_defers_run() {
+    use factory_sandbox::{SandboxedChild, spawn_sandboxed_process};
+    use std::{
+        os::unix::fs::PermissionsExt,
+        pin::Pin,
+        process::Output,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+    };
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RecordedHit {
+        instance_id: String,
+        cooldown_sec: Option<u64>,
+        resets_at: Option<i64>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RecordedDefer {
+        run_id: String,
+        lease_token: Uuid,
+        retry_after: i64,
+        reason: Option<String>,
+    }
+
+    struct QuotaDeferCreds {
+        instances: Vec<(&'static str, &'static str)>,
+        fail_defer: AtomicBool,
+        quota_hits: Mutex<Vec<RecordedHit>>,
+        defers: Mutex<Vec<RecordedDefer>>,
+    }
+
+    impl LeaseCredentialProvider for QuotaDeferCreds {
+        fn request_lease_credentials<'a>(
+            &'a self,
+            _run_id: &'a str,
+            provider: AgentCli,
+            tried_instance_ids: &'a [String],
+        ) -> Pin<Box<dyn Future<Output = Result<Option<LeaseCredentialGrant>>> + Send + 'a>>
+        {
+            let tried = tried_instance_ids.to_vec();
+            let next = self
+                .instances
+                .iter()
+                .find(|(id, _)| !tried.iter().any(|t| t == *id))
+                .copied();
+            Box::pin(async move {
+                Ok(
+                    next.map(|(id, tok)| LeaseCredentialGrant::ManagedAccessToken {
+                        instance_id: id.into(),
+                        provider,
+                        access_token: tok.into(),
+                        account_id: None,
+                        email: Some("dev@example.com".into()),
+                        expires_at: 2_000_000_000,
+                    }),
+                )
+            })
+        }
+
+        fn report_quota_hit<'a>(
+            &'a self,
+            _run_id: &'a str,
+            instance_id: &'a str,
+            cooldown_sec: Option<u64>,
+            resets_at: Option<i64>,
+            _reason: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+            let entry = RecordedHit {
+                instance_id: instance_id.to_owned(),
+                cooldown_sec,
+                resets_at,
+            };
+            Box::pin(async move {
+                self.quota_hits.lock().unwrap().push(entry);
+                Ok(())
+            })
+        }
+
+        fn defer_run_for_quota<'a>(
+            &'a self,
+            run_id: &'a str,
+            lease_token: Uuid,
+            retry_after: i64,
+            reason: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+            let fail = self.fail_defer.load(Ordering::Relaxed);
+            let entry = RecordedDefer {
+                run_id: run_id.to_owned(),
+                lease_token,
+                retry_after,
+                reason: reason.map(str::to_owned),
+            };
+            Box::pin(async move {
+                self.defers.lock().unwrap().push(entry);
+                if fail {
+                    Err(WorkerError::Invalid("404 not found".into()))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn coordinator_base_url(&self) -> &str {
+            "http://127.0.0.1:4100"
+        }
+    }
+
+    struct SequenceRpcLauncher {
+        scripts: Vec<PathBuf>,
+        idx: AtomicUsize,
+    }
+
+    impl RpcProcessLauncher for SequenceRpcLauncher {
+        fn spawn(
+            &self,
+            spec: &SandboxSpec,
+            command: &SandboxedCommand,
+        ) -> std::result::Result<SandboxedChild, SandboxError> {
+            let i = self.idx.fetch_add(1, Ordering::SeqCst);
+            let script = &self.scripts[i.min(self.scripts.len() - 1)];
+            let disabled_spec = SandboxSpec {
+                worktree: spec.worktree.clone(),
+                policy: SandboxPolicy {
+                    mode: SandboxMode::Disabled,
+                    readable: Vec::new(),
+                    writable: Vec::new(),
+                    deny_read: Vec::new(),
+                    deny_write: Vec::new(),
+                    network: SandboxNetwork::Denied,
+                },
+            };
+            let mock_cmd = SandboxedCommand {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: command.cwd.clone(),
+                env: command.env.clone(),
+                stdin: None,
+                timeout: command.timeout,
+            };
+            spawn_sandboxed_process(&disabled_spec, &mock_cmd)
+        }
+    }
+
+    struct UnusedCliBackend;
+    impl SandboxBackend for UnusedCliBackend {
+        fn platform(&self) -> SandboxPlatform {
+            SandboxPlatform::MacOsSeatbelt
+        }
+        fn run<'a>(
+            &'a self,
+            _spec: &'a SandboxSpec,
+            _cmd: SandboxedCommand,
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<Output, SandboxError>> + Send + 'a>>
+        {
+            Box::pin(async { panic!("CLI backend should not be invoked in RPC mode") })
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let repo_dir = root.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    git(&repo_dir, &["init", "-qb", "main"]).unwrap();
+    git(&repo_dir, &["config", "user.name", "fixture"]).unwrap();
+    git(&repo_dir, &["config", "user.email", "fixture@example.com"]).unwrap();
+    fs::write(repo_dir.join("file.txt"), "base\n").unwrap();
+    git(&repo_dir, &["add", "-A"]).unwrap();
+    git(&repo_dir, &["commit", "-qm", "init"]).unwrap();
+
+    let now = now_epoch_sec();
+    let reset_later = now + 600;
+    let reset_sooner = now + 300;
+    let make_script = |name: &str, resets_at: Option<i64>| -> PathBuf {
+        let rate_limit_line = match resets_at {
+            Some(ts) => format!(
+                r#"echo '{{"jsonrpc":"2.0","method":"account/rateLimits/updated","params":{{"rateLimits":{{"primary":{{"usedPercent":100,"resetsAt":{ts}}}}}}}}}'"#,
+            ),
+            None => String::new(),
+        };
+        let body = format!(
+            r#"#!/bin/sh
+read -r _init
+echo '{{"jsonrpc":"2.0","id":1,"result":{{"userAgent":"codex-mock"}}}}'
+read -r _initialized
+read -r _thread
+echo '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"thr_q","model":"gpt-5"}}}}}}'
+read -r _turn
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"turn":{{"id":"turn_q","status":"inProgress"}}}}}}'
+{rate_limit_line}
+echo '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr_q","turn":{{"id":"turn_q","status":"failed","error":{{"codexErrorInfo":"usageLimitExceeded","message":"usage limit reached"}}}}}}}}'
+"#
+        );
+        let path = root.path().join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+
+    let s1 = make_script("quota-1.sh", Some(reset_later));
+    let s2 = make_script("quota-2.sh", Some(reset_sooner));
+    let s_none = make_script("quota-none.sh", None);
+
+    let mut cfg = FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap();
+    let rc = cfg.repos.get_mut("factory").unwrap();
+    rc.path = repo_dir.clone();
+    rc.remote_pattern = None;
+    cfg.proxy.enabled = false;
+    cfg.factory.provider_transport = ProviderTransportMode::Rpc;
+    let cfg = Arc::new(cfg);
+
+    let store = factory_store::SqliteStore::open(root.path().join("state.db")).unwrap();
+    let worktree = repo_dir.canonicalize().unwrap();
+    let spec = SandboxSpec {
+        policy: build_default_policy(
+            &worktree,
+            &[],
+            Some(root.path()),
+            None,
+            &[],
+            SandboxMode::Strict,
+            SandboxNetwork::Denied,
+        ),
+        worktree: worktree.clone(),
+    };
+
+    // 1. All coordinator instances hit quota with future resets_at -> report_quota_hit WITH resets_at
+    //    and defer_run_for_quota with earliest future reset, returning Err(WorkerError::QuotaDeferred).
+    let run = NewRun::new(
+        "factory",
+        "test quota auto-defer",
+        BlueprintKind::Feature,
+        RiskTier::T0,
+        AgentCli::Codex,
+    );
+    let creds = Arc::new(QuotaDeferCreds {
+        instances: vec![
+            ("coord-q-1", "oauth-test-access-3001"),
+            ("coord-q-2", "oauth-test-access-3002"),
+        ],
+        fail_defer: AtomicBool::new(false),
+        quota_hits: Mutex::default(),
+        defers: Mutex::default(),
+    });
+    let mut opts = RunTaskOptions::new(root.path().to_owned(), cfg.clone(), run.clone());
+    store
+        .register_local_worker(&crate::remote::registration(&opts.worker_id, &opts.config))
+        .unwrap();
+    let lease = store
+        .start_local_attempt(&run, &opts.worker_id, 60, false)
+        .unwrap();
+    opts.lease_credentials = Some(creds.clone());
+    opts.lease_token = Some(lease.token);
+    let meta = WorktreeMeta {
+        run_id: run.run_id,
+        repo_name: run.repo.clone(),
+        repo_dir: worktree.clone(),
+        worktree_dir: worktree.clone(),
+        branch: git(&worktree, &["branch", "--show-current"]).unwrap(),
+        base_sha: git(&worktree, &["rev-parse", "HEAD"]).unwrap(),
+        meta_path: root.path().join("fixture-meta-1"),
+    };
+    let repo_cfg = lookup(&opts).unwrap();
+    let launcher = Arc::new(SequenceRpcLauncher {
+        scripts: vec![s1.clone(), s2.clone()],
+        idx: AtomicUsize::new(0),
+    });
+    let task = Task {
+        opts: &opts,
+        store: &store,
+        lease: &lease,
+        dir: root.path(),
+        repo: repo_cfg,
+        meta: meta.clone(),
+        remote: None,
+        backend: BuildBackend {
+            inner: Box::new(UnusedCliBackend),
+            env: BTreeMap::new(),
+        },
+        spec: spec.clone(),
+        accounts: None,
+        proxy: None,
+        routing: opts.builder_routing(|_| true),
+        rpc_launcher: Some(launcher),
+    };
+    let err = task
+        .turn(RunPhase::Building, "apply fix".into())
+        .await
+        .unwrap_err();
+    match err {
+        WorkerError::QuotaDeferred {
+            retry_after,
+            reason,
+        } => {
+            assert_eq!(retry_after, reset_sooner);
+            assert!(!reason.is_empty());
+        }
+        other => panic!("expected WorkerError::QuotaDeferred, got {other:?}"),
+    }
+    {
+        let hits = creds.quota_hits.lock().unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].instance_id, "coord-q-1");
+        assert_eq!(hits[0].resets_at, Some(reset_later));
+        assert!(
+            hits[0]
+                .cooldown_sec
+                .is_some_and(|c| (590..=600).contains(&c))
+        );
+        assert_eq!(hits[1].instance_id, "coord-q-2");
+        assert_eq!(hits[1].resets_at, Some(reset_sooner));
+        assert!(
+            hits[1]
+                .cooldown_sec
+                .is_some_and(|c| (290..=300).contains(&c))
+        );
+
+        let defers = creds.defers.lock().unwrap();
+        assert_eq!(defers.len(), 1);
+        assert_eq!(defers[0].run_id, run.run_id.to_string());
+        assert_eq!(defers[0].lease_token, lease.token);
+        assert_eq!(defers[0].retry_after, reset_sooner);
+    }
+
+    // 2. If Coordinator defer-quota endpoint fails (e.g. 404), fall through cleanly to RunStatus::Error.
+    creds.fail_defer.store(true, Ordering::Relaxed);
+    let launcher_404 = Arc::new(SequenceRpcLauncher {
+        scripts: vec![s1, s2],
+        idx: AtomicUsize::new(0),
+    });
+    let task_404 = Task {
+        opts: &opts,
+        store: &store,
+        lease: &lease,
+        dir: root.path(),
+        repo: repo_cfg,
+        meta: meta.clone(),
+        remote: None,
+        backend: BuildBackend {
+            inner: Box::new(UnusedCliBackend),
+            env: BTreeMap::new(),
+        },
+        spec: spec.clone(),
+        accounts: None,
+        proxy: None,
+        routing: opts.builder_routing(|_| true),
+        rpc_launcher: Some(launcher_404),
+    };
+    let err = task_404
+        .turn(RunPhase::Building, "apply fix".into())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, WorkerError::Stopped(RunStatus::Error)));
+
+    // 3. When quota_reset_at is None -> must NOT call defer_run_for_quota (fail fast!).
+    let creds_no_reset = Arc::new(QuotaDeferCreds {
+        instances: vec![("coord-nr-1", "oauth-test-access-3003")],
+        fail_defer: AtomicBool::new(false),
+        quota_hits: Mutex::default(),
+        defers: Mutex::default(),
+    });
+    let mut opts_nr = RunTaskOptions::new(root.path().to_owned(), cfg.clone(), run.clone());
+    opts_nr.lease_credentials = Some(creds_no_reset.clone());
+    opts_nr.lease_token = Some(lease.token);
+    let launcher_nr = Arc::new(SequenceRpcLauncher {
+        scripts: vec![s_none],
+        idx: AtomicUsize::new(0),
+    });
+    let task_nr = Task {
+        opts: &opts_nr,
+        store: &store,
+        lease: &lease,
+        dir: root.path(),
+        repo: repo_cfg,
+        meta: meta.clone(),
+        remote: None,
+        backend: BuildBackend {
+            inner: Box::new(UnusedCliBackend),
+            env: BTreeMap::new(),
+        },
+        spec: spec.clone(),
+        accounts: None,
+        proxy: None,
+        routing: opts_nr.builder_routing(|_| true),
+        rpc_launcher: Some(launcher_nr),
+    };
+    let err = task_nr
+        .turn(RunPhase::Building, "apply fix".into())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, WorkerError::Stopped(RunStatus::Error)));
+    assert_eq!(creds_no_reset.quota_hits.lock().unwrap().len(), 1);
+    assert_eq!(creds_no_reset.quota_hits.lock().unwrap()[0].resets_at, None);
+    assert_eq!(
+        creds_no_reset.quota_hits.lock().unwrap()[0].cooldown_sec,
+        Some(COORDINATOR_QUOTA_COOLDOWN_SEC)
+    );
+    assert!(creds_no_reset.defers.lock().unwrap().is_empty());
+
+    // 4. On BudgetExceeded -> must NOT call defer_run_for_quota (fail fast!).
+    let mut budget_run = NewRun::new(
+        "factory",
+        "test budget exceeded never defers",
+        BlueprintKind::Feature,
+        RiskTier::T0,
+        AgentCli::Codex,
+    );
+    budget_run.options.budget = BudgetPolicy {
+        max_budget_usd: Some(0.0),
+    };
+    let budget_lease = store
+        .start_local_attempt(&budget_run, &opts.worker_id, 60, false)
+        .unwrap();
+    let creds_budget = Arc::new(QuotaDeferCreds {
+        instances: vec![("coord-b-1", "oauth-test-access-3004")],
+        fail_defer: AtomicBool::new(false),
+        quota_hits: Mutex::default(),
+        defers: Mutex::default(),
+    });
+    let mut opts_budget = RunTaskOptions::new(root.path().to_owned(), cfg, budget_run);
+    opts_budget.lease_credentials = Some(creds_budget.clone());
+    opts_budget.lease_token = Some(budget_lease.token);
+    let task_budget = Task {
+        opts: &opts_budget,
+        store: &store,
+        lease: &budget_lease,
+        dir: root.path(),
+        repo: repo_cfg,
+        meta,
+        remote: None,
+        backend: BuildBackend {
+            inner: Box::new(UnusedCliBackend),
+            env: BTreeMap::new(),
+        },
+        spec,
+        accounts: None,
+        proxy: None,
+        routing: opts_budget.builder_routing(|_| true),
+        rpc_launcher: None,
+    };
+    let err = task_budget
+        .turn(RunPhase::Building, "apply fix".into())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        WorkerError::Stopped(RunStatus::BudgetExceeded)
+    ));
+    assert!(creds_budget.defers.lock().unwrap().is_empty());
 }
 
 fn commit_message(title: &str, turns: &[Turn], review: &ReviewSummary) -> String {

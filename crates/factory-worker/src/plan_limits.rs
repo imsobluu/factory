@@ -7,7 +7,10 @@
 //!
 //! Window mapping and pace conventions adapted from `pingdotgg/t3code` (MIT License).
 
-use factory_core::{AgentCli, PlanUsageWindow, PlanWindowKind, ProviderPlanLimits, sha256};
+use factory_core::{
+    AgentCli, PlanUsageWindow, PlanWindowKind, ProviderModelCatalog, ProviderModelInfo,
+    ProviderPlanLimits, sha256,
+};
 use factory_sandbox::find_on_path;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -19,6 +22,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 static DEFAULT_MODELS: OnceLock<Mutex<BTreeMap<AgentCli, String>>> = OnceLock::new();
+static MODEL_CATALOGS: OnceLock<Mutex<BTreeMap<AgentCli, ProviderModelCatalog>>> = OnceLock::new();
 
 fn record_default_model(cli: AgentCli, model: String) {
     let trimmed = model.trim();
@@ -39,6 +43,95 @@ pub fn cached_default_model(cli: AgentCli) -> Option<String> {
         .get()
         .and_then(|lock| lock.lock().ok())
         .and_then(|map| map.get(&cli).cloned())
+}
+
+pub(crate) fn record_model_catalog(catalog: ProviderModelCatalog) {
+    if catalog.models.is_empty() || !catalog.is_valid() {
+        return;
+    }
+    if let Ok(mut map) = MODEL_CATALOGS
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+    {
+        map.insert(catalog.provider, catalog);
+    }
+}
+
+/// Returns all live provider model catalogs observed during worker probes, sorted by provider.
+pub(crate) fn cached_model_catalogs() -> Vec<ProviderModelCatalog> {
+    MODEL_CATALOGS
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .map(|map| map.values().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Probe installed CLIs and return all observed live model catalogs.
+#[allow(dead_code)]
+pub(crate) async fn probe_model_catalogs(installed: &[AgentCli]) -> Vec<ProviderModelCatalog> {
+    let _ = probe_installed_plan_limits(installed).await;
+    cached_model_catalogs()
+}
+
+const MAX_CATALOG_MODELS: usize = 128;
+const MAX_MODEL_EFFORTS: usize = 16;
+
+fn clean_catalog_text(raw: &str, max_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn extract_efforts_from_array(items: &[Value]) -> Vec<String> {
+    let mut efforts = Vec::new();
+    for item in items {
+        let candidate = item.as_str().or_else(|| {
+            item.get("reasoningEffort")
+                .or_else(|| item.get("reasoning_effort"))
+                .or_else(|| item.get("effort"))
+                .or_else(|| item.get("value"))
+                .or_else(|| item.get("level"))
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+        });
+        if let Some(raw) = candidate
+            && let Some(clean) = clean_catalog_text(raw, 32)
+            && !efforts.contains(&clean)
+        {
+            efforts.push(clean);
+            if efforts.len() >= MAX_MODEL_EFFORTS {
+                break;
+            }
+        }
+    }
+    efforts
+}
+
+fn push_or_merge_model(models: &mut Vec<ProviderModelInfo>, info: ProviderModelInfo) {
+    if !info.is_valid() {
+        return;
+    }
+    if let Some(existing) = models.iter_mut().find(|m| m.id == info.id) {
+        existing.is_default |= info.is_default;
+        if existing.display_name.is_none() {
+            existing.display_name = info.display_name;
+        }
+        for effort in info.supported_efforts {
+            if existing.supported_efforts.len() >= MAX_MODEL_EFFORTS {
+                break;
+            }
+            if !existing.supported_efforts.contains(&effort) {
+                existing.supported_efforts.push(effort);
+            }
+        }
+        if existing.default_effort.is_none() {
+            existing.default_effort = info.default_effort;
+        }
+    } else if models.len() < MAX_CATALOG_MODELS {
+        models.push(info);
+    }
 }
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -192,6 +285,9 @@ async fn probe_codex(checked_at: i64) -> Option<ProviderPlanLimits> {
                     if let Some(default_model) = parse_codex_default_model(&value) {
                         record_default_model(AgentCli::Codex, default_model);
                     }
+                    if let Some(catalog) = parse_codex_model_catalog(&value, checked_at) {
+                        record_model_catalog(catalog);
+                    }
                     got_models = true;
                 }
                 Some(4) => {
@@ -233,6 +329,66 @@ pub(crate) fn parse_codex_default_model(rpc_response: &Value) -> Option<String> 
         .map(str::to_owned)
 }
 
+pub(crate) fn parse_codex_model_catalog(
+    rpc_response: &Value,
+    updated_at: i64,
+) -> Option<ProviderModelCatalog> {
+    let list = rpc_response
+        .get("result")
+        .and_then(|r| r.get("data").or_else(|| r.get("models")))
+        .and_then(Value::as_array)?;
+    let mut models = Vec::new();
+    for item in list {
+        let Some(id) = item
+            .get("model")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .and_then(|s| clean_catalog_text(s, 128))
+        else {
+            continue;
+        };
+        let display_name = item
+            .get("displayName")
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .and_then(|s| clean_catalog_text(s, 128));
+        let is_default = item
+            .get("isDefault")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let supported_efforts = item
+            .get("supportedReasoningEfforts")
+            .or_else(|| item.get("supportedEfforts"))
+            .and_then(Value::as_array)
+            .map(|arr| extract_efforts_from_array(arr))
+            .unwrap_or_default();
+        let default_effort = item
+            .get("defaultReasoningEffort")
+            .or_else(|| item.get("defaultEffort"))
+            .and_then(Value::as_str)
+            .and_then(|s| clean_catalog_text(s, 32));
+        push_or_merge_model(
+            &mut models,
+            ProviderModelInfo {
+                id,
+                display_name,
+                is_default,
+                supported_efforts,
+                default_effort,
+            },
+        );
+    }
+    if models.is_empty() {
+        return None;
+    }
+    let catalog = ProviderModelCatalog {
+        provider: AgentCli::Codex,
+        models,
+        updated_at: updated_at.max(0),
+    };
+    catalog.is_valid().then_some(catalog)
+}
+
 pub(crate) fn parse_claude_default_model(control_response: &Value) -> Option<String> {
     let list = control_response
         .get("response")
@@ -245,6 +401,93 @@ pub(crate) fn parse_claude_default_model(control_response: &Value) -> Option<Str
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+}
+
+pub(crate) fn parse_claude_model_catalog(
+    control_response: &Value,
+    updated_at: i64,
+) -> Option<ProviderModelCatalog> {
+    let list = control_response
+        .get("response")
+        .and_then(|r| {
+            r.get("response")
+                .and_then(|inner| inner.get("models"))
+                .or_else(|| r.get("models"))
+        })
+        .and_then(Value::as_array)?;
+    let mut models = Vec::new();
+    for item in list {
+        let value_str = item.get("value").and_then(Value::as_str).map(str::trim);
+        let is_default = item
+            .get("isDefault")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || value_str == Some("default");
+        let raw_id = item
+            .get("resolvedModel")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("id").and_then(Value::as_str))
+            .or_else(|| value_str.filter(|v| !v.eq_ignore_ascii_case("default")));
+        let Some(id) = raw_id.and_then(|s| clean_catalog_text(s, 128)) else {
+            continue;
+        };
+        let display_name = item
+            .get("displayName")
+            .or_else(|| item.get("label"))
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .and_then(|s| clean_catalog_text(s, 128));
+        let default_effort = item
+            .get("defaultEffort")
+            .or_else(|| item.get("defaultReasoningEffort"))
+            .or_else(|| item.get("defaultEffortLevel"))
+            .and_then(Value::as_str)
+            .and_then(|s| clean_catalog_text(s, 32));
+        let mut supported_efforts = item
+            .get("supportedEfforts")
+            .or_else(|| item.get("efforts"))
+            .or_else(|| item.get("supportedEffortLevels"))
+            .or_else(|| item.get("supportedReasoningEfforts"))
+            .and_then(Value::as_array)
+            .map(|arr| extract_efforts_from_array(arr))
+            .unwrap_or_default();
+        if supported_efforts.is_empty() {
+            let advertises_effort = [
+                "supportsEffort",
+                "supportsThinking",
+                "supportsAdaptiveThinking",
+                "thinking",
+            ]
+            .iter()
+            .any(|k| item.get(*k).and_then(Value::as_bool) == Some(true))
+                || default_effort.is_some();
+            if advertises_effort {
+                supported_efforts = ["low", "medium", "high", "xhigh"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+            }
+        }
+        push_or_merge_model(
+            &mut models,
+            ProviderModelInfo {
+                id,
+                display_name,
+                is_default,
+                supported_efforts,
+                default_effort,
+            },
+        );
+    }
+    if models.is_empty() {
+        return None;
+    }
+    let catalog = ProviderModelCatalog {
+        provider: AgentCli::Claude,
+        models,
+        updated_at: updated_at.max(0),
+    };
+    catalog.is_valid().then_some(catalog)
 }
 
 pub(crate) fn parse_codex_account_id(rpc_response: &Value) -> Option<String> {
@@ -405,6 +648,9 @@ async fn probe_claude(checked_at: i64) -> Option<ProviderPlanLimits> {
                     Some("1") => {
                         if let Some(default_model) = parse_claude_default_model(&value) {
                             record_default_model(AgentCli::Claude, default_model);
+                        }
+                        if let Some(catalog) = parse_claude_model_catalog(&value, checked_at) {
+                            record_model_catalog(catalog);
                         }
                         account_id = parse_claude_account_id(&value);
                     }
@@ -654,6 +900,133 @@ fn read_antigravity_account_id() -> Option<String> {
     account_fingerprint(AgentCli::Antigravity, email, None)
 }
 
+fn read_antigravity_settings_catalog(updated_at: i64) -> Option<ProviderModelCatalog> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let path = PathBuf::from(home)
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("settings.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    parse_antigravity_model_catalog(&val, updated_at)
+}
+
+fn push_antigravity_model_entry(models: &mut Vec<ProviderModelInfo>, item: &Value) {
+    if let Some(id_str) = item.as_str() {
+        if let Some(id) = clean_catalog_text(id_str, 128) {
+            push_or_merge_model(
+                models,
+                ProviderModelInfo {
+                    id,
+                    display_name: None,
+                    is_default: false,
+                    supported_efforts: Vec::new(),
+                    default_effort: None,
+                },
+            );
+        }
+        return;
+    }
+    let Some(id) = item
+        .get("id")
+        .or_else(|| item.get("model"))
+        .or_else(|| item.get("value"))
+        .or_else(|| item.get("name"))
+        .and_then(Value::as_str)
+        .and_then(|s| clean_catalog_text(s, 128))
+    else {
+        return;
+    };
+    let display_name = item
+        .get("displayName")
+        .or_else(|| item.get("display_name"))
+        .or_else(|| item.get("label"))
+        .or_else(|| item.get("name"))
+        .and_then(Value::as_str)
+        .and_then(|s| clean_catalog_text(s, 128));
+    let is_default = item
+        .get("isDefault")
+        .or_else(|| item.get("is_default"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let supported_efforts = item
+        .get("supportedEfforts")
+        .or_else(|| item.get("supported_efforts"))
+        .or_else(|| item.get("efforts"))
+        .and_then(Value::as_array)
+        .map(|arr| extract_efforts_from_array(arr))
+        .unwrap_or_default();
+    let default_effort = item
+        .get("defaultEffort")
+        .or_else(|| item.get("default_effort"))
+        .and_then(Value::as_str)
+        .and_then(|s| clean_catalog_text(s, 32));
+    push_or_merge_model(
+        models,
+        ProviderModelInfo {
+            id,
+            display_name,
+            is_default,
+            supported_efforts,
+            default_effort,
+        },
+    );
+}
+
+pub(crate) fn parse_antigravity_model_catalog(
+    settings_or_usage: &Value,
+    updated_at: i64,
+) -> Option<ProviderModelCatalog> {
+    let mut models = Vec::new();
+    let data = settings_or_usage
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .unwrap_or(settings_or_usage);
+    if let Some(groups) = data.get("groups").and_then(Value::as_array) {
+        for group in groups {
+            if let Some(group_models) = group.get("models").and_then(Value::as_array) {
+                for item in group_models {
+                    push_antigravity_model_entry(&mut models, item);
+                }
+            }
+        }
+    }
+    if let Some(list) = data.get("models").and_then(Value::as_array) {
+        for item in list {
+            push_antigravity_model_entry(&mut models, item);
+        }
+    }
+    if let Some(default_id) = settings_or_usage
+        .get("defaultModel")
+        .or_else(|| settings_or_usage.get("default_model"))
+        .or_else(|| settings_or_usage.get("selectedModel"))
+        .or_else(|| settings_or_usage.get("selected_model"))
+        .or_else(|| settings_or_usage.get("model"))
+        .and_then(Value::as_str)
+        .and_then(|s| clean_catalog_text(s, 128))
+    {
+        push_or_merge_model(
+            &mut models,
+            ProviderModelInfo {
+                id: default_id,
+                display_name: None,
+                is_default: true,
+                supported_efforts: Vec::new(),
+                default_effort: None,
+            },
+        );
+    }
+    if models.is_empty() {
+        return None;
+    }
+    let catalog = ProviderModelCatalog {
+        provider: AgentCli::Antigravity,
+        models,
+        updated_at: updated_at.max(0),
+    };
+    catalog.is_valid().then_some(catalog)
+}
+
 async fn probe_antigravity(checked_at: i64) -> Option<ProviderPlanLimits> {
     let run = async {
         let output = Command::new(resolve_cli_bin(AgentCli::Antigravity))
@@ -666,6 +1039,14 @@ async fn probe_antigravity(checked_at: i64) -> Option<ProviderPlanLimits> {
             .await
             .ok()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
+        let usage_catalog = serde_json::from_str::<Value>(stdout.trim())
+            .ok()
+            .and_then(|v| parse_antigravity_model_catalog(&v, checked_at));
+        if let Some(catalog) =
+            usage_catalog.or_else(|| read_antigravity_settings_catalog(checked_at))
+        {
+            record_model_catalog(catalog);
+        }
         let mut limits = parse_antigravity_usage(&stdout, checked_at)?;
         limits.account_id = read_antigravity_account_id();
         Some(limits)
@@ -944,6 +1325,191 @@ mod tests {
         assert_eq!(
             parse_claude_default_model(&claude).as_deref(),
             Some("claude-sonnet-5-5")
+        );
+    }
+
+    #[test]
+    fn parses_codex_model_catalog_with_string_and_object_efforts() {
+        let rpc = json!({
+            "id": 3,
+            "result": {
+                "data": [
+                    {
+                        "id": "gpt-5.4",
+                        "model": "gpt-5.4",
+                        "displayName": "GPT-5.4",
+                        "isDefault": true,
+                        "supportedReasoningEfforts": [
+                            { "reasoningEffort": "low", "description": "Fast" },
+                            { "reasoningEffort": "medium", "description": "Balanced" },
+                            { "reasoningEffort": "high", "description": "Deep" },
+                            { "reasoningEffort": "xhigh", "description": "Max" }
+                        ],
+                        "defaultReasoningEffort": "medium"
+                    },
+                    {
+                        "id": "gpt-5.3-codex",
+                        "name": "GPT-5.3 Codex",
+                        "isDefault": false,
+                        "supportedReasoningEfforts": ["low", "medium", "high"],
+                        "defaultReasoningEffort": "high"
+                    },
+                    {
+                        "id": "bad\ncontrol",
+                        "displayName": "Invalid"
+                    }
+                ]
+            }
+        });
+        let catalog = parse_codex_model_catalog(&rpc, 1_796_700_000).expect("codex catalog");
+        assert!(catalog.is_valid());
+        assert_eq!(catalog.provider, AgentCli::Codex);
+        assert_eq!(catalog.updated_at, 1_796_700_000);
+        assert_eq!(catalog.models.len(), 2);
+
+        assert_eq!(catalog.models[0].id, "gpt-5.4");
+        assert_eq!(catalog.models[0].display_name.as_deref(), Some("GPT-5.4"));
+        assert!(catalog.models[0].is_default);
+        assert_eq!(
+            catalog.models[0].supported_efforts,
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(catalog.models[0].default_effort.as_deref(), Some("medium"));
+
+        assert_eq!(catalog.models[1].id, "gpt-5.3-codex");
+        assert_eq!(
+            catalog.models[1].display_name.as_deref(),
+            Some("GPT-5.3 Codex")
+        );
+        assert!(!catalog.models[1].is_default);
+        assert_eq!(
+            catalog.models[1].supported_efforts,
+            vec!["low", "medium", "high"]
+        );
+        assert_eq!(catalog.models[1].default_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn parses_claude_model_catalog_with_explicit_and_default_efforts() {
+        let resp = json!({
+            "type": "control_response",
+            "response": {
+                "request_id": "1",
+                "response": {
+                    "models": [
+                        {
+                            "value": "default",
+                            "resolvedModel": "claude-sonnet-4-6",
+                            "displayName": "Sonnet 4.6",
+                            "supportsThinking": true
+                        },
+                        {
+                            "value": "opus",
+                            "resolvedModel": "claude-opus-4-6",
+                            "label": "Opus 4.6",
+                            "supportedEfforts": ["low", "medium", "high"],
+                            "defaultEffort": "high"
+                        },
+                        {
+                            "id": "claude-haiku-4-5",
+                            "displayName": "Haiku 4.5"
+                        }
+                    ]
+                }
+            }
+        });
+        let catalog = parse_claude_model_catalog(&resp, 1_796_700_123).expect("claude catalog");
+        assert!(catalog.is_valid());
+        assert_eq!(catalog.provider, AgentCli::Claude);
+        assert_eq!(catalog.models.len(), 3);
+
+        assert_eq!(catalog.models[0].id, "claude-sonnet-4-6");
+        assert_eq!(
+            catalog.models[0].display_name.as_deref(),
+            Some("Sonnet 4.6")
+        );
+        assert!(catalog.models[0].is_default);
+        assert_eq!(
+            catalog.models[0].supported_efforts,
+            vec!["low", "medium", "high", "xhigh"]
+        );
+
+        assert_eq!(catalog.models[1].id, "claude-opus-4-6");
+        assert_eq!(catalog.models[1].display_name.as_deref(), Some("Opus 4.6"));
+        assert!(!catalog.models[1].is_default);
+        assert_eq!(
+            catalog.models[1].supported_efforts,
+            vec!["low", "medium", "high"]
+        );
+        assert_eq!(catalog.models[1].default_effort.as_deref(), Some("high"));
+
+        assert_eq!(catalog.models[2].id, "claude-haiku-4-5");
+        assert!(catalog.models[2].supported_efforts.is_empty());
+
+        // Also supports `response.models` shape directly.
+        let flat = json!({
+            "type": "control_response",
+            "response": {
+                "models": [
+                    { "value": "claude-opus-4-6", "isDefault": true, "efforts": ["medium", "high"] }
+                ]
+            }
+        });
+        let flat_catalog = parse_claude_model_catalog(&flat, 1_796_700_200).expect("flat catalog");
+        assert_eq!(flat_catalog.models.len(), 1);
+        assert_eq!(flat_catalog.models[0].id, "claude-opus-4-6");
+        assert!(flat_catalog.models[0].is_default);
+        assert_eq!(
+            flat_catalog.models[0].supported_efforts,
+            vec!["medium", "high"]
+        );
+    }
+
+    #[test]
+    fn parses_antigravity_model_catalog_from_usage_groups_and_settings() {
+        let usage = json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "models": [
+                                { "id": "gemini-3-pro", "displayName": "Gemini 3 Pro", "isDefault": true },
+                                "gemini-3-flash"
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        let usage_catalog =
+            parse_antigravity_model_catalog(&usage, 1_796_700_300).expect("agy usage catalog");
+        assert!(usage_catalog.is_valid());
+        assert_eq!(usage_catalog.provider, AgentCli::Antigravity);
+        assert_eq!(usage_catalog.models.len(), 2);
+        assert_eq!(usage_catalog.models[0].id, "gemini-3-pro");
+        assert!(usage_catalog.models[0].is_default);
+        assert_eq!(usage_catalog.models[1].id, "gemini-3-flash");
+
+        let settings = json!({
+            "selectedModel": "gemini-3-pro-high",
+            "models": ["gemini-3-pro-high", "gemini-3-flash"]
+        });
+        let settings_catalog = parse_antigravity_model_catalog(&settings, 1_796_700_400)
+            .expect("agy settings catalog");
+        assert!(settings_catalog.is_valid());
+        assert_eq!(settings_catalog.models.len(), 2);
+        assert_eq!(settings_catalog.models[0].id, "gemini-3-pro-high");
+        assert!(settings_catalog.models[0].is_default);
+        assert!(!settings_catalog.models[1].is_default);
+
+        record_model_catalog(usage_catalog.clone());
+        assert!(
+            cached_model_catalogs()
+                .iter()
+                .any(|c| c.provider == AgentCli::Antigravity && c.models.len() == 2)
         );
     }
 }

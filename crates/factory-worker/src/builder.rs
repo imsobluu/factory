@@ -11,6 +11,10 @@ use std::{
     io::{Read, Seek},
     net::SocketAddr,
     path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
     time::Duration,
 };
 
@@ -44,6 +48,7 @@ pub struct BuilderTurnResult {
     pub effort: Option<String>,
     pub launched: bool,
     pub quota_limited: bool,
+    pub quota_reset_at: Option<i64>,
     pub transcript: Option<(&'static str, String)>,
 }
 
@@ -207,6 +212,22 @@ async fn try_run_rpc_turn(
     let secrets = collect_turn_secrets(env, auth, mcp_nonce.as_deref());
     let before = proxy.map(ProxyServer::usage).unwrap_or_default();
     let extra_cli_args = auth.map_or(&[][..], |a| a.extra_cli_args.as_slice());
+    let observed_rate_limit_reset = Arc::new(AtomicI64::new(0));
+    let observed_for_sink = observed_rate_limit_reset.clone();
+    let inner_sink = rpc_opts.event_sink.clone();
+    let wrapped_sink: RpcEventSink = Arc::new(move |event: RpcTurnEvent| {
+        if let RpcTurnEvent::RateLimit {
+            resets_at: Some(ts),
+            ..
+        } = &event
+            && *ts > 0
+        {
+            observed_for_sink.store(*ts, Ordering::Relaxed);
+        }
+        if let Some(sink) = &inner_sink {
+            sink(event);
+        }
+    });
     let req = RpcTurnRequest {
         cli: opts.cli,
         prompt: opts.prompt,
@@ -222,9 +243,13 @@ async fn try_run_rpc_turn(
         max_budget_usd: opts.budget.remaining(opts.spent_usd).max_budget_usd,
         mcp_url: mcp_url.as_deref(),
         mcp_nonce: mcp_nonce.as_deref(),
-        event_sink: rpc_opts.event_sink.clone(),
+        event_sink: Some(wrapped_sink),
     };
     let rpc_result = crate::providers::run_rpc_turn(&req, rpc_opts.launcher).await;
+    let observed_rate_limit_reset_at = match observed_rate_limit_reset.load(Ordering::Relaxed) {
+        ts if ts > 0 => Some(ts),
+        _ => None,
+    };
 
     let proxy_usage = if let Some(auth) = auth {
         auth.session.as_ref().map(|session| session.usage())
@@ -281,6 +306,14 @@ async fn try_run_rpc_turn(
             });
             let turn_usage = resolved_usage.unwrap_or_default();
             let quota_limited = outcome.quota_limited || proxy_quota;
+            let quota_reset_at = quota_limited
+                .then(|| {
+                    outcome
+                        .quota_reset_at
+                        .filter(|&ts| ts > 0)
+                        .or(observed_rate_limit_reset_at)
+                })
+                .flatten();
             let status = if quota_limited {
                 RunStatus::Error
             } else if (resolved_usage.is_none() && opts.budget.max_budget_usd.is_some())
@@ -308,6 +341,7 @@ async fn try_run_rpc_turn(
                 effort: final_effort,
                 launched: true,
                 quota_limited,
+                quota_reset_at,
                 transcript,
             }))
         }
@@ -340,6 +374,9 @@ async fn try_run_rpc_turn(
                 effort: resolved_effort.map(|e| redact_text(&e, &secrets)),
                 launched: true,
                 quota_limited: proxy_quota,
+                quota_reset_at: proxy_quota
+                    .then_some(observed_rate_limit_reset_at)
+                    .flatten(),
                 transcript: None,
             }))
         }
@@ -357,6 +394,9 @@ async fn try_run_rpc_turn(
                 effort: resolved_effort.map(|e| redact_text(&e, &secrets)),
                 launched: true,
                 quota_limited: proxy_quota,
+                quota_reset_at: proxy_quota
+                    .then_some(observed_rate_limit_reset_at)
+                    .flatten(),
                 transcript: None,
             }))
         }
@@ -403,6 +443,7 @@ pub(crate) async fn run_builder_turn_with_auth_and_rpc(
             effort: opts.effort.map(str::to_owned),
             launched: false,
             quota_limited: false,
+            quota_reset_at: None,
             transcript: None,
         });
     }
@@ -763,6 +804,7 @@ pub(crate) async fn run_builder_turn_with_auth_and_rpc(
         last_message: message.trim().chars().take(16384).collect(),
         launched: true,
         quota_limited,
+        quota_reset_at: None,
         transcript,
     })
 }
@@ -1746,6 +1788,104 @@ echo '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr_red
             let (_, transcript_raw) = res.transcript.expect("expected jsonl transcript");
             assert!(!transcript_raw.contains(oauth_token));
             assert!(!transcript_raw.contains(&broker_nonce));
+        }
+
+        #[tokio::test]
+        async fn rpc_mid_turn_rate_limit_event_propagates_quota_reset_at_on_quota_failure() {
+            let dir = tempfile::tempdir().unwrap();
+            let spec = strict_spec(dir.path());
+            let log = dir.path().join("rpc-claude-ratelimit.log");
+            let pricing = PricingTable::default();
+            // Claude emits a mid-turn `rate_limit_event` with `allowed_warning` + `resetsAt`
+            // (which emits RpcTurnEvent::RateLimit { resets_at: Some(...) }), and then later
+            // fails with a quota error whose result object carries no `resetsAt`.
+            let reset_ts: i64 = 1_900_001_234;
+            let script = format!(
+                r#"#!/bin/sh
+read -r _init
+echo '{{"type":"control_response","response":{{"subtype":"success","request_id":"init-1","response":{{"models":[]}}}}}}'
+read -r _user
+echo '{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed_warning","rateLimitType":"five_hour","resetsAt":{reset_ts}}}}}'
+echo '{{"type":"result","subtype":"error_during_execution","is_error":true,"result":"You'\''ve hit your limit"}}'
+"#
+            );
+            let launcher =
+                ScriptRpcLauncher::from_script(dir.path(), "mock-claude-ratelimit.sh", &script);
+            let cli_calls = Arc::new(AtomicUsize::new(0));
+            let cli_backend = CountingCliBackend {
+                calls: cli_calls.clone(),
+                stdout: "must not run".into(),
+            };
+            let events: Arc<Mutex<Vec<RpcTurnEvent>>> = Arc::new(Mutex::new(Vec::new()));
+            let sink_events = events.clone();
+            let opts = BuilderTurnOptions {
+                cli: AgentCli::Claude,
+                prompt: "apply patch",
+                model: Some("claude-sonnet-4-6"),
+                effort: Some("high"),
+                budget: BudgetPolicy::default(),
+                spent_usd: 0.0,
+                spec: &spec,
+                proxy_server: None,
+                pricing: &pricing,
+                tool_env: &BTreeMap::new(),
+                log_path: &log,
+                timeout: Duration::from_secs(5),
+            };
+            let res = run_builder_turn_with_auth_and_rpc(
+                &opts,
+                &cli_backend,
+                None,
+                Some(RpcRuntimeOptions {
+                    transport: ProviderTransportMode::Rpc,
+                    launcher: &launcher,
+                    event_sink: Some(Arc::new(move |ev| {
+                        sink_events.lock().unwrap().push(ev);
+                    })),
+                }),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(res.status, RunStatus::Error);
+            assert!(res.quota_limited);
+            assert_eq!(res.quota_reset_at, Some(reset_ts));
+            assert_eq!(cli_calls.load(Ordering::SeqCst), 0);
+            {
+                let recorded = events.lock().unwrap();
+                assert!(recorded.iter().any(|ev| matches!(
+                    ev,
+                    RpcTurnEvent::RateLimit { resets_at: Some(ts), .. } if *ts == reset_ts
+                )));
+            }
+
+            // Non-quota turn must keep quota_reset_at = None even if a warning fired mid-turn.
+            let ok_script = format!(
+                r#"#!/bin/sh
+read -r _init
+echo '{{"type":"control_response","response":{{"subtype":"success","request_id":"init-1","response":{{"models":[]}}}}}}'
+read -r _user
+echo '{{"type":"rate_limit_event","rate_limit_info":{{"status":"allowed_warning","rateLimitType":"five_hour","resetsAt":{reset_ts}}}}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"All good"}}'
+"#
+            );
+            let ok_launcher =
+                ScriptRpcLauncher::from_script(dir.path(), "mock-claude-ok-warn.sh", &ok_script);
+            let ok_res = run_builder_turn_with_auth_and_rpc(
+                &opts,
+                &cli_backend,
+                None,
+                Some(RpcRuntimeOptions {
+                    transport: ProviderTransportMode::Rpc,
+                    launcher: &ok_launcher,
+                    event_sink: None,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ok_res.status, RunStatus::Pass);
+            assert!(!ok_res.quota_limited);
+            assert_eq!(ok_res.quota_reset_at, None);
         }
     }
 }

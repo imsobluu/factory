@@ -1,8 +1,12 @@
 //! Coordinator-first lease-scoped credential resolution for remote workers.
 use crate::{Result, WorkerError, upgrade};
-use factory_core::{AgentCli, LeaseCredentialGrant, LeaseCredentialRequest, LeaseQuotaHitRequest};
+use factory_core::{
+    AgentCli, LeaseCredentialGrant, LeaseCredentialRequest, LeaseQuotaDeferRequest,
+    LeaseQuotaHitRequest,
+};
 use reqwest::{Client, StatusCode, Url};
 use std::{fmt, future::Future, pin::Pin, time::Duration};
+use uuid::Uuid;
 
 /// Default cooldown reported to the Coordinator when a managed instance hits quota limits.
 pub const COORDINATOR_QUOTA_COOLDOWN_SEC: u64 = 300;
@@ -22,8 +26,24 @@ pub trait LeaseCredentialProvider: Send + Sync {
         run_id: &'a str,
         instance_id: &'a str,
         cooldown_sec: Option<u64>,
+        resets_at: Option<i64>,
         reason: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
+    fn defer_run_for_quota<'a>(
+        &'a self,
+        run_id: &'a str,
+        lease_token: Uuid,
+        retry_after: i64,
+        reason: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        let _ = (run_id, lease_token, retry_after, reason);
+        Box::pin(async {
+            Err(WorkerError::Invalid(
+                "quota deferral not supported by credential provider".into(),
+            ))
+        })
+    }
 
     fn coordinator_base_url(&self) -> &str;
 }
@@ -161,6 +181,7 @@ impl LeaseCredentialProvider for HttpLeaseCredentialProvider {
         run_id: &'a str,
         instance_id: &'a str,
         cooldown_sec: Option<u64>,
+        resets_at: Option<i64>,
         reason: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
@@ -169,6 +190,7 @@ impl LeaseCredentialProvider for HttpLeaseCredentialProvider {
                 worker_id: self.worker_id.clone(),
                 instance_id: instance_id.to_owned(),
                 cooldown_sec,
+                resets_at,
                 reason: reason.map(str::to_owned),
             };
             let resp = self
@@ -180,6 +202,36 @@ impl LeaseCredentialProvider for HttpLeaseCredentialProvider {
                 resp.error_for_status()?;
                 return Err(WorkerError::Invalid(format!(
                     "unexpected coordinator quota-hit status: {status}"
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    fn defer_run_for_quota<'a>(
+        &'a self,
+        run_id: &'a str,
+        lease_token: Uuid,
+        retry_after: i64,
+        reason: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let url = upgrade::endpoint(&self.base, &["worker", "leases", run_id, "defer-quota"])?;
+            let payload = LeaseQuotaDeferRequest {
+                worker_id: self.worker_id.clone(),
+                lease_token,
+                retry_after,
+                reason: reason.map(str::to_owned),
+            };
+            let resp = self
+                .authenticate(self.client.post(url).json(&payload))
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                resp.error_for_status()?;
+                return Err(WorkerError::Invalid(format!(
+                    "unexpected coordinator defer-quota status: {status}"
                 )));
             }
             Ok(())
@@ -246,6 +298,8 @@ mod tests {
     struct MockState {
         cred_requests: Mutex<Vec<(String, Option<String>, LeaseCredentialRequest)>>,
         quota_requests: Mutex<Vec<(String, Option<String>, LeaseQuotaHitRequest)>>,
+        defer_requests: Mutex<Vec<(String, Option<String>, LeaseQuotaDeferRequest)>>,
+        defer_status: Mutex<Option<StatusCode>>,
         mode: Mutex<String>,
     }
 
@@ -303,6 +357,29 @@ mod tests {
         (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
     }
 
+    async fn mock_defer_quota(
+        State(state): State<Arc<MockState>>,
+        Path(run_id): Path<String>,
+        headers: HeaderMap,
+        Json(req): Json<LeaseQuotaDeferRequest>,
+    ) -> Response {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        state
+            .defer_requests
+            .lock()
+            .unwrap()
+            .push((run_id, auth, req));
+        let status = state.defer_status.lock().unwrap().unwrap_or(StatusCode::OK);
+        (
+            status,
+            Json(serde_json::json!({ "ok": status.is_success() })),
+        )
+            .into_response()
+    }
+
     #[tokio::test]
     async fn http_lease_credential_provider_handles_grants_fallbacks_redirects_and_quota_hits() {
         let state = Arc::new(MockState::default());
@@ -314,6 +391,10 @@ mod tests {
             .route(
                 "/api/v1/worker/leases/{run_id}/quota-hit",
                 post(mock_quota_hit),
+            )
+            .route(
+                "/api/v1/worker/leases/{run_id}/defer-quota",
+                post(mock_defer_quota),
             )
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -403,9 +484,15 @@ mod tests {
                 .is_err()
         );
 
-        // Quota-hit POST payload + bearer auth
+        // Quota-hit POST payload + resets_at + bearer auth
         provider
-            .report_quota_hit("run-123", "inst_codex_1", Some(300), Some("rate limited"))
+            .report_quota_hit(
+                "run-123",
+                "inst_codex_1",
+                Some(300),
+                Some(1_900_000_000),
+                Some("rate limited"),
+            )
             .await
             .unwrap();
         {
@@ -416,8 +503,34 @@ mod tests {
             assert_eq!(recorded[0].2.worker_id, "worker-alpha");
             assert_eq!(recorded[0].2.instance_id, "inst_codex_1");
             assert_eq!(recorded[0].2.cooldown_sec, Some(300));
+            assert_eq!(recorded[0].2.resets_at, Some(1_900_000_000));
             assert_eq!(recorded[0].2.reason.as_deref(), Some("rate limited"));
         }
+
+        // Defer-quota POST payload + bearer auth + non-2xx failure
+        let lease_token = Uuid::new_v4();
+        provider
+            .defer_run_for_quota("run-123", lease_token, 1_900_000_600, Some("all quota hit"))
+            .await
+            .unwrap();
+        {
+            let recorded = state.defer_requests.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, "run-123");
+            assert_eq!(recorded[0].1.as_deref(), Some("Bearer secret-tok"));
+            assert_eq!(recorded[0].2.worker_id, "worker-alpha");
+            assert_eq!(recorded[0].2.lease_token, lease_token);
+            assert_eq!(recorded[0].2.retry_after, 1_900_000_600);
+            assert_eq!(recorded[0].2.reason.as_deref(), Some("all quota hit"));
+        }
+
+        *state.defer_status.lock().unwrap() = Some(StatusCode::NOT_FOUND);
+        assert!(
+            provider
+                .defer_run_for_quota("run-123", lease_token, 1_900_000_600, None)
+                .await
+                .is_err()
+        );
 
         server.abort();
     }
