@@ -1011,7 +1011,11 @@ export function ProviderAuthFlowPanel({
         <form onSubmit={(event) => void handleCompleteSubmit(event)} className="space-y-2 border-t border-sidebar-border/70 pt-3">
           <label htmlFor={inputId} className="block text-xs font-medium text-fg-secondary">
             {flow.status === 'pending_code_paste'
-              ? 'Paste authorization code or callback URL'
+              ? meta.id === 'codex'
+                ? 'Paste redirected callback URL from browser address bar'
+                : meta.id === 'claude'
+                  ? 'Paste one-time code from claude.ai'
+                  : 'Paste authorization code or landing URL'
               : 'Fallback: Paste authorization code or callback URL'}
           </label>
           <div className="flex flex-wrap gap-2">
@@ -1026,7 +1030,11 @@ export function ProviderAuthFlowPanel({
               }}
               placeholder={
                 flow.status === 'pending_code_paste'
-                  ? 'Paste code, code#state, or callback URL'
+                  ? meta.id === 'codex'
+                    ? 'http://127.0.0.1:.../auth/callback?code=...&state=...&client_id=oaiapp_...'
+                    : meta.id === 'claude'
+                      ? 'Paste one-time authorization code'
+                      : 'Paste authorization code or https://antigravity.google/oauth-callback?...'
                   : 'Paste callback URL or authorization code'
               }
               autoComplete="off"
