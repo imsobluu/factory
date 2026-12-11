@@ -251,11 +251,16 @@ test('Coordinator Config appears in navigation and edits fields without rewritin
   const { FactoryProvider } = await vite.ssrLoadModule('/src/store/FactoryContext.tsx');
   const { structuredConfig, setConfigField, configDiff } = await vite.ssrLoadModule('/src/lib/configEditor.ts');
   const noop = () => {};
-  const sidebar = renderToStaticMarkup(createElement(FactoryProvider, null, createElement(Sidebar, {
+  const sidebarRuns = renderToStaticMarkup(createElement(FactoryProvider, null, createElement(Sidebar, {
+    activeView: 'runs', onChangeView: noop, onOpenNewRun: noop, onOpenCommandPalette: noop,
+    onOpenSettings: noop, isDesktop: false, collapsed: false, onToggleCollapse: noop,
+  })));
+  assert.match(sidebarRuns, /aria-label="Coordinator Config"[^>]*>.*?Coordinator Config/);
+  const sidebarUtility = renderToStaticMarkup(createElement(FactoryProvider, null, createElement(Sidebar, {
     activeView: 'config', onChangeView: noop, onOpenNewRun: noop, onOpenCommandPalette: noop,
     onOpenSettings: noop, isDesktop: false, collapsed: false, onToggleCollapse: noop,
   })));
-  assert.match(sidebar, /aria-current="page"[^>]*>.*?Coordinator Config/);
+  assert.match(sidebarUtility, />Back</);
   const draft = [
     '# fixture', '[[builder.routes]]', 'model = "initial" # keep this',
     '[review.roles.qa]', 'label = "QA"',
@@ -586,4 +591,719 @@ test('theme preference persists and resolves dark, light, and system modes', asy
   } finally {
     delete globalThis.window;
   }
+});
+
+test('T3 Code-style sidebar renders monograms, 3-line run cards, slim settled rows, and hover cards', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { deriveProjectMonogram, ProjectMonogram } = await vite.ssrLoadModule('/src/components/sidebar/ProjectMonogram.tsx');
+  const {
+    CollapsibleSectionHeader,
+    RunHoverCard,
+    SidebarRunRow,
+  } = await vite.ssrLoadModule('/src/components/sidebar/SidebarRunRow.tsx');
+
+  assert.equal(deriveProjectMonogram('factory'), 'FA');
+  assert.equal(deriveProjectMonogram('automation-studio'), 'AS');
+  assert.match(renderToStaticMarkup(createElement(ProjectMonogram, { name: 'factory' })), />FA</);
+
+  const noop = () => {};
+  const run = {
+    run_id: 'run_abc123',
+    repo: 'factory',
+    task: 'Polish sidebar layout',
+    issue: 42,
+    blueprint: 'feature',
+    risk_tier: 't1',
+    builder: 'codex',
+    status: 'running',
+    phase: 'building',
+    branch: 'feat/sidebar',
+    assigned_worker_id: 'macbook-pro',
+    worker_id: 'macbook-pro',
+    created_at: 1_700_000_000,
+    updated_at: 1_700_000_060,
+    cost_usd: 0.42,
+    usage: { cost_usd: 0.42, input_tokens: 1000, output_tokens: 200 },
+    proof_packet: { pr_url: 'https://github.com/imsobluu/factory/pull/77' },
+  };
+  const worker = { worker_id: 'macbook-pro', label: 'Workstation-macOS', os: 'macos', arch: 'arm64' };
+
+  const cardHtml = renderToStaticMarkup(createElement(SidebarRunRow, {
+    run, worker, variant: 'card', isActive: true, isPinned: true, isSettled: false, isUnseen: false,
+    nowMs: 1_700_000_090 * 1000, onSelect: noop, onTogglePin: noop, onSettle: noop, onUnsettle: noop,
+    onHoverStart: noop, onHoverEnd: noop,
+  }));
+  assert.match(cardHtml, /data-testid="sidebar-row-card"/);
+  assert.match(cardHtml, /Polish sidebar layout/);
+  assert.match(cardHtml, /Workstation-macOS/);
+  assert.match(cardHtml, /Working/);
+  assert.match(cardHtml, /#42/);
+  assert.match(cardHtml, /#77/);
+
+  const slimHtml = renderToStaticMarkup(createElement(SidebarRunRow, {
+    run: { ...run, status: 'pass', phase: 'done' }, worker, variant: 'slim', isActive: false,
+    isPinned: false, isSettled: true, isUnseen: false, nowMs: 1_700_000_090 * 1000,
+    onSelect: noop, onTogglePin: noop, onSettle: noop, onUnsettle: noop,
+    onHoverStart: noop, onHoverEnd: noop,
+  }));
+  assert.match(slimHtml, /data-testid="sidebar-row-slim"/);
+  assert.match(slimHtml, /aria-label="Un-settle run"/);
+
+  const sectionHtml = renderToStaticMarkup(createElement(CollapsibleSectionHeader, {
+    expanded: false, count: 12, onToggle: noop,
+  }, 'Settled'));
+  assert.match(sectionHtml, /Settled/);
+  assert.match(sectionHtml, />12</);
+
+  const hoverHtml = renderToStaticMarkup(createElement(RunHoverCard, {
+    run, worker, top: 20, left: 270,
+  }));
+  assert.match(hoverHtml, /dropdown-glass/);
+  assert.match(hoverHtml, /feat\/sidebar/);
+  assert.match(hoverHtml, /PR #77/);
+});
+
+test('T3 Code-style New Run composer renders centered hero, floating composer card, context strip, and sidebar draft row', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { FactoryProvider } = await vite.ssrLoadModule('/src/store/FactoryContext.tsx');
+  const { NewRunComposer, EMPTY_NEW_RUN_DRAFT } = await vite.ssrLoadModule('/src/components/NewRunComposer.tsx');
+  const { Sidebar } = await vite.ssrLoadModule('/src/components/Sidebar.tsx');
+  const noop = () => {};
+
+  const draft = {
+    ...EMPTY_NEW_RUN_DRAFT,
+    repo: 'factory',
+    task: 'Add health endpoint',
+    issue: '99',
+    blueprint: 'feature',
+    builder: 'codex',
+    draftPr: true,
+  };
+  const composerHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(NewRunComposer, { draft, onChangeDraft: noop, onEnqueued: noop }),
+  ));
+  assert.match(composerHtml, /data-new-run-canvas="true"/);
+  assert.match(composerHtml, /What should we build in/);
+  assert.match(composerHtml, /data-draft-project-trigger=""[^>]*>.*?factory/);
+  assert.match(composerHtml, /Issue #99/);
+  assert.match(composerHtml, /Add health endpoint/);
+  assert.match(composerHtml, /Codex/);
+  assert.match(composerHtml, /Feature/);
+  assert.match(composerHtml, /Draft PR/);
+  assert.match(composerHtml, /Preview plan/);
+
+  const sidebarHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(Sidebar, {
+      activeView: 'new-run',
+      onChangeView: noop,
+      onOpenNewRun: noop,
+      onOpenCommandPalette: noop,
+      onOpenSettings: noop,
+      drafts: [{ id: 'draft_1', repo: 'factory', preview: 'Add health endpoint' }],
+      activeDraftId: 'draft_1',
+      onOpenDraft: noop,
+      onDiscardDraft: noop,
+      canGoBack: true,
+      canGoForward: false,
+      onGoBack: noop,
+      onGoForward: noop,
+      undoNotice: { summary: 'Settled,', actionLabel: 'Undo' },
+      onUndo: noop,
+      isDesktop: false,
+      collapsed: true,
+      mobileOpen: true,
+      onCloseMobile: noop,
+      onToggleCollapse: noop,
+    }),
+  ));
+  assert.match(sidebarHtml, /data-testid="sidebar-draft-row"/);
+  assert.match(sidebarHtml, /Add health endpoint/);
+  assert.match(sidebarHtml, /aria-label="Discard draft"/);
+  assert.match(sidebarHtml, /aria-label="Go back"/);
+  assert.match(sidebarHtml, /aria-label="Go forward"/);
+  assert.match(sidebarHtml, /data-testid="sidebar-undo-notice"/);
+  assert.match(sidebarHtml, /data-slot="sidebar-restore-handle"/);
+  assert.match(sidebarHtml, /data-testid="sidebar-mobile-sheet"/);
+
+  const { SidebarControl } = await vite.ssrLoadModule('/src/components/sidebar/SidebarChrome.tsx');
+  const controlHtml = renderToStaticMarkup(createElement(SidebarControl, { isOpen: true, onToggle: noop }));
+  assert.match(controlHtml, /data-sidebar-control=""/);
+  assert.match(controlHtml, /aria-label="Toggle sidebar"/);
+
+  const { CommandPalette } = await vite.ssrLoadModule('/src/components/CommandPalette.tsx');
+  const pickerHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(CommandPalette, {
+      open: true,
+      mode: 'new-run-in',
+      currentRepo: 'factory',
+      onClose: noop,
+      onSelectRun: noop,
+      onChangeView: noop,
+      onOpenNewRun: noop,
+      onOpenNewRunForRepo: noop,
+      onOpenSettings: noop,
+      theme: 'dark',
+      onChangeTheme: noop,
+    }),
+  ));
+  assert.match(pickerHtml, /data-testid="command-palette-new-run-in"/);
+  assert.match(pickerHtml, /New run in…/);
+  assert.match(pickerHtml, /Repositories/);
+  assert.match(pickerHtml, /factory/);
+  assert.match(pickerHtml, /Current/);
+});
+
+test('draft store matches T3 Code drafting lifecycle: reuse, multi-draft, retarget, sticky prefs, and frozen sidebar list', async () => {
+  const storeMod = await vite.ssrLoadModule('/src/lib/draftStore.ts');
+  const values = new Map();
+  globalThis.window = {
+    localStorage: {
+      getItem: (key) => values.get(key) ?? null,
+      setItem: (key, value) => values.set(key, value),
+    },
+  };
+  try {
+    let state = storeMod.loadDraftStoreState();
+
+    // 1. Opening a draft for a repo reuses an existing empty draft instead of duplicating it.
+    const first = storeMod.openDraftForRepo(state, 'factory');
+    state = first.state;
+    const reused = storeMod.openDraftForRepo(state, 'factory');
+    assert.equal(reused.draftId, first.draftId);
+    state = reused.state;
+
+    // 2. Empty open draft does not appear in the sidebar while empty or freshly typed into.
+    assert.equal(storeMod.listSidebarDrafts(state, first.draftId, null).length, 0);
+
+    // 3. Typing content and updating builder/blueprint persists sticky preferences.
+    state = storeMod.updateDraft(state, first.draftId, (d) => ({
+      ...d,
+      task: 'Tighten sandbox rules',
+      builder: 'claude',
+      blueprint: 'security',
+      draftPr: true,
+    }));
+    // Frozen arrival was null, so sidebar stays stable while editing the fresh draft.
+    assert.equal(storeMod.listSidebarDrafts(state, first.draftId, null).length, 0);
+    // Navigating away lists it in the sidebar.
+    assert.equal(storeMod.listSidebarDrafts(state, null, null).length, 1);
+
+    // 4. Opening a new draft in the SAME repo leaves the contentful draft intact and creates a fresh one inheriting sticky prefs.
+    const second = storeMod.openDraftForRepo(state, 'factory');
+    assert.notEqual(second.draftId, first.draftId);
+    state = second.state;
+    assert.equal(state.draftsById[second.draftId].builder, 'claude');
+    assert.equal(state.draftsById[second.draftId].blueprint, 'security');
+    assert.equal(state.draftsById[second.draftId].draftPr, true);
+
+    // 5. Retargeting an EMPTY draft switches cleanly without stranding the old empty draft.
+    const switchedEmpty = storeMod.retargetDraftRepo(state, second.draftId, 'deploydeck');
+    state = switchedEmpty.state;
+    assert.equal(state.draftsById[second.draftId], undefined);
+    assert.equal(state.draftsById[switchedEmpty.draftId].repo, 'deploydeck');
+
+    // 6. Retargeting a CONTENTFUL draft moves it in place to the new repo and preserves its task.
+    const movedContentful = storeMod.retargetDraftRepo(state, first.draftId, 'deploydeck');
+    state = movedContentful.state;
+    assert.equal(movedContentful.draftId, first.draftId);
+    assert.equal(state.draftsById[first.draftId].repo, 'deploydeck');
+    assert.equal(state.draftsById[first.draftId].task, 'Tighten sandbox rules');
+
+    // 7. Persisting saves only contentful drafts, sticky prefs, and last-used repo.
+    storeMod.saveDraftStoreState(state);
+    const reloaded = storeMod.loadDraftStoreState();
+    assert.deepEqual(Object.keys(reloaded.draftsById), [first.draftId]);
+    assert.equal(reloaded.sticky.builder, 'claude');
+    assert.equal(reloaded.sticky.blueprint, 'security');
+    assert.equal(reloaded.lastUsedRepo, 'deploydeck');
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test('Sidebar Section 2 interactions render snoozed/woke states, inline rename, jump hints, DnD boundaries, context menus, and clickable safe PR links', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const {
+    RunHoverCard,
+    SidebarDragBoundary,
+    SidebarRunRow,
+    SidebarSectionPlaceholder,
+    formatSnoozeWakeLabel,
+  } = await vite.ssrLoadModule('/src/components/sidebar/SidebarRunRow.tsx');
+  const { SidebarContextMenu } = await vite.ssrLoadModule('/src/components/sidebar/SidebarContextMenu.tsx');
+
+  const noop = () => {};
+  const nowMs = 1_700_000_000_000;
+  const baseRun = {
+    run_id: 'run_sec2',
+    repo: 'factory',
+    task: 'Original task title',
+    issue: 12,
+    blueprint: 'feature',
+    risk_tier: 't1',
+    builder: 'codex',
+    status: 'pass',
+    phase: 'done',
+    branch: 'feat/sec2',
+    created_at: 1_700_000_000,
+    updated_at: 1_700_000_060,
+    proof_packet: { pr_url: 'https://github.com/imsobluu/factory/pull/88' },
+  };
+
+  assert.equal(formatSnoozeWakeLabel(nowMs + 30_000, nowMs), '<1m');
+  assert.equal(formatSnoozeWakeLabel(nowMs + 15 * 60_000, nowMs), '15m');
+
+  const snoozedHtml = renderToStaticMarkup(createElement(SidebarRunRow, {
+    run: baseRun,
+    worker: null,
+    variant: 'slim',
+    isActive: false,
+    isPinned: false,
+    isSettled: false,
+    isSnoozed: true,
+    snoozeWakeLabel: formatSnoozeWakeLabel(nowMs + 25 * 60_000, nowMs),
+    isUnseen: false,
+    nowMs,
+    onSelect: noop,
+    onTogglePin: noop,
+    onSettle: noop,
+    onUnsettle: noop,
+    onWake: noop,
+    onHoverStart: noop,
+    onHoverEnd: noop,
+  }));
+  assert.match(snoozedHtml, /data-testid="sidebar-row-snoozed"/);
+  assert.match(snoozedHtml, />25m</);
+  assert.match(snoozedHtml, /aria-label="Wake run now"/);
+
+  const wokeHtml = renderToStaticMarkup(createElement(SidebarRunRow, {
+    run: baseRun,
+    worker: null,
+    variant: 'card',
+    customTitle: 'Custom renamed title',
+    isActive: true,
+    isPinned: false,
+    isSettled: false,
+    isWoke: true,
+    isUnseen: false,
+    nowMs,
+    onSelect: noop,
+    onTogglePin: noop,
+    onSettle: noop,
+    onUnsettle: noop,
+    onDismissWoke: noop,
+    onHoverStart: noop,
+    onHoverEnd: noop,
+  }));
+  assert.match(wokeHtml, /Custom renamed title/);
+  assert.match(wokeHtml, /aria-label="Dismiss Woke notification"/);
+  assert.match(wokeHtml, /Woke/);
+
+  const renameJumpHtml = renderToStaticMarkup(createElement(SidebarRunRow, {
+    run: baseRun,
+    worker: null,
+    variant: 'card',
+    isActive: true,
+    isPinned: false,
+    isSettled: false,
+    isUnseen: false,
+    jumpLabel: '3',
+    isRenaming: true,
+    renamingValue: 'Editing title',
+    nowMs,
+    onSelect: noop,
+    onTogglePin: noop,
+    onSettle: noop,
+    onUnsettle: noop,
+    onRenameChange: noop,
+    onCommitRename: noop,
+    onCancelRename: noop,
+    onHoverStart: noop,
+    onHoverEnd: noop,
+  }));
+  assert.match(renameJumpHtml, /data-testid="sidebar-rename-input"/);
+  assert.match(renameJumpHtml, /value="Editing title"/);
+  assert.match(renameJumpHtml, /data-testid="sidebar-jump-hint"[^>]*>3</);
+
+  const boundaryHtml = renderToStaticMarkup(createElement(SidebarDragBoundary, {
+    label: 'Pinned',
+    visible: true,
+    isDropTarget: true,
+    onDragOver: noop,
+    onDrop: noop,
+  }));
+  assert.match(boundaryHtml, /data-testid="sidebar-drag-boundary-pinned"/);
+
+  const placeholderHtml = renderToStaticMarkup(createElement(SidebarSectionPlaceholder, {
+    label: 'Pinned',
+    isDropTarget: true,
+    onDragOver: noop,
+    onDrop: noop,
+  }));
+  assert.match(placeholderHtml, /data-testid="sidebar-drop-placeholder-pinned"/);
+  assert.match(placeholderHtml, />Pinned</);
+
+  const menuHtml = renderToStaticMarkup(createElement(SidebarContextMenu, {
+    menu: {
+      x: 40,
+      y: 80,
+      items: [
+        { kind: 'item', id: 'rename', label: 'Rename', shortcut: 'F2', onSelect: noop },
+        { kind: 'separator', id: 'sep-1' },
+        { kind: 'item', id: 'cancel', label: 'Cancel run', tone: 'danger', onSelect: noop },
+      ],
+    },
+    onClose: noop,
+  }));
+  assert.match(menuHtml, /data-testid="sidebar-context-menu"/);
+  assert.match(menuHtml, /Rename/);
+  assert.match(menuHtml, />F2</);
+  assert.match(menuHtml, /role="separator"/);
+  assert.match(menuHtml, /Cancel run/);
+
+  const hoverSafeHtml = renderToStaticMarkup(createElement(RunHoverCard, {
+    run: baseRun,
+    worker: null,
+    top: 20,
+    left: 270,
+  }));
+  assert.match(hoverSafeHtml, /<a href="https:\/\/github\.com\/imsobluu\/factory\/pull\/88"[^>]*>.*?PR #88/);
+
+  const hoverUnsafeHtml = renderToStaticMarkup(createElement(RunHoverCard, {
+    run: { ...baseRun, proof_packet: { pr_url: 'javascript:alert(1)' } },
+    worker: null,
+    top: 20,
+    left: 270,
+  }));
+  assert.doesNotMatch(hoverUnsafeHtml, /javascript:/);
+});
+
+test('Composer Section 3 supports model/effort picker, slash & mention menu, prompt history/stash, responsive hero, and editable base branch', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { FactoryProvider } = await vite.ssrLoadModule('/src/store/FactoryContext.tsx');
+  const { NewRunComposer, EMPTY_NEW_RUN_DRAFT, buildExecutionOptions } = await vite.ssrLoadModule('/src/components/NewRunComposer.tsx');
+  const {
+    ModelEffortPicker,
+    extractCatalogModels,
+    formatModelTriggerLabel,
+  } = await vite.ssrLoadModule('/src/components/composer/ModelEffortPicker.tsx');
+  const {
+    ComposerCommandMenu,
+    buildMentionItems,
+    buildSlashCommandItems,
+    detectComposerTrigger,
+  } = await vite.ssrLoadModule('/src/components/composer/ComposerCommandMenu.tsx');
+  const { ComposerStashBadge, ComposerStashMenu } = await vite.ssrLoadModule('/src/components/composer/ComposerStash.tsx');
+  const composerStore = await vite.ssrLoadModule('/src/lib/composerStore.ts');
+  const draftStore = await vite.ssrLoadModule('/src/lib/draftStore.ts');
+
+  const noop = () => {};
+
+  // 1. ExecutionOptions builder omits default base branch and passes model/effort/custom base.
+  assert.equal(buildExecutionOptions({ model: '', effort: '', baseBranch: 'main' }, 'main'), undefined);
+  assert.deepEqual(
+    buildExecutionOptions({ model: 'gpt-5.4', effort: 'high', baseBranch: 'release/v2' }, 'main'),
+    { model: 'gpt-5.4', effort: 'high', base: 'release/v2' },
+  );
+
+  // 2. Catalog model extraction + trigger formatting.
+  const catalog = extractCatalogModels([
+    '[builder.codex]',
+    'model = "gpt-5.4-custom"',
+    '[[builder.routes]]',
+    'cli = "claude"',
+    'model = "claude-custom-4"',
+  ].join('\n'));
+  assert.deepEqual(catalog.codex, ['gpt-5.4-custom']);
+  assert.deepEqual(catalog.claude, ['claude-custom-4']);
+  assert.deepEqual(formatModelTriggerLabel('codex', 'gpt-5.4', 'high'), {
+    primary: 'GPT-5.4',
+    suffix: 'High',
+  });
+
+  // 3. Two-column ModelEffortPicker open state renders model list and docked effort column.
+  const pickerHtml = renderToStaticMarkup(createElement(ModelEffortPicker, {
+    open: true,
+    builder: 'codex',
+    model: 'gpt-5.4',
+    effort: 'high',
+    catalogToml: '[builder.codex]\nmodel = "gpt-5.4-custom"',
+    onToggleOpen: noop,
+    onClose: noop,
+    onChangeSelection: noop,
+  }));
+  assert.match(pickerHtml, /data-testid="model-effort-picker"/);
+  assert.match(pickerHtml, /data-model-picker-content=""/);
+  assert.match(pickerHtml, /data-model-picker-effort=""/);
+  assert.match(pickerHtml, /Reasoning Effort/);
+  assert.match(pickerHtml, /gpt-5\.4-custom/);
+  assert.match(pickerHtml, /Extra high/);
+
+  // 4. Slash command & @ mention detection and menu rendering.
+  assert.deepEqual(detectComposerTrigger('Fix /sec', 8), { kind: 'slash', query: 'sec', start: 4, end: 8 });
+  assert.deepEqual(detectComposerTrigger('Check @mac', 10), { kind: 'mention', query: 'mac', start: 6, end: 10 });
+  const slashItems = buildSlashCommandItems('sec');
+  assert.equal(slashItems[0].label, '/security');
+  const mentionItems = buildMentionItems({
+    query: 'mac',
+    repoNames: ['factory'],
+    workers: [{ worker_id: 'w1', label: 'MacBook-Pro', os: 'macos', arch: 'arm64', tags: ['rust'], status: 'online' }],
+    runs: [],
+  });
+  assert.equal(mentionItems[0].label, '@MacBook-Pro');
+  const menuHtml = renderToStaticMarkup(createElement(ComposerCommandMenu, {
+    triggerKind: 'slash',
+    items: slashItems,
+    selectedIndex: 0,
+    onHoverIndex: noop,
+    onSelect: noop,
+  }));
+  assert.match(menuHtml, /data-testid="composer-command-menu"/);
+  assert.match(menuHtml, /\/security/);
+
+  // 5. Prompt history & stash persistence + UI rendering.
+  const values = new Map();
+  globalThis.window = {
+    localStorage: {
+      getItem: (key) => values.get(key) ?? null,
+      setItem: (key, value) => values.set(key, value),
+    },
+  };
+  try {
+    let history = composerStore.pushPromptHistory('First task');
+    history = composerStore.pushPromptHistory('Second task', history);
+    history = composerStore.pushPromptHistory('First task', history);
+    assert.deepEqual(history, ['First task', 'Second task']);
+    assert.deepEqual(composerStore.loadPromptHistory(), ['First task', 'Second task']);
+
+    const added = composerStore.addPromptStashEntry([], 'Refactor auth middleware', '42');
+    assert.equal(added.entries.length, 1);
+    assert.equal(composerStore.loadPromptStash().length, 1);
+    const badgeHtml = renderToStaticMarkup(createElement(ComposerStashBadge, {
+      count: added.entries.length,
+      menuOpen: true,
+      onToggleMenu: noop,
+    }));
+    assert.match(badgeHtml, /data-prompt-stash-badge="true"/);
+    const stashMenuHtml = renderToStaticMarkup(createElement(ComposerStashMenu, {
+      entries: added.entries,
+      onRestore: noop,
+      onDelete: noop,
+      onClose: noop,
+    }));
+    assert.match(stashMenuHtml, /data-testid="composer-stash-menu"/);
+    assert.match(stashMenuHtml, /Refactor auth middleware/);
+
+    // Sticky model & effort persist into newly opened drafts; baseBranch resets on repo retarget.
+    let dState = draftStore.loadDraftStoreState();
+    const d1 = draftStore.openDraftForRepo(dState, 'factory');
+    dState = draftStore.updateDraft(d1.state, d1.draftId, (d) => ({
+      ...d,
+      task: 'Implement caching',
+      builder: 'codex',
+      model: 'gpt-5.4',
+      effort: 'high',
+      baseBranch: 'release/v2',
+    }));
+    const d2 = draftStore.openDraftForRepo(dState, 'factory');
+    assert.equal(d2.state.draftsById[d2.draftId].model, 'gpt-5.4');
+    assert.equal(d2.state.draftsById[d2.draftId].effort, 'high');
+    const moved = draftStore.retargetDraftRepo(d2.state, d1.draftId, 'deploydeck');
+    assert.equal(moved.state.draftsById[d1.draftId].baseBranch, undefined);
+  } finally {
+    delete globalThis.window;
+  }
+
+  // 6. NewRunComposer renders responsive hero heading, model+effort trigger, and editable base branch trigger.
+  const composerHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(NewRunComposer, {
+      draft: {
+        ...EMPTY_NEW_RUN_DRAFT,
+        repo: 'factory',
+        task: 'Verify composer Section 3',
+        builder: 'codex',
+        model: 'gpt-5.4',
+        effort: 'high',
+        baseBranch: 'release/v2',
+      },
+      onChangeDraft: noop,
+      onEnqueued: noop,
+    }),
+  ));
+  assert.match(composerHtml, /data-testid="draft-hero-heading"/);
+  assert.match(composerHtml, /data-chat-provider-model-picker="true"/);
+  assert.match(composerHtml, /GPT-5\.4/);
+  assert.match(composerHtml, /· High/);
+  assert.match(composerHtml, /data-testid="composer-base-branch-trigger"[^>]*>.*?release\/v2/);
+});
+
+test('CommandPalette Section 4 uses recessed panel without duplicate esc badge, groups Theme submenu, shows root repositories, and extracts match excerpts', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { FactoryProvider } = await vite.ssrLoadModule('/src/store/FactoryContext.tsx');
+  const { CommandPalette, extractSearchMatchExcerpt } = await vite.ssrLoadModule('/src/components/CommandPalette.tsx');
+  const noop = () => {};
+
+  const rootHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(CommandPalette, {
+      open: true,
+      mode: 'search',
+      currentRepo: 'factory',
+      onClose: noop,
+      onSelectRun: noop,
+      onChangeView: noop,
+      onOpenNewRun: noop,
+      onOpenNewRunForRepo: noop,
+      onOpenSettings: noop,
+      theme: 'dark',
+      onChangeTheme: noop,
+    }),
+  ));
+
+  // Borderless input (no redundant `esc` badge inside command-input; Esc lives only in command-footer).
+  const inputBlock = rootHtml.match(/data-slot="command-input"[\s\S]*?data-slot="command-panel"/)?.[0] ?? '';
+  assert.ok(inputBlock.length > 0);
+  assert.doesNotMatch(inputBlock, />esc</i);
+  assert.match(rootHtml, /data-slot="command-panel"/);
+  assert.match(rootHtml, /data-slot="command-footer"[\s\S]*?>Esc</);
+
+  // Theme grouped under `Change theme` submenu rather than flat Theme: Light/Dark/System rows.
+  assert.match(rootHtml, /Change theme/);
+  assert.doesNotMatch(rootHtml, /Theme: Light/);
+
+  // Repositories shown directly in root search results.
+  assert.match(rootHtml, /data-slot="command-group-label"[^>]*>Repositories</);
+  assert.match(rootHtml, /data-palette-id="repo:factory"/);
+
+  // Search-match snippet excerpts for secondary task lines and metadata fields.
+  const sampleRun = {
+    run_id: 'run_excerpt99',
+    repo: 'factory',
+    task: 'Harden sandbox runner\nVerify Seatbelt denial for credential files under ~/.ssh',
+    issue: 55,
+    blueprint: 'security',
+    risk_tier: 't2',
+    builder: 'codex',
+    status: 'pass',
+    phase: 'done',
+    branch: 'fix/seatbelt-audit',
+    created_at: 1_700_000_000,
+    updated_at: 1_700_000_060,
+  };
+  assert.equal(extractSearchMatchExcerpt(sampleRun, []), null);
+  assert.equal(extractSearchMatchExcerpt(sampleRun, ['sandbox']), null);
+
+  const bodyExcerpt = extractSearchMatchExcerpt(sampleRun, ['seatbelt']);
+  assert.ok(bodyExcerpt);
+  assert.equal(bodyExcerpt.label, undefined);
+  assert.match(bodyExcerpt.text, /Seatbelt denial/);
+
+  const branchExcerpt = extractSearchMatchExcerpt(sampleRun, ['audit']);
+  assert.ok(branchExcerpt);
+  assert.equal(branchExcerpt.label, 'Branch');
+  assert.equal(branchExcerpt.text, 'fix/seatbelt-audit');
+});
+
+test('Section 5 renders full-page SettingsView with secondary sidebar, borderless WorkspacePageHeader views, and framed RunInspector card', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { FactoryProvider } = await vite.ssrLoadModule('/src/store/FactoryContext.tsx');
+  const { SettingsView } = await vite.ssrLoadModule('/src/components/SettingsView.tsx');
+  const { FleetView } = await vite.ssrLoadModule('/src/components/FleetView.tsx');
+  const { CompactionView } = await vite.ssrLoadModule('/src/components/CompactionView.tsx');
+  const { RunInspector } = await vite.ssrLoadModule('/src/components/RunInspector.tsx');
+  const { TopBar } = await vite.ssrLoadModule('/src/components/TopBar.tsx');
+  const { Sidebar } = await vite.ssrLoadModule('/src/components/Sidebar.tsx');
+  const noop = () => {};
+
+  const settingsHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(SettingsView, {
+      isDesktop: false,
+      coordinatorUrl: '',
+      onSaveCoordinatorUrl: async () => {},
+      theme: 'dark',
+      onChangeTheme: noop,
+      sidebarCollapsed: false,
+      onOpenConfig: noop,
+    }),
+  ));
+  assert.match(settingsHtml, /data-testid="settings-view"/);
+  assert.match(settingsHtml, /data-slot="workspace-page-header"/);
+  assert.match(settingsHtml, /data-testid="settings-sidebar"/);
+  assert.match(settingsHtml, /aria-label="Settings sections"/);
+  assert.match(settingsHtml, />General</);
+  assert.match(settingsHtml, />Connection</);
+  assert.match(settingsHtml, />Authentication</);
+  assert.match(settingsHtml, />About</);
+  assert.match(settingsHtml, /Keyboard shortcuts/);
+
+  // Sidebar shows utility Back button when activeView === 'settings'.
+  const sidebarSettingsHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(Sidebar, {
+      activeView: 'settings',
+      onChangeView: noop,
+      onOpenNewRun: noop,
+      onOpenCommandPalette: noop,
+      onOpenSettings: noop,
+      isDesktop: false,
+      collapsed: false,
+      onToggleCollapse: noop,
+    }),
+  ));
+  assert.match(sidebarSettingsHtml, />Back</);
+
+  const fleetHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(FleetView, { onOpenNewRun: noop, sidebarCollapsed: true }),
+  ));
+  assert.match(fleetHtml, /data-slot="workspace-page-header"/);
+  assert.match(fleetHtml, />Fleet</);
+
+  const compactionHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(CompactionView, { onEnqueueCompact: noop, sidebarCollapsed: false }),
+  ));
+  assert.match(compactionHtml, /data-slot="workspace-page-header"/);
+  assert.match(compactionHtml, />Compaction</);
+
+  const inspectorHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(RunInspector, { open: true, onClose: noop }),
+  ));
+  assert.match(inspectorHtml, /data-thread-details-card=""/);
+  assert.match(inspectorHtml, /Run Details/);
+
+  const topBarHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(TopBar, {
+      activeView: 'runs',
+      sidebarCollapsed: false,
+      inspectorOpen: true,
+      onToggleInspector: noop,
+    }),
+  ));
+  assert.match(topBarHtml, /data-slot="chat-header"/);
+  assert.doesNotMatch(topBarHtml, /border-b border-line-subtle/);
 });
