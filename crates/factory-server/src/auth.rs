@@ -8,12 +8,14 @@ use axum::{
 use factory_proxy::constant_time_eq;
 use std::net::SocketAddr;
 
-/// Paths a browser must load before it can prompt for the bearer token.
-const PUBLIC: [&str; 4] = [
+/// Paths a browser must load before it can prompt for the bearer token,
+/// plus the Coordinator OAuth browser redirect callback (gated strictly by unguessable state nonce).
+const PUBLIC: [&str; 5] = [
     "/",
     "/assets/styles.css",
     "/assets/app.js",
     "/api/v1/health",
+    "/api/v1/providers/auth/callback",
 ];
 
 /// `ui/app.js` needs `'self'` scripts/styles/fetch and `https:`/`blob:`/`data:` images (forge avatars & evidence thumbnails).
@@ -57,10 +59,8 @@ pub(crate) async fn guard(State(s): State<AppState>, req: Request, next: Next) -
         HeaderValue::from_static("no-referrer"),
     );
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CSP),
-    );
+    h.entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| HeaderValue::from_static(CSP));
     resp
 }
 

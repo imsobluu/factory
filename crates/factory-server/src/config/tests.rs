@@ -36,6 +36,7 @@ impl Fixture {
             release_dir: None,
             drain_file: None,
             update_trigger_file: None,
+            oauth_configs: None,
         })
         .await
         .unwrap();

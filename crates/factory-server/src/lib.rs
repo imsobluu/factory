@@ -5,6 +5,7 @@ mod config;
 mod holdouts;
 mod intake;
 mod issues;
+mod oauth;
 mod providers;
 mod reaper;
 mod release;
@@ -13,6 +14,7 @@ mod routes;
 mod tests;
 
 pub use auth::warn_if_exposed;
+pub use oauth::{OAuthConfigMap, OAuthProviderConfig};
 pub use reaper::spawn_lease_reaper;
 
 use axum::{
@@ -172,6 +174,9 @@ pub struct AppState {
     pub secrets: Arc<ServerSecretStore>,
     relay_client: Result<reqwest::Client, Arc<str>>,
     pub(crate) lease_tokens: Arc<providers::LeaseTokenStore>,
+    pub oauth_configs: Arc<oauth::OAuthConfigMap>,
+    pub(crate) auth_flows: Arc<oauth::AuthFlowStore>,
+    pub(crate) oauth_refresh_locks: Arc<oauth::RefreshLockMap>,
 }
 
 fn default_secrets_dir(runs_dir: &std::path::Path) -> PathBuf {
@@ -225,6 +230,9 @@ impl AppState {
             secrets: Arc::new(ServerSecretStore::new(secrets_dir)),
             relay_client,
             lease_tokens: Arc::default(),
+            oauth_configs: Arc::new(oauth::OAuthConfigMap::from_env()),
+            auth_flows: Arc::default(),
+            oauth_refresh_locks: Arc::default(),
         }
     }
 
@@ -329,6 +337,13 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/providers",
             get(providers::list).post(providers::create),
         )
+        .route("/api/v1/providers/auth/start", post(oauth::start))
+        .route("/api/v1/providers/auth/callback", get(oauth::callback))
+        .route("/api/v1/providers/auth/{flow_id}", get(oauth::status))
+        .route(
+            "/api/v1/providers/auth/{flow_id}/complete",
+            post(oauth::complete),
+        )
         .route(
             "/api/v1/providers/{id}",
             patch(providers::patch).delete(providers::delete),
@@ -405,6 +420,7 @@ pub struct ServerOptions {
     pub release_dir: Option<PathBuf>,
     pub drain_file: Option<PathBuf>,
     pub update_trigger_file: Option<PathBuf>,
+    pub oauth_configs: Option<OAuthConfigMap>,
 }
 
 impl ServerOptions {
@@ -419,6 +435,7 @@ impl ServerOptions {
             release_dir: None,
             drain_file: None,
             update_trigger_file: None,
+            oauth_configs: None,
             config,
             store,
             runs_dir,
@@ -478,6 +495,9 @@ pub async fn start_server(opts: ServerOptions) -> Result<ServerHandle, ServerErr
         .map(Arc::new);
     state.drain_file = opts.drain_file.map(Arc::new);
     state.update_trigger_file = opts.update_trigger_file.map(Arc::new);
+    if let Some(oauth_configs) = opts.oauth_configs {
+        state.oauth_configs = Arc::new(oauth_configs);
+    }
     if let Some(root) = opts.config_root {
         state.secrets = Arc::new(ServerSecretStore::new(root.join("state").join("secrets")));
         let allow_writes = opts.bind.ip().is_loopback() || state.server_token.is_some();

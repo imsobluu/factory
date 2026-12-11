@@ -25,6 +25,19 @@ impl Fx {
         tweak: impl FnOnce(&mut FactoryConfig),
         with_release: bool,
     ) -> Self {
+        Self::start_full(token, tweak, with_release, None).await
+    }
+
+    async fn start_with_oauth(token: Option<&str>, oauth_configs: OAuthConfigMap) -> Self {
+        Self::start_full(token, |_| {}, false, Some(oauth_configs)).await
+    }
+
+    async fn start_full(
+        token: Option<&str>,
+        tweak: impl FnOnce(&mut FactoryConfig),
+        with_release: bool,
+        oauth_configs: Option<OAuthConfigMap>,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = SqliteStore::open(dir.path().join("state.db")).expect("store");
         let runs_dir = dir.path().join("runs");
@@ -56,6 +69,7 @@ impl Fx {
             release_dir,
             drain_file: with_release.then(|| dir.path().join("drain")),
             update_trigger_file: None,
+            oauth_configs,
         })
         .await
         .expect("start server");
@@ -2629,4 +2643,847 @@ async fn quota_hit_cooldown_rotates_next_credential_request_to_second_instance()
     assert_eq!(exhausted.status(), Status::NO_CONTENT);
 
     fx.stop().await;
+}
+
+// ---------------------------------------------------------------- Milestone 1B OAuth tests
+
+fn make_test_jwt(payload: Value) -> String {
+    let header = base64url_encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let body = base64url_encode(payload.to_string().as_bytes());
+    format!("{header}.{body}.testsig")
+}
+
+#[derive(Debug, Default)]
+struct MockOAuthState {
+    token_requests: Vec<std::collections::BTreeMap<String, String>>,
+    device_polls_before_ok: usize,
+    device_poll_count: usize,
+    device_fail_error: Option<String>,
+    refresh_count: usize,
+    refresh_delay_ms: u64,
+    fail_refresh_tokens: Vec<String>,
+    next_access_token: String,
+    next_refresh_token: String,
+    next_email: String,
+    next_account_id: String,
+}
+
+fn parse_mock_token_params(
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    let is_json = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("application/json"));
+    if is_json {
+        if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(body) {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    map.insert(k, s.to_owned());
+                }
+            }
+        }
+        return map;
+    }
+    let synthetic = format!("https://mock.invalid/?{}", String::from_utf8_lossy(body));
+    if let Ok(parsed) = reqwest::Url::parse(&synthetic) {
+        for (k, v) in parsed.query_pairs() {
+            map.insert(k.into_owned(), v.into_owned());
+        }
+    }
+    map
+}
+
+async fn spawn_mock_oauth_server(
+    state: Arc<std::sync::Mutex<MockOAuthState>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::{
+        body::Bytes,
+        http::{HeaderMap, StatusCode},
+        routing::post,
+    };
+
+    let device_state = state.clone();
+    let token_state = state.clone();
+    let app = axum::Router::new()
+        .route(
+            "/device/code",
+            post(move || {
+                let _ = device_state.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "device_code": "oauth-test-device-0001",
+                            "user_code": "ABCD-1234",
+                            "verification_uri": "https://auth.example.test/device",
+                            "interval": 0,
+                            "expires_in": 600
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/oauth/token",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let state = token_state.clone();
+                async move {
+                    let params = parse_mock_token_params(&headers, &body);
+                    let grant_type = params.get("grant_type").cloned().unwrap_or_default();
+                    let delay_ms = {
+                        let mut guard = state.lock().unwrap();
+                        guard.token_requests.push(params.clone());
+                        if grant_type == "refresh_token" {
+                            guard.refresh_delay_ms
+                        } else {
+                            0
+                        }
+                    };
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+
+                    let mut guard = state.lock().unwrap();
+                    match grant_type.as_str() {
+                        "urn:ietf:params:oauth:grant-type:device_code" => {
+                            if let Some(err) = guard.device_fail_error.clone() {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    axum::Json(json!({
+                                        "error": err,
+                                        "error_description": "simulated device error"
+                                    })),
+                                );
+                            }
+                            guard.device_poll_count += 1;
+                            if guard.device_poll_count <= guard.device_polls_before_ok {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    axum::Json(json!({
+                                        "error": "authorization_pending",
+                                        "error_description": "waiting for user approval"
+                                    })),
+                                );
+                            }
+                            let id_token = make_test_jwt(json!({
+                                "email": guard.next_email,
+                                "sub": guard.next_account_id,
+                                "https://api.openai.com/auth": {
+                                    "chatgpt_account_id": guard.next_account_id
+                                }
+                            }));
+                            (
+                                StatusCode::OK,
+                                axum::Json(json!({
+                                    "access_token": guard.next_access_token,
+                                    "refresh_token": guard.next_refresh_token,
+                                    "id_token": id_token,
+                                    "expires_in": 3600,
+                                    "token_type": "Bearer"
+                                })),
+                            )
+                        }
+                        "refresh_token" => {
+                            guard.refresh_count += 1;
+                            let supplied = params.get("refresh_token").cloned().unwrap_or_default();
+                            if guard.fail_refresh_tokens.contains(&supplied) {
+                                return (
+                                    StatusCode::UNAUTHORIZED,
+                                    axum::Json(json!({
+                                        "error": "invalid_grant",
+                                        "error_description": format!("refresh token revoked: {supplied}")
+                                    })),
+                                );
+                            }
+                            let id_token = make_test_jwt(json!({
+                                "email": guard.next_email,
+                                "sub": guard.next_account_id,
+                            }));
+                            (
+                                StatusCode::OK,
+                                axum::Json(json!({
+                                    "access_token": guard.next_access_token,
+                                    "refresh_token": guard.next_refresh_token,
+                                    "id_token": id_token,
+                                    "expires_in": 3600,
+                                    "token_type": "Bearer"
+                                })),
+                            )
+                        }
+                        "authorization_code" => {
+                            let id_token = make_test_jwt(json!({
+                                "email": guard.next_email,
+                                "sub": guard.next_account_id,
+                                "https://api.openai.com/auth": {
+                                    "chatgpt_account_id": guard.next_account_id
+                                }
+                            }));
+                            (
+                                StatusCode::OK,
+                                axum::Json(json!({
+                                    "access_token": guard.next_access_token,
+                                    "refresh_token": guard.next_refresh_token,
+                                    "id_token": id_token,
+                                    "expires_in": 3600,
+                                    "token_type": "Bearer"
+                                })),
+                            )
+                        }
+                        _ => (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(json!({ "error": "unsupported_grant_type" })),
+                        ),
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock oauth");
+    let addr = listener.local_addr().expect("mock oauth addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), handle)
+}
+
+fn mock_oauth_configs(base: &str) -> OAuthConfigMap {
+    let mut map = OAuthConfigMap::from_env();
+    map.insert(
+        AgentCli::Codex,
+        OAuthProviderConfig {
+            authorize_url: format!("{base}/oauth/authorize"),
+            token_url: format!("{base}/oauth/token"),
+            device_auth_url: Some(format!("{base}/device/code")),
+            client_id: "test-codex-client".to_owned(),
+            client_secret: None,
+            scopes: "openid profile email offline_access".to_owned(),
+            default_method: ProviderAuthMethod::OAuthPkce,
+            supports_device_code: true,
+            default_redirect_uri: None,
+            json_token_requests: false,
+        },
+    );
+    map.insert(
+        AgentCli::Claude,
+        OAuthProviderConfig {
+            authorize_url: format!("{base}/oauth/authorize"),
+            token_url: format!("{base}/oauth/token"),
+            device_auth_url: None,
+            client_id: "test-claude-client".to_owned(),
+            client_secret: None,
+            scopes: "user:profile user:inference".to_owned(),
+            default_method: ProviderAuthMethod::OAuthCodePaste,
+            supports_device_code: false,
+            default_redirect_uri: Some(
+                "https://console.anthropic.com/oauth/code/callback".to_owned(),
+            ),
+            json_token_requests: true,
+        },
+    );
+    map.insert(
+        AgentCli::Antigravity,
+        OAuthProviderConfig {
+            authorize_url: format!("{base}/o/oauth2/v2/auth"),
+            token_url: format!("{base}/oauth/token"),
+            device_auth_url: None,
+            client_id: "test-agy-client".to_owned(),
+            client_secret: None,
+            scopes: "openid email profile".to_owned(),
+            default_method: ProviderAuthMethod::OAuthPkce,
+            supports_device_code: false,
+            default_redirect_uri: None,
+            json_token_requests: false,
+        },
+    );
+    map
+}
+
+#[tokio::test]
+async fn oauth_pkce_browser_callback_persists_instance_secret_and_escapes_errors() {
+    let mock_state = Arc::new(std::sync::Mutex::new(MockOAuthState {
+        next_access_token: "oauth-test-access-0001".to_owned(),
+        next_refresh_token: "oauth-test-refresh-0001".to_owned(),
+        next_email: "dev@example.com".to_owned(),
+        next_account_id: "acct_chatgpt_01".to_owned(),
+        ..Default::default()
+    }));
+    let (mock_url, mock_task) = spawn_mock_oauth_server(mock_state.clone()).await;
+
+    let fx = Fx::start_with_oauth(Some("coord-tok"), mock_oauth_configs(&mock_url)).await;
+    let mut events = fx.handle.as_ref().unwrap().state.events.subscribe();
+
+    // Unauthenticated start is rejected.
+    let unauth = fx
+        .http
+        .post(format!("{}/api/v1/providers/auth/start", fx.base))
+        .json(&json!({ "provider": "codex" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), Status::UNAUTHORIZED);
+
+    // Non-http(s) callback_base_url is rejected.
+    let (status, bad_cb) = fx
+        .post(
+            "/api/v1/providers/auth/start",
+            json!({
+                "provider": "codex",
+                "callback_base_url": "javascript:alert(1)"
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::BAD_REQUEST, "{bad_cb}");
+
+    // Start PKCE flow for Codex.
+    let (status, started) = fx
+        .post(
+            "/api/v1/providers/auth/start",
+            json!({
+                "provider": "codex",
+                "method": "oauth_pkce",
+                "label": "Codex Sub",
+                "priority": 15,
+                "callback_base_url": fx.base
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED, "{started}");
+    let flow = &started["flow"];
+    let flow_id = flow["flow_id"].as_str().unwrap().to_owned();
+    assert_eq!(flow["method"], "oauth_pkce");
+    assert_eq!(flow["status"], "pending_browser");
+
+    let auth_url = reqwest::Url::parse(flow["auth_url"].as_str().unwrap()).unwrap();
+    let qp: std::collections::BTreeMap<String, String> = auth_url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    assert_eq!(
+        qp.get("code_challenge_method").map(String::as_str),
+        Some("S256")
+    );
+    assert_eq!(
+        qp.get("redirect_uri").map(String::as_str),
+        Some(format!("{}/api/v1/providers/auth/callback", fx.base).as_str())
+    );
+    let state_nonce = qp.get("state").unwrap().clone();
+    let challenge = qp.get("code_challenge").unwrap().clone();
+
+    // Browser redirect arrives WITHOUT bearer token (exempt in auth.rs, gated by state nonce).
+    let cb_resp = fx
+        .http
+        .get(format!(
+            "{}/api/v1/providers/auth/callback?code=auth-code-0001&state={state_nonce}",
+            fx.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb_resp.status(), Status::OK);
+    assert_eq!(
+        cb_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        cb_resp
+            .headers()
+            .get(reqwest::header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("default-src 'none'; style-src 'unsafe-inline'")
+    );
+    let html = cb_resp.text().await.unwrap();
+    assert!(html.contains("Connected to Factory"), "{html}");
+    assert!(
+        html.contains("You can close this tab and return to Factory."),
+        "{html}"
+    );
+    assert!(!html.contains("<script"), "{html}");
+
+    // Verify PKCE S256 verifier sent to token endpoint matches the challenge in auth_url.
+    {
+        let guard = mock_state.lock().unwrap();
+        assert_eq!(guard.token_requests.len(), 1);
+        let req = &guard.token_requests[0];
+        let verifier = req.get("code_verifier").unwrap();
+        assert_eq!(pkce_code_challenge_s256(verifier), challenge);
+        assert_eq!(req.get("code").map(String::as_str), Some("auth-code-0001"));
+    }
+
+    // Flow status now reports completed with instance summary and zero secrets.
+    let (status, polled) = fx.get(&format!("/api/v1/providers/auth/{flow_id}")).await;
+    assert_eq!(status, Status::OK, "{polled}");
+    assert_eq!(polled["flow"]["status"], "completed");
+    let instance_id = polled["flow"]["instance"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(polled["flow"]["instance"]["auth_kind"], "oauth");
+    assert_eq!(
+        polled["flow"]["instance"]["display_identity"],
+        "dev@example.com"
+    );
+    assert_eq!(polled["flow"]["instance"]["priority"], 15);
+    let polled_str = polled.to_string();
+    assert!(!polled_str.contains("oauth-test-access-0001"));
+    assert!(!polled_str.contains("oauth-test-refresh-0001"));
+
+    // Secret file exists on disk in ServerSecretStore.
+    let saved_secret = fx
+        .handle
+        .as_ref()
+        .unwrap()
+        .state
+        .secrets
+        .get(AgentCli::Codex, &instance_id)
+        .unwrap()
+        .expect("saved OAuth secret");
+    match saved_secret {
+        ProviderSecretPayload::OAuth {
+            access_token,
+            refresh_token,
+            account_id,
+            ..
+        } => {
+            assert_eq!(access_token, "oauth-test-access-0001");
+            assert_eq!(refresh_token.as_deref(), Some("oauth-test-refresh-0001"));
+            assert_eq!(account_id.as_deref(), Some("acct_chatgpt_01"));
+        }
+        other => panic!("expected OAuth secret, got {other:?}"),
+    }
+
+    // SSE event emitted with zero secrets.
+    let ev = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("sse event")
+        .expect("sse ok");
+    assert_eq!(ev.kind, "providers_updated");
+    assert!(!ev.data.to_string().contains("oauth-test-access-0001"));
+
+    // Error callback escapes untrusted HTML in error_description.
+    let (status, err_start) = fx
+        .post(
+            "/api/v1/providers/auth/start",
+            json!({ "provider": "codex", "callback_base_url": fx.base }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED);
+    let err_flow_id = err_start["flow"]["flow_id"].as_str().unwrap().to_owned();
+    let err_auth_url =
+        reqwest::Url::parse(err_start["flow"]["auth_url"].as_str().unwrap()).unwrap();
+    let err_state = err_auth_url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let err_cb = fx
+        .http
+        .get(format!(
+            "{}/api/v1/providers/auth/callback?error=access_denied&error_description=%3Cscript%3Ealert(1)%3C/script%3E&state={err_state}",
+            fx.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(err_cb.status(), Status::BAD_REQUEST);
+    let err_html = err_cb.text().await.unwrap();
+    assert!(
+        !err_html.contains("<script>alert(1)</script>"),
+        "{err_html}"
+    );
+    assert!(
+        err_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+        "{err_html}"
+    );
+    let (_, err_polled) = fx
+        .get(&format!("/api/v1/providers/auth/{err_flow_id}"))
+        .await;
+    assert_eq!(err_polled["flow"]["status"], "failed");
+
+    fx.stop().await;
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn oauth_code_paste_rejects_bad_state_completes_and_reconnects_in_place() {
+    let mock_state = Arc::new(std::sync::Mutex::new(MockOAuthState {
+        next_access_token: "oauth-test-claude-0001".to_owned(),
+        next_refresh_token: "oauth-test-claude-ref-0001".to_owned(),
+        next_email: "claude-user@example.com".to_owned(),
+        next_account_id: "org_claude_01".to_owned(),
+        ..Default::default()
+    }));
+    let (mock_url, mock_task) = spawn_mock_oauth_server(mock_state.clone()).await;
+
+    let fx = Fx::start_with_oauth(Some("coord-tok"), mock_oauth_configs(&mock_url)).await;
+
+    // Start Claude flow (defaults to oauth_code_paste).
+    let (status, started) = fx
+        .post(
+            "/api/v1/providers/auth/start",
+            json!({ "provider": "claude", "label": "Claude Pro" }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED, "{started}");
+    let flow_id = started["flow"]["flow_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["flow"]["method"], "oauth_code_paste");
+    assert_eq!(started["flow"]["status"], "pending_code_paste");
+
+    let auth_url = reqwest::Url::parse(started["flow"]["auth_url"].as_str().unwrap()).unwrap();
+    let state_nonce = auth_url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+
+    // Mismatched state is rejected with 400 and does NOT consume the flow.
+    let (status, bad_state) = fx
+        .post(
+            &format!("/api/v1/providers/auth/{flow_id}/complete"),
+            json!({ "code_or_url": "claude-code-0001#wrong-state-value" }),
+        )
+        .await;
+    assert_eq!(status, Status::BAD_REQUEST, "{bad_state}");
+
+    // Valid code#state completes the flow.
+    let (status, completed) = fx
+        .post(
+            &format!("/api/v1/providers/auth/{flow_id}/complete"),
+            json!({ "code_or_url": format!("claude-code-0001#{state_nonce}") }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{completed}");
+    assert_eq!(completed["flow"]["status"], "completed");
+    let instance_id = completed["flow"]["instance"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(completed["flow"]["instance"]["label"], "Claude Pro");
+    assert_eq!(
+        completed["flow"]["instance"]["display_identity"],
+        "claude-user@example.com"
+    );
+
+    // Reconnect the SAME instance in place via pasted callback URL.
+    {
+        let mut guard = mock_state.lock().unwrap();
+        guard.next_access_token = "oauth-test-claude-0002".to_owned();
+        guard.next_refresh_token = "oauth-test-claude-ref-0002".to_owned();
+    }
+    let (status, reconnect_start) = fx
+        .post(
+            "/api/v1/providers/auth/start",
+            json!({
+                "provider": "claude",
+                "reconnect_instance_id": instance_id
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED, "{reconnect_start}");
+    let re_flow_id = reconnect_start["flow"]["flow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let re_auth_url =
+        reqwest::Url::parse(reconnect_start["flow"]["auth_url"].as_str().unwrap()).unwrap();
+    let re_state = re_auth_url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+
+    let (status, re_done) = fx
+        .post(
+            &format!("/api/v1/providers/auth/{re_flow_id}/complete"),
+            json!({
+                "code_or_url": format!("https://console.anthropic.com/oauth/code/callback?code=claude-code-0002&state={re_state}")
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{re_done}");
+    assert_eq!(re_done["flow"]["instance"]["id"], instance_id);
+
+    // Provider list still has exactly 1 instance and secret was updated in place.
+    let (status, list) = fx.get("/api/v1/providers").await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(list["providers"].as_array().unwrap().len(), 1);
+    let secret = fx
+        .handle
+        .as_ref()
+        .unwrap()
+        .state
+        .secrets
+        .get(AgentCli::Claude, &instance_id)
+        .unwrap()
+        .unwrap();
+    match secret {
+        ProviderSecretPayload::OAuth {
+            access_token,
+            refresh_token,
+            ..
+        } => {
+            assert_eq!(access_token, "oauth-test-claude-0002");
+            assert_eq!(refresh_token.as_deref(), Some("oauth-test-claude-ref-0002"));
+        }
+        other => panic!("expected OAuth secret, got {other:?}"),
+    }
+
+    fx.stop().await;
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn oauth_device_code_polls_pending_then_completes_and_handles_expiry() {
+    let mock_state = Arc::new(std::sync::Mutex::new(MockOAuthState {
+        device_polls_before_ok: 1,
+        next_access_token: "oauth-test-device-acc-0001".to_owned(),
+        next_refresh_token: "oauth-test-device-ref-0001".to_owned(),
+        next_email: "device@example.com".to_owned(),
+        next_account_id: "acct_device_01".to_owned(),
+        ..Default::default()
+    }));
+    let (mock_url, mock_task) = spawn_mock_oauth_server(mock_state.clone()).await;
+
+    let fx = Fx::start_with_oauth(Some("coord-tok"), mock_oauth_configs(&mock_url)).await;
+
+    let (status, started) = fx
+        .post(
+            "/api/v1/providers/auth/start",
+            json!({
+                "provider": "codex",
+                "method": "oauth_device_code",
+                "label": "Codex Device"
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED, "{started}");
+    let flow_id = started["flow"]["flow_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["flow"]["status"], "pending_device_code");
+    assert_eq!(started["flow"]["user_code"], "ABCD-1234");
+    assert_eq!(
+        started["flow"]["verification_uri"],
+        "https://auth.example.test/device"
+    );
+
+    // First poll gets authorization_pending -> stays pending_device_code.
+    let (status, poll1) = fx.get(&format!("/api/v1/providers/auth/{flow_id}")).await;
+    assert_eq!(status, Status::OK, "{poll1}");
+    assert_eq!(poll1["flow"]["status"], "pending_device_code");
+
+    // Second poll succeeds -> completed with persisted OAuth instance.
+    let (status, poll2) = fx.get(&format!("/api/v1/providers/auth/{flow_id}")).await;
+    assert_eq!(status, Status::OK, "{poll2}");
+    assert_eq!(poll2["flow"]["status"], "completed");
+    assert_eq!(poll2["flow"]["instance"]["label"], "Codex Device");
+    assert_eq!(
+        poll2["flow"]["instance"]["display_identity"],
+        "device@example.com"
+    );
+
+    // Device-code expired_token marks flow expired.
+    {
+        let mut guard = mock_state.lock().unwrap();
+        guard.device_fail_error = Some("expired_token".to_owned());
+    }
+    let (status, exp_start) = fx
+        .post(
+            "/api/v1/providers/auth/start",
+            json!({ "provider": "codex", "method": "oauth_device_code" }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED);
+    let exp_flow_id = exp_start["flow"]["flow_id"].as_str().unwrap().to_owned();
+    let (status, exp_poll) = fx
+        .get(&format!("/api/v1/providers/auth/{exp_flow_id}"))
+        .await;
+    assert_eq!(status, Status::OK, "{exp_poll}");
+    assert_eq!(exp_poll["flow"]["status"], "expired");
+
+    fx.stop().await;
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn lease_credentials_refreshes_expiring_oauth_once_under_lock_and_hides_refresh_token() {
+    let mock_state = Arc::new(std::sync::Mutex::new(MockOAuthState {
+        refresh_delay_ms: 80,
+        next_access_token: "oauth-test-access-0002".to_owned(),
+        next_refresh_token: "oauth-test-refresh-0002".to_owned(),
+        next_email: "refreshed@example.com".to_owned(),
+        next_account_id: "acct_refresh_01".to_owned(),
+        ..Default::default()
+    }));
+    let (mock_url, mock_task) = spawn_mock_oauth_server(mock_state.clone()).await;
+
+    let fx = Fx::start_with_oauth(Some("coord-tok"), mock_oauth_configs(&mock_url)).await;
+    fx.register("worker-a", &["rust"]).await;
+    let run = fx
+        .enqueue(json!({ "repo": "factory", "task": "OAuth refresh broker test" }))
+        .await;
+    let run_id = run["run_id"].as_str().unwrap().to_owned();
+    let (status, _) = fx.post("/api/v1/workers/worker-a/claim", json!({})).await;
+    assert_eq!(status, Status::OK);
+
+    // Seed a near-expiry OAuth instance (expires in 60s, inside 180s refresh window).
+    let now = providers::now_epoch();
+    let instance_id = "codex_oauth_0001".to_owned();
+    let state = &fx.handle.as_ref().unwrap().state;
+    state
+        .secrets
+        .put(
+            AgentCli::Codex,
+            &instance_id,
+            &ProviderSecretPayload::OAuth {
+                access_token: "oauth-test-access-0001".to_owned(),
+                refresh_token: Some("oauth-test-refresh-0001".to_owned()),
+                id_token: Some("oauth-test-id-0001".to_owned()),
+                account_id: Some("acct_refresh_01".to_owned()),
+                expires_at: Some(now + 60),
+                extra: std::collections::BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    state
+        .store
+        .upsert_provider_instance(&ProviderInstanceRecord {
+            id: instance_id.clone(),
+            provider: AgentCli::Codex,
+            label: "Codex Managed OAuth".to_owned(),
+            auth_kind: AccountKind::OAuth,
+            account_fingerprint: Some("acct_deadbeef0001".to_owned()),
+            display_identity: Some("refreshed@example.com".to_owned()),
+            priority: 10,
+            enabled: true,
+            expires_at: Some(now + 60),
+            cooldown_until: None,
+            last_error: None,
+            last_refreshed_at: Some(now - 3000),
+            created_at: now - 3000,
+            updated_at: now - 3000,
+        })
+        .unwrap();
+
+    // Fire 4 concurrent lease credential requests; per-instance lock must refresh AT MOST ONCE.
+    let path = format!("/api/v1/worker/leases/{run_id}/credentials");
+    let body = json!({ "worker_id": "worker-a", "provider": "codex" });
+    let (r1, r2, r3, r4) = tokio::join!(
+        fx.post(&path, body.clone()),
+        fx.post(&path, body.clone()),
+        fx.post(&path, body.clone()),
+        fx.post(&path, body.clone()),
+    );
+    for (status, grant) in [r1, r2, r3, r4] {
+        assert_eq!(status, Status::OK, "{grant}");
+        assert_eq!(grant["kind"], "managed_access_token");
+        assert_eq!(grant["instance_id"], instance_id);
+        assert_eq!(grant["access_token"], "oauth-test-access-0002");
+        assert_eq!(grant["account_id"], "acct_refresh_01");
+        assert_eq!(grant["email"], "refreshed@example.com");
+        assert!(grant.get("refresh_token").is_none());
+        assert!(grant.get("id_token").is_none());
+        let grant_str = grant.to_string();
+        assert!(!grant_str.contains("oauth-test-refresh-0001"));
+        assert!(!grant_str.contains("oauth-test-refresh-0002"));
+        assert!(!grant_str.contains("oauth-test-id-0001"));
+    }
+
+    assert_eq!(mock_state.lock().unwrap().refresh_count, 1);
+
+    // Rotated refresh token was persisted to ServerSecretStore.
+    let persisted = state
+        .secrets
+        .get(AgentCli::Codex, &instance_id)
+        .unwrap()
+        .unwrap();
+    match persisted {
+        ProviderSecretPayload::OAuth {
+            access_token,
+            refresh_token,
+            expires_at,
+            ..
+        } => {
+            assert_eq!(access_token, "oauth-test-access-0002");
+            assert_eq!(refresh_token.as_deref(), Some("oauth-test-refresh-0002"));
+            assert!(expires_at.unwrap_or(0) > now + 1800);
+        }
+        other => panic!("expected OAuth secret, got {other:?}"),
+    }
+
+    // POST /api/v1/providers/{id}/test reports ok for fresh OAuth instance.
+    let (status, tested) = fx
+        .post(&format!("/api/v1/providers/{instance_id}/test"), json!({}))
+        .await;
+    assert_eq!(status, Status::OK, "{tested}");
+    assert_eq!(tested["ok"], true);
+    assert_eq!(tested["provider"]["status"], "connected");
+
+    // Failed refresh on priority-5 OAuth records sanitized error (no raw token) and falls back to priority-10.
+    let failing_id = "codex_oauth_fail".to_owned();
+    let bad_refresh = "oauth-test-refresh-revoked-9999";
+    mock_state
+        .lock()
+        .unwrap()
+        .fail_refresh_tokens
+        .push(bad_refresh.to_owned());
+    state
+        .secrets
+        .put(
+            AgentCli::Codex,
+            &failing_id,
+            &ProviderSecretPayload::OAuth {
+                access_token: "oauth-test-access-old".to_owned(),
+                refresh_token: Some(bad_refresh.to_owned()),
+                id_token: None,
+                account_id: None,
+                expires_at: Some(now + 30),
+                extra: std::collections::BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    state
+        .store
+        .upsert_provider_instance(&ProviderInstanceRecord {
+            id: failing_id.clone(),
+            provider: AgentCli::Codex,
+            label: "Failing Primary OAuth".to_owned(),
+            auth_kind: AccountKind::OAuth,
+            account_fingerprint: Some("acct_fail0001".to_owned()),
+            display_identity: Some("broken@example.com".to_owned()),
+            priority: 5,
+            enabled: true,
+            expires_at: Some(now + 30),
+            cooldown_until: None,
+            last_error: None,
+            last_refreshed_at: None,
+            created_at: now - 100,
+            updated_at: now - 100,
+        })
+        .unwrap();
+
+    let (status, fallback_grant) = fx.post(&path, body).await;
+    assert_eq!(status, Status::OK, "{fallback_grant}");
+    assert_eq!(fallback_grant["instance_id"], instance_id);
+
+    // Verify failing instance recorded a sanitized error with the raw refresh token redacted.
+    let failed_rec = state
+        .store
+        .get_provider_instance(&failing_id)
+        .unwrap()
+        .unwrap();
+    let err_text = failed_rec.last_error.expect("recorded refresh error");
+    assert!(err_text.contains("invalid_grant"), "{err_text}");
+    assert!(!err_text.contains(bad_refresh), "{err_text}");
+
+    fx.stop().await;
+    mock_task.abort();
 }

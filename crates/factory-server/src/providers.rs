@@ -1,6 +1,9 @@
 //! Coordinator-managed provider instance CRUD, lease-scoped credential broker,
 //! and upstream inference relay endpoints.
-use crate::{ApiError, AppState};
+use crate::{
+    ApiError, AppState,
+    oauth::{OAUTH_REFRESH_WINDOW_SEC, ensure_fresh_oauth_token},
+};
 use axum::{
     Json,
     body::Bytes,
@@ -31,7 +34,7 @@ const MAX_LABEL_CHARS: usize = 128;
 const MAX_REASON_CHARS: usize = 512;
 const DEFAULT_COOLDOWN_SEC: u64 = 300;
 const MAX_COOLDOWN_SEC: u64 = 86_400;
-const DEFAULT_PROVIDER_PRIORITY: i32 = 100;
+pub(crate) const DEFAULT_PROVIDER_PRIORITY: i32 = 100;
 
 /// Short-lived lease-scoped relay token (`fpl_<uuid>`) held in Coordinator memory.
 #[derive(Debug, Clone)]
@@ -95,14 +98,14 @@ impl LeaseTokenStore {
     }
 }
 
-fn now_epoch() -> i64 {
+pub(crate) fn now_epoch() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
 
-fn provider_slug(provider: AgentCli) -> &'static str {
+pub(crate) fn provider_slug(provider: AgentCli) -> &'static str {
     match provider {
         AgentCli::Codex => "codex",
         AgentCli::Claude => "claude",
@@ -127,7 +130,7 @@ fn parse_provider_segment(segment: &str) -> Option<AgentCli> {
     }
 }
 
-fn validate_label(raw: &str) -> Result<String, ApiError> {
+pub(crate) fn validate_label(raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.chars().count() > MAX_LABEL_CHARS
@@ -140,7 +143,7 @@ fn validate_label(raw: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_owned())
 }
 
-fn validate_instance_id(id: &str) -> Result<(), ApiError> {
+pub(crate) fn validate_instance_id(id: &str) -> Result<(), ApiError> {
     valid_provider_instance_id(id)
         .then_some(())
         .ok_or_else(|| ApiError::bad_request("invalid provider instance id"))
@@ -164,13 +167,13 @@ fn mask_api_key(api_key: &str) -> String {
     }
 }
 
-fn fingerprint_secret(secret: &str) -> String {
+pub(crate) fn fingerprint_secret(secret: &str) -> String {
     let digest = sha256(secret.as_bytes());
     let short = digest.get(..12).unwrap_or(&digest);
     format!("acct_{short}")
 }
 
-fn sanitize_reason(raw: Option<&str>) -> Option<String> {
+pub(crate) fn sanitize_reason(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
     let clean: String = raw
         .chars()
@@ -379,9 +382,46 @@ pub(crate) async fn test_provider(
                 Err(msg) => (false, msg.clone(), Some(msg)),
             }
         }
-        Some(ProviderSecretPayload::OAuth { .. }) => {
-            let msg = "OAuth provider health check is not supported via API-key test".to_owned();
-            (false, msg.clone(), Some(msg))
+        Some(ProviderSecretPayload::OAuth {
+            refresh_token,
+            expires_at,
+            ..
+        }) => {
+            let check_now = now_epoch();
+            let needs_refresh = expires_at
+                .is_none_or(|exp| exp <= check_now.saturating_add(OAUTH_REFRESH_WINDOW_SEC));
+            if !needs_refresh {
+                let mins = expires_at
+                    .map(|exp| exp.saturating_sub(check_now) / 60)
+                    .unwrap_or(0);
+                (
+                    true,
+                    format!("OAuth session is valid (expires in {mins}m)"),
+                    None,
+                )
+            } else if refresh_token
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+            {
+                match ensure_fresh_oauth_token(&s, &rec, check_now).await {
+                    Ok(_) => (
+                        true,
+                        "OAuth access token refreshed successfully".to_owned(),
+                        None,
+                    ),
+                    Err(msg) => (false, msg.clone(), Some(msg)),
+                }
+            } else if expires_at.is_some_and(|exp| exp <= check_now) {
+                let msg = "OAuth token expired and no refresh token is stored; reconnect required"
+                    .to_owned();
+                (false, msg.clone(), Some(msg))
+            } else {
+                (
+                    true,
+                    "OAuth session is active (no refresh token stored)".to_owned(),
+                    None,
+                )
+            }
         }
         None => {
             let msg = "provider secret missing from secret store".to_owned();
@@ -423,6 +463,7 @@ pub(crate) async fn delete(
 ) -> Result<Json<Value>, ApiError> {
     validate_instance_id(&id)?;
     s.lease_tokens.revoke_instance(&id);
+    s.oauth_refresh_locks.remove(&id);
 
     let lookup_id = id.clone();
     let existing = s.db(move |st| st.get_provider_instance(&lookup_id)).await?;
@@ -489,7 +530,16 @@ pub(crate) async fn lease_credentials(
                 if !active {
                     return Ok((false, None));
                 }
-                let candidate = st.select_provider_instance(provider, &tried_snapshot, now)?;
+                let candidate = match st.select_provider_instance(provider, &tried_snapshot, now)? {
+                    Some(rec) => Some(rec),
+                    None => st.list_provider_instances()?.into_iter().find(|rec| {
+                        rec.provider == provider
+                            && rec.enabled
+                            && rec.auth_kind == AccountKind::OAuth
+                            && rec.cooldown_until.is_none_or(|until| until <= now)
+                            && !tried_snapshot.iter().any(|t| t == &rec.id)
+                    }),
+                };
                 Ok((true, candidate))
             })
             .await?;
@@ -539,15 +589,68 @@ pub(crate) async fn lease_credentials(
             }
             Some(ProviderSecretPayload::OAuth {
                 access_token,
+                refresh_token,
                 account_id,
                 expires_at,
                 ..
             }) => {
+                let needs_refresh = expires_at
+                    .is_none_or(|exp| exp <= now.saturating_add(OAUTH_REFRESH_WINDOW_SEC));
+                if needs_refresh {
+                    if refresh_token
+                        .as_deref()
+                        .is_some_and(|t| !t.trim().is_empty())
+                    {
+                        match ensure_fresh_oauth_token(&s, &rec, now).await {
+                            Ok(fresh) => {
+                                let grant = LeaseCredentialGrant::ManagedAccessToken {
+                                    instance_id: rec.id,
+                                    provider: req.provider,
+                                    access_token: fresh.access_token,
+                                    account_id: fresh.account_id,
+                                    email: fresh.email.or(rec.display_identity),
+                                    expires_at: fresh
+                                        .expires_at
+                                        .unwrap_or_else(|| now.saturating_add(LEASE_TOKEN_TTL_SEC)),
+                                };
+                                return Ok(Json(grant).into_response());
+                            }
+                            Err(err_msg) => {
+                                tracing::warn!(
+                                    instance_id = %rec.id,
+                                    provider = ?rec.provider,
+                                    error = %err_msg,
+                                    "OAuth token refresh failed; skipping candidate instance"
+                                );
+                                tried.push(rec.id);
+                                continue;
+                            }
+                        }
+                    }
+                    if expires_at.is_some_and(|exp| exp <= now) {
+                        let health_id = rec.id.clone();
+                        let _ = s
+                            .db(move |st| {
+                                st.record_provider_health(
+                                    &health_id,
+                                    Some(
+                                        "OAuth access token expired and no refresh token is stored",
+                                    ),
+                                    now,
+                                    false,
+                                )
+                            })
+                            .await;
+                        tried.push(rec.id);
+                        continue;
+                    }
+                }
                 let grant = LeaseCredentialGrant::ManagedAccessToken {
                     instance_id: rec.id,
                     provider: req.provider,
                     access_token,
                     account_id,
+                    email: rec.display_identity,
                     expires_at: expires_at
                         .unwrap_or_else(|| now.saturating_add(LEASE_TOKEN_TTL_SEC)),
                 };
