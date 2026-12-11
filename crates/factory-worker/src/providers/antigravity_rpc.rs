@@ -2120,7 +2120,7 @@ time.sleep(30)
             effort: None,
             managed_oauth: false,
             pooled_file_auth: false,
-            timeout: Duration::from_millis(600),
+            timeout: Duration::from_secs(2),
             max_budget_usd: None,
             mcp_url: None,
             mcp_nonce: None,
@@ -2130,7 +2130,10 @@ time.sleep(30)
         let err = run_turn(&req, &ScriptLauncher::new(script))
             .await
             .unwrap_err();
-        assert!(matches!(err, RpcDriverError::TimedOut));
+        assert!(
+            matches!(err, RpcDriverError::TimedOut),
+            "expected TimedOut, got: {err:?}"
+        );
         assert!(!err.is_fallback_eligible());
 
         let cancel_raw = std::fs::read_to_string(&cancel_marker).unwrap();

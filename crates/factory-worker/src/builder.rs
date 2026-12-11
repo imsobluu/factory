@@ -1599,7 +1599,7 @@ sleep 5
                 pricing: &pricing,
                 tool_env: &BTreeMap::new(),
                 log_path: &timeout_log,
-                timeout: Duration::from_millis(400),
+                timeout: Duration::from_secs(2),
             };
             let res = run_builder_turn_with_auth_and_rpc(
                 &timeout_opts,

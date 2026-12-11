@@ -1867,7 +1867,7 @@ sleep 60
             effort: None,
             managed_oauth: false,
             pooled_file_auth: false,
-            timeout: Duration::from_millis(600),
+            timeout: Duration::from_secs(2),
             max_budget_usd: None,
             mcp_url: None,
             mcp_nonce: None,
