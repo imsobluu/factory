@@ -3333,7 +3333,7 @@ async fn managed_oauth_builder_rotates_on_quota_hit_without_local_proxy() {
                         .join("antigravity-oauth-token");
                     let raw = fs::read_to_string(&token_file).unwrap();
                     let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
-                    let tok = json["access_token"].as_str().unwrap().to_owned();
+                    let tok = json["token"]["access_token"].as_str().unwrap().to_owned();
                     self.seen_tokens.lock().unwrap().push(tok.clone());
                     if tok == "oauth-test-access-2001" {
                         return Ok(Output {

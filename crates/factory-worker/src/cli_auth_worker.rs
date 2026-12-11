@@ -18,6 +18,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -27,6 +28,7 @@ const CLI_LOGIN_CODE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const CLI_LOGIN_TTL: Duration = Duration::from_secs(15 * 60);
 const CLI_LOGIN_COMPLETE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CLI_CREDENTIAL_BYTES: u64 = 256 * 1024;
+const MAX_CLI_STDERR_BYTES: usize = 4_096;
 const MAX_CODE_LEN: usize = 8_192;
 
 pub(crate) const AUTH_JOB_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -255,13 +257,30 @@ async fn run_delegated_cli_auth_job_with_timeouts(
         .await;
         return;
     };
+    let stderr_tail: Arc<StdMutex<String>> = Arc::new(StdMutex::new(String::new()));
+    let stderr_notify = Arc::new(tokio::sync::Notify::new());
     if let Some(mut err_pipe) = child.stderr.take() {
+        let stderr_buf = stderr_tail.clone();
+        let notify = stderr_notify.clone();
         tokio::spawn(async move {
-            let mut sink = [0u8; 4096];
-            while let Ok(n) = err_pipe.read(&mut sink).await {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = err_pipe.read(&mut chunk).await {
                 if n == 0 {
                     break;
                 }
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                if let Ok(mut guard) = stderr_buf.lock() {
+                    guard.push_str(&text);
+                    if guard.len() > MAX_CLI_STDERR_BYTES {
+                        let excess = guard.len() - MAX_CLI_STDERR_BYTES;
+                        let cut = guard
+                            .char_indices()
+                            .find(|(idx, _)| *idx >= excess)
+                            .map_or(guard.len(), |(idx, _)| idx);
+                        guard.drain(..cut);
+                    }
+                }
+                notify.notify_waiters();
             }
         });
     }
@@ -385,6 +404,9 @@ async fn run_delegated_cli_auth_job_with_timeouts(
     let input_line = format!("{trimmed}\n");
     if stdin.write_all(input_line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
         let _ = child.kill().await;
+        if job.provider == AgentCli::Claude {
+            cleanup_claude_keychain(temp_dir.path());
+        }
         drop(temp_dir);
         post_failure(
             &client,
@@ -397,12 +419,40 @@ async fn run_delegated_cli_auth_job_with_timeouts(
         .await;
         return;
     }
+    // Keep stdin open until the CLI exits (matches T3 Code Nightly ClaudeAuth.ts;
+    // closing stdin early can cause interactive CLI prompts to abort mid-exchange).
+    let wait_outcome = wait_for_cli_completion(
+        job.provider,
+        &mut child,
+        &stderr_tail,
+        &stderr_notify,
+        CLI_LOGIN_COMPLETE_TIMEOUT,
+    )
+    .await;
     drop(stdin);
 
-    let status = match tokio::time::timeout(CLI_LOGIN_COMPLETE_TIMEOUT, child.wait()).await {
-        Ok(Ok(status)) => status,
-        Ok(Err(_)) => {
+    let status = match wait_outcome {
+        CliWaitOutcome::Exited(status) => status,
+        CliWaitOutcome::IncompleteClaudeCode => {
             let _ = child.kill().await;
+            cleanup_claude_keychain(temp_dir.path());
+            drop(temp_dir);
+            post_failure(
+                &client,
+                &base,
+                token.as_deref(),
+                &worker_id,
+                &job.flow_id,
+                "Paste the full Claude code including the '#' character in the middle, then start sign-in again",
+            )
+            .await;
+            return;
+        }
+        CliWaitOutcome::WaitError => {
+            let _ = child.kill().await;
+            if job.provider == AgentCli::Claude {
+                cleanup_claude_keychain(temp_dir.path());
+            }
             drop(temp_dir);
             post_failure(
                 &client,
@@ -415,8 +465,11 @@ async fn run_delegated_cli_auth_job_with_timeouts(
             .await;
             return;
         }
-        Err(_) => {
+        CliWaitOutcome::TimedOut => {
             let _ = child.kill().await;
+            if job.provider == AgentCli::Claude {
+                cleanup_claude_keychain(temp_dir.path());
+            }
             drop(temp_dir);
             post_failure(
                 &client,
@@ -432,17 +485,28 @@ async fn run_delegated_cli_auth_job_with_timeouts(
     };
 
     if !status.success() {
+        let stderr_hint = summarize_cli_stderr(&stderr_tail, trimmed);
+        if job.provider == AgentCli::Claude {
+            cleanup_claude_keychain(temp_dir.path());
+        }
         drop(temp_dir);
+        let msg = match stderr_hint {
+            Some(hint) => format!(
+                "{} sign-in failed: {hint}",
+                provider_display_name(job.provider)
+            ),
+            None => format!(
+                "{} sign-in rejected the pasted code or URL; start sign-in again",
+                provider_display_name(job.provider)
+            ),
+        };
         post_failure(
             &client,
             &base,
             token.as_deref(),
             &worker_id,
             &job.flow_id,
-            &format!(
-                "{} sign-in rejected the pasted code or URL; start sign-in again",
-                provider_display_name(job.provider)
-            ),
+            &msg,
         )
         .await;
         return;
@@ -456,7 +520,10 @@ async fn run_delegated_cli_auth_job_with_timeouts(
         AgentCli::Codex => Err("unsupported CLI auth provider".to_owned()),
     };
 
-    // Delete ephemeral credentials from worker disk immediately after reading into memory.
+    // Delete ephemeral credentials from worker disk (and macOS Keychain for Claude) immediately.
+    if job.provider == AgentCli::Claude {
+        cleanup_claude_keychain(temp_dir.path());
+    }
     drop(temp_dir);
 
     let result_body = match extracted {
@@ -776,8 +843,165 @@ struct ExtractedCliCredentials {
     extra: BTreeMap<String, String>,
 }
 
+enum CliWaitOutcome {
+    Exited(std::process::ExitStatus),
+    IncompleteClaudeCode,
+    WaitError,
+    TimedOut,
+}
+
+fn has_incomplete_claude_code_notice(stderr_tail: &Arc<StdMutex<String>>) -> bool {
+    stderr_tail.lock().is_ok_and(|buf| {
+        let lower = buf.to_ascii_lowercase();
+        lower.contains("doesn't look like the full code") || lower.contains("including the #")
+    })
+}
+
+async fn wait_for_cli_completion(
+    provider: AgentCli,
+    child: &mut tokio::process::Child,
+    stderr_tail: &Arc<StdMutex<String>>,
+    stderr_notify: &Arc<tokio::sync::Notify>,
+    timeout: Duration,
+) -> CliWaitOutcome {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if provider == AgentCli::Claude && has_incomplete_claude_code_notice(stderr_tail) {
+            return CliWaitOutcome::IncompleteClaudeCode;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return CliWaitOutcome::TimedOut;
+        }
+        let notified = stderr_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if provider == AgentCli::Claude && has_incomplete_claude_code_notice(stderr_tail) {
+            return CliWaitOutcome::IncompleteClaudeCode;
+        }
+        tokio::select! {
+            res = child.wait() => {
+                return match res {
+                    Ok(status) => CliWaitOutcome::Exited(status),
+                    Err(_) => CliWaitOutcome::WaitError,
+                };
+            }
+            _ = &mut notified, if provider == AgentCli::Claude => {
+                if has_incomplete_claude_code_notice(stderr_tail) {
+                    return CliWaitOutcome::IncompleteClaudeCode;
+                }
+            }
+            _ = tokio::time::sleep(remaining) => {
+                return CliWaitOutcome::TimedOut;
+            }
+        }
+    }
+}
+
+fn summarize_cli_stderr(stderr_tail: &Arc<StdMutex<String>>, secret_code: &str) -> Option<String> {
+    let raw = stderr_tail.lock().ok()?.clone();
+    let redacted = if !secret_code.is_empty() {
+        raw.replace(secret_code, "[REDACTED]")
+    } else {
+        raw
+    };
+    let line = redacted
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("http://") && !l.starts_with("https://"))?;
+    let clean: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(180).collect())
+    }
+}
+
+fn claude_keychain_service_names(dir: &Path) -> Vec<String> {
+    let mut paths = Vec::new();
+    let raw = dir.to_string_lossy().into_owned();
+    if !raw.is_empty() {
+        paths.push(raw);
+    }
+    if let Ok(canon) = dir.canonicalize() {
+        let canon_str = canon.to_string_lossy().into_owned();
+        if !canon_str.is_empty() && !paths.iter().any(|p| p == &canon_str) {
+            paths.push(canon_str);
+        }
+    }
+    paths
+        .into_iter()
+        .map(|p| {
+            let digest = factory_core::sha256(p.as_bytes());
+            let prefix = digest.get(..8).unwrap_or(&digest);
+            format!("Claude Code-credentials-{prefix}")
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn read_claude_keychain_json(dir: &Path) -> Option<Value> {
+    for service in claude_keychain_service_names(dir) {
+        let out = std::process::Command::new("security")
+            .args(["find-generic-password", "-s", &service, "-w"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok();
+        let Some(out) = out else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let _ = std::process::Command::new("security")
+            .args(["delete-generic-password", "-s", &service])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if out.stdout.len() as u64 <= MAX_CLI_CREDENTIAL_BYTES
+            && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_claude_keychain_json(_dir: &Path) -> Option<Value> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn cleanup_claude_keychain(dir: &Path) {
+    for service in claude_keychain_service_names(dir) {
+        let _ = std::process::Command::new("security")
+            .args(["delete-generic-password", "-s", &service])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cleanup_claude_keychain(_dir: &Path) {}
+
 fn read_claude_cli_credentials(dir: &Path) -> std::result::Result<ExtractedCliCredentials, String> {
-    let creds = read_regular_json_file(&dir.join(".credentials.json"))?;
+    let creds = match read_regular_json_file(&dir.join(".credentials.json")) {
+        Ok(val) => val,
+        Err(file_err) => match read_claude_keychain_json(dir) {
+            Some(val) => val,
+            None => return Err(file_err),
+        },
+    };
     let oauth = creds
         .get("claudeAiOauth")
         .ok_or_else(|| "Claude login did not produce claudeAiOauth credentials".to_owned())?;
@@ -832,6 +1056,21 @@ fn read_claude_cli_credentials(dir: &Path) -> std::result::Result<ExtractedCliCr
     })
 }
 
+fn parse_expiry_timestamp(val: &Value) -> Option<i64> {
+    if let Some(n) = val.as_i64().filter(|&v| v > 0) {
+        return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+    }
+    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s)
+    {
+        let ts = dt.timestamp();
+        if ts > 0 {
+            return Some(ts);
+        }
+    }
+    None
+}
+
 fn read_antigravity_cli_credentials(
     dir: &Path,
     captured_client_id: Option<&str>,
@@ -844,34 +1083,56 @@ fn read_antigravity_cli_credentials(
     }
     let token_path = acp_dir.join("antigravity-oauth-token");
     let val = read_regular_json_file(&token_path)?;
-    let access_token = val
+    // `agy acp --login` writes `{ "token": { "access_token", "refresh_token", "token_type", "expiry", "expires_in" }, "auth_method", "id_token_email" }`.
+    // Support both the nested `token` schema and legacy flat top-level fields.
+    let token_obj = val.get("token").filter(|v| v.is_object()).unwrap_or(&val);
+    let access_token = token_obj
         .get("access_token")
+        .or_else(|| val.get("access_token"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
         .map(str::to_owned)
         .ok_or_else(|| "Antigravity credentials missing access_token".to_owned())?;
-    let refresh_token = val
+    let refresh_token = token_obj
         .get("refresh_token")
+        .or_else(|| val.get("refresh_token"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
         .map(str::to_owned);
-    let id_token = val
+    let id_token = token_obj
         .get("id_token")
+        .or_else(|| val.get("id_token"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
         .map(str::to_owned);
-    let expires_at = val
-        .get("expiry_date")
-        .or_else(|| val.get("expires_at"))
-        .and_then(Value::as_i64)
-        .filter(|&v| v > 0)
-        .map(|v| if v > 10_000_000_000 { v / 1000 } else { v });
+    let expires_at = token_obj
+        .get("expiry")
+        .and_then(parse_expiry_timestamp)
+        .or_else(|| {
+            token_obj
+                .get("expiry_date")
+                .and_then(parse_expiry_timestamp)
+        })
+        .or_else(|| token_obj.get("expires_at").and_then(parse_expiry_timestamp))
+        .or_else(|| val.get("expiry").and_then(parse_expiry_timestamp))
+        .or_else(|| val.get("expiry_date").and_then(parse_expiry_timestamp))
+        .or_else(|| val.get("expires_at").and_then(parse_expiry_timestamp))
+        .or_else(|| {
+            token_obj
+                .get("expires_in")
+                .or_else(|| val.get("expires_in"))
+                .and_then(Value::as_i64)
+                .filter(|&secs| secs > 0)
+                .map(|secs| chrono::Utc::now().timestamp().saturating_add(secs))
+        });
     let email = clean_identity_field(
         val.get("id_token_email")
             .or_else(|| val.get("email"))
+            .or_else(|| token_obj.get("id_token_email"))
+            .or_else(|| token_obj.get("email"))
             .and_then(Value::as_str),
     );
     let mut extra = BTreeMap::new();
@@ -881,13 +1142,22 @@ fn read_antigravity_cli_credentials(
     {
         extra.insert("client_id".to_owned(), cid.to_owned());
     }
-    if let Some(tt) = val
+    if let Some(tt) = token_obj
         .get("token_type")
+        .or_else(|| val.get("token_type"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
     {
         extra.insert("token_type".to_owned(), tt.to_owned());
+    }
+    if let Some(am) = val
+        .get("auth_method")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+    {
+        extra.insert("auth_method".to_owned(), am.to_owned());
     }
     Ok(ExtractedCliCredentials {
         access_token,
@@ -1149,7 +1419,7 @@ if [ "$pasted_url" != "http://localhost:9999/cb?code=agy-code-002" ]; then
 fi
 mkdir -p "$GEMINI_HOME/antigravity-acp"
 cat > "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token" <<'EOF'
-{{"access_token":"demo-agy-access-002","refresh_token":"demo-agy-refresh-002","id_token":"demo-agy-id-002","expiry_date":1800000005000,"id_token_email":"agy-dev@example.com","token_type":"Bearer"}}
+{{"token":{{"access_token":"demo-agy-access-002","refresh_token":"demo-agy-refresh-002","id_token":"demo-agy-id-002","expiry":"2027-01-15T08:00:00Z","expires_in":3599,"token_type":"Bearer"}},"auth_method":"consumer","id_token_email":"agy-dev@example.com"}}
 EOF
 exit 0
 "#,
@@ -1213,7 +1483,14 @@ exit 0
             Some("demo-agy-refresh-002")
         );
         assert_eq!(result.id_token.as_deref(), Some("demo-agy-id-002"));
-        assert_eq!(result.expires_at, Some(1_800_000_005));
+        assert_eq!(
+            result.expires_at,
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2027-01-15T08:00:00Z")
+                    .unwrap()
+                    .timestamp()
+            )
+        );
         assert_eq!(result.email.as_deref(), Some("agy-dev@example.com"));
         assert_eq!(
             result.extra.get("client_id").map(String::as_str),
@@ -1222,6 +1499,10 @@ exit 0
         assert_eq!(
             result.extra.get("token_type").map(String::as_str),
             Some("Bearer")
+        );
+        assert_eq!(
+            result.extra.get("auth_method").map(String::as_str),
+            Some("consumer")
         );
 
         let temp_path = PathBuf::from(std::fs::read_to_string(&observed_dir_file).unwrap());
@@ -1342,5 +1623,119 @@ sleep 30
         let payload = vec![b' '; (MAX_CLI_CREDENTIAL_BYTES as usize) + 16];
         std::fs::write(&huge, payload).unwrap();
         assert!(read_regular_json_file(&huge).is_err());
+    }
+
+    #[test]
+    fn read_antigravity_cli_credentials_supports_nested_and_legacy_flat_formats() {
+        let dir_nested = tempfile::tempdir().unwrap();
+        let acp_nested = dir_nested.path().join("antigravity-acp");
+        std::fs::create_dir_all(&acp_nested).unwrap();
+        std::fs::write(
+            acp_nested.join("antigravity-oauth-token"),
+            r#"{"token":{"access_token":"nested-tok-001","token_type":"Bearer","refresh_token":"nested-ref-001","expiry":"2026-12-05T16:32:05.83498+07:00","expires_in":3599},"auth_method":"consumer","id_token_email":"dev@example.com"}"#,
+        )
+        .unwrap();
+        let nested = read_antigravity_cli_credentials(dir_nested.path(), Some("cid-1")).unwrap();
+        assert_eq!(nested.access_token, "nested-tok-001");
+        assert_eq!(nested.refresh_token.as_deref(), Some("nested-ref-001"));
+        assert_eq!(nested.email.as_deref(), Some("dev@example.com"));
+        assert_eq!(
+            nested.extra.get("auth_method").map(String::as_str),
+            Some("consumer")
+        );
+        assert_eq!(
+            nested.expires_at,
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-12-05T16:32:05.83498+07:00")
+                    .unwrap()
+                    .timestamp()
+            )
+        );
+
+        let dir_flat = tempfile::tempdir().unwrap();
+        let acp_flat = dir_flat.path().join("antigravity-acp");
+        std::fs::create_dir_all(&acp_flat).unwrap();
+        std::fs::write(
+            acp_flat.join("antigravity-oauth-token"),
+            r#"{"access_token":"flat-tok-001","expiry_date":1800000005000,"id_token_email":"flat@example.com","token_type":"Bearer"}"#,
+        )
+        .unwrap();
+        let flat = read_antigravity_cli_credentials(dir_flat.path(), None).unwrap();
+        assert_eq!(flat.access_token, "flat-tok-001");
+        assert_eq!(flat.expires_at, Some(1_800_000_005));
+    }
+
+    #[test]
+    fn claude_keychain_service_names_uses_sha256_prefix() {
+        let dir = Path::new("/tmp/factory-claude-test-dir");
+        let names = claude_keychain_service_names(dir);
+        let expected_hash = factory_core::sha256(dir.to_string_lossy().as_bytes());
+        assert!(
+            names
+                .iter()
+                .any(|n| n == &format!("Claude Code-credentials-{}", &expected_hash[..8]))
+        );
+    }
+
+    #[tokio::test]
+    async fn delegated_claude_cli_auth_fails_fast_on_incomplete_code_without_hash() {
+        let work = tempfile::tempdir().unwrap();
+        let script = write_executable_script(
+            work.path(),
+            "mock-claude-bad-code.sh",
+            r#"#!/bin/sh
+set -eu
+echo "https://claude.ai/oauth/authorize?client_id=claude-test"
+read -r pasted_code
+echo "That doesn't look like the full code. Copy all of it, including the # in the middle." >&2
+sleep 30
+"#,
+        );
+
+        let state = Arc::new(MockCoordState {
+            expected_bearer: "worker-test-token-4".into(),
+            code_to_return: Mutex::new(Some("code-missing-hash-999".into())),
+            ..Default::default()
+        });
+        let (base_url, server) = start_mock_coordinator(state.clone()).await;
+
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        run_delegated_cli_auth_job_with_timeouts(
+            client,
+            base_url,
+            Some("worker-test-token-4".into()),
+            "worker-d".into(),
+            WorkerAuthJobClaimResponse {
+                flow_id: "flow-claude-bad-1".into(),
+                provider: AgentCli::Claude,
+            },
+            Some(script),
+            Duration::from_millis(20),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "should fail fast instead of waiting 30s"
+        );
+        let result = state
+            .posted_result
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("result posted");
+        assert!(!result.ok);
+        let err = result.error.as_deref().unwrap_or_default();
+        assert!(err.contains("'#'"), "unexpected error: {err}");
+        assert!(
+            !err.contains("code-missing-hash-999"),
+            "code must never be echoed in error: {err}"
+        );
+        server.abort();
     }
 }

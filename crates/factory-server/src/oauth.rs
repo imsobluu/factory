@@ -332,8 +332,18 @@ struct CliLoginSession {
     provider: AgentCli,
     child: tokio::process::Child,
     stdin: Option<tokio::process::ChildStdin>,
+    stderr_tail: Arc<Mutex<String>>,
+    stderr_notify: Arc<Notify>,
     temp_dir: TempDir,
     captured_client_id: Option<String>,
+}
+
+impl Drop for CliLoginSession {
+    fn drop(&mut self) {
+        if self.provider == AgentCli::Claude {
+            cleanup_claude_keychain(self.temp_dir.path());
+        }
+    }
 }
 
 type SharedCliLogin = Arc<tokio::sync::Mutex<Option<CliLoginSession>>>;
@@ -1322,8 +1332,103 @@ fn read_regular_json_file(path: &StdPath) -> Result<Value, ApiError> {
     })
 }
 
+const MAX_CLI_STDERR_BYTES: usize = 4_096;
+
+fn claude_keychain_service_names(dir: &StdPath) -> Vec<String> {
+    let mut paths = Vec::new();
+    let raw = dir.to_string_lossy().into_owned();
+    if !raw.is_empty() {
+        paths.push(raw);
+    }
+    if let Ok(canon) = dir.canonicalize() {
+        let canon_str = canon.to_string_lossy().into_owned();
+        if !canon_str.is_empty() && !paths.iter().any(|p| p == &canon_str) {
+            paths.push(canon_str);
+        }
+    }
+    paths
+        .into_iter()
+        .map(|p| {
+            let digest = factory_core::sha256(p.as_bytes());
+            let prefix = digest.get(..8).unwrap_or(&digest);
+            format!("Claude Code-credentials-{prefix}")
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn read_claude_keychain_json(dir: &StdPath) -> Option<Value> {
+    for service in claude_keychain_service_names(dir) {
+        let out = std::process::Command::new("security")
+            .args(["find-generic-password", "-s", &service, "-w"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok();
+        let Some(out) = out else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let _ = std::process::Command::new("security")
+            .args(["delete-generic-password", "-s", &service])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if out.stdout.len() as u64 <= MAX_CLI_CREDENTIAL_BYTES
+            && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_claude_keychain_json(_dir: &StdPath) -> Option<Value> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn cleanup_claude_keychain(dir: &StdPath) {
+    for service in claude_keychain_service_names(dir) {
+        let _ = std::process::Command::new("security")
+            .args(["delete-generic-password", "-s", &service])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cleanup_claude_keychain(_dir: &StdPath) {}
+
+fn parse_expiry_timestamp(val: &Value) -> Option<i64> {
+    if let Some(n) = val.as_i64().filter(|&v| v > 0) {
+        return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+    }
+    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s)
+    {
+        let ts = dt.timestamp();
+        if ts > 0 {
+            return Some(ts);
+        }
+    }
+    None
+}
+
 fn read_claude_cli_credentials(dir: &StdPath) -> Result<TokenEndpointResponse, ApiError> {
-    let creds = read_regular_json_file(&dir.join(".credentials.json"))?;
+    let creds = match read_regular_json_file(&dir.join(".credentials.json")) {
+        Ok(val) => val,
+        Err(file_err) => match read_claude_keychain_json(dir) {
+            Some(val) => val,
+            None => return Err(file_err),
+        },
+    };
     let oauth = creds.get("claudeAiOauth").ok_or_else(|| {
         ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1392,8 +1497,12 @@ fn read_antigravity_cli_credentials(
 ) -> Result<TokenEndpointResponse, ApiError> {
     let token_path = dir.join("antigravity-acp").join("antigravity-oauth-token");
     let val = read_regular_json_file(&token_path)?;
-    let access_token = val
+    // `agy acp --login` writes `{ "token": { "access_token", "refresh_token", "token_type", "expiry", "expires_in" }, "auth_method", "id_token_email" }`.
+    // Support both the nested `token` schema and legacy flat top-level fields.
+    let token_obj = val.get("token").filter(|v| v.is_object()).unwrap_or(&val);
+    let access_token = token_obj
         .get("access_token")
+        .or_else(|| val.get("access_token"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
@@ -1404,37 +1513,67 @@ fn read_antigravity_cli_credentials(
                 "Antigravity credentials missing access_token",
             )
         })?;
-    let refresh_token = val
+    let refresh_token = token_obj
         .get("refresh_token")
+        .or_else(|| val.get("refresh_token"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
         .map(str::to_owned);
-    let id_token = val
+    let id_token = token_obj
         .get("id_token")
+        .or_else(|| val.get("id_token"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
         .map(str::to_owned);
-    let expires_at = val
-        .get("expiry_date")
-        .or_else(|| val.get("expires_at"))
-        .and_then(Value::as_i64)
-        .filter(|&v| v > 0)
-        .map(|v| if v > 10_000_000_000 { v / 1000 } else { v });
+    let expires_at = token_obj
+        .get("expiry")
+        .and_then(parse_expiry_timestamp)
+        .or_else(|| {
+            token_obj
+                .get("expiry_date")
+                .and_then(parse_expiry_timestamp)
+        })
+        .or_else(|| token_obj.get("expires_at").and_then(parse_expiry_timestamp))
+        .or_else(|| val.get("expiry").and_then(parse_expiry_timestamp))
+        .or_else(|| val.get("expiry_date").and_then(parse_expiry_timestamp))
+        .or_else(|| val.get("expires_at").and_then(parse_expiry_timestamp))
+        .or_else(|| {
+            token_obj
+                .get("expires_in")
+                .or_else(|| val.get("expires_in"))
+                .and_then(Value::as_i64)
+                .filter(|&secs| secs > 0)
+                .map(|secs| now_epoch().saturating_add(secs))
+        });
     let email = clean_identity_field(
         val.get("id_token_email")
             .or_else(|| val.get("email"))
+            .or_else(|| token_obj.get("id_token_email"))
+            .or_else(|| token_obj.get("email"))
             .and_then(Value::as_str),
     );
     let mut extra = BTreeMap::new();
     if let Some(cid) = captured_client_id.filter(|s| !s.trim().is_empty()) {
         extra.insert("client_id".to_owned(), cid.trim().to_owned());
     }
-    if let Some(tt) = val.get("token_type").and_then(Value::as_str)
-        && !tt.trim().is_empty()
+    if let Some(tt) = token_obj
+        .get("token_type")
+        .or_else(|| val.get("token_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
     {
-        extra.insert("token_type".to_owned(), tt.trim().to_owned());
+        extra.insert("token_type".to_owned(), tt.to_owned());
+    }
+    if let Some(am) = val
+        .get("auth_method")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+    {
+        extra.insert("auth_method".to_owned(), am.to_owned());
     }
     Ok(TokenEndpointResponse {
         access_token,
@@ -1523,14 +1662,31 @@ async fn start_cli_login(
         .take()
         .ok_or_else(|| CliLoginStartError::Other(ApiError::internal()))?;
     let stderr = child.stderr.take();
-    // Drain stderr in background so the CLI never blocks on a full stderr pipe.
+    let stderr_tail: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let stderr_notify = Arc::new(Notify::new());
+    // Drain stderr in background into a small tail buffer so the CLI never blocks and errors can be surfaced.
     if let Some(mut err_pipe) = stderr {
+        let stderr_buf = stderr_tail.clone();
+        let notify = stderr_notify.clone();
         tokio::spawn(async move {
-            let mut sink = [0u8; 4096];
-            while let Ok(n) = tokio::io::AsyncReadExt::read(&mut err_pipe, &mut sink).await {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = tokio::io::AsyncReadExt::read(&mut err_pipe, &mut chunk).await {
                 if n == 0 {
                     break;
                 }
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                if let Ok(mut guard) = stderr_buf.lock() {
+                    guard.push_str(&text);
+                    if guard.len() > MAX_CLI_STDERR_BYTES {
+                        let excess = guard.len() - MAX_CLI_STDERR_BYTES;
+                        let cut = guard
+                            .char_indices()
+                            .find(|(idx, _)| *idx >= excess)
+                            .map_or(guard.len(), |(idx, _)| idx);
+                        guard.drain(..cut);
+                    }
+                }
+                notify.notify_waiters();
             }
         });
     }
@@ -1569,10 +1725,91 @@ async fn start_cli_login(
             provider,
             child,
             stdin,
+            stderr_tail,
+            stderr_notify,
             temp_dir,
             captured_client_id,
         },
     ))
+}
+
+enum CliWaitOutcome {
+    Exited(std::process::ExitStatus),
+    IncompleteClaudeCode,
+    WaitError,
+    TimedOut,
+}
+
+fn has_incomplete_claude_code_notice(stderr_tail: &Arc<Mutex<String>>) -> bool {
+    stderr_tail.lock().is_ok_and(|buf| {
+        let lower = buf.to_ascii_lowercase();
+        lower.contains("doesn't look like the full code") || lower.contains("including the #")
+    })
+}
+
+async fn wait_for_cli_completion(
+    provider: AgentCli,
+    child: &mut tokio::process::Child,
+    stderr_tail: &Arc<Mutex<String>>,
+    stderr_notify: &Arc<Notify>,
+    timeout: Duration,
+) -> CliWaitOutcome {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if provider == AgentCli::Claude && has_incomplete_claude_code_notice(stderr_tail) {
+            return CliWaitOutcome::IncompleteClaudeCode;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return CliWaitOutcome::TimedOut;
+        }
+        let notified = stderr_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if provider == AgentCli::Claude && has_incomplete_claude_code_notice(stderr_tail) {
+            return CliWaitOutcome::IncompleteClaudeCode;
+        }
+        tokio::select! {
+            res = child.wait() => {
+                return match res {
+                    Ok(status) => CliWaitOutcome::Exited(status),
+                    Err(_) => CliWaitOutcome::WaitError,
+                };
+            }
+            _ = &mut notified, if provider == AgentCli::Claude => {
+                if has_incomplete_claude_code_notice(stderr_tail) {
+                    return CliWaitOutcome::IncompleteClaudeCode;
+                }
+            }
+            _ = tokio::time::sleep(remaining) => {
+                return CliWaitOutcome::TimedOut;
+            }
+        }
+    }
+}
+
+fn summarize_cli_stderr(stderr_tail: &Arc<Mutex<String>>, secret_code: &str) -> Option<String> {
+    let raw = stderr_tail.lock().ok()?.clone();
+    let redacted = if !secret_code.is_empty() {
+        raw.replace(secret_code, "[REDACTED]")
+    } else {
+        raw
+    };
+    let line = redacted
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("http://") && !l.starts_with("https://"))?;
+    let clean: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(180).collect())
+    }
 }
 
 async fn complete_cli_login(
@@ -1599,19 +1836,35 @@ async fn complete_cli_login(
             "sign-in session ended before the code could be delivered; start again",
         ));
     }
+
+    // Keep stdin open until the CLI exits (matches T3 Code Nightly ClaudeAuth.ts).
+    let wait_outcome = wait_for_cli_completion(
+        session.provider,
+        &mut session.child,
+        &session.stderr_tail,
+        &session.stderr_notify,
+        CLI_LOGIN_COMPLETE_TIMEOUT,
+    )
+    .await;
     drop(stdin);
 
-    let status = match tokio::time::timeout(CLI_LOGIN_COMPLETE_TIMEOUT, session.child.wait()).await
-    {
-        Ok(Ok(status)) => status,
-        Ok(Err(_)) => {
+    let status = match wait_outcome {
+        CliWaitOutcome::Exited(status) => status,
+        CliWaitOutcome::IncompleteClaudeCode => {
+            let _ = session.child.kill().await;
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Paste the full Claude code including the '#' character in the middle, then start sign-in again",
+            ));
+        }
+        CliWaitOutcome::WaitError => {
             let _ = session.child.kill().await;
             return Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "sign-in process failed unexpectedly",
             ));
         }
-        Err(_) => {
+        CliWaitOutcome::TimedOut => {
             let _ = session.child.kill().await;
             return Err(ApiError::new(
                 StatusCode::GATEWAY_TIMEOUT,
@@ -1621,13 +1874,17 @@ async fn complete_cli_login(
     };
 
     if !status.success() {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!(
+        let msg = match summarize_cli_stderr(&session.stderr_tail, trimmed) {
+            Some(hint) => format!(
+                "{} sign-in failed: {hint}",
+                provider_display_name(session.provider)
+            ),
+            None => format!(
                 "{} sign-in rejected the pasted code or URL; start sign-in again",
                 provider_display_name(session.provider)
             ),
-        ));
+        };
+        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, msg));
     }
 
     match session.provider {
@@ -1981,7 +2238,7 @@ async fn exchange_authorization_code(
     client: &reqwest::Client,
     cfg: &OAuthProviderConfig,
     client_id_override: Option<&str>,
-    resource_override: Option<&str>,
+    resource: Option<&str>,
     code: &str,
     redirect_uri: &str,
     code_verifier: &str,
@@ -1995,7 +2252,7 @@ async fn exchange_authorization_code(
         ("client_id", effective_client_id),
         ("code_verifier", code_verifier),
     ];
-    if let Some(res) = resource_override.or(cfg.resource.as_deref()) {
+    if let Some(res) = resource {
         pairs.push(("resource", res));
     }
     if cfg.json_token_requests
@@ -2020,7 +2277,7 @@ async fn exchange_authorization_code(
     {
         resp.extra.insert("client_id".to_owned(), cid.to_owned());
     }
-    if let Some(res) = resource_override.or(cfg.resource.as_deref()) {
+    if let Some(res) = resource {
         resp.extra.insert("resource".to_owned(), res.to_owned());
     }
     Ok(resp)
@@ -2530,11 +2787,11 @@ pub(crate) async fn ensure_fresh_oauth_token(
         ("refresh_token", current_refresh_token),
         ("client_id", effective_client_id),
     ];
-    if let Some(resource) = extra
-        .get("resource")
-        .map(String::as_str)
-        .or(cfg.resource.as_deref())
-    {
+    if let Some(resource) = extra.get("resource").map(String::as_str).or_else(|| {
+        (provider == AgentCli::Codex && effective_client_id.starts_with("oaiapp_"))
+            .then_some(cfg.resource.as_deref())
+            .flatten()
+    }) {
         pairs.push(("resource", resource));
     }
     if let Some(secret) = cfg.client_secret.as_deref() {

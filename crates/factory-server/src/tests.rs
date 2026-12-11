@@ -2709,6 +2709,7 @@ async fn spawn_mock_oauth_server(
     };
 
     let device_state = state.clone();
+    let openai_device_token_state = state.clone();
     let token_state = state.clone();
     let app = axum::Router::new()
         .route(
@@ -2724,6 +2725,45 @@ async fn spawn_mock_oauth_server(
                             "verification_uri": "https://auth.example.test/device",
                             "interval": 0,
                             "expires_in": 600
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/accounts/deviceauth/usercode",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "device_auth_id": "oauth-test-devauth-0001",
+                        "user_code": "WXYZ-9876",
+                        "interval": "0",
+                        "expires_in": 600
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/api/accounts/deviceauth/token",
+            post(move || {
+                let state = openai_device_token_state.clone();
+                async move {
+                    let mut guard = state.lock().unwrap();
+                    if guard.device_polls_before_ok > 0 {
+                        guard.device_polls_before_ok -= 1;
+                        return (
+                            StatusCode::FORBIDDEN,
+                            axum::Json(json!({
+                                "error": { "code": "deviceauth_authorization_pending" }
+                            })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "authorization_code": "openai_dev_auth_code_01",
+                            "code_verifier": "openai_dev_verifier_01"
                         })),
                     )
                 }
@@ -4117,7 +4157,7 @@ case "$pasted" in
 esac
 mkdir -p "$GEMINI_HOME/antigravity-acp"
 cat > "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token" <<'EOF'
-{"access_token":"agy-cli-access-0001","refresh_token":"agy-cli-refresh-0001","expiry_date":4102444800000,"token_type":"Bearer","id_token_email":"agy-dev@example.com"}
+{"token":{"access_token":"agy-cli-access-0001","refresh_token":"agy-cli-refresh-0001","expiry":"2030-01-01T00:00:00Z","expires_in":3599,"token_type":"Bearer"},"auth_method":"consumer","id_token_email":"agy-dev@example.com"}
 EOF
 "#,
     )
@@ -4880,6 +4920,113 @@ async fn codex_dynamic_agent_client_local_loopback_auto_detects_and_completes() 
     assert_eq!(grant["token_mode"], "openai_token_sharing");
     assert!(grant.get("id_token").is_none());
     assert!(grant.get("refresh_token").is_none());
+
+    mock_task.abort();
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn codex_device_code_flow_omits_resource_indicator_on_exchange_and_refresh() {
+    let mock_state = Arc::new(Mutex::new(MockOAuthState {
+        next_access_token: "oauth-dev-access-0001".to_owned(),
+        next_refresh_token: "oauth-dev-refresh-0001".to_owned(),
+        next_email: "device-chatgpt@example.com".to_owned(),
+        next_account_id: "acct_device_01".to_owned(),
+        device_polls_before_ok: 1,
+        ..Default::default()
+    }));
+    let (mock_url, mock_task) = spawn_mock_oauth_server(mock_state.clone()).await;
+
+    let mut oauth_configs = mock_oauth_configs(&mock_url);
+    oauth_configs.insert(
+        AgentCli::Codex,
+        OAuthProviderConfig {
+            authorize_url: format!("{mock_url}/oauth/authorize"),
+            token_url: format!("{mock_url}/oauth/token"),
+            device_auth_url: Some(format!("{mock_url}/api/accounts/deviceauth/usercode")),
+            device_token_url: Some(format!("{mock_url}/api/accounts/deviceauth/token")),
+            device_client_id: Some("app_EMoamEEZ73f0CkXaXp7hrann".to_owned()),
+            client_id: "dynamic_agent_client".to_owned(),
+            client_secret: None,
+            scopes: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+                .to_owned(),
+            resource: Some("https://api.openai.com/v1".to_owned()),
+            default_method: ProviderAuthMethod::OAuthCodePaste,
+            supports_device_code: true,
+            default_redirect_uri: None,
+            json_token_requests: false,
+            use_cli_login: false,
+            cli_login_bin: None,
+        },
+    );
+
+    let fx = Fx::start_with_oauth(Some("coord-tok"), oauth_configs).await;
+    let (status, started) = fx
+        .post(
+            "/api/v1/providers/auth/start",
+            json!({ "provider": "codex", "method": "oauth_device_code" }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED, "{started}");
+    assert_eq!(started["flow"]["status"], "pending_device_code");
+    let flow_id = started["flow"]["flow_id"].as_str().unwrap().to_owned();
+
+    // First poll returns pending (403 from OpenAI deviceauth/token).
+    let (status, p1) = fx.get(&format!("/api/v1/providers/auth/{flow_id}")).await;
+    assert_eq!(status, Status::OK, "{p1}");
+    assert_eq!(p1["flow"]["status"], "pending_device_code");
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    // Second poll completes authorization_code exchange with app_EMoamEEZ73f0CkXaXp7hrann and NO `resource`.
+    let (status, p2) = fx.get(&format!("/api/v1/providers/auth/{flow_id}")).await;
+    assert_eq!(status, Status::OK, "{p2}");
+    assert_eq!(p2["flow"]["status"], "completed");
+    let instance_id = p2["flow"]["instance"]["id"].as_str().unwrap().to_owned();
+
+    {
+        let st = mock_state.lock().unwrap();
+        let req = st.token_requests.last().unwrap();
+        assert_eq!(req["grant_type"], "authorization_code");
+        assert_eq!(req["client_id"], "app_EMoamEEZ73f0CkXaXp7hrann");
+        assert!(
+            !req.contains_key("resource"),
+            "device-code exchange must not include resource: {req:?}"
+        );
+    }
+
+    // Force expiry and verify refresh ALSO omits `resource` for app_EMoamEEZ73f0CkXaXp7hrann.
+    {
+        let secrets = &fx.handle.as_ref().unwrap().state.secrets;
+        let mut payload = secrets.get(AgentCli::Codex, &instance_id).unwrap().unwrap();
+        if let ProviderSecretPayload::OAuth {
+            ref mut expires_at, ..
+        } = payload
+        {
+            *expires_at = Some(chrono::Utc::now().timestamp() + 30);
+        }
+        secrets
+            .put(AgentCli::Codex, &instance_id, &payload)
+            .unwrap();
+    }
+    let (status, tested) = fx
+        .post(
+            &format!("/api/v1/providers/{instance_id}/test"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{tested}");
+    assert_eq!(tested["ok"], true);
+    {
+        let st = mock_state.lock().unwrap();
+        let refresh = st.token_requests.last().unwrap();
+        assert_eq!(refresh["grant_type"], "refresh_token");
+        assert_eq!(refresh["client_id"], "app_EMoamEEZ73f0CkXaXp7hrann");
+        assert!(
+            !refresh.contains_key("resource"),
+            "device-code refresh must not include resource: {refresh:?}"
+        );
+    }
 
     mock_task.abort();
     fx.stop().await;

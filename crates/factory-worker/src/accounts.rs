@@ -781,18 +781,27 @@ pub(crate) fn prepare_managed_oauth_turn_auth<'a>(
         AgentCli::Antigravity => {
             let acp_dir = scratch_path.join("antigravity-acp");
             create_private_dir(&acp_dir)?;
-            let mut obj = serde_json::Map::new();
-            obj.insert(
+            let now_secs = chrono::Utc::now().timestamp();
+            let remaining_secs = grant.expires_at.saturating_sub(now_secs).max(60);
+            let expiry_rfc3339 = chrono::DateTime::from_timestamp(grant.expires_at, 0)
+                .unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::seconds(remaining_secs))
+                .to_rfc3339();
+            let mut token_obj = serde_json::Map::new();
+            token_obj.insert(
                 "access_token".into(),
                 serde_json::Value::String(grant.access_token),
             );
-            obj.insert(
+            token_obj.insert(
                 "token_type".into(),
                 serde_json::Value::String("Bearer".into()),
             );
+            token_obj.insert("expiry".into(), serde_json::Value::String(expiry_rfc3339));
+            token_obj.insert("expires_in".into(), serde_json::Value::from(remaining_secs));
+            let mut obj = serde_json::Map::new();
+            obj.insert("token".into(), serde_json::Value::Object(token_obj));
             obj.insert(
-                "expiry_date".into(),
-                serde_json::Value::from(expires_at_ms(grant.expires_at)),
+                "auth_method".into(),
+                serde_json::Value::String("consumer".into()),
             );
             if let Some(email) = grant.email.filter(|e| !e.trim().is_empty()) {
                 obj.insert("id_token_email".into(), serde_json::Value::String(email));
@@ -1555,9 +1564,15 @@ mod managed_oauth_tests {
         let raw = std::fs::read_to_string(&token_path).unwrap();
         assert!(!raw.contains("refresh_token") && !raw.contains("refreshToken"));
         let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(json["access_token"].as_str(), Some(token));
-        assert_eq!(json["token_type"].as_str(), Some("Bearer"));
-        assert_eq!(json["expiry_date"].as_i64(), Some(1_800_000_000_000));
+        assert_eq!(json["token"]["access_token"].as_str(), Some(token));
+        assert_eq!(json["token"]["token_type"].as_str(), Some("Bearer"));
+        assert_eq!(
+            chrono::DateTime::parse_from_rfc3339(json["token"]["expiry"].as_str().unwrap())
+                .unwrap()
+                .timestamp(),
+            1_800_000_000
+        );
+        assert_eq!(json["auth_method"].as_str(), Some("consumer"));
         assert_eq!(json["id_token_email"].as_str(), Some("dev@example.com"));
     }
 
