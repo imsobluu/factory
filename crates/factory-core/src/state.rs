@@ -93,6 +93,8 @@ pub struct RunRecord {
     pub verified_tree_sha: Option<String>,
     pub proof_packet: Option<ProofPacket>,
     pub usage: UsageMetrics,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

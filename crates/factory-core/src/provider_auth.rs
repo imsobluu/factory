@@ -244,7 +244,77 @@ pub struct LeaseQuotaHitRequest {
     #[serde(default)]
     pub cooldown_sec: Option<u64>,
     #[serde(default)]
+    pub resets_at: Option<i64>,
+    #[serde(default)]
     pub reason: Option<String>,
+}
+
+/// Worker request to defer an active leased run until a provider's quota resets
+/// (`UsageLimitRecovery` auto-resume, adapted from T3 Code Nightly).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseQuotaDeferRequest {
+    pub worker_id: String,
+    pub lease_token: uuid::Uuid,
+    pub retry_after: i64,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Single model advertised by a provider's live CLI/RPC catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModelInfo {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+}
+
+impl ProviderModelInfo {
+    pub fn is_valid(&self) -> bool {
+        let id = self.id.trim();
+        !id.is_empty()
+            && id.len() <= 128
+            && !id.chars().any(char::is_control)
+            && self.display_name.as_deref().is_none_or(|d| {
+                !d.trim().is_empty() && d.len() <= 128 && !d.chars().any(char::is_control)
+            })
+            && self.supported_efforts.len() <= 16
+            && self.supported_efforts.iter().all(|e| {
+                let t = e.trim();
+                !t.is_empty() && t.len() <= 32 && !t.chars().any(char::is_control)
+            })
+            && self.default_effort.as_deref().is_none_or(|e| {
+                let t = e.trim();
+                !t.is_empty() && t.len() <= 32 && !t.chars().any(char::is_control)
+            })
+    }
+}
+
+/// Live model & reasoning-effort catalog reported by workers for a provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModelCatalog {
+    pub provider: AgentCli,
+    pub models: Vec<ProviderModelInfo>,
+    pub updated_at: i64,
+}
+
+impl ProviderModelCatalog {
+    pub fn is_valid(&self) -> bool {
+        self.updated_at >= 0
+            && self.models.len() <= 128
+            && self.models.iter().all(ProviderModelInfo::is_valid)
+    }
+}
+
+/// Coordinator `GET /api/v1/providers/models` response payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModelsResponse {
+    pub providers: Vec<ProviderModelCatalog>,
 }
 
 /// Supported interactive subscription OAuth flows initiated from the Factory UI
@@ -559,6 +629,30 @@ mod tests {
                 .is_err()
         );
         assert!(parse_oauth_callback_input("   ").is_err());
+    }
+
+    #[test]
+    fn provider_model_catalog_validates_bounds_and_control_chars() {
+        let valid = ProviderModelCatalog {
+            provider: AgentCli::Codex,
+            models: vec![ProviderModelInfo {
+                id: "gpt-5.4".into(),
+                display_name: Some("GPT-5.4".into()),
+                is_default: true,
+                supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                default_effort: Some("medium".into()),
+            }],
+            updated_at: 1_700_000_000,
+        };
+        assert!(valid.is_valid());
+
+        let mut bad_ctrl = valid.clone();
+        bad_ctrl.models[0].id = "gpt-5\n4".into();
+        assert!(!bad_ctrl.is_valid());
+
+        let mut bad_empty = valid;
+        bad_empty.models[0].supported_efforts.push("   ".into());
+        assert!(!bad_empty.is_valid());
     }
 
     #[test]
