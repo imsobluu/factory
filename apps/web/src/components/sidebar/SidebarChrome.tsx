@@ -16,8 +16,10 @@ import {
   Settings,
   Undo2,
 } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { SseStatus } from '../../api/sse';
+import { isMacPlatform } from '../../lib/desktop';
 import type { ActiveView } from '../../types/factory';
 import { SidebarTooltip } from './SidebarTooltip';
 
@@ -33,6 +35,10 @@ const SSE_META: Record<SseStatus, { label: string; dot: string }> = {
   disconnected: { label: 'Coordinator offline', dot: 'dot-block' },
 };
 
+function shortcutGlyph(key: string): string {
+  return isMacPlatform() ? `⌘${key}` : `Ctrl+${key}`;
+}
+
 /**
  * Single fixed top-left sidebar toggle matching T3 Code's `SidebarControl` in AppSidebarLayout.tsx.
  * Stays mounted in one stationary position across open, collapsed, and utility-page states.
@@ -40,23 +46,30 @@ const SSE_META: Record<SseStatus, { label: string; dot: string }> = {
 export function SidebarControl({
   isOpen,
   onToggle,
+  hidden = false,
+  hiddenOnMobile = false,
 }: {
   readonly isOpen: boolean;
   readonly onToggle: () => void;
+  readonly hidden?: boolean;
+  readonly hiddenOnMobile?: boolean;
 }) {
+  if (hidden) return null;
   return (
     <div
       data-sidebar-control=""
-      className="pointer-events-none fixed left-[var(--workspace-controls-left)] top-0 z-50 flex h-[var(--topbar-height)] items-center"
+      className={`pointer-events-none fixed left-[var(--workspace-controls-left)] top-0 z-50 h-[var(--topbar-height)] items-center ${
+        hiddenOnMobile ? 'hidden md:flex' : 'flex'
+      }`}
     >
-      <SidebarTooltip label="Toggle sidebar (⌘B)" side="bottom">
+      <SidebarTooltip label={`Toggle sidebar (${shortcutGlyph('B')})`} side="bottom">
         <button
           type="button"
           data-sidebar="trigger"
           aria-label="Toggle sidebar"
           aria-pressed={isOpen}
           onClick={onToggle}
-          className="pointer-events-auto grid size-7 shrink-0 place-items-center rounded-[var(--control-radius)] text-[var(--sidebar-icon-color)] transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-fg focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)]"
+          className="pointer-events-auto grid size-7 shrink-0 place-items-center rounded-[var(--control-radius)] text-[var(--sidebar-icon-color)] transition-colors [-webkit-app-region:no-drag] hover:bg-sidebar-row-hover hover:text-sidebar-fg focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)]"
         >
           {isOpen ? (
             <PanelLeftClose className="size-4" aria-hidden="true" />
@@ -75,44 +88,55 @@ export function SidebarChromeHeader({
   onGoBack,
   onGoForward,
   onGoHome,
+  isMobileSheet = false,
+  onCloseMobile,
 }: {
   readonly canGoBack?: boolean;
   readonly canGoForward?: boolean;
   readonly onGoBack?: () => void;
   readonly onGoForward?: () => void;
   readonly onGoHome: () => void;
+  readonly isMobileSheet?: boolean;
+  readonly onCloseMobile?: () => void;
 }) {
   return (
     <div
       data-tauri-drag-region
-      className="relative flex h-[var(--topbar-height)] shrink-0 flex-row items-center gap-2 pl-[var(--workspace-titlebar-content-left)] pr-3"
+      className={`relative flex h-[var(--topbar-height)] shrink-0 flex-row items-center gap-2 pr-3 ${
+        isMobileSheet
+          ? 'pl-[var(--workspace-controls-left-inset)]'
+          : 'pl-[var(--workspace-titlebar-content-left)]'
+      }`}
     >
-      <div
-        data-tauri-drag-region
-        className="relative z-10 flex h-8 min-w-0 flex-1 items-center gap-1 overflow-hidden py-0.5"
-      >
+      {isMobileSheet && onCloseMobile && (
+        <SidebarTooltip label={`Close sidebar (${shortcutGlyph('B')})`} side="bottom">
+          <button
+            type="button"
+            data-sidebar="mobile-trigger"
+            aria-label="Close sidebar"
+            onClick={onCloseMobile}
+            className="grid size-7 shrink-0 place-items-center rounded-[var(--control-radius)] text-[var(--sidebar-icon-color)] transition-colors [-webkit-app-region:no-drag] hover:bg-sidebar-row-hover hover:text-sidebar-fg focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)]"
+          >
+            <PanelLeftClose className="size-4" aria-hidden="true" />
+          </button>
+        </SidebarTooltip>
+      )}
+
+      <div className="relative z-10 flex h-8 min-w-0 flex-1 items-center gap-1 overflow-hidden py-0.5">
         <button
           type="button"
-          data-tauri-drag-region
           aria-label="Factory Console home"
           onClick={onGoHome}
-          className="inline-flex h-7 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-md text-left text-sidebar-fg outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)]"
+          className="inline-flex h-7 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-md text-left text-sidebar-fg outline-none [-webkit-app-region:no-drag] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)]"
         >
-          <span
-            data-tauri-drag-region
-            className="inline-flex min-w-0 items-baseline gap-1 text-sm font-medium tracking-tight"
-          >
-            <span data-tauri-drag-region className="font-semibold text-sidebar-fg">
-              Factory
-            </span>
-            <span data-tauri-drag-region className="truncate font-normal text-sidebar-muted">
-              Console
-            </span>
+          <span className="inline-flex min-w-0 items-baseline gap-1 text-sm font-medium tracking-tight">
+            <span className="font-semibold text-sidebar-fg">Factory</span>
+            <span className="truncate font-normal text-sidebar-muted">Console</span>
           </span>
         </button>
 
-        {(onGoBack || onGoForward) && (
-          <div className="flex shrink-0 items-center">
+        {!isMobileSheet && (onGoBack || onGoForward) && (
+          <div className="flex shrink-0 items-center [-webkit-app-region:no-drag]">
             <HistoryNavButton
               direction="back"
               enabled={canGoBack}
@@ -140,7 +164,7 @@ function HistoryNavButton({
   readonly onClick?: () => void;
 }) {
   const label = direction === 'back' ? 'Go back' : 'Go forward';
-  const shortcut = direction === 'back' ? '⌘[' : '⌘]';
+  const shortcut = shortcutGlyph(direction === 'back' ? '[' : ']');
   const Icon = direction === 'back' ? ArrowLeft : ArrowRight;
   return (
     <SidebarTooltip label={`${label} (${shortcut})`} side="bottom">
@@ -149,7 +173,7 @@ function HistoryNavButton({
         aria-label={label}
         disabled={!enabled || !onClick}
         onClick={onClick}
-        className="grid size-7 shrink-0 place-items-center rounded-[var(--control-radius)] text-[var(--sidebar-icon-color)] transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-fg focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] disabled:pointer-events-none disabled:opacity-35"
+        className="grid size-7 shrink-0 place-items-center rounded-[var(--control-radius)] text-[var(--sidebar-icon-color)] transition-colors [-webkit-app-region:no-drag] hover:bg-sidebar-row-hover hover:text-sidebar-fg focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] disabled:pointer-events-none disabled:opacity-35"
       >
         <Icon className="size-3.5" aria-hidden="true" />
       </button>
@@ -189,6 +213,20 @@ export function SidebarChromeFooter({
       : SSE_META[sseStatus];
   const isUtilityPage = activeView !== 'runs' && activeView !== 'new-run';
 
+  // Retain the last undo notice while fading out smoothly, matching T3 Code SidebarThreadUndoNotice.
+  const [shownUndo, setShownUndo] = useState<SidebarUndoNotice | null>(undoNotice ?? null);
+  const activeUndo = undoNotice && onUndo ? undoNotice : null;
+  if (activeUndo && activeUndo !== shownUndo) {
+    setShownUndo(activeUndo);
+  }
+  useEffect(() => {
+    if (activeUndo || !shownUndo) return;
+    const timer = setTimeout(() => setShownUndo(null), 240);
+    return () => clearTimeout(timer);
+  }, [activeUndo, shownUndo]);
+  const displayedUndo = activeUndo ?? shownUndo;
+  const undoShortcut = shortcutGlyph('Z');
+
   return (
     <div
       data-sidebar="footer"
@@ -221,7 +259,7 @@ export function SidebarChromeFooter({
       {/* Exact T3 Code SidebarUtilityMenu: full-width "← Back" on utility pages, compact icons on main views */}
       <ul
         data-sidebar="menu"
-        className="flex w-full min-w-0 flex-row items-center gap-0.5"
+        className="flex w-full min-w-0 flex-row items-center gap-1"
       >
         {isUtilityPage ? (
           <li className="min-w-0 flex-1">
@@ -278,22 +316,33 @@ export function SidebarChromeFooter({
         )}
 
         {/* T3 Code SidebarThreadUndoNotice: fills free space in footer utility row without shifting list */}
-        {undoNotice && onUndo ? (
-          <li className="ml-auto flex min-w-0 shrink items-center">
+        {displayedUndo ? (
+          <li
+            className="@container ml-auto flex min-w-0 flex-1 items-center"
+            aria-hidden={!activeUndo || undefined}
+            inert={!activeUndo || undefined}
+          >
             <div
               role="status"
               data-testid="sidebar-undo-notice"
-              className="animate-fade-in flex h-6 min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap px-1 text-[11px] text-sidebar-muted"
+              onTransitionEnd={(event) => {
+                if (!activeUndo && event.target === event.currentTarget) {
+                  setShownUndo(null);
+                }
+              }}
+              className={`flex h-6 min-w-0 flex-1 flex-row-reverse flex-wrap items-center gap-x-1 overflow-hidden whitespace-nowrap px-1 text-[11px] leading-6 text-sidebar-muted transition-opacity duration-200 ease-out starting:opacity-0 ${
+                activeUndo ? 'opacity-100' : 'opacity-0'
+              }`}
             >
-              <span className="hidden truncate sm:inline">{undoNotice.summary}</span>
               <button
                 type="button"
-                onClick={onUndo}
-                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1 font-medium text-sidebar-fg transition-colors hover:bg-sidebar-row-hover"
+                onClick={() => onUndo?.()}
+                className="inline-flex h-6 min-w-0 shrink cursor-pointer items-center gap-1 rounded px-1 font-medium text-sidebar-fg transition-colors hover:bg-sidebar-row-hover"
               >
                 <Undo2 className="size-3 shrink-0" aria-hidden="true" />
-                <span>{undoNotice.actionLabel ?? 'Undo'}</span>
+                <span>{`${displayedUndo.actionLabel ?? 'Undo'} ${undoShortcut}`}</span>
               </button>
+              <span className="truncate">{displayedUndo.summary}</span>
             </div>
           </li>
         ) : (

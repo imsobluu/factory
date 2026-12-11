@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 
 export interface TooltipPosition {
@@ -8,10 +8,19 @@ export interface TooltipPosition {
 }
 
 const VIEWPORT_PADDING = 8;
+const TOOLTIP_WARMUP_WINDOW_MS = 400;
+
+let activeTooltipClose: (() => void) | null = null;
+let lastTooltipActiveAt = 0;
+
+function isTooltipWarm(): boolean {
+  return activeTooltipClose !== null || Date.now() - lastTooltipActiveAt <= TOOLTIP_WARMUP_WINDOW_MS;
+}
 
 /**
  * Collision-aware styled tooltip mirroring pingdotgg/t3code's TooltipPopup (`default` and `glass`).
- * Automatically flips sides and clamps inside the viewport so popups never clip off-screen.
+ * Automatically flips sides, clamps inside the viewport, supports instant warmup handoff between
+ * adjacent tooltips within 400ms, and dismisses on Escape or window scroll.
  */
 export function SidebarTooltip({
   label,
@@ -28,8 +37,49 @@ export function SidebarTooltip({
   const triggerRef = useRef<HTMLSpanElement | null>(null);
   const popupRef = useRef<HTMLSpanElement | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const closeRef = useRef<() => void>(() => {});
 
-  useEffect(() => () => clearTimeout(timerRef.current), []);
+  const close = useCallback(() => {
+    clearTimeout(timerRef.current);
+    setPos((prev) => {
+      if (prev !== null) {
+        lastTooltipActiveAt = Date.now();
+      }
+      return null;
+    });
+    if (activeTooltipClose === closeRef.current) {
+      activeTooltipClose = null;
+      lastTooltipActiveAt = Date.now();
+    }
+  }, []);
+
+  closeRef.current = close;
+
+  useEffect(() => () => {
+    clearTimeout(timerRef.current);
+    if (activeTooltipClose === closeRef.current) {
+      activeTooltipClose = null;
+      lastTooltipActiveAt = Date.now();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!pos) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        close();
+      }
+    }
+    function onScroll() {
+      close();
+    }
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('scroll', onScroll, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('scroll', onScroll, true);
+    };
+  }, [close, pos]);
 
   function computeInitial(): TooltipPosition | null {
     const rect = triggerRef.current?.getBoundingClientRect();
@@ -77,16 +127,25 @@ export function SidebarTooltip({
     }
   }, [pos]);
 
-  function open() {
-    clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => {
-      setPos(computeInitial());
-    }, delayMs);
+  function showNow() {
+    if (activeTooltipClose && activeTooltipClose !== closeRef.current) {
+      activeTooltipClose();
+    }
+    const next = computeInitial();
+    if (!next) return;
+    activeTooltipClose = closeRef.current;
+    lastTooltipActiveAt = Date.now();
+    setPos(next);
   }
 
-  function close() {
+  function open() {
     clearTimeout(timerRef.current);
-    setPos(null);
+    const effectiveDelay = isTooltipWarm() ? 0 : delayMs;
+    if (effectiveDelay <= 0) {
+      showNow();
+      return;
+    }
+    timerRef.current = setTimeout(showNow, effectiveDelay);
   }
 
   const transformClass =

@@ -5,7 +5,7 @@ import type { CSSProperties, ReactNode } from 'react';
 import { clampPaneWidth, loadPaneWidth, paneWidths, savePaneWidth } from '../lib/paneWidth';
 import type { Pane } from '../lib/paneWidth';
 
-const SIDEBAR_COLLAPSE_DRAG_RATIO = 0.35;
+const SIDEBAR_COLLAPSE_OVERSHOOT_PX = 40;
 const SIDEBAR_RESTORE_DRAG_PX = 48;
 
 interface ResizablePaneProps {
@@ -13,6 +13,7 @@ interface ResizablePaneProps {
   label: string;
   className: string;
   collapsed?: boolean;
+  noSeam?: boolean;
   onCollapse?: () => void;
   onExpand?: () => void;
   children: ReactNode;
@@ -23,6 +24,7 @@ export function ResizablePane({
   label,
   className,
   collapsed,
+  noSeam = false,
   onCollapse,
   onExpand,
   children,
@@ -31,10 +33,28 @@ export function ResizablePane({
   const [width, setWidth] = useState(() => loadPaneWidth(pane));
   const [dragging, setDragging] = useState(false);
   const [collapsePending, setCollapsePending] = useState(false);
+  const [restorePreviewWidth, setRestorePreviewWidth] = useState<number | null>(null);
+  const asideRef = useRef<HTMLElement | null>(null);
   const drag = useRef<{ pointerId: number; x: number; width: number; collapsePending: boolean } | null>(null);
   const id = `pane-${pane}`;
 
-  useEffect(() => savePaneWidth(pane, width), [pane, width]);
+  useEffect(() => {
+    if (!dragging) {
+      savePaneWidth(pane, width);
+    }
+  }, [dragging, pane, width]);
+
+  // When a sidebar collapses while focus is inside it, move focus to the toggle button
+  // so focus is never trapped inside an inert pane (matches T3 Code Sidebar.tsx).
+  useEffect(() => {
+    if (!collapsed || pane !== 'sidebar' || typeof document === 'undefined') return;
+    const aside = asideRef.current;
+    const active = document.activeElement;
+    if (aside && active instanceof HTMLElement && aside.contains(active)) {
+      const trigger = document.querySelector<HTMLElement>('[data-sidebar="trigger"]');
+      trigger?.focus();
+    }
+  }, [collapsed, pane]);
 
   function resize(nextWidth: number) {
     setWidth(clampPaneWidth(pane, nextWidth));
@@ -42,29 +62,39 @@ export function ResizablePane({
 
   const canDragCollapse = pane === 'sidebar' && Boolean(onCollapse);
   const showRestoreHandle = pane === 'sidebar' && Boolean(collapsed) && Boolean(onExpand);
+  const isRestorePreviewOpen =
+    Boolean(collapsed) && restorePreviewWidth !== null && restorePreviewWidth >= SIDEBAR_RESTORE_DRAG_PX;
+  const previewPaneWidth = isRestorePreviewOpen
+    ? clampPaneWidth(pane, restorePreviewWidth)
+    : width;
+  const isVisuallyCollapsed = Boolean(collapsed) && !isRestorePreviewOpen;
+
+  const asideStyle: CSSProperties = {
+    '--pane-width': `${previewPaneWidth}px`,
+    ...(collapsePending ? { width: '0px', transitionDuration: '0ms' } : {}),
+    ...(isRestorePreviewOpen ? { width: `${previewPaneWidth}px`, transitionDuration: '0ms' } : {}),
+  } as CSSProperties;
 
   return (
     <>
       <aside
+        ref={asideRef}
         id={id}
         aria-label={label}
-        aria-hidden={collapsed || undefined}
-        inert={collapsed}
+        aria-hidden={isVisuallyCollapsed || undefined}
+        inert={isVisuallyCollapsed || undefined}
+        data-restore-preview={isRestorePreviewOpen ? 'true' : undefined}
         className={`resizable-pane ${className}`}
-        style={
-          {
-            '--pane-width': `${width}px`,
-            ...(collapsePending ? { width: '0px' } : {}),
-          } as CSSProperties
-        }
+        style={asideStyle}
       >
         {children}
         <div
           className="pane-resize-handle"
           data-edge={direction === 1 ? 'right' : 'left'}
           data-dragging={dragging || undefined}
+          data-no-seam={noSeam ? 'true' : undefined}
           role="separator"
-          tabIndex={0}
+          tabIndex={-1}
           aria-label={
             pane === 'sidebar'
               ? 'Resize sidebar'
@@ -96,7 +126,7 @@ export function ResizablePane({
             if (start?.pointerId !== event.pointerId) return;
             const rawWidth = start.width + (event.clientX - start.x) * direction;
             if (canDragCollapse) {
-              const shouldCollapse = rawWidth < min * (1 - SIDEBAR_COLLAPSE_DRAG_RATIO);
+              const shouldCollapse = rawWidth <= min - SIDEBAR_COLLAPSE_OVERSHOOT_PX;
               if (shouldCollapse !== start.collapsePending) {
                 start.collapsePending = shouldCollapse;
                 setCollapsePending(shouldCollapse);
@@ -133,7 +163,9 @@ export function ResizablePane({
         <SidebarRestoreHandle
           minWidth={min}
           maxWidth={max}
+          onPreviewWidth={setRestorePreviewWidth}
           onExpand={(nextWidth) => {
+            setRestorePreviewWidth(null);
             if (nextWidth !== undefined) resize(nextWidth);
             onExpand();
           }}
@@ -145,29 +177,37 @@ export function ResizablePane({
 
 /**
  * Left-edge hover pill handle matching T3 Code's `SidebarRestoreHandle`:
- * hovering the left edge reveals a subtle vertical grabber; click or drag right to reopen.
+ * hovering the left edge reveals a subtle vertical grabber; click or drag right
+ * with live sidebar preview to reopen.
  */
 function SidebarRestoreHandle({
   minWidth,
   maxWidth,
+  onPreviewWidth,
   onExpand,
 }: {
   readonly minWidth: number;
   readonly maxWidth: number;
+  readonly onPreviewWidth: (width: number | null) => void;
   readonly onExpand: (width?: number) => void;
 }) {
   const [near, setNear] = useState(false);
+  const [dragWidth, setDragWidth] = useState<number | null>(null);
   const dragRef = useRef<{ pointerId: number; startX: number; moved: boolean; lastWidth: number } | null>(null);
   const suppressClickRef = useRef(false);
+
+  useEffect(() => () => onPreviewWidth(null), [onPreviewWidth]);
 
   return (
     <div
       data-slot="sidebar-restore-edge"
-      className="fixed left-[8px] top-1/2 z-40 hidden h-16 w-[16px] -translate-y-1/2 md:block"
+      className="fixed left-[8px] top-1/2 z-[41] hidden h-16 w-[16px] -translate-y-1/2 [-webkit-app-region:no-drag] md:block"
       onPointerEnter={(event) => {
         if (event.pointerType === 'mouse') setNear(true);
       }}
-      onPointerLeave={() => setNear(false)}
+      onPointerLeave={() => {
+        if (!dragRef.current) setNear(false);
+      }}
     >
       <button
         type="button"
@@ -178,18 +218,24 @@ function SidebarRestoreHandle({
           if (event.pointerType !== 'mouse' || event.button !== 0) return;
           event.currentTarget.setPointerCapture(event.pointerId);
           dragRef.current = { pointerId: event.pointerId, startX: event.clientX, moved: false, lastWidth: 0 };
+          setDragWidth(0);
         }}
         onPointerMove={(event) => {
           const state = dragRef.current;
           if (!state || state.pointerId !== event.pointerId) return;
           const delta = event.clientX - state.startX;
           if (Math.abs(delta) > 4) state.moved = true;
-          state.lastWidth = Math.max(0, Math.min(maxWidth, delta));
+          const next = Math.max(0, Math.min(maxWidth, delta));
+          state.lastWidth = next;
+          setDragWidth(next);
+          onPreviewWidth(next >= SIDEBAR_RESTORE_DRAG_PX ? next : null);
         }}
         onLostPointerCapture={(event) => {
           const state = dragRef.current;
           if (!state || state.pointerId !== event.pointerId) return;
           dragRef.current = null;
+          setDragWidth(null);
+          onPreviewWidth(null);
           if (state.moved) {
             suppressClickRef.current = true;
             if (state.lastWidth >= SIDEBAR_RESTORE_DRAG_PX) {
@@ -197,15 +243,16 @@ function SidebarRestoreHandle({
             }
           }
         }}
-        onClick={() => {
+        onClick={(event) => {
           if (suppressClickRef.current) {
             suppressClickRef.current = false;
             return;
           }
+          if (event.detail !== 0 && !near) return;
           onExpand();
         }}
         className={`absolute inset-0 cursor-e-resize transition-opacity before:absolute before:inset-y-0 before:left-0 before:w-1/2 before:rounded-md before:bg-sidebar-border ${
-          near ? 'opacity-100' : 'opacity-0'
+          near || dragWidth !== null ? 'opacity-100' : 'opacity-0'
         }`}
       />
     </div>

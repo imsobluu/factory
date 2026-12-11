@@ -21,6 +21,18 @@ const PROJECT_ICON_COLOR_CLASSES = [
   'text-rose-400 light:text-rose-600',
 ] as const;
 
+const monogramSegmenter =
+  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
+function segmentGraphemes(text: string): string[] {
+  if (monogramSegmenter) {
+    return Array.from(monogramSegmenter.segment(text), (segment) => segment.segment);
+  }
+  return [...text];
+}
+
 function normalizeProjectName(projectName: string): string {
   return projectName.normalize('NFKC').trim();
 }
@@ -30,10 +42,12 @@ export function deriveProjectMonogram(projectName: string): string {
   if (!cleaned) return 'PR';
   const words = cleaned.split(/[-_./\s]+/).filter(Boolean);
   if (words.length >= 2) {
-    return `${words[0][0] ?? ''}${words[1][0] ?? ''}`.toUpperCase();
+    const first = segmentGraphemes(words[0])[0] ?? '';
+    const second = segmentGraphemes(words[1])[0] ?? '';
+    return `${first}${second}`.toUpperCase();
   }
   const single = words[0] ?? cleaned;
-  const chars = [...single];
+  const chars = segmentGraphemes(single);
   return (chars.slice(0, 2).join('') || 'PR').toUpperCase();
 }
 
@@ -55,7 +69,7 @@ export function ProjectMonogram({
 }) {
   const text = deriveProjectMonogram(name);
   const colorClass = deriveProjectColorClass(name);
-  const singleGlyph = [...text].length === 1;
+  const singleGlyph = segmentGraphemes(text).length === 1;
 
   return (
     <span

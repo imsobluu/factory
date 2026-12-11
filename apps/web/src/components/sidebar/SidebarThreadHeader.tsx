@@ -2,6 +2,7 @@
 import { History, Search, SquarePen, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, ReactNode, RefObject } from 'react';
+import { isMacPlatform } from '../../lib/desktop';
 import { SidebarTooltip } from './SidebarTooltip';
 
 export interface SidebarThreadHeaderProps {
@@ -38,20 +39,91 @@ export function SidebarThreadHeader({
   activeSearchResultIndex,
 }: SidebarThreadHeaderProps) {
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [highlightedHistoryIndex, setHighlightedHistoryIndex] = useState(0);
   const historyRef = useRef<HTMLDivElement | null>(null);
+  const historyItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const resultsVisible = isSearching && searchResultCount > 0;
   const activeResultExists = resultsVisible && activeSearchResultIndex < searchResultCount;
+  const historyTotal = searchHistory.length + 1; // entries + "Clear search history"
+
+  const mac = isMacPlatform();
+  const newRunShortcut = mac ? '⌘N' : 'Ctrl+N';
+  const newRunInRepoShortcut = mac ? '⌘⇧N' : 'Ctrl+Shift+N';
 
   useEffect(() => {
     if (!historyOpen) return;
+    setHighlightedHistoryIndex(0);
+    const focusTimer = setTimeout(() => {
+      historyItemRefs.current[0]?.focus();
+    }, 0);
+
     function onPointerDown(event: PointerEvent) {
       if (!historyRef.current?.contains(event.target as Node | null)) {
         setHistoryOpen(false);
       }
     }
+    function onKeyDown(event: globalThis.KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setHistoryOpen(false);
+        searchInputRef.current?.focus();
+      }
+    }
     window.addEventListener('pointerdown', onPointerDown, true);
-    return () => window.removeEventListener('pointerdown', onPointerDown, true);
-  }, [historyOpen]);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      clearTimeout(focusTimer);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [historyOpen, searchInputRef]);
+
+  function focusHistoryItem(index: number) {
+    const clamped = ((index % historyTotal) + historyTotal) % historyTotal;
+    setHighlightedHistoryIndex(clamped);
+    historyItemRefs.current[clamped]?.focus();
+  }
+
+  function handleHistoryMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      focusHistoryItem(highlightedHistoryIndex + 1);
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      focusHistoryItem(highlightedHistoryIndex - 1);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      focusHistoryItem(0);
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      focusHistoryItem(historyTotal - 1);
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      if (highlightedHistoryIndex < searchHistory.length) {
+        const picked = searchHistory[highlightedHistoryIndex];
+        if (picked !== undefined) {
+          onSearchQueryChange(picked);
+        }
+      } else {
+        onClearSearchHistory();
+        onClearSearch();
+      }
+      setHistoryOpen(false);
+      searchInputRef.current?.focus();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      setHistoryOpen(false);
+      searchInputRef.current?.focus();
+    }
+  }
+
+  function handleSearchInputKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    onSearchKeyDown(event);
+  }
 
   return (
     <div
@@ -66,7 +138,7 @@ export function SidebarThreadHeader({
             type="search"
             value={searchQuery}
             onChange={(event) => onSearchQueryChange(event.currentTarget.value)}
-            onKeyDown={onSearchKeyDown}
+            onKeyDown={handleSearchInputKeyDown}
             placeholder="Search"
             aria-label="Search runs"
             role="combobox"
@@ -86,8 +158,15 @@ export function SidebarThreadHeader({
               <button
                 type="button"
                 aria-label="Recent searches"
+                aria-haspopup="menu"
                 aria-expanded={historyOpen}
                 onClick={() => setHistoryOpen((prev) => !prev)}
+                onKeyDown={(event) => {
+                  if (event.key === 'ArrowDown' && !historyOpen) {
+                    event.preventDefault();
+                    setHistoryOpen(true);
+                  }
+                }}
                 className="grid size-5 shrink-0 place-items-center rounded text-sidebar-muted transition-colors hover:bg-sidebar-row-active hover:text-sidebar-fg"
               >
                 <History className="size-3" />
@@ -95,32 +174,52 @@ export function SidebarThreadHeader({
               {historyOpen && (
                 <div
                   role="menu"
+                  aria-label="Recent searches"
+                  onKeyDown={handleHistoryMenuKeyDown}
                   className="animate-pop-in dropdown-glass absolute right-0 top-full z-50 mt-1.5 w-48 overflow-hidden rounded-lg p-1 shadow-xl shadow-black/25"
                 >
-                  {searchHistory.map((item) => (
+                  {searchHistory.map((item, index) => (
                     <button
                       key={item}
+                      ref={(el) => {
+                        historyItemRefs.current[index] = el;
+                      }}
                       type="button"
                       role="menuitem"
+                      tabIndex={highlightedHistoryIndex === index ? 0 : -1}
+                      onMouseEnter={() => setHighlightedHistoryIndex(index)}
                       onClick={() => {
                         onSearchQueryChange(item);
                         setHistoryOpen(false);
                         searchInputRef.current?.focus();
                       }}
-                      className="flex h-7 w-full items-center rounded-md px-2 text-left text-xs text-fg transition-colors hover:bg-sidebar-row-hover"
+                      className={`flex h-7 w-full items-center rounded-md px-2 text-left text-xs text-fg transition-colors ${
+                        highlightedHistoryIndex === index ? 'bg-sidebar-row-hover' : 'hover:bg-sidebar-row-hover'
+                      }`}
                     >
                       <span className="truncate">{item}</span>
                     </button>
                   ))}
                   <div className="my-1 h-px bg-sidebar-border" />
                   <button
+                    ref={(el) => {
+                      historyItemRefs.current[searchHistory.length] = el;
+                    }}
                     type="button"
                     role="menuitem"
+                    tabIndex={highlightedHistoryIndex === searchHistory.length ? 0 : -1}
+                    onMouseEnter={() => setHighlightedHistoryIndex(searchHistory.length)}
                     onClick={() => {
                       onClearSearchHistory();
+                      onClearSearch();
                       setHistoryOpen(false);
+                      searchInputRef.current?.focus();
                     }}
-                    className="flex h-7 w-full items-center rounded-md px-2 text-left text-xs text-sidebar-muted transition-colors hover:bg-sidebar-row-hover hover:text-fg"
+                    className={`flex h-7 w-full items-center rounded-md px-2 text-left text-xs text-sidebar-muted transition-colors hover:text-fg ${
+                      highlightedHistoryIndex === searchHistory.length
+                        ? 'bg-sidebar-row-hover text-fg'
+                        : 'hover:bg-sidebar-row-hover'
+                    }`}
                   >
                     Clear search history
                   </button>
@@ -148,13 +247,17 @@ export function SidebarThreadHeader({
           {hasRepos ? projectScope : null}
           <SidebarTooltip
             label={
-              showNewRunInRepoHint ? (
+              !hasRepos ? (
+                'Add a repository to start a run'
+              ) : showNewRunInRepoHint ? (
                 <span className="flex flex-col gap-0.5">
-                  <span>New run (⌘N)</span>
-                  <span className="text-fg-muted">New run in current repo: Shift+click</span>
+                  <span>{`New run (${newRunShortcut})`}</span>
+                  <span className="text-fg-muted">
+                    {`New run in current repo: Shift+click (${newRunInRepoShortcut})`}
+                  </span>
                 </span>
               ) : (
-                'New run (⌘N)'
+                `New run (${newRunShortcut})`
               )
             }
             side="bottom"
@@ -162,8 +265,9 @@ export function SidebarThreadHeader({
             <button
               type="button"
               aria-label="New run"
+              disabled={!hasRepos}
               onClick={onNewRun}
-              className="relative grid size-7 shrink-0 place-items-center rounded-[var(--control-radius)] text-[var(--sidebar-icon-color)] transition-colors outline-none hover:bg-sidebar-row-hover hover:text-sidebar-fg active:bg-sidebar-row-active focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)]"
+              className="relative grid size-7 shrink-0 place-items-center rounded-[var(--control-radius)] text-[var(--sidebar-icon-color)] transition-colors outline-none hover:bg-sidebar-row-hover hover:text-sidebar-fg active:bg-sidebar-row-active focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] disabled:pointer-events-none disabled:opacity-40"
             >
               <SquarePen className="size-4" />
             </button>

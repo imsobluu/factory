@@ -24,7 +24,7 @@ import {
   Server,
   Undo2,
 } from 'lucide-react';
-import { useEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { DragEvent, KeyboardEvent, MouseEvent, ReactNode } from 'react';
 import {
   formatDurationMs,
@@ -74,6 +74,35 @@ export function extractPrNumber(url: string | null | undefined): string | null {
   if (!url) return null;
   const match = /\/(?:pull|merge_requests)\/(\d+)/.exec(url);
   return match ? `#${match[1]}` : null;
+}
+
+/**
+ * Responsive middle-truncation for long git branch names: keeps the distinguishing tail
+ * visible when narrow while rendering short strings as a single unbroken node.
+ */
+function MiddleTruncate({
+  text,
+  className = '',
+}: {
+  readonly text: string;
+  readonly className?: string;
+}) {
+  if (text.length <= 18) {
+    return (
+      <span className={`min-w-0 truncate ${className}`} title={text}>
+        {text}
+      </span>
+    );
+  }
+  const tailLen = Math.min(10, Math.floor(text.length / 3));
+  const head = text.slice(0, text.length - tailLen);
+  const tail = text.slice(text.length - tailLen);
+  return (
+    <span className={`inline-flex min-w-0 max-w-full items-baseline ${className}`} title={text}>
+      <span className="min-w-0 truncate">{head}</span>
+      <span className="shrink-0">{tail}</span>
+    </span>
+  );
 }
 
 function WorkerMachineIcon({
@@ -130,7 +159,7 @@ function resolveTopStatus(
 function TopStatusGlyph({ kind, className }: { readonly kind: TopStatusBadge['kind']; readonly className: string }) {
   switch (kind) {
     case 'working':
-      return <CircleDashed className={`shrink-0 animate-spin ${className}`} aria-hidden="true" />;
+      return <CircleDashed className={`shrink-0 ${className}`} aria-hidden="true" />;
     case 'queued':
       return <CircleDotDashed className={`shrink-0 ${className}`} aria-hidden="true" />;
     case 'failed':
@@ -146,15 +175,16 @@ export function JumpHintBadge({ label }: { readonly label: string }) {
   return (
     <span
       data-testid="sidebar-jump-hint"
+      data-jump-hint="true"
       aria-hidden="true"
-      className="kbd pointer-events-none ml-1 shrink-0 bg-elevated! font-mono text-[10px]! text-fg!"
+      className="kbd pointer-events-none shrink-0 bg-elevated! font-mono text-[10px]! text-fg!"
     >
       {label}
     </span>
   );
 }
 
-/** T3 Code SidebarDragBoundary: hairline labeled divider shown while dragging rows between sections. */
+/** T3 Code SidebarDragBoundary: non-shifting hairline labeled divider shown while dragging rows between sections. */
 export function SidebarDragBoundary({
   label,
   visible,
@@ -174,21 +204,23 @@ export function SidebarDragBoundary({
       data-testid={`sidebar-drag-boundary-${label.toLowerCase()}`}
       onDragOver={onDragOver}
       onDrop={onDrop}
-      className="relative mx-0.5 flex h-6 list-none items-center gap-2 px-2"
+      className="relative z-20 h-0 list-none overflow-visible"
     >
-      <span
-        className={`shrink-0 text-xs font-medium ${
-          isDropTarget ? 'text-fg' : 'text-sidebar-fg/70'
-        }`}
-      >
-        {label}
-      </span>
-      <span
-        aria-hidden="true"
-        className={`h-px flex-1 transition-colors ${
-          isDropTarget ? 'bg-fg/50' : 'bg-sidebar-fg/20'
-        }`}
-      />
+      <div className="pointer-events-auto absolute inset-x-0.5 -top-3 flex h-6 items-center gap-2 rounded bg-sidebar/90 px-2 backdrop-blur-xs">
+        <span
+          className={`shrink-0 text-xs font-medium ${
+            isDropTarget ? 'text-fg' : 'text-sidebar-fg/70'
+          }`}
+        >
+          {label}
+        </span>
+        <span
+          aria-hidden="true"
+          className={`h-px flex-1 transition-colors ${
+            isDropTarget ? 'bg-fg/60' : 'bg-sidebar-fg/20'
+          }`}
+        />
+      </div>
     </li>
   );
 }
@@ -250,15 +282,16 @@ export function CollapsibleSectionHeader({
     <li
       onDragOver={onDragOver}
       onDrop={onDrop}
-      className={`relative mx-0.5 h-8 list-none ${className}`}
+      className={`relative mx-0.5 min-h-8 list-none ${className}`}
     >
       <button
         type="button"
+        data-sidebar-row="true"
         aria-expanded={expanded}
         onClick={onToggle}
         className={`flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] ${
           isDropTarget
-            ? 'bg-sidebar-row-active text-fg'
+            ? 'text-fg'
             : dragging
               ? 'text-sidebar-fg/85 hover:text-sidebar-fg'
               : 'text-sidebar-muted hover:text-sidebar-fg'
@@ -285,6 +318,7 @@ export function SidebarProjectFolderHeader({
   onToggle,
   onNewRun,
   onContextMenu,
+  onKeyboardContextMenu,
 }: {
   readonly repo: string;
   readonly collapsed: boolean;
@@ -294,6 +328,7 @@ export function SidebarProjectFolderHeader({
   readonly onToggle: () => void;
   readonly onNewRun: () => void;
   readonly onContextMenu?: (event: MouseEvent<HTMLButtonElement>) => void;
+  readonly onKeyboardContextMenu?: (coords: { x: number; y: number }) => void;
 }) {
   const hasCount = collapsed && hiddenCount > 0;
   return (
@@ -303,10 +338,24 @@ export function SidebarProjectFolderHeader({
     >
       <button
         type="button"
+        data-sidebar-row="true"
         aria-expanded={!collapsed}
         aria-controls={sectionId}
         onClick={onToggle}
         onContextMenu={onContextMenu}
+        onKeyDown={(event) => {
+          if (
+            onKeyboardContextMenu &&
+            ((event.shiftKey && event.key === 'F10') || event.key === 'ContextMenu')
+          ) {
+            event.preventDefault();
+            const rect = event.currentTarget.getBoundingClientRect();
+            onKeyboardContextMenu({
+              x: rect.left + Math.min(rect.width / 2, 120),
+              y: rect.bottom,
+            });
+          }
+        }}
         className="flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-[var(--control-radius)] px-[var(--sidebar-row-content-inset)] text-left outline-none transition-colors hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)]"
       >
         <ProjectMonogram name={repo} className="size-4 shrink-0" />
@@ -364,6 +413,8 @@ function InlineRenameInput({
   readonly onCancel: () => void;
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const settledRef = useRef(false);
+
   useEffect(() => {
     const el = inputRef.current;
     if (!el) return;
@@ -371,14 +422,27 @@ function InlineRenameInput({
     el.select();
   }, []);
 
+  function commitOnce() {
+    if (settledRef.current) return;
+    settledRef.current = true;
+    onCommit();
+  }
+
+  function cancelOnce() {
+    if (settledRef.current) return;
+    settledRef.current = true;
+    onCancel();
+  }
+
   function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
     event.stopPropagation();
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === 'Enter') {
       event.preventDefault();
-      onCommit();
+      commitOnce();
     } else if (event.key === 'Escape') {
       event.preventDefault();
-      onCancel();
+      cancelOnce();
     }
   }
 
@@ -391,8 +455,9 @@ function InlineRenameInput({
       value={value}
       onChange={(event) => onChange(event.target.value)}
       onKeyDown={handleKeyDown}
-      onBlur={onCommit}
+      onBlur={commitOnce}
       onClick={(event) => event.stopPropagation()}
+      onDoubleClick={(event) => event.stopPropagation()}
       className="h-5 min-w-0 flex-1 rounded bg-input px-1 text-sm font-medium text-fg outline-none ring-1 ring-inset ring-[var(--focus-ring)]"
     />
   );
@@ -416,6 +481,7 @@ export function SidebarRunRow({
   draggable = false,
   isDragging = false,
   isDropOver = false,
+  dropIndicator = null,
   nowMs,
   onSelect,
   onTogglePin,
@@ -429,6 +495,7 @@ export function SidebarRunRow({
   onCommitRename,
   onCancelRename,
   onContextMenu,
+  onKeyboardContextMenu,
   onDragStart,
   onDragOver,
   onDragEnd,
@@ -453,6 +520,7 @@ export function SidebarRunRow({
   readonly draggable?: boolean;
   readonly isDragging?: boolean;
   readonly isDropOver?: boolean;
+  readonly dropIndicator?: 'before' | 'after' | null;
   readonly nowMs: number;
   readonly onSelect: (runId: string) => void;
   readonly onTogglePin: (runId: string) => void;
@@ -466,6 +534,7 @@ export function SidebarRunRow({
   readonly onCommitRename?: () => void;
   readonly onCancelRename?: () => void;
   readonly onContextMenu?: (run: RunSummary, event: MouseEvent<HTMLElement>) => void;
+  readonly onKeyboardContextMenu?: (run: RunSummary, coords: { x: number; y: number }) => void;
   readonly onDragStart?: (event: DragEvent<HTMLLIElement>) => void;
   readonly onDragOver?: (event: DragEvent<HTMLLIElement>) => void;
   readonly onDragEnd?: () => void;
@@ -499,6 +568,7 @@ export function SidebarRunRow({
 
   function handleDoubleClick(event: MouseEvent) {
     if (!onStartRename || isRenaming) return;
+    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
     if ((event.target as HTMLElement).closest('button, a, input')) return;
     event.preventDefault();
     onHoverEnd();
@@ -507,6 +577,19 @@ export function SidebarRunRow({
 
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (event.target !== event.currentTarget || isRenaming) return;
+    if (
+      onKeyboardContextMenu &&
+      ((event.shiftKey && event.key === 'F10') || event.key === 'ContextMenu')
+    ) {
+      event.preventDefault();
+      onHoverEnd();
+      const rect = event.currentTarget.getBoundingClientRect();
+      onKeyboardContextMenu(run, {
+        x: rect.left + Math.min(rect.width / 2, 120),
+        y: rect.bottom,
+      });
+      return;
+    }
     if (event.key === 'F2' && onStartRename) {
       event.preventDefault();
       onHoverEnd();
@@ -573,8 +656,18 @@ export function SidebarRunRow({
         ? 'text-sidebar-muted/75 hover:bg-sidebar-row-hover hover:text-sidebar-fg'
         : 'bg-transparent text-sidebar-fg hover:bg-sidebar-row-hover'
   } ${isDragging ? 'opacity-50 shadow-lg' : ''} ${
-    isDropOver ? 'ring-1 ring-inset ring-fg/40' : ''
+    isDropOver && !dropIndicator ? 'ring-1 ring-inset ring-fg/40' : ''
   }`;
+
+  const dropIndicatorLine = dropIndicator ? (
+    <span
+      aria-hidden="true"
+      data-drop-indicator={dropIndicator}
+      className={`pointer-events-none absolute inset-x-1 z-20 h-0.5 rounded-full bg-accent/80 ${
+        dropIndicator === 'before' ? 'top-0' : 'bottom-0'
+      }`}
+    />
+  ) : null;
 
   const titleNode =
     isRenaming && onRenameChange && onCommitRename && onCancelRename ? (
@@ -608,11 +701,14 @@ export function SidebarRunRow({
         onDragOver={onDragOver}
         onDragEnd={onDragEnd}
         onDrop={onDrop}
-        className="list-none"
+        className="relative list-none"
       >
+        {dropIndicatorLine}
         <div
           role="button"
           tabIndex={0}
+          data-sidebar-row="true"
+          data-run-id={run.run_id}
           aria-current={isActive ? 'page' : undefined}
           data-testid={
             inFolder
@@ -636,7 +732,7 @@ export function SidebarRunRow({
               className={`flex shrink-0 items-center transition-opacity ${
                 isActive
                   ? ''
-                  : 'opacity-45 grayscale group-hover/sidebar-row:opacity-100 group-hover/sidebar-row:grayscale-0'
+                  : 'opacity-45 grayscale group-hover/sidebar-row:opacity-100 group-hover/sidebar-row:grayscale-0 group-focus-within/sidebar-row:opacity-100 group-focus-within/sidebar-row:grayscale-0'
               }`}
             >
               <ProjectMonogram name={run.repo || 'unknown'} className="size-4" />
@@ -650,76 +746,79 @@ export function SidebarRunRow({
               onClick={handlePinClick}
               className="group/unpin inline-flex shrink-0 cursor-pointer items-center rounded-sm text-sidebar-muted/70 transition-colors hover:text-sidebar-fg"
             >
-              <Pin className="size-3 group-hover/unpin:hidden" aria-hidden="true" />
-              <PinOff className="hidden size-3 group-hover/unpin:block" aria-hidden="true" />
+              <Pin className="size-3 group-hover/unpin:hidden group-focus-visible/unpin:hidden" aria-hidden="true" />
+              <PinOff className="hidden size-3 group-hover/unpin:block group-focus-visible/unpin:block" aria-hidden="true" />
             </button>
           )}
-          <span className="relative ml-auto flex h-6 min-w-8 shrink-0 items-center justify-end">
-            {jumpLabel ? (
-              <JumpHintBadge label={jumpLabel} />
-            ) : (
-              <>
-                <span className="tnum inline-flex justify-end text-xs text-secondary-label transition-opacity group-hover/sidebar-row:pointer-events-none group-hover/sidebar-row:opacity-0">
-                  {isSnoozed && snoozeWakeLabel ? (
-                    <span className="inline-flex items-center gap-1 text-xs text-running tabular-nums">
-                      <AlarmClock className="size-3 shrink-0" aria-hidden="true" />
-                      <span>{snoozeWakeLabel}</span>
-                    </span>
-                  ) : inFolder && topStatus ? (
-                    <span className={`inline-flex items-center gap-1 font-medium ${topStatus.className}`}>
-                      <TopStatusGlyph kind={topStatus.kind} className="size-3" />
-                      {topStatus.label}
-                    </span>
-                  ) : (
-                    timeText
-                  )}
+          <span className="relative ml-auto grid h-6 min-w-8 shrink-0 items-center justify-items-end [&>*]:col-start-1 [&>*]:row-start-1">
+            <span
+              className={`tnum inline-flex justify-end text-xs text-secondary-label transition-opacity ${
+                jumpLabel
+                  ? 'invisible pointer-events-none'
+                  : 'group-hover/sidebar-row:pointer-events-none group-hover/sidebar-row:opacity-0'
+              }`}
+            >
+              {isSnoozed && snoozeWakeLabel ? (
+                <span className="inline-flex items-center gap-1 text-xs text-running tabular-nums">
+                  <AlarmClock className="size-3 shrink-0" aria-hidden="true" />
+                  <span>{snoozeWakeLabel}</span>
                 </span>
-                {isSnoozed ? (
+              ) : inFolder && topStatus ? (
+                <span className={`inline-flex items-center gap-1 font-medium ${topStatus.className}`}>
+                  <TopStatusGlyph kind={topStatus.kind} className="size-3.5" />
+                  {topStatus.label}
+                </span>
+              ) : (
+                timeText
+              )}
+            </span>
+            {!jumpLabel && (
+              isSnoozed ? (
+                <button
+                  type="button"
+                  aria-label="Wake run now"
+                  title="Wake run now"
+                  onClick={handleWakeClick}
+                  className="pointer-events-none -mr-1 inline-flex h-6 cursor-pointer items-center rounded-md px-1.5 text-xs text-sidebar-muted opacity-0 transition-opacity hover:text-sidebar-fg focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100"
+                >
+                  <AlarmClockOff className="size-3.5" />
+                </button>
+              ) : isSettled ? (
+                <button
+                  type="button"
+                  aria-label="Un-settle run"
+                  title="Un-settle run"
+                  onClick={handleUnsettleClick}
+                  className="pointer-events-none -mr-1 inline-flex h-6 cursor-pointer items-center rounded-md px-1.5 text-xs text-sidebar-muted opacity-0 transition-opacity hover:text-sidebar-fg focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100"
+                >
+                  <Undo2 className="size-3.5" />
+                </button>
+              ) : (
+                <span className="pointer-events-none -mr-1 flex items-center gap-0.5 opacity-0 transition-opacity focus-within:pointer-events-auto focus-within:opacity-100 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100">
                   <button
                     type="button"
-                    aria-label="Wake run now"
-                    title="Wake run now"
-                    onClick={handleWakeClick}
-                    className="pointer-events-none absolute inset-y-0 right-0 -mr-1 inline-flex cursor-pointer items-center rounded-md px-1.5 text-xs text-sidebar-muted opacity-0 transition-opacity hover:text-sidebar-fg focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100"
+                    aria-label={isPinned ? 'Unpin run' : 'Pin run'}
+                    title={isPinned ? 'Unpin run' : 'Pin run'}
+                    onClick={handlePinClick}
+                    className="inline-flex h-6 cursor-pointer items-center rounded-md px-1 text-xs text-sidebar-muted hover:text-sidebar-fg"
                   >
-                    <AlarmClockOff className="size-3.5" />
+                    {isPinned ? <PinOff className="size-3" /> : <Pin className="size-3" />}
                   </button>
-                ) : isSettled ? (
-                  <button
-                    type="button"
-                    aria-label="Un-settle run"
-                    title="Un-settle run"
-                    onClick={handleUnsettleClick}
-                    className="pointer-events-none absolute inset-y-0 right-0 -mr-1 inline-flex cursor-pointer items-center rounded-md px-1.5 text-xs text-sidebar-muted opacity-0 transition-opacity hover:text-sidebar-fg focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100"
-                  >
-                    <Undo2 className="size-3.5" />
-                  </button>
-                ) : (
-                  <span className="pointer-events-none absolute inset-y-0 right-0 -mr-1 flex items-center gap-0.5 opacity-0 transition-opacity focus-within:pointer-events-auto focus-within:opacity-100 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100">
+                  {canSettle && (
                     <button
                       type="button"
-                      aria-label={isPinned ? 'Unpin run' : 'Pin run'}
-                      title={isPinned ? 'Unpin run' : 'Pin run'}
-                      onClick={handlePinClick}
+                      aria-label="Settle run"
+                      title="Settle run"
+                      onClick={handleSettleClick}
                       className="inline-flex h-6 cursor-pointer items-center rounded-md px-1 text-xs text-sidebar-muted hover:text-sidebar-fg"
                     >
-                      {isPinned ? <PinOff className="size-3" /> : <Pin className="size-3" />}
+                      <Check className="size-3.5" />
                     </button>
-                    {canSettle && (
-                      <button
-                        type="button"
-                        aria-label="Settle run"
-                        title="Settle run"
-                        onClick={handleSettleClick}
-                        className="inline-flex h-6 cursor-pointer items-center rounded-md px-1 text-xs text-sidebar-muted hover:text-sidebar-fg"
-                      >
-                        <Check className="size-3.5" />
-                      </button>
-                    )}
-                  </span>
-                )}
-              </>
+                  )}
+                </span>
+              )
             )}
+            {jumpLabel && <JumpHintBadge label={jumpLabel} />}
           </span>
         </div>
       </li>
@@ -734,11 +833,14 @@ export function SidebarRunRow({
       onDragOver={onDragOver}
       onDragEnd={onDragEnd}
       onDrop={onDrop}
-      className="list-none py-0.5"
+      className="relative list-none py-0.5"
     >
+      {dropIndicatorLine}
       <div
         role="button"
         tabIndex={0}
+        data-sidebar-row="true"
+        data-run-id={run.run_id}
         aria-current={isActive ? 'page' : undefined}
         data-testid="sidebar-row-card"
         onClick={handleActivate}
@@ -764,8 +866,8 @@ export function SidebarRunRow({
                   onClick={handlePinClick}
                   className="group/unpin inline-flex shrink-0 cursor-pointer items-center rounded-sm text-sidebar-muted/70 transition-colors hover:text-sidebar-fg"
                 >
-                  <Pin className="size-3 shrink-0 group-hover/unpin:hidden" aria-hidden="true" />
-                  <PinOff className="hidden size-3 shrink-0 group-hover/unpin:block" aria-hidden="true" />
+                  <Pin className="size-3 shrink-0 group-hover/unpin:hidden group-focus-visible/unpin:hidden" aria-hidden="true" />
+                  <PinOff className="hidden size-3 shrink-0 group-hover/unpin:block group-focus-visible/unpin:block" aria-hidden="true" />
                 </button>
               )}
               <span className="min-w-0 truncate text-xs font-normal text-secondary-label">
@@ -773,82 +875,78 @@ export function SidebarRunRow({
               </span>
             </div>
 
-            <span className="group/sidebar-status-slot relative ml-auto flex h-5 shrink-0 items-stretch justify-end text-xs">
-              {jumpLabel ? (
-                <span className="flex items-center">
-                  <JumpHintBadge label={jumpLabel} />
-                </span>
-              ) : (
-                <>
-                  <span
-                    className={`tnum flex items-center self-center text-secondary-label ${
-                      topStatus?.kind === 'woke'
-                        ? 'pointer-events-auto'
-                        : 'pointer-events-none group-hover/sidebar-row:absolute group-hover/sidebar-row:right-0 group-hover/sidebar-row:opacity-0 group-has-[:focus-visible]/sidebar-status-slot:absolute group-has-[:focus-visible]/sidebar-status-slot:right-0 group-has-[:focus-visible]/sidebar-status-slot:opacity-0'
-                    }`}
-                  >
-                    {topStatus ? (
-                      topStatus.kind === 'woke' ? (
-                        <button
-                          type="button"
-                          aria-label="Dismiss Woke notification"
-                          title="Dismiss Woke notification"
-                          onClick={handleDismissWokeClick}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-sm font-medium text-queued hover:underline"
-                        >
-                          <AlarmClock className="size-3.5 shrink-0" aria-hidden="true" />
-                          <span>Woke</span>
-                        </button>
-                      ) : (
-                        <span className={`inline-flex items-center gap-1 font-medium ${topStatus.className}`}>
-                          <TopStatusGlyph kind={topStatus.kind} className="size-3.5" />
-                          <span>{topStatus.label}</span>
-                          {elapsedLabel && <span className="tnum font-normal opacity-80">{elapsedLabel}</span>}
-                        </span>
-                      )
-                    ) : (
-                      <span>{timeText}</span>
-                    )}
-                  </span>
-
-                  {topStatus?.kind !== 'woke' && (
-                    <span className="pointer-events-none absolute inset-y-0 right-0 flex items-stretch opacity-0 transition-opacity has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:static has-[:focus-visible]:opacity-100 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:static group-hover/sidebar-row:opacity-100">
-                      <button
-                        type="button"
-                        aria-label={isPinned ? 'Unpin run' : 'Pin run'}
-                        title={isPinned ? 'Unpin run' : 'Pin run'}
-                        onClick={handlePinClick}
-                        className="inline-flex cursor-pointer items-center rounded-md bg-transparent px-1 text-xs text-sidebar-muted hover:text-sidebar-fg"
-                      >
-                        {isPinned ? <PinOff className="size-3" /> : <Pin className="size-3" />}
-                      </button>
-                      {canSettle && onSnoozeQuick && (
-                        <button
-                          type="button"
-                          aria-label="Snooze run 1 hour"
-                          title="Snooze 1 hour (right-click for more)"
-                          onClick={handleSnoozeClick}
-                          className="inline-flex cursor-pointer items-center rounded-md bg-transparent px-1 text-xs text-sidebar-muted hover:text-sidebar-fg"
-                        >
-                          <AlarmClock className="size-3" />
-                        </button>
-                      )}
-                      {canSettle && (
-                        <button
-                          type="button"
-                          aria-label="Settle run"
-                          title="Move to Settled"
-                          onClick={handleSettleClick}
-                          className="-mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-sidebar-muted hover:text-sidebar-fg"
-                        >
-                          <Check className="size-3.5" />
-                          <span>Settle</span>
-                        </button>
-                      )}
+            <span className="group/sidebar-status-slot relative ml-auto grid h-5 shrink-0 items-center justify-items-end text-xs [&>*]:col-start-1 [&>*]:row-start-1">
+              <span
+                className={`tnum flex items-center text-secondary-label ${
+                  jumpLabel
+                    ? 'invisible pointer-events-none'
+                    : topStatus?.kind === 'woke'
+                      ? 'pointer-events-auto'
+                      : 'pointer-events-none group-hover/sidebar-row:opacity-0 group-has-[:focus-visible]/sidebar-status-slot:opacity-0'
+                }`}
+              >
+                {topStatus ? (
+                  topStatus.kind === 'woke' ? (
+                    <button
+                      type="button"
+                      aria-label="Dismiss Woke notification"
+                      title="Dismiss Woke notification"
+                      onClick={handleDismissWokeClick}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-sm font-medium text-queued hover:underline"
+                    >
+                      <AlarmClock className="size-4 shrink-0" aria-hidden="true" />
+                      <span>Woke</span>
+                    </button>
+                  ) : (
+                    <span className={`inline-flex items-center gap-1 font-medium ${topStatus.className}`}>
+                      <TopStatusGlyph kind={topStatus.kind} className="size-4" />
+                      <span>{topStatus.label}</span>
+                      {elapsedLabel && <span className="tnum font-normal opacity-80">{elapsedLabel}</span>}
                     </span>
+                  )
+                ) : (
+                  <span>{timeText}</span>
+                )}
+              </span>
+
+              {!jumpLabel && topStatus?.kind !== 'woke' && (
+                <span className="pointer-events-none flex h-5 items-stretch opacity-0 transition-opacity has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:opacity-100 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100">
+                  <button
+                    type="button"
+                    aria-label={isPinned ? 'Unpin run' : 'Pin run'}
+                    title={isPinned ? 'Unpin run' : 'Pin run'}
+                    onClick={handlePinClick}
+                    className="inline-flex cursor-pointer items-center rounded-md bg-transparent px-1 text-xs text-sidebar-muted hover:text-sidebar-fg"
+                  >
+                    {isPinned ? <PinOff className="size-3" /> : <Pin className="size-3" />}
+                  </button>
+                  {canSettle && onSnoozeQuick && (
+                    <button
+                      type="button"
+                      aria-label="Snooze run 1 hour"
+                      title="Snooze 1 hour (right-click for more)"
+                      onClick={handleSnoozeClick}
+                      className="inline-flex cursor-pointer items-center rounded-md bg-transparent px-1 text-xs text-sidebar-muted hover:text-sidebar-fg"
+                    >
+                      <AlarmClock className="size-3" />
+                    </button>
                   )}
-                </>
+                  {canSettle && (
+                    <button
+                      type="button"
+                      aria-label="Settle run"
+                      title="Move to Settled"
+                      onClick={handleSettleClick}
+                      className="-mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-sidebar-muted hover:text-sidebar-fg"
+                    >
+                      <Check className="size-3.5" />
+                      <span>Settle</span>
+                    </button>
+                  )}
+                </span>
               )}
+
+              {jumpLabel && <JumpHintBadge label={jumpLabel} />}
             </span>
           </div>
 
@@ -867,7 +965,7 @@ export function SidebarRunRow({
             ) : branch ? (
               <span className="flex min-w-0 items-center gap-1.5 text-xs text-secondary-label">
                 <GitBranch className="size-3 shrink-0 text-[var(--sidebar-icon-color)]" aria-hidden="true" />
-                <span className="min-w-0 truncate">{branch}</span>
+                <MiddleTruncate text={branch} />
               </span>
             ) : (
               <span className="min-w-0 truncate text-xs capitalize text-secondary-label">
@@ -898,7 +996,7 @@ export function SidebarRunRow({
             )}
 
             <span aria-hidden="true" className="pointer-events-none inline-flex shrink-0 items-center">
-              <ProviderIcon provider={run.builder} className="size-3.5" />
+              <ProviderIcon provider={run.builder} className="size-3.5 opacity-60" />
             </span>
           </div>
         </div>
@@ -916,6 +1014,7 @@ export function SidebarSearchResultRow({
   isSettled,
   onHighlight,
   onSelect,
+  onContextMenu,
   onHoverStart,
   onHoverEnd,
 }: {
@@ -927,6 +1026,7 @@ export function SidebarSearchResultRow({
   readonly isSettled: boolean;
   readonly onHighlight: () => void;
   readonly onSelect: () => void;
+  readonly onContextMenu?: (run: RunSummary, event: MouseEvent<HTMLElement>) => void;
   readonly onHoverStart: (run: RunSummary, element: HTMLElement) => void;
   readonly onHoverEnd: () => void;
 }) {
@@ -947,6 +1047,12 @@ export function SidebarSearchResultRow({
         onMouseEnter={(event) => onHoverStart(run, event.currentTarget)}
         onMouseLeave={onHoverEnd}
         onPointerDown={(event) => event.preventDefault()}
+        onContextMenu={(event) => {
+          if (!onContextMenu) return;
+          event.preventDefault();
+          onHoverEnd();
+          onContextMenu(run, event);
+        }}
         onClick={() => {
           onHoverEnd();
           onSelect();
@@ -995,6 +1101,8 @@ export function SidebarSearchResultRow({
   );
 }
 
+const HOVER_CARD_PADDING = 10;
+
 export function RunHoverCard({
   run,
   customTitle,
@@ -1012,6 +1120,25 @@ export function RunHoverCard({
   readonly onMouseEnter?: () => void;
   readonly onMouseLeave?: () => void;
 }) {
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const [clampedPos, setClampedPos] = useState<{ top: number; left: number }>({ top, left });
+
+  useLayoutEffect(() => {
+    const el = cardRef.current;
+    if (!el || typeof window === 'undefined') {
+      setClampedPos({ top, left });
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    const maxLeft = Math.max(HOVER_CARD_PADDING, window.innerWidth - rect.width - HOVER_CARD_PADDING);
+    const maxTop = Math.max(HOVER_CARD_PADDING, window.innerHeight - rect.height - HOVER_CARD_PADDING);
+    const nextLeft = Math.min(Math.max(HOVER_CARD_PADDING, left), maxLeft);
+    const nextTop = Math.min(Math.max(HOVER_CARD_PADDING, top), maxTop);
+    setClampedPos((prev) =>
+      prev.top === nextTop && prev.left === nextLeft ? prev : { top: nextTop, left: nextLeft },
+    );
+  }, [top, left, run.run_id]);
+
   const meta = statusMeta(run.status);
   const title = runTitle(run, customTitle);
   const branch = run.branch ?? run.proof_packet?.branch ?? null;
@@ -1040,11 +1167,12 @@ export function RunHoverCard({
 
   return (
     <div
+      ref={cardRef}
       role="tooltip"
-      style={{ top, left }}
+      style={{ top: clampedPos.top, left: clampedPos.left }}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
-      className="animate-pop-in dropdown-glass fixed z-[140] w-80 max-w-80 rounded-lg px-3 py-2.5 text-left text-xs shadow-xl shadow-black/25"
+      className="animate-pop-in dropdown-glass fixed z-[140] w-max max-w-80 min-w-52 rounded-lg px-3 py-2.5 text-left text-xs shadow-xl shadow-black/25"
     >
       <div className="flex min-w-0 flex-col gap-2">
         <div className="min-w-0 truncate text-xs font-medium leading-tight text-fg">
@@ -1065,12 +1193,12 @@ export function RunHoverCard({
           )}
           <div className="flex min-w-0 items-center gap-2">
             <GitBranch className="size-3 shrink-0 text-fg-muted" aria-hidden="true" />
-            <div className="min-w-0 truncate font-mono text-[11px] text-fg/75">
-              {branch || shortId(run.run_id)}
+            <div className="min-w-0 flex-1 font-mono text-[11px] text-fg/75">
+              <MiddleTruncate text={branch || shortId(run.run_id)} />
             </div>
           </div>
           <div className="flex min-w-0 items-center gap-2">
-            <ProviderIcon provider={run.builder} className="size-3 shrink-0 opacity-75" />
+            <ProviderIcon provider={run.builder} className="size-3 shrink-0 opacity-60" />
             <div className="min-w-0 truncate text-fg/80">
               <span className="capitalize">{run.builder}</span>
               {run.blueprint ? ` · ${run.blueprint}` : ''}
@@ -1082,7 +1210,7 @@ export function RunHoverCard({
               {meta.group === 'pass' ? (
                 <CircleCheck className="size-3 shrink-0" aria-hidden="true" />
               ) : meta.key === 'running' ? (
-                <CircleDashed className="size-3 shrink-0 animate-spin" aria-hidden="true" />
+                <CircleDashed className="size-3 shrink-0" aria-hidden="true" />
               ) : meta.key === 'queued' ? (
                 <CircleDotDashed className="size-3 shrink-0" aria-hidden="true" />
               ) : (

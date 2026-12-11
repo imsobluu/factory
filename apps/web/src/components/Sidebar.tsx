@@ -4,6 +4,7 @@ import {
   AlarmClockOff,
   Check,
   ChevronDown,
+  CircleDot,
   Copy,
   Filter,
   GitBranch,
@@ -17,9 +18,11 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DragEvent, KeyboardEvent, MouseEvent } from 'react';
+import { isMacPlatform } from '../lib/desktop';
 import { normalizeKey, statusMeta } from '../lib/format';
+import { togglePinnedRepo, usePinnedRepos } from '../lib/pinnedReposStore';
 import { useFactory } from '../store/FactoryContext';
 import type { ActiveView, RunSummary, Worker } from '../types/factory';
 import { ResizablePane } from './ResizablePane';
@@ -82,13 +85,15 @@ export interface SidebarProps {
 
 const STORAGE_KEYS = {
   pinned: 'factory:sidebar:pinned',
-  pinnedRepos: 'factory:palette:pinned-repos',
+  activeOrder: 'factory:sidebar:active-order',
   settled: 'factory:sidebar:settled',
   unsettled: 'factory:sidebar:unsettled',
   snoozed: 'factory:sidebar:snoozed',
   wokeDismissed: 'factory:sidebar:woke-dismissed',
   titles: 'factory:sidebar:titles',
   visited: 'factory:sidebar:visited',
+  manualUnread: 'factory:sidebar:manual-unread',
+  collapsedRepos: 'factory:sidebar:collapsed-repos',
   workingExpanded: 'factory:sidebar:working-expanded',
   snoozedExpanded: 'factory:sidebar:snoozed-expanded',
   settledExpanded: 'factory:sidebar:settled-expanded',
@@ -106,11 +111,21 @@ const JUMP_HINT_HOLD_MS = 200;
 const REVEAL_ROW_CLASS_NAME =
   'flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-sidebar-muted transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-fg';
 
-type DropTarget = 'pinned' | 'active' | 'settled' | `pinned:${string}` | null;
+type DropTarget =
+  | 'pinned'
+  | 'active'
+  | 'settled'
+  | `pinned:${string}:before`
+  | `pinned:${string}:after`
+  | `active:${string}:before`
+  | `active:${string}:after`
+  | null;
+type ScrollFadeState = 'top' | 'bottom' | 'both' | undefined;
 type JumpTarget = { readonly kind: 'draft'; readonly id: string } | { readonly kind: 'run'; readonly id: string };
 
 function readJsonStorage<T>(key: string, fallback: T): T {
   try {
+    if (typeof window === 'undefined') return fallback;
     const raw = window.localStorage.getItem(key);
     if (!raw) return fallback;
     return JSON.parse(raw) as T;
@@ -121,6 +136,7 @@ function readJsonStorage<T>(key: string, fallback: T): T {
 
 function writeJsonStorage(key: string, value: unknown): void {
   try {
+    if (typeof window === 'undefined') return;
     window.localStorage.setItem(key, JSON.stringify(value));
   } catch {
     // Ignore storage errors in restricted environments.
@@ -148,6 +164,48 @@ function tomorrowMorningMs(nowMs: number): number {
   next.setDate(next.getDate() + 1);
   next.setHours(9, 0, 0, 0);
   return next.getTime();
+}
+
+function nextWeekMorningMs(nowMs: number): number {
+  const next = new Date(nowMs);
+  const daysUntilMon = ((8 - next.getDay()) % 7) || 7;
+  next.setDate(next.getDate() + daysUntilMon);
+  next.setHours(9, 0, 0, 0);
+  return next.getTime();
+}
+
+function formatSnoozeMenuTime(wakeAtMs: number, nowMs: number): string {
+  const target = new Date(wakeAtMs);
+  const now = new Date(nowMs);
+  const sameDay =
+    target.getFullYear() === now.getFullYear() &&
+    target.getMonth() === now.getMonth() &&
+    target.getDate() === now.getDate();
+  if (sameDay) {
+    return target.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  }
+  return target.toLocaleDateString(undefined, {
+    weekday: 'short',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+function parseCustomSnoozeMs(raw: string): number | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  const match = /^(\d+(?:\.\d+)?)\s*(m|min|mins|h|hr|hrs|d|day|days)?$/.exec(trimmed);
+  if (!match) return null;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const unit = match[2] ?? 'm';
+  let ms: number;
+  if (unit.startsWith('d')) ms = amount * 24 * 60 * 60 * 1000;
+  else if (unit.startsWith('h')) ms = amount * 60 * 60 * 1000;
+  else ms = amount * 60 * 1000;
+  const minMs = 60_000;
+  const maxMs = 30 * 24 * 60 * 60 * 1000;
+  return Math.round(Math.min(maxMs, Math.max(minMs, ms)));
 }
 
 function copyText(value: string) {
@@ -206,17 +264,16 @@ export function Sidebar({
     authRequired,
   } = useFactory();
 
+  const pinnedRepos = usePinnedRepos();
+
   const [selectedRepos, setSelectedRepos] = useState<string[]>(() =>
     filters.repo ? [filters.repo] : [],
-  );
-  const [pinnedRepos, setPinnedRepos] = useState<string[]>(() =>
-    readJsonStorage<string[]>(STORAGE_KEYS.pinnedRepos, []),
   );
   const [groupByRepo, setGroupByRepo] = useState<boolean>(() =>
     readJsonStorage(STORAGE_KEYS.groupByRepo, false),
   );
   const [workingExpanded, setWorkingExpanded] = useState<boolean>(() =>
-    readJsonStorage(STORAGE_KEYS.workingExpanded, true),
+    readJsonStorage(STORAGE_KEYS.workingExpanded, false),
   );
   const [snoozedExpanded, setSnoozedExpanded] = useState<boolean>(() =>
     readJsonStorage(STORAGE_KEYS.snoozedExpanded, false),
@@ -227,6 +284,9 @@ export function Sidebar({
   const [settledVisibleCount, setSettledVisibleCount] = useState(SETTLED_PAGE_SIZE);
   const [pinnedIds, setPinnedIds] = useState<string[]>(() =>
     readJsonStorage<string[]>(STORAGE_KEYS.pinned, []),
+  );
+  const [activeOrderIds, setActiveOrderIds] = useState<string[]>(() =>
+    readJsonStorage<string[]>(STORAGE_KEYS.activeOrder, []),
   );
   const [settledIds, setSettledIds] = useState<string[]>(() =>
     readJsonStorage<string[]>(STORAGE_KEYS.settled, []),
@@ -246,22 +306,35 @@ export function Sidebar({
   const [visitedAtById, setVisitedAtById] = useState<Record<string, number>>(() =>
     readJsonStorage<Record<string, number>>(STORAGE_KEYS.visited, {}),
   );
+  const [manualUnreadIds, setManualUnreadIds] = useState<string[]>(() =>
+    readJsonStorage<string[]>(STORAGE_KEYS.manualUnread, []),
+  );
   const [searchHistory, setSearchHistory] = useState<string[]>(() =>
     readJsonStorage<string[]>(STORAGE_KEYS.searchHistory, []),
   );
-  const [collapsedRepos, setCollapsedRepos] = useState<ReadonlySet<string>>(() => new Set());
+  const [collapsedRepos, setCollapsedRepos] = useState<ReadonlySet<string>>(
+    () => new Set(readJsonStorage<string[]>(STORAGE_KEYS.collapsedRepos, [])),
+  );
   const [expandedRepos, setExpandedRepos] = useState<ReadonlySet<string>>(() => new Set());
   const [activeSearchIndex, setActiveSearchIndex] = useState(0);
   const [hoveredRun, setHoveredRun] = useState<{ run: RunSummary; top: number; left: number } | null>(null);
   const [contextMenu, setContextMenu] = useState<SidebarContextMenuState | null>(null);
+  const [customSnoozeRunId, setCustomSnoozeRunId] = useState<string | null>(null);
+  const [customSnoozeInput, setCustomSnoozeInput] = useState('2h');
   const [renamingRunId, setRenamingRunId] = useState<string | null>(null);
   const [renamingValue, setRenamingValue] = useState('');
   const [draggingRunId, setDraggingRunId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<DropTarget>(null);
   const [showJumpHints, setShowJumpHints] = useState(false);
+  const [scrollFade, setScrollFade] = useState<ScrollFadeState>(undefined);
+  const [mobileRendered, setMobileRendered] = useState(mobileOpen);
+  const [mobileEntered, setMobileEntered] = useState(mobileOpen);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const navRef = useRef<HTMLElement | null>(null);
+  const lastLocalSelectRef = useRef<string | null>(null);
+  const prevSelectedRunIdRef = useRef<string | null>(selectedRunId);
   const hoverOpenTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const hoverCloseTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -270,26 +343,50 @@ export function Sidebar({
     clearTimeout(hoverCloseTimer.current);
   }, []);
 
+  // Animate mobile off-canvas slide-over sheet cleanly on open and close.
+  useEffect(() => {
+    if (mobileOpen) {
+      setMobileRendered(true);
+      const raf = requestAnimationFrame(() => setMobileEntered(true));
+      return () => cancelAnimationFrame(raf);
+    }
+    setMobileEntered(false);
+    const timer = setTimeout(() => setMobileRendered(false), 220);
+    return () => clearTimeout(timer);
+  }, [mobileOpen]);
+
   useEffect(() => writeJsonStorage(STORAGE_KEYS.pinned, pinnedIds), [pinnedIds]);
-  useEffect(() => writeJsonStorage(STORAGE_KEYS.pinnedRepos, pinnedRepos), [pinnedRepos]);
+  useEffect(() => writeJsonStorage(STORAGE_KEYS.activeOrder, activeOrderIds), [activeOrderIds]);
   useEffect(() => writeJsonStorage(STORAGE_KEYS.settled, settledIds), [settledIds]);
   useEffect(() => writeJsonStorage(STORAGE_KEYS.unsettled, unsettledIds), [unsettledIds]);
   useEffect(() => writeJsonStorage(STORAGE_KEYS.snoozed, snoozedUntilById), [snoozedUntilById]);
   useEffect(() => writeJsonStorage(STORAGE_KEYS.wokeDismissed, wokeDismissedAtById), [wokeDismissedAtById]);
   useEffect(() => writeJsonStorage(STORAGE_KEYS.titles, customTitlesById), [customTitlesById]);
   useEffect(() => writeJsonStorage(STORAGE_KEYS.visited, visitedAtById), [visitedAtById]);
+  useEffect(() => writeJsonStorage(STORAGE_KEYS.manualUnread, manualUnreadIds), [manualUnreadIds]);
+  useEffect(() => writeJsonStorage(STORAGE_KEYS.collapsedRepos, [...collapsedRepos]), [collapsedRepos]);
   useEffect(() => writeJsonStorage(STORAGE_KEYS.workingExpanded, workingExpanded), [workingExpanded]);
   useEffect(() => writeJsonStorage(STORAGE_KEYS.snoozedExpanded, snoozedExpanded), [snoozedExpanded]);
   useEffect(() => writeJsonStorage(STORAGE_KEYS.settledExpanded, settledExpanded), [settledExpanded]);
   useEffect(() => writeJsonStorage(STORAGE_KEYS.groupByRepo, groupByRepo), [groupByRepo]);
   useEffect(() => writeJsonStorage(STORAGE_KEYS.searchHistory, searchHistory), [searchHistory]);
 
-  // Mark the currently selected run as visited & acknowledge any woke state.
+  // Mark the newly selected run as visited, clear manual-unread on navigation, and auto-scroll on external changes.
   useEffect(() => {
+    const prevId = prevSelectedRunIdRef.current;
+    prevSelectedRunIdRef.current = selectedRunId;
     if (!selectedRunId || activeView !== 'runs') return;
+
+    const navigatedToNew = prevId !== selectedRunId;
     const now = Date.now();
+    if (navigatedToNew) {
+      setManualUnreadIds((prev) =>
+        prev.includes(selectedRunId) ? prev.filter((id) => id !== selectedRunId) : prev,
+      );
+    }
     setVisitedAtById((prev) => {
       const existing = prev[selectedRunId];
+      if (!navigatedToNew && existing !== undefined) return prev;
       if (existing && now - existing < 5_000) return prev;
       return { ...prev, [selectedRunId]: now };
     });
@@ -297,7 +394,32 @@ export function Sidebar({
     if (wakeAt !== undefined && wakeAt <= now) {
       setWokeDismissedAtById((prev) => ({ ...prev, [selectedRunId]: now }));
     }
-  }, [selectedRunId, activeView, snoozedUntilById]);
+
+    if (navigatedToNew) {
+      if (lastLocalSelectRef.current === selectedRunId) {
+        lastLocalSelectRef.current = null;
+      } else {
+        // Widen repo scope if externally navigated to a run outside the active repo scope.
+        const targetRepo = selectedRun?.repo || 'unknown';
+        if (selectedRun && selectedRepos.length > 0 && !selectedRepos.includes(targetRepo)) {
+          setSelectedRepos((prev) => (prev.includes(targetRepo) ? prev : [...prev, targetRepo]));
+        }
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => {
+            const nav = navRef.current;
+            if (!nav) return;
+            const escaped =
+              typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+                ? CSS.escape(selectedRunId)
+                : selectedRunId.replace(/"/g, '\\"');
+            nav.querySelector<HTMLElement>(`[data-run-id="${escaped}"]`)?.scrollIntoView({
+              block: 'nearest',
+            });
+          });
+        }
+      }
+    }
+  }, [selectedRunId, selectedRun, activeView, selectedRepos, snoozedUntilById]);
 
   const workerById = useMemo(() => {
     const map = new Map<string, Worker>();
@@ -306,6 +428,8 @@ export function Sidebar({
     }
     return map;
   }, [workers]);
+
+  const pinnedRepoSet = useMemo(() => new Set(pinnedRepos), [pinnedRepos]);
 
   const repoScopeOptions = useMemo<RepoScopeOption[]>(() => {
     const counts = new Map<string, { runCount: number; activeCount: number; latest: number }>();
@@ -376,8 +500,10 @@ export function Sidebar({
   const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
   const settledSet = useMemo(() => new Set(settledIds), [settledIds]);
   const unsettledSet = useMemo(() => new Set(unsettledIds), [unsettledIds]);
+  const manualUnreadSet = useMemo(() => new Set(manualUnreadIds), [manualUnreadIds]);
+  const workingShelfEnabled = !groupByRepo;
 
-  // Partition runs into T3 Code's Pinned, Active, Working, Snoozed, and Settled shelves.
+  // Partition runs into T3 Code's Pinned, Active, Working (disabled in repo-folder mode), Snoozed, and Settled shelves.
   const { pinnedRuns, activeRuns, workingRuns, snoozedRuns, settledRuns, settledKeySet } = useMemo(() => {
     const pinned: RunSummary[] = [];
     const active: RunSummary[] = [];
@@ -405,7 +531,12 @@ export function Sidebar({
     for (const run of unpinned) {
       const meta = statusMeta(run.status);
       if (meta.isActive) {
-        working.push(run);
+        if (workingShelfEnabled) {
+          working.push(run);
+        } else {
+          active.push(run);
+          recentOpenCount += 1;
+        }
         continue;
       }
       const wakeAt = snoozedUntilById[run.run_id];
@@ -440,6 +571,18 @@ export function Sidebar({
       }
     }
 
+    if (activeOrderIds.length > 0 && active.length > 1) {
+      const orderRank = new Map(activeOrderIds.map((id, index) => [id, index] as const));
+      active.sort((a, b) => {
+        const aRank = orderRank.get(a.run_id);
+        const bRank = orderRank.get(b.run_id);
+        if (aRank !== undefined && bRank !== undefined) return aRank - bRank;
+        if (aRank !== undefined) return 1;
+        if (bRank !== undefined) return -1;
+        return runTimestampMs(b) - runTimestampMs(a);
+      });
+    }
+
     snoozed.sort((a, b) => (snoozedUntilById[a.run_id] ?? 0) - (snoozedUntilById[b.run_id] ?? 0));
 
     return {
@@ -450,7 +593,18 @@ export function Sidebar({
       settledRuns: settled,
       settledKeySet: settledKeys,
     };
-  }, [nowMs, pinnedIds, pinnedSet, scopedRuns, settledSet, snoozedUntilById, unsettledSet, wokeDismissedAtById]);
+  }, [
+    activeOrderIds,
+    nowMs,
+    pinnedIds,
+    pinnedSet,
+    scopedRuns,
+    settledSet,
+    snoozedUntilById,
+    unsettledSet,
+    wokeDismissedAtById,
+    workingShelfEnabled,
+  ]);
 
   // Optional "Group by repository" folders (T3 Code SidebarProjectFolderHeader mode).
   const repoFolders = useMemo(() => {
@@ -462,9 +616,14 @@ export function Sidebar({
       if (list) list.push(run);
       else byRepo.set(key, [run]);
     }
-    if (!filters.status && selectedRepoSet.size === 0) {
-      for (const repo of status?.repos ?? []) {
-        if (!byRepo.has(repo.name)) byRepo.set(repo.name, []);
+    // Keep empty folders when scoped or pinned (matching T3 Code), or when no runs exist anywhere yet.
+    const availableRepos = (status?.repos ?? []).map((repo) => repo.name);
+    for (const repoName of availableRepos) {
+      if (byRepo.has(repoName)) continue;
+      if (selectedRepoSet.size > 0) {
+        if (selectedRepoSet.has(repoName)) byRepo.set(repoName, []);
+      } else if (pinnedRepoSet.has(repoName) || (activeRuns.length === 0 && !filters.status)) {
+        byRepo.set(repoName, []);
       }
     }
     return [...byRepo.entries()]
@@ -474,11 +633,18 @@ export function Sidebar({
         latest: runs.length ? runTimestampMs(runs[0]) : 0,
       }))
       .sort((a, b) => b.latest - a.latest || a.repo.localeCompare(b.repo));
-  }, [activeRuns, filters.status, groupByRepo, selectedRepoSet, status]);
+  }, [activeRuns, filters.status, groupByRepo, pinnedRepoSet, selectedRepoSet, status]);
 
   const isSearching = filters.search.trim().length > 0;
   const effectiveSearchIndex =
     scopedRuns.length > 0 ? Math.min(activeSearchIndex, scopedRuns.length - 1) : 0;
+
+  useEffect(() => {
+    if (!isSearching || scopedRuns.length === 0 || typeof document === 'undefined') return;
+    document
+      .getElementById(`sidebar-run-search-result-${effectiveSearchIndex}`)
+      ?.scrollIntoView({ block: 'nearest' });
+  }, [effectiveSearchIndex, isSearching, scopedRuns.length]);
 
   const onlineWorkers = workers.length
     ? workers.filter((worker) => normalizeKey(worker.status) === 'online').length
@@ -490,9 +656,41 @@ export function Sidebar({
     return drafts.filter((item) => selectedRepoSet.has(item.repo || 'unknown'));
   }, [drafts, selectedRepoSet]);
 
-  const visibleWorkingRuns = workingExpanded ? workingRuns : [];
-  const visibleSnoozedRuns = snoozedExpanded ? snoozedRuns : [];
-  const visibleSettledRuns = settledExpanded ? settledRuns.slice(0, settledVisibleCount) : [];
+  const routeSelectedRunId = activeView === 'runs' ? selectedRunId : null;
+
+  // routeThreadOnly behavior: keep the currently selected run visible under collapsed/truncated shelves.
+  const visibleWorkingRuns = useMemo(() => {
+    if (!workingShelfEnabled) return [];
+    if (workingExpanded) return workingRuns;
+    return routeSelectedRunId
+      ? workingRuns.filter((run) => run.run_id === routeSelectedRunId)
+      : [];
+  }, [routeSelectedRunId, workingExpanded, workingRuns, workingShelfEnabled]);
+
+  const visibleSnoozedRuns = useMemo(() => {
+    if (snoozedExpanded) return snoozedRuns;
+    return routeSelectedRunId
+      ? snoozedRuns.filter((run) => run.run_id === routeSelectedRunId)
+      : [];
+  }, [routeSelectedRunId, snoozedExpanded, snoozedRuns]);
+
+  const visibleSettledRuns = useMemo(() => {
+    if (!settledExpanded) {
+      return routeSelectedRunId
+        ? settledRuns.filter((run) => run.run_id === routeSelectedRunId)
+        : [];
+    }
+    const base = settledRuns.slice(0, settledVisibleCount);
+    if (
+      routeSelectedRunId &&
+      !base.some((run) => run.run_id === routeSelectedRunId)
+    ) {
+      const selected = settledRuns.find((run) => run.run_id === routeSelectedRunId);
+      if (selected) return [...base, selected];
+    }
+    return base;
+  }, [routeSelectedRunId, settledExpanded, settledRuns, settledVisibleCount]);
+
   const hiddenSettledCount = Math.max(0, settledRuns.length - visibleSettledRuns.length);
 
   // Ordered jump targets for Cmd/Ctrl+1..9 badges & shortcuts (exact T3 Code jump order).
@@ -503,9 +701,24 @@ export function Sidebar({
     for (const run of pinnedRuns) list.push({ kind: 'run', id: run.run_id });
     if (repoFolders !== null) {
       for (const folder of repoFolders) {
-        if (collapsedRepos.has(folder.repo)) continue;
-        const limit = expandedRepos.has(folder.repo) ? folder.runs.length : FOLDER_RUNS_LIMIT;
-        for (const run of folder.runs.slice(0, limit)) {
+        const isCollapsed = collapsedRepos.has(folder.repo);
+        const showAll = expandedRepos.has(folder.repo);
+        let visible: RunSummary[];
+        if (isCollapsed) {
+          visible = routeSelectedRunId
+            ? folder.runs.filter((run) => run.run_id === routeSelectedRunId)
+            : [];
+        } else if (showAll) {
+          visible = folder.runs;
+        } else {
+          const base = folder.runs.slice(0, FOLDER_RUNS_LIMIT);
+          const selected =
+            routeSelectedRunId && !base.some((run) => run.run_id === routeSelectedRunId)
+              ? folder.runs.find((run) => run.run_id === routeSelectedRunId)
+              : undefined;
+          visible = selected ? [...base, selected] : base;
+        }
+        for (const run of visible) {
           list.push({ kind: 'run', id: run.run_id });
         }
       }
@@ -524,19 +737,22 @@ export function Sidebar({
     isSearching,
     pinnedRuns,
     repoFolders,
+    routeSelectedRunId,
     visibleDrafts,
     visibleSettledRuns,
     visibleSnoozedRuns,
     visibleWorkingRuns,
   ]);
 
+  const jumpModPrefix = isMacPlatform() ? '⌘' : 'Ctrl+';
+
   const jumpLabelByKey = useMemo(() => {
     const map = new Map<string, string>();
     jumpTargets.forEach((target, index) => {
-      map.set(`${target.kind}:${target.id}`, String(index + 1));
+      map.set(`${target.kind}:${target.id}`, `${jumpModPrefix}${index + 1}`);
     });
     return map;
-  }, [jumpTargets]);
+  }, [jumpModPrefix, jumpTargets]);
 
   const jumpTargetsRef = useRef(jumpTargets);
   jumpTargetsRef.current = jumpTargets;
@@ -545,6 +761,7 @@ export function Sidebar({
   useEffect(() => {
     if (typeof window === 'undefined') return;
     let holdTimer: ReturnType<typeof setTimeout> | undefined;
+    const isMac = isMacPlatform();
 
     function clearHints() {
       clearTimeout(holdTimer);
@@ -556,8 +773,9 @@ export function Sidebar({
         clearHints();
         return;
       }
-      const mod = event.metaKey || event.ctrlKey;
-      if ((event.key === 'Meta' || event.key === 'Control') && !event.altKey && !event.shiftKey) {
+      const primaryModKey = isMac ? 'Meta' : 'Control';
+      const mod = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      if (event.key === primaryModKey && !event.altKey && !event.shiftKey) {
         clearTimeout(holdTimer);
         holdTimer = setTimeout(() => {
           if (jumpTargetsRef.current.length > 0) setShowJumpHints(true);
@@ -572,13 +790,15 @@ export function Sidebar({
         if (target.kind === 'draft') {
           onOpenDraft?.(target.id);
         } else {
+          lastLocalSelectRef.current = target.id;
           selectRun(target.id);
           onChangeView('runs');
         }
         onCloseMobile?.();
         return;
       }
-      if (!mod) clearHints();
+      // Cancel pending hint timer on any chord like Cmd+C or Cmd+K so hints never flash.
+      clearHints();
     }
 
     function onKeyUp(event: globalThis.KeyboardEvent) {
@@ -598,13 +818,53 @@ export function Sidebar({
     };
   }, [onChangeView, onCloseMobile, onOpenDraft, selectRun]);
 
+  // Dynamic scroll-fade calculation on the list container (avoids static clipping of top/bottom rows).
+  const updateScrollFade = useCallback((el: HTMLElement | null) => {
+    if (!el) return;
+    const canScrollTop = el.scrollTop > 2;
+    const canScrollBottom = el.scrollTop + el.clientHeight < el.scrollHeight - 2;
+    const next: ScrollFadeState =
+      canScrollTop && canScrollBottom
+        ? 'both'
+        : canScrollTop
+          ? 'top'
+          : canScrollBottom
+            ? 'bottom'
+            : undefined;
+    setScrollFade((prev) => (prev === next ? prev : next));
+  }, []);
+
+  useEffect(() => {
+    const el = navRef.current;
+    if (!el) return;
+    updateScrollFade(el);
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => updateScrollFade(el));
+    ro.observe(el);
+    if (el.firstElementChild) ro.observe(el.firstElementChild);
+    return () => ro.disconnect();
+  }, [
+    updateScrollFade,
+    pinnedRuns.length,
+    activeRuns.length,
+    visibleWorkingRuns.length,
+    visibleSnoozedRuns.length,
+    visibleSettledRuns.length,
+    visibleDrafts.length,
+    isSearching,
+    groupByRepo,
+    workingExpanded,
+    snoozedExpanded,
+    settledExpanded,
+    collapsed,
+  ]);
+
   function scheduleHover(run: RunSummary, element: HTMLElement) {
     clearTimeout(hoverOpenTimer.current);
     clearTimeout(hoverCloseTimer.current);
     const rect = element.getBoundingClientRect();
     hoverOpenTimer.current = setTimeout(() => {
-      const top = Math.min(Math.max(12, rect.top), Math.max(12, window.innerHeight - 210));
-      setHoveredRun({ run, top, left: rect.right + 4 });
+      setHoveredRun({ run, top: rect.top, left: rect.right + 4 });
     }, 240);
   }
 
@@ -628,9 +888,36 @@ export function Sidebar({
 
   function openRun(id: string) {
     if (isSearching) recordSearchQuery(filters.search);
+    lastLocalSelectRef.current = id;
     selectRun(id);
     onChangeView('runs');
     onCloseMobile?.();
+  }
+
+  function advanceSelectionPast(runId: string) {
+    if (activeView !== 'runs' || selectedRunId !== runId) return;
+    const candidates: RunSummary[] = [...pinnedRuns];
+    if (repoFolders !== null) {
+      for (const folder of repoFolders) {
+        if (!collapsedRepos.has(folder.repo)) {
+          candidates.push(...folder.runs);
+        }
+      }
+    } else {
+      candidates.push(...activeRuns);
+    }
+    if (workingShelfEnabled && workingExpanded) {
+      candidates.push(...workingRuns);
+    }
+    const idx = candidates.findIndex((run) => run.run_id === runId);
+    const remaining = candidates.filter((run) => run.run_id !== runId);
+    if (remaining.length === 0) return;
+    const nextRun =
+      idx >= 0 ? candidates[idx + 1] ?? candidates[idx - 1] ?? remaining[0] : remaining[0];
+    if (nextRun) {
+      lastLocalSelectRef.current = nextRun.run_id;
+      selectRun(nextRun.run_id);
+    }
   }
 
   function handleTogglePin(runId: string) {
@@ -639,15 +926,10 @@ export function Sidebar({
     );
   }
 
-  function handleTogglePinRepo(repoName: string) {
-    setPinnedRepos((prev) =>
-      prev.includes(repoName) ? prev.filter((item) => item !== repoName) : [repoName, ...prev],
-    );
-  }
-
   function handleSettle(runId: string) {
     const wasPinned = pinnedIds.includes(runId);
     const prevSnooze = snoozedUntilById[runId];
+    advanceSelectionPast(runId);
     setPinnedIds((prev) => prev.filter((id) => id !== runId));
     setUnsettledIds((prev) => prev.filter((id) => id !== runId));
     setSnoozedUntilById((prev) => {
@@ -677,6 +959,7 @@ export function Sidebar({
   function handleSnooze(runId: string, wakeAtMs: number) {
     const wasPinned = pinnedIds.includes(runId);
     const wasSettled = settledIds.includes(runId);
+    advanceSelectionPast(runId);
     setPinnedIds((prev) => prev.filter((id) => id !== runId));
     setSettledIds((prev) => prev.filter((id) => id !== runId));
     setSnoozedUntilById((prev) => ({ ...prev, [runId]: wakeAtMs }));
@@ -705,6 +988,11 @@ export function Sidebar({
     setWokeDismissedAtById((prev) => ({ ...prev, [runId]: Date.now() }));
   }
 
+  function handleMarkUnread(runId: string) {
+    setManualUnreadIds((prev) => (prev.includes(runId) ? prev : [runId, ...prev]));
+    setVisitedAtById((prev) => ({ ...prev, [runId]: 0 }));
+  }
+
   function handleStartRename(runId: string, currentTitle: string) {
     setRenamingRunId(runId);
     setRenamingValue(currentTitle);
@@ -727,7 +1015,7 @@ export function Sidebar({
     setRenamingRunId(null);
   }
 
-  // Drag-and-drop handlers (Pinned reorder, Active <-> Pinned <-> Settled)
+  // Drag-and-drop handlers (Pinned reorder, Active reorder, Snoozed/Active/Pinned/Settled cross-section moves)
   function startDrag(runId: string, event: DragEvent<HTMLLIElement>) {
     clearHoverImmediately();
     event.dataTransfer.effectAllowed = 'move';
@@ -750,50 +1038,100 @@ export function Sidebar({
     };
   }
 
+  function allowRowDrop(section: 'pinned' | 'active', targetId: string) {
+    return (event: DragEvent<HTMLLIElement>) => {
+      if (!draggingRunId || draggingRunId === targetId) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'move';
+      const rect = event.currentTarget.getBoundingClientRect();
+      const position = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+      const nextTarget: DropTarget = `${section}:${targetId}:${position}`;
+      if (dropTarget !== nextTarget) setDropTarget(nextTarget);
+    };
+  }
+
+  function wakeIfSnoozed(runId: string) {
+    setSnoozedUntilById((prev) => {
+      if (!(runId in prev)) return prev;
+      const next = { ...prev };
+      delete next[runId];
+      return next;
+    });
+  }
+
   function commitDrop(target: DropTarget) {
     return (event: DragEvent<HTMLLIElement>) => {
       event.preventDefault();
       const sourceId = draggingRunId || event.dataTransfer.getData('text/plain');
+      const effectiveTarget = target ?? dropTarget;
       setDraggingRunId(null);
       setDropTarget(null);
-      if (!sourceId || !target) return;
+      if (!sourceId || !effectiveTarget) return;
 
-      if (target === 'settled') {
+      if (effectiveTarget === 'settled') {
         handleSettle(sourceId);
         return;
       }
-      if (target === 'active') {
+      if (effectiveTarget === 'active') {
         setPinnedIds((prev) => prev.filter((id) => id !== sourceId));
         setSettledIds((prev) => prev.filter((id) => id !== sourceId));
-        setSnoozedUntilById((prev) => {
-          if (!(sourceId in prev)) return prev;
-          const next = { ...prev };
-          delete next[sourceId];
-          return next;
-        });
+        wakeIfSnoozed(sourceId);
         setUnsettledIds((prev) => (prev.includes(sourceId) ? prev : [sourceId, ...prev]));
+        setActiveOrderIds((prev) => [sourceId, ...prev.filter((id) => id !== sourceId)]);
         return;
       }
-      if (target === 'pinned') {
+      if (effectiveTarget === 'pinned') {
         setSettledIds((prev) => prev.filter((id) => id !== sourceId));
+        wakeIfSnoozed(sourceId);
         setPinnedIds((prev) => [sourceId, ...prev.filter((id) => id !== sourceId)]);
         return;
       }
-      if (target.startsWith('pinned:')) {
-        const beforeId = target.slice('pinned:'.length);
-        if (beforeId === sourceId) return;
+      if (effectiveTarget.startsWith('pinned:')) {
+        const [, targetId, edge] = effectiveTarget.split(':');
+        if (!targetId || targetId === sourceId) return;
         setSettledIds((prev) => prev.filter((id) => id !== sourceId));
+        wakeIfSnoozed(sourceId);
         setPinnedIds((prev) => {
           const without = prev.filter((id) => id !== sourceId);
-          const idx = without.indexOf(beforeId);
+          const idx = without.indexOf(targetId);
           if (idx < 0) return [sourceId, ...without];
-          return [...without.slice(0, idx), sourceId, ...without.slice(idx)];
+          const insertAt = edge === 'after' ? idx + 1 : idx;
+          return [...without.slice(0, insertAt), sourceId, ...without.slice(insertAt)];
         });
+        return;
+      }
+      if (effectiveTarget.startsWith('active:')) {
+        const [, targetId, edge] = effectiveTarget.split(':');
+        if (!targetId || targetId === sourceId) return;
+        setPinnedIds((prev) => prev.filter((id) => id !== sourceId));
+        setSettledIds((prev) => prev.filter((id) => id !== sourceId));
+        wakeIfSnoozed(sourceId);
+        setUnsettledIds((prev) => (prev.includes(sourceId) ? prev : [sourceId, ...prev]));
+        const currentIds = activeRuns.map((run) => run.run_id).filter((id) => id !== sourceId);
+        const idx = currentIds.indexOf(targetId);
+        if (idx < 0) {
+          setActiveOrderIds([sourceId, ...currentIds]);
+        } else {
+          const insertAt = edge === 'after' ? idx + 1 : idx;
+          setActiveOrderIds([
+            ...currentIds.slice(0, insertAt),
+            sourceId,
+            ...currentIds.slice(insertAt),
+          ]);
+        }
       }
     };
   }
 
-  function openRunContextMenu(run: RunSummary, event: MouseEvent<HTMLElement>) {
+  function commitRowDrop(section: 'pinned' | 'active', targetId: string) {
+    return (event: DragEvent<HTMLLIElement>) => {
+      const rect = event.currentTarget.getBoundingClientRect();
+      const position = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+      commitDrop(`${section}:${targetId}:${position}`)(event);
+    };
+  }
+
+  function openRunContextMenuAt(run: RunSummary, coords: { x: number; y: number }) {
     const meta = statusMeta(run.status);
     const isPinned = pinnedSet.has(run.run_id);
     const wakeAt = snoozedUntilById[run.run_id];
@@ -802,6 +1140,53 @@ export function Sidebar({
     const branch = run.branch ?? run.proof_packet?.branch ?? null;
     const hasCustomTitle = Boolean(customTitlesById[run.run_id]);
     const currentTitle = runTitle(run, customTitlesById[run.run_id]);
+    const now = Date.now();
+    const in1h = now + 60 * 60 * 1000;
+    const in3h = now + 3 * 60 * 60 * 1000;
+    const tomorrow = tomorrowMorningMs(now);
+    const nextWeek = nextWeekMorningMs(now);
+    const canMarkUnread = meta.group === 'pass' && !isRunUnseen(run);
+
+    const snoozeSubmenuItems: ContextMenuEntry[] = [
+      {
+        kind: 'item',
+        id: 'snooze-1h',
+        label: '1 hour',
+        detail: formatSnoozeMenuTime(in1h, now),
+        onSelect: () => handleSnooze(run.run_id, in1h),
+      },
+      {
+        kind: 'item',
+        id: 'snooze-3h',
+        label: '3 hours',
+        detail: formatSnoozeMenuTime(in3h, now),
+        onSelect: () => handleSnooze(run.run_id, in3h),
+      },
+      {
+        kind: 'item',
+        id: 'snooze-tomorrow',
+        label: 'Tomorrow',
+        detail: formatSnoozeMenuTime(tomorrow, now),
+        onSelect: () => handleSnooze(run.run_id, tomorrow),
+      },
+      {
+        kind: 'item',
+        id: 'snooze-next-week',
+        label: 'Next week',
+        detail: formatSnoozeMenuTime(nextWeek, now),
+        onSelect: () => handleSnooze(run.run_id, nextWeek),
+      },
+      { kind: 'separator', id: 'snooze-sep' },
+      {
+        kind: 'item',
+        id: 'snooze-custom',
+        label: 'Custom…',
+        onSelect: () => {
+          setCustomSnoozeInput('2h');
+          setCustomSnoozeRunId(run.run_id);
+        },
+      },
+    ];
 
     const items: ContextMenuEntry[] = [
       {
@@ -843,27 +1228,24 @@ export function Sidebar({
             ]
           : [
               {
-                kind: 'item' as const,
-                id: 'snooze-1h',
-                label: 'Snooze 1 hour',
+                kind: 'submenu' as const,
+                id: 'snooze-menu',
+                label: 'Snooze',
                 icon: <AlarmClock className="size-3.5" />,
-                onSelect: () => handleSnooze(run.run_id, Date.now() + 60 * 60 * 1000),
-              },
-              {
-                kind: 'item' as const,
-                id: 'snooze-3h',
-                label: 'Snooze 3 hours',
-                icon: <AlarmClock className="size-3.5" />,
-                onSelect: () => handleSnooze(run.run_id, Date.now() + 3 * 60 * 60 * 1000),
-              },
-              {
-                kind: 'item' as const,
-                id: 'snooze-tomorrow',
-                label: 'Snooze until tomorrow 9:00',
-                icon: <AlarmClock className="size-3.5" />,
-                onSelect: () => handleSnooze(run.run_id, tomorrowMorningMs(Date.now())),
+                items: snoozeSubmenuItems,
               },
             ]
+        : []),
+      ...(canMarkUnread
+        ? [
+            {
+              kind: 'item' as const,
+              id: 'mark-unread',
+              label: 'Mark unread',
+              icon: <CircleDot className="size-3.5" />,
+              onSelect: () => handleMarkUnread(run.run_id),
+            },
+          ]
         : []),
       { kind: 'separator', id: 'sep-1' },
       {
@@ -925,14 +1307,17 @@ export function Sidebar({
         : []),
     ];
 
-    setContextMenu({ x: event.clientX, y: event.clientY, items });
+    setContextMenu({ x: coords.x, y: coords.y, items });
   }
 
-  function openDraftContextMenu(item: SidebarDraftSummary, event: MouseEvent<HTMLElement>) {
-    event.preventDefault();
+  function openRunContextMenu(run: RunSummary, event: MouseEvent<HTMLElement>) {
+    openRunContextMenuAt(run, { x: event.clientX, y: event.clientY });
+  }
+
+  function openDraftContextMenuAt(item: SidebarDraftSummary, coords: { x: number; y: number }) {
     setContextMenu({
-      x: event.clientX,
-      y: event.clientY,
+      x: coords.x,
+      y: coords.y,
       items: [
         {
           kind: 'item',
@@ -961,11 +1346,16 @@ export function Sidebar({
     });
   }
 
-  function openFolderContextMenu(repo: string, isCollapsed: boolean, event: MouseEvent<HTMLElement>) {
+  function openDraftContextMenu(item: SidebarDraftSummary, event: MouseEvent<HTMLElement>) {
     event.preventDefault();
+    openDraftContextMenuAt(item, { x: event.clientX, y: event.clientY });
+  }
+
+  function openFolderContextMenuAt(repo: string, isCollapsed: boolean, coords: { x: number; y: number }) {
+    const isRepoPinned = pinnedRepoSet.has(repo);
     setContextMenu({
-      x: event.clientX,
-      y: event.clientY,
+      x: coords.x,
+      y: coords.y,
       items: [
         {
           kind: 'item',
@@ -977,6 +1367,13 @@ export function Sidebar({
             if (onOpenNewRunForRepo) onOpenNewRunForRepo(repo);
             else onOpenNewRun();
           },
+        },
+        {
+          kind: 'item',
+          id: 'folder-pin',
+          label: isRepoPinned ? 'Unpin repository' : 'Pin repository',
+          icon: isRepoPinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />,
+          onSelect: () => togglePinnedRepo(repo),
         },
         {
           kind: 'item',
@@ -996,8 +1393,15 @@ export function Sidebar({
     });
   }
 
+  function openFolderContextMenu(repo: string, isCollapsed: boolean, event: MouseEvent<HTMLElement>) {
+    event.preventDefault();
+    openFolderContextMenuAt(repo, isCollapsed, { x: event.clientX, y: event.clientY });
+  }
+
   function handleSetSelectedRepos(repos: readonly string[]) {
     setSelectedRepos([...repos]);
+    setSettledVisibleCount(SETTLED_PAGE_SIZE);
+    if (navRef.current) navRef.current.scrollTop = 0;
     if (filters.repo) {
       setFilters({ ...filters, repo: '' });
     }
@@ -1007,6 +1411,8 @@ export function Sidebar({
     setSelectedRepos((prev) =>
       prev.includes(repo) ? prev.filter((item) => item !== repo) : [...prev, repo],
     );
+    setSettledVisibleCount(SETTLED_PAGE_SIZE);
+    if (navRef.current) navRef.current.scrollTop = 0;
     if (filters.repo) {
       setFilters({ ...filters, repo: '' });
     }
@@ -1022,20 +1428,28 @@ export function Sidebar({
   }
 
   function handleSearchKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === 'Escape' && filters.search) {
       event.preventDefault();
       event.stopPropagation();
+      recordSearchQuery(filters.search);
       setFilters({ ...filters, search: '' });
       setActiveSearchIndex(0);
       return;
     }
-    if (!isSearching || scopedRuns.length === 0) return;
+    if (!isSearching) return;
+    if (scopedRuns.length === 0) {
+      if (event.key === 'Enter') {
+        recordSearchQuery(filters.search);
+      }
+      return;
+    }
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      setActiveSearchIndex((idx) => Math.min(scopedRuns.length - 1, idx + 1));
+      setActiveSearchIndex((idx) => (idx + 1) % scopedRuns.length);
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
-      setActiveSearchIndex((idx) => Math.max(0, idx - 1));
+      setActiveSearchIndex((idx) => (idx - 1 + scopedRuns.length) % scopedRuns.length);
     } else if (event.key === 'Enter') {
       const target = scopedRuns[effectiveSearchIndex];
       if (target) {
@@ -1045,9 +1459,45 @@ export function Sidebar({
     }
   }
 
+  function handleListKeyDown(event: KeyboardEvent<HTMLElement>) {
+    if (isSearching || renamingRunId || isEditableElement(event.target)) return;
+    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    if (
+      event.key !== 'ArrowDown' &&
+      event.key !== 'ArrowUp' &&
+      event.key !== 'Home' &&
+      event.key !== 'End'
+    ) {
+      return;
+    }
+    const items = Array.from(
+      event.currentTarget.querySelectorAll<HTMLElement>('[data-sidebar-row="true"]'),
+    );
+    if (items.length === 0) return;
+    const active = document.activeElement;
+    const currentIndex = items.findIndex((el) => el === active || el.contains(active));
+    let nextIndex: number;
+    if (event.key === 'ArrowDown') {
+      nextIndex = currentIndex < 0 ? 0 : Math.min(items.length - 1, currentIndex + 1);
+    } else if (event.key === 'ArrowUp') {
+      nextIndex = currentIndex < 0 ? items.length - 1 : Math.max(0, currentIndex - 1);
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else {
+      nextIndex = items.length - 1;
+    }
+    event.preventDefault();
+    const target = items[nextIndex];
+    if (target) {
+      target.focus();
+      target.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
   function isRunUnseen(run: RunSummary): boolean {
     const meta = statusMeta(run.status);
     if (meta.group !== 'pass') return false;
+    if (manualUnreadSet.has(run.run_id)) return true;
     const updated = runTimestampMs(run);
     if (!updated) return false;
     if (nowMs - updated > 24 * 60 * 60 * 1000) return false;
@@ -1062,13 +1512,13 @@ export function Sidebar({
     return dismissed < wakeAt;
   }
 
-  const hasAnyRows =
+  const hasNonSettledRows =
     visibleDrafts.length > 0 ||
     pinnedRuns.length > 0 ||
     activeRuns.length > 0 ||
-    workingRuns.length > 0 ||
-    snoozedRuns.length > 0 ||
-    settledRuns.length > 0;
+    (workingShelfEnabled && workingRuns.length > 0) ||
+    snoozedRuns.length > 0;
+  const hasAnyRows = hasNonSettledRows || settledRuns.length > 0;
 
   function handleNewRunButtonClick(event: MouseEvent<HTMLButtonElement>) {
     onCloseMobile?.();
@@ -1092,340 +1542,217 @@ export function Sidebar({
   };
 
   const isDragging = draggingRunId !== null;
+  const parsedCustomSnoozeMs = parseCustomSnoozeMs(customSnoozeInput);
 
-  const sidebarBody = (
-    <div data-app-sidebar="" className="flex h-full w-full flex-col bg-sidebar text-sidebar-fg">
-      <SidebarChromeHeader
-        canGoBack={canGoBack}
-        canGoForward={canGoForward}
-        onGoBack={onGoBack}
-        onGoForward={onGoForward}
-        onGoHome={() => navigateView('runs')}
-      />
-
-      <SidebarThreadHeader
-        hasRepos={repoScopeOptions.length > 0}
-        showNewRunInRepoHint={repoScopeOptions.length > 1 && (groupByRepo || selectedRepos.length !== 1)}
-        projectScope={
-          <SidebarProjectScopeMenu
-            repos={repoScopeOptions}
-            selectedRepos={selectedRepos}
-            statusFilter={filters.status}
-            groupByRepo={groupByRepo}
-            onSetSelectedRepos={handleSetSelectedRepos}
-            onToggleRepo={handleToggleRepo}
-            onTogglePinRepo={handleTogglePinRepo}
-            onChangeStatusFilter={(statusValue) => setFilters({ ...filters, status: statusValue })}
-            onToggleGroupByRepo={() => setGroupByRepo((prev) => !prev)}
-            onOpenNewRunForRepo={(repo) => {
-              onCloseMobile?.();
-              if (onOpenNewRunForRepo) onOpenNewRunForRepo(repo);
-              else onOpenNewRun();
-            }}
-            onOpenConfigureRepos={() => navigateView('config')}
-          />
-        }
-        onNewRun={handleNewRunButtonClick}
-        searchInputRef={searchInputRef}
-        searchQuery={filters.search}
-        searchHistory={searchHistory}
-        onSearchQueryChange={(value) => {
-          setFilters({ ...filters, search: value });
-          setActiveSearchIndex(0);
-        }}
-        onSearchKeyDown={handleSearchKeyDown}
-        onClearSearch={() => {
-          setFilters({ ...filters, search: '' });
-          setActiveSearchIndex(0);
-        }}
-        onClearSearchHistory={() => setSearchHistory([])}
-        isSearching={isSearching}
-        searchResultCount={scopedRuns.length}
-        activeSearchResultIndex={effectiveSearchIndex}
-      />
-
-      {/* Scrollable content area (T3 Code SidebarContent with subtle scroll fade) */}
-      <nav
-        aria-label="Runs"
-        onScroll={clearHoverImmediately}
-        onMouseLeave={scheduleHoverClose}
-        className="sidebar-scroll-fade min-h-0 flex-1 overflow-y-auto overflow-x-clip"
+  function renderSidebarBody(isMobileSheet: boolean) {
+    return (
+      <div
+        data-app-sidebar=""
+        className="surface-grain flex h-full w-full flex-col bg-sidebar text-sidebar-fg"
       >
-        <div className="flex min-h-full w-full min-w-0 flex-col p-[var(--sidebar-content-inset)] pt-0">
-          {isSearching ? (
-            scopedRuns.length > 0 ? (
-              <ul
-                id="sidebar-run-search-results"
-                role="listbox"
-                aria-label="Run search results"
-                className="flex flex-col gap-px"
-              >
-                {scopedRuns.map((run, index) => (
-                  <SidebarSearchResultRow
-                    key={run.run_id}
-                    run={run}
-                    customTitle={customTitlesById[run.run_id]}
-                    resultId={`sidebar-run-search-result-${index}`}
-                    isHighlighted={effectiveSearchIndex === index}
-                    isActive={activeView === 'runs' && run.run_id === selectedRunId}
-                    isSettled={settledKeySet.has(run.run_id)}
-                    onHighlight={() => setActiveSearchIndex(index)}
-                    onSelect={() => openRun(run.run_id)}
-                    onHoverStart={scheduleHover}
-                    onHoverEnd={scheduleHoverClose}
-                  />
-                ))}
-              </ul>
-            ) : (
-              <p role="status" className="px-2 py-6 text-center text-xs text-sidebar-muted">
-                No runs found
-              </p>
-            )
-          ) : !hasAnyRows && (!repoFolders || repoFolders.length === 0) ? (
-            <EmptyState
-              scopedRepos={selectedRepos}
+        <SidebarChromeHeader
+          canGoBack={canGoBack}
+          canGoForward={canGoForward}
+          onGoBack={onGoBack}
+          onGoForward={onGoForward}
+          onGoHome={() => navigateView('runs')}
+          isMobileSheet={isMobileSheet}
+          onCloseMobile={onCloseMobile}
+        />
+
+        <SidebarThreadHeader
+          hasRepos={repoScopeOptions.length > 0}
+          showNewRunInRepoHint={repoScopeOptions.length > 1 && (groupByRepo || selectedRepos.length !== 1)}
+          projectScope={
+            <SidebarProjectScopeMenu
+              repos={repoScopeOptions}
+              selectedRepos={selectedRepos}
               statusFilter={filters.status}
-              onResetFilters={() => {
-                handleSetSelectedRepos([]);
-                setFilters({ ...filters, status: '' });
-              }}
-              onOpenNewRun={() => {
+              groupByRepo={groupByRepo}
+              onSetSelectedRepos={handleSetSelectedRepos}
+              onToggleRepo={handleToggleRepo}
+              onTogglePinRepo={togglePinnedRepo}
+              onChangeStatusFilter={(statusValue) => setFilters({ ...filters, status: statusValue })}
+              onToggleGroupByRepo={() => setGroupByRepo((prev) => !prev)}
+              onOpenNewRunForRepo={(repo) => {
                 onCloseMobile?.();
-                onOpenNewRun();
+                if (onOpenNewRunForRepo) onOpenNewRunForRepo(repo);
+                else onOpenNewRun();
               }}
+              onOpenConfigureRepos={() => navigateView('config')}
             />
-          ) : (
-            <ul role="presentation" className="relative flex flex-1 flex-col gap-px">
-              {/* Unsent drafts listed above runs, newest first (T3 Code SidebarDraftBlock) */}
-              {visibleDrafts.map((item) => {
-                const isCurrentDraft = activeView === 'new-run' && item.id === activeDraftId;
-                const jump = showJumpHints ? jumpLabelByKey.get(`draft:${item.id}`) ?? null : null;
-                return (
-                  <li key={item.id} className="list-none py-0.5">
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      data-testid="sidebar-draft-row"
-                      aria-current={isCurrentDraft ? 'page' : undefined}
-                      onContextMenu={(event) => openDraftContextMenu(item, event)}
-                      onClick={() => {
-                        onCloseMobile?.();
-                        if (onOpenDraft) onOpenDraft(item.id);
-                        else onOpenNewRun();
-                      }}
-                      onKeyDown={(event) => {
-                        if ((event.target as HTMLElement).closest('button')) return;
-                        if (event.key === 'Enter' || event.key === ' ') {
-                          event.preventDefault();
+          }
+          onNewRun={handleNewRunButtonClick}
+          searchInputRef={searchInputRef}
+          searchQuery={filters.search}
+          searchHistory={searchHistory}
+          onSearchQueryChange={(value) => {
+            setFilters({ ...filters, search: value });
+            setActiveSearchIndex(0);
+          }}
+          onSearchKeyDown={handleSearchKeyDown}
+          onClearSearch={() => {
+            if (filters.search.trim()) recordSearchQuery(filters.search);
+            setFilters({ ...filters, search: '' });
+            setActiveSearchIndex(0);
+          }}
+          onClearSearchHistory={() => setSearchHistory([])}
+          isSearching={isSearching}
+          searchResultCount={scopedRuns.length}
+          activeSearchResultIndex={effectiveSearchIndex}
+        />
+
+        {/* Scrollable content area (T3 Code SidebarContent with dynamic scroll fade & hidden scrollbar) */}
+        <nav
+          ref={!isMobileSheet ? navRef : undefined}
+          aria-label="Runs"
+          data-scroll-fade={scrollFade}
+          onScroll={(event) => {
+            clearHoverImmediately();
+            updateScrollFade(event.currentTarget);
+          }}
+          onKeyDown={handleListKeyDown}
+          onMouseLeave={scheduleHoverClose}
+          className="sidebar-scroll-fade scrollbar-hidden no-scrollbar min-h-0 flex-1 overflow-y-auto overflow-x-clip"
+        >
+          <div className="flex min-h-full w-full min-w-0 flex-col p-[var(--sidebar-content-inset)] pt-0">
+            {isSearching ? (
+              scopedRuns.length > 0 ? (
+                <ul
+                  id="sidebar-run-search-results"
+                  role="listbox"
+                  aria-label="Run search results"
+                  className="flex flex-col gap-px"
+                >
+                  {scopedRuns.map((run, index) => (
+                    <SidebarSearchResultRow
+                      key={run.run_id}
+                      run={run}
+                      customTitle={customTitlesById[run.run_id]}
+                      resultId={`sidebar-run-search-result-${index}`}
+                      isHighlighted={effectiveSearchIndex === index}
+                      isActive={activeView === 'runs' && run.run_id === selectedRunId}
+                      isSettled={settledKeySet.has(run.run_id)}
+                      onHighlight={() => setActiveSearchIndex(index)}
+                      onSelect={() => openRun(run.run_id)}
+                      onContextMenu={openRunContextMenu}
+                      onHoverStart={scheduleHover}
+                      onHoverEnd={scheduleHoverClose}
+                    />
+                  ))}
+                </ul>
+              ) : (
+                <p role="status" className="px-2 py-6 text-center text-xs text-sidebar-muted">
+                  No runs found
+                </p>
+              )
+            ) : !hasAnyRows && (!repoFolders || repoFolders.length === 0) ? (
+              <EmptyState
+                scopedRepos={selectedRepos}
+                statusFilter={filters.status}
+                onResetFilters={() => {
+                  handleSetSelectedRepos([]);
+                  setFilters({ ...filters, status: '' });
+                }}
+                onOpenNewRun={() => {
+                  onCloseMobile?.();
+                  onOpenNewRun();
+                }}
+              />
+            ) : (
+              <ul role="presentation" className="relative flex flex-1 flex-col gap-px">
+                {/* Unsent drafts listed above runs, newest first (T3 Code SidebarDraftBlock) */}
+                {visibleDrafts.map((item) => {
+                  const isCurrentDraft = activeView === 'new-run' && item.id === activeDraftId;
+                  const jump = showJumpHints ? jumpLabelByKey.get(`draft:${item.id}`) ?? null : null;
+                  return (
+                    <li key={item.id} className="list-none py-0.5">
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        data-sidebar-row="true"
+                        data-testid="sidebar-draft-row"
+                        aria-label={`${item.preview}, Unsent draft, ${item.repo}`}
+                        aria-current={isCurrentDraft ? 'page' : undefined}
+                        onContextMenu={(event) => openDraftContextMenu(item, event)}
+                        onClick={() => {
                           onCloseMobile?.();
                           if (onOpenDraft) onOpenDraft(item.id);
                           else onOpenNewRun();
-                        }
-                      }}
-                      className={`group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-md text-left text-sidebar-fg outline-none select-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] ${
-                        isCurrentDraft
-                          ? 'bg-sidebar-row-active light:ring-1 light:ring-inset light:ring-sidebar-border/70'
-                          : 'bg-sidebar-row-selected/70 hover:bg-sidebar-row-hover'
-                      }`}
-                    >
-                      <div className="relative z-10 px-[var(--sidebar-row-content-inset)] py-[var(--sidebar-content-inset)]">
-                        <div className="flex h-5 min-w-0 items-center gap-1.5">
-                          <SquarePen
-                            aria-hidden="true"
-                            className="size-3.5 shrink-0 text-[var(--sidebar-icon-color)]"
-                          />
-                          <ProjectMonogram name={item.repo} className="size-4 shrink-0" />
-                          <span className="min-w-0 flex-1 truncate text-xs font-medium text-secondary-label">
-                            {item.repo}
-                          </span>
-                          {jump ? (
-                            <JumpHintBadge label={jump} />
-                          ) : (
-                            onDiscardDraft && (
-                              <button
-                                type="button"
-                                aria-label="Discard draft"
-                                title="Discard draft"
-                                onClick={(event) => {
-                                  event.preventDefault();
-                                  event.stopPropagation();
-                                  onDiscardDraft(item.id);
-                                }}
-                                className="pointer-events-none ml-auto inline-flex cursor-pointer items-center rounded-md px-1 text-sidebar-muted opacity-0 transition-opacity hover:text-sidebar-fg focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100"
-                              >
-                                <X className="size-3" />
-                              </button>
-                            )
-                          )}
-                        </div>
-                        <div className="mt-0.5 truncate text-start text-sm font-medium text-sidebar-fg/90">
-                          {item.preview}
+                        }}
+                        onKeyDown={(event) => {
+                          if ((event.target as HTMLElement).closest('button')) return;
+                          if ((event.shiftKey && event.key === 'F10') || event.key === 'ContextMenu') {
+                            event.preventDefault();
+                            const rect = event.currentTarget.getBoundingClientRect();
+                            openDraftContextMenuAt(item, {
+                              x: rect.left + Math.min(rect.width / 2, 120),
+                              y: rect.bottom,
+                            });
+                            return;
+                          }
+                          if (event.key === 'Enter' || event.key === ' ') {
+                            event.preventDefault();
+                            onCloseMobile?.();
+                            if (onOpenDraft) onOpenDraft(item.id);
+                            else onOpenNewRun();
+                          }
+                        }}
+                        className={`group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-md text-left text-sidebar-fg outline-none select-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] ${
+                          isCurrentDraft
+                            ? 'bg-sidebar-row-active light:ring-1 light:ring-inset light:ring-sidebar-border/70'
+                            : 'bg-amber-500/8 hover:bg-amber-500/12'
+                        }`}
+                      >
+                        <div className="relative z-10 px-[var(--sidebar-row-content-inset)] py-[var(--sidebar-content-inset)]">
+                          <div className="flex h-5 min-w-0 items-center gap-1.5">
+                            <SquarePen
+                              aria-hidden="true"
+                              className="size-3 shrink-0 text-amber-500 dark:text-amber-400"
+                            />
+                            <ProjectMonogram name={item.repo} className="size-4 shrink-0" />
+                            <span className="min-w-0 flex-1 truncate text-xs font-medium text-secondary-label">
+                              {item.repo}
+                            </span>
+                            <span className="relative ml-auto grid h-5 shrink-0 items-center justify-items-end [&>*]:col-start-1 [&>*]:row-start-1">
+                              {!jump && onDiscardDraft && (
+                                <button
+                                  type="button"
+                                  aria-label="Discard draft"
+                                  title="Discard draft"
+                                  onClick={(event) => {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    onDiscardDraft(item.id);
+                                  }}
+                                  className="pointer-events-none inline-flex cursor-pointer items-center rounded-md px-1 text-sidebar-muted opacity-0 transition-opacity hover:text-sidebar-fg focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100"
+                                >
+                                  <X className="size-3" />
+                                </button>
+                              )}
+                              {jump && <JumpHintBadge label={jump} />}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate text-start text-sm font-medium text-sidebar-fg/90">
+                            {item.preview}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  </li>
-                );
-              })}
-
-              {/* Drag boundary: Pinned */}
-              <SidebarDragBoundary
-                label="Pinned"
-                visible={isDragging}
-                isDropTarget={dropTarget === 'pinned'}
-                onDragOver={allowDrop('pinned')}
-                onDrop={commitDrop('pinned')}
-              />
-
-              {/* Pinned runs (always 3-line cards at top, drag-reorderable) */}
-              {pinnedRuns.map((run) => (
-                <SidebarRunRow
-                  key={run.run_id}
-                  run={run}
-                  customTitle={customTitlesById[run.run_id]}
-                  worker={workerById.get(run.assigned_worker_id || run.worker_id || '') ?? null}
-                  variant="card"
-                  isActive={activeView === 'runs' && run.run_id === selectedRunId}
-                  isPinned
-                  isSettled={false}
-                  isWoke={isRunWoke(run)}
-                  isUnseen={isRunUnseen(run)}
-                  isRenaming={renamingRunId === run.run_id}
-                  renamingValue={renamingRunId === run.run_id ? renamingValue : ''}
-                  jumpLabel={showJumpHints ? jumpLabelByKey.get(`run:${run.run_id}`) ?? null : null}
-                  draggable={!statusMeta(run.status).isActive}
-                  isDragging={draggingRunId === run.run_id}
-                  isDropOver={dropTarget === `pinned:${run.run_id}`}
-                  nowMs={nowMs}
-                  onSelect={openRun}
-                  onTogglePin={handleTogglePin}
-                  onSettle={handleSettle}
-                  onUnsettle={handleUnsettle}
-                  onSnoozeQuick={(id) => handleSnooze(id, Date.now() + 60 * 60 * 1000)}
-                  onDismissWoke={handleDismissWoke}
-                  onStartRename={handleStartRename}
-                  onRenameChange={setRenamingValue}
-                  onCommitRename={handleCommitRename}
-                  onCancelRename={handleCancelRename}
-                  onContextMenu={openRunContextMenu}
-                  onDragStart={(e) => startDrag(run.run_id, e)}
-                  onDragOver={allowDrop(`pinned:${run.run_id}`)}
-                  onDragEnd={endDrag}
-                  onDrop={commitDrop(`pinned:${run.run_id}`)}
-                  onHoverStart={scheduleHover}
-                  onHoverEnd={scheduleHoverClose}
-                />
-              ))}
-
-              {/* Drag boundary: Active */}
-              <SidebarDragBoundary
-                label="Active"
-                visible={isDragging}
-                isDropTarget={dropTarget === 'active'}
-                onDragOver={allowDrop('active')}
-                onDrop={commitDrop('active')}
-              />
-
-              {isDragging && activeRuns.length === 0 && (
-                <SidebarSectionPlaceholder
-                  label="Active"
-                  isDropTarget={dropTarget === 'active'}
-                  onDragOver={allowDrop('active')}
-                  onDrop={commitDrop('active')}
-                />
-              )}
-
-              {/* Active / Recent runs: T3 Code default 3-line cards OR optional Project Folders */}
-              {repoFolders !== null ? (
-                repoFolders.map((folder) => {
-                  const isCollapsed = collapsedRepos.has(folder.repo);
-                  const showAll = expandedRepos.has(folder.repo);
-                  const visible = isCollapsed
-                    ? []
-                    : showAll
-                      ? folder.runs
-                      : folder.runs.slice(0, FOLDER_RUNS_LIMIT);
-                  const hidden = isCollapsed
-                    ? folder.runs
-                    : folder.runs.slice(visible.length);
-                  const sectionId = `repo-${folder.repo.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
-                  const showMore = !isCollapsed && hidden.length > 0;
-                  const showLess = !isCollapsed && showAll && folder.runs.length > FOLDER_RUNS_LIMIT;
-                  return (
-                    <div key={folder.repo} className="contents">
-                      <SidebarProjectFolderHeader
-                        repo={folder.repo}
-                        collapsed={isCollapsed}
-                        hiddenCount={hidden.length}
-                        hiddenDotClass={hidden.length > 0 ? resolveHiddenFolderDot(hidden) : null}
-                        sectionId={sectionId}
-                        onToggle={() => toggleSet(setCollapsedRepos, folder.repo)}
-                        onContextMenu={(event) => openFolderContextMenu(folder.repo, isCollapsed, event)}
-                        onNewRun={() => {
-                          onCloseMobile?.();
-                          if (onOpenNewRunForRepo) onOpenNewRunForRepo(folder.repo);
-                          else onOpenNewRun();
-                        }}
-                      />
-                      {!isCollapsed && folder.runs.length === 0 && (
-                        <li className="list-none py-1.5 ps-9 text-xs text-fg-faint">No runs yet</li>
-                      )}
-                      {visible.map((run) => (
-                        <SidebarRunRow
-                          key={run.run_id}
-                          run={run}
-                          customTitle={customTitlesById[run.run_id]}
-                          worker={workerById.get(run.assigned_worker_id || run.worker_id || '') ?? null}
-                          variant="folder"
-                          isActive={activeView === 'runs' && run.run_id === selectedRunId}
-                          isPinned={false}
-                          isSettled={false}
-                          isWoke={isRunWoke(run)}
-                          isUnseen={isRunUnseen(run)}
-                          isRenaming={renamingRunId === run.run_id}
-                          renamingValue={renamingRunId === run.run_id ? renamingValue : ''}
-                          jumpLabel={showJumpHints ? jumpLabelByKey.get(`run:${run.run_id}`) ?? null : null}
-                          draggable={!statusMeta(run.status).isActive}
-                          isDragging={draggingRunId === run.run_id}
-                          nowMs={nowMs}
-                          onSelect={openRun}
-                          onTogglePin={handleTogglePin}
-                          onSettle={handleSettle}
-                          onUnsettle={handleUnsettle}
-                          onSnoozeQuick={(id) => handleSnooze(id, Date.now() + 60 * 60 * 1000)}
-                          onDismissWoke={handleDismissWoke}
-                          onStartRename={handleStartRename}
-                          onRenameChange={setRenamingValue}
-                          onCommitRename={handleCommitRename}
-                          onCancelRename={handleCancelRename}
-                          onContextMenu={openRunContextMenu}
-                          onDragStart={(e) => startDrag(run.run_id, e)}
-                          onDragOver={allowDrop('active')}
-                          onDragEnd={endDrag}
-                          onDrop={commitDrop('active')}
-                          onHoverStart={scheduleHover}
-                          onHoverEnd={scheduleHoverClose}
-                        />
-                      ))}
-                      {(showMore || showLess) && (
-                        <li className="list-none">
-                          <button
-                            type="button"
-                            onClick={() => toggleSet(setExpandedRepos, folder.repo)}
-                            className={REVEAL_ROW_CLASS_NAME}
-                          >
-                            <ChevronDown
-                              aria-hidden="true"
-                              className={`size-4 shrink-0 ${showMore ? '' : 'rotate-180'}`}
-                            />
-                            {showMore ? `Show ${hidden.length} more` : 'Show less'}
-                          </button>
-                        </li>
-                      )}
-                    </div>
+                    </li>
                   );
-                })
-              ) : (
-                activeRuns.map((run) => (
+                })}
+
+                {/* Drag boundary: Pinned */}
+                <SidebarDragBoundary
+                  label="Pinned"
+                  visible={isDragging}
+                  isDropTarget={dropTarget === 'pinned'}
+                  onDragOver={allowDrop('pinned')}
+                  onDrop={commitDrop('pinned')}
+                />
+
+                {/* Pinned runs (always 3-line cards at top, drag-reorderable) */}
+                {pinnedRuns.map((run) => (
                   <SidebarRunRow
                     key={run.run_id}
                     run={run}
@@ -1433,15 +1760,22 @@ export function Sidebar({
                     worker={workerById.get(run.assigned_worker_id || run.worker_id || '') ?? null}
                     variant="card"
                     isActive={activeView === 'runs' && run.run_id === selectedRunId}
-                    isPinned={false}
+                    isPinned
                     isSettled={false}
                     isWoke={isRunWoke(run)}
                     isUnseen={isRunUnseen(run)}
                     isRenaming={renamingRunId === run.run_id}
                     renamingValue={renamingRunId === run.run_id ? renamingValue : ''}
                     jumpLabel={showJumpHints ? jumpLabelByKey.get(`run:${run.run_id}`) ?? null : null}
-                    draggable
+                    draggable={!statusMeta(run.status).isActive}
                     isDragging={draggingRunId === run.run_id}
+                    dropIndicator={
+                      dropTarget === `pinned:${run.run_id}:before`
+                        ? 'before'
+                        : dropTarget === `pinned:${run.run_id}:after`
+                          ? 'after'
+                          : null
+                    }
                     nowMs={nowMs}
                     onSelect={openRun}
                     onTogglePin={handleTogglePin}
@@ -1454,28 +1788,165 @@ export function Sidebar({
                     onCommitRename={handleCommitRename}
                     onCancelRename={handleCancelRename}
                     onContextMenu={openRunContextMenu}
+                    onKeyboardContextMenu={openRunContextMenuAt}
                     onDragStart={(e) => startDrag(run.run_id, e)}
-                    onDragOver={allowDrop('active')}
+                    onDragOver={allowRowDrop('pinned', run.run_id)}
                     onDragEnd={endDrag}
-                    onDrop={commitDrop('active')}
+                    onDrop={commitRowDrop('pinned', run.run_id)}
                     onHoverStart={scheduleHover}
                     onHoverEnd={scheduleHoverClose}
                   />
-                ))
-              )}
+                ))}
 
-              {/* Collapsible Working shelf (T3 Code AppSidebar.tsx lines 3999-4013) */}
-              {workingRuns.length > 0 && (
-                <>
-                  <CollapsibleSectionHeader
-                    className="mt-auto pt-1"
-                    expanded={workingExpanded}
-                    count={workingRuns.length}
-                    onToggle={() => setWorkingExpanded((prev) => !prev)}
-                  >
-                    Working
-                  </CollapsibleSectionHeader>
-                  {visibleWorkingRuns.map((run) => (
+                {/* Drag boundary: Active */}
+                <SidebarDragBoundary
+                  label="Active"
+                  visible={isDragging}
+                  isDropTarget={dropTarget === 'active'}
+                  onDragOver={allowDrop('active')}
+                  onDrop={commitDrop('active')}
+                />
+
+                {isDragging && activeRuns.length === 0 && (
+                  <SidebarSectionPlaceholder
+                    label="Active"
+                    isDropTarget={dropTarget === 'active'}
+                    onDragOver={allowDrop('active')}
+                    onDrop={commitDrop('active')}
+                  />
+                )}
+
+                {!hasNonSettledRows && (!repoFolders || repoFolders.length === 0) && settledRuns.length > 0 && (
+                  <li className="list-none">
+                    <EmptyState
+                      scopedRepos={selectedRepos}
+                      statusFilter={filters.status}
+                      hasSettledOnly
+                      onResetFilters={() => {
+                        handleSetSelectedRepos([]);
+                        setFilters({ ...filters, status: '' });
+                      }}
+                      onOpenNewRun={() => {
+                        onCloseMobile?.();
+                        onOpenNewRun();
+                      }}
+                    />
+                  </li>
+                )}
+
+                {/* Active / Recent runs: T3 Code default 3-line cards OR optional Project Folders */}
+                {repoFolders !== null ? (
+                  repoFolders.map((folder) => {
+                    const isCollapsed = collapsedRepos.has(folder.repo);
+                    const showAll = expandedRepos.has(folder.repo);
+                    let visible: RunSummary[];
+                    if (isCollapsed) {
+                      visible = routeSelectedRunId
+                        ? folder.runs.filter((run) => run.run_id === routeSelectedRunId)
+                        : [];
+                    } else if (showAll) {
+                      visible = folder.runs;
+                    } else {
+                      const base = folder.runs.slice(0, FOLDER_RUNS_LIMIT);
+                      const selected =
+                        routeSelectedRunId && !base.some((run) => run.run_id === routeSelectedRunId)
+                          ? folder.runs.find((run) => run.run_id === routeSelectedRunId)
+                          : undefined;
+                      visible = selected ? [...base, selected] : base;
+                    }
+                    const visibleIds = new Set(visible.map((run) => run.run_id));
+                    const hidden = folder.runs.filter((run) => !visibleIds.has(run.run_id));
+                    const sectionId = `repo-${folder.repo.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+                    const showMore = !isCollapsed && hidden.length > 0;
+                    const showLess = !isCollapsed && showAll && folder.runs.length > FOLDER_RUNS_LIMIT;
+                    return (
+                      <div key={folder.repo} id={sectionId} className="contents">
+                        <SidebarProjectFolderHeader
+                          repo={folder.repo}
+                          collapsed={isCollapsed}
+                          hiddenCount={hidden.length}
+                          hiddenDotClass={hidden.length > 0 ? resolveHiddenFolderDot(hidden) : null}
+                          sectionId={sectionId}
+                          onToggle={() => toggleSet(setCollapsedRepos, folder.repo)}
+                          onContextMenu={(event) => openFolderContextMenu(folder.repo, isCollapsed, event)}
+                          onKeyboardContextMenu={(coords) =>
+                            openFolderContextMenuAt(folder.repo, isCollapsed, coords)
+                          }
+                          onNewRun={() => {
+                            onCloseMobile?.();
+                            if (onOpenNewRunForRepo) onOpenNewRunForRepo(folder.repo);
+                            else onOpenNewRun();
+                          }}
+                        />
+                        {!isCollapsed && folder.runs.length === 0 && (
+                          <li className="list-none py-1.5 ps-9 text-xs text-fg-faint">No runs yet</li>
+                        )}
+                        {visible.map((run) => (
+                          <SidebarRunRow
+                            key={run.run_id}
+                            run={run}
+                            customTitle={customTitlesById[run.run_id]}
+                            worker={workerById.get(run.assigned_worker_id || run.worker_id || '') ?? null}
+                            variant="folder"
+                            isActive={activeView === 'runs' && run.run_id === selectedRunId}
+                            isPinned={false}
+                            isSettled={false}
+                            isWoke={isRunWoke(run)}
+                            isUnseen={isRunUnseen(run)}
+                            isRenaming={renamingRunId === run.run_id}
+                            renamingValue={renamingRunId === run.run_id ? renamingValue : ''}
+                            jumpLabel={showJumpHints ? jumpLabelByKey.get(`run:${run.run_id}`) ?? null : null}
+                            draggable={!statusMeta(run.status).isActive}
+                            isDragging={draggingRunId === run.run_id}
+                            dropIndicator={
+                              dropTarget === `active:${run.run_id}:before`
+                                ? 'before'
+                                : dropTarget === `active:${run.run_id}:after`
+                                  ? 'after'
+                                  : null
+                            }
+                            nowMs={nowMs}
+                            onSelect={openRun}
+                            onTogglePin={handleTogglePin}
+                            onSettle={handleSettle}
+                            onUnsettle={handleUnsettle}
+                            onSnoozeQuick={(id) => handleSnooze(id, Date.now() + 60 * 60 * 1000)}
+                            onDismissWoke={handleDismissWoke}
+                            onStartRename={handleStartRename}
+                            onRenameChange={setRenamingValue}
+                            onCommitRename={handleCommitRename}
+                            onCancelRename={handleCancelRename}
+                            onContextMenu={openRunContextMenu}
+                            onKeyboardContextMenu={openRunContextMenuAt}
+                            onDragStart={(e) => startDrag(run.run_id, e)}
+                            onDragOver={allowRowDrop('active', run.run_id)}
+                            onDragEnd={endDrag}
+                            onDrop={commitRowDrop('active', run.run_id)}
+                            onHoverStart={scheduleHover}
+                            onHoverEnd={scheduleHoverClose}
+                          />
+                        ))}
+                        {(showMore || showLess) && (
+                          <li className="list-none">
+                            <button
+                              type="button"
+                              data-sidebar-row="true"
+                              onClick={() => toggleSet(setExpandedRepos, folder.repo)}
+                              className={REVEAL_ROW_CLASS_NAME}
+                            >
+                              <ChevronDown
+                                aria-hidden="true"
+                                className={`size-4 shrink-0 ${showMore ? '' : 'rotate-180'}`}
+                              />
+                              {showMore ? `Show ${hidden.length} more` : 'Show less'}
+                            </button>
+                          </li>
+                        )}
+                      </div>
+                    );
+                  })
+                ) : (
+                  activeRuns.map((run) => (
                     <SidebarRunRow
                       key={run.run_id}
                       run={run}
@@ -1485,173 +1956,244 @@ export function Sidebar({
                       isActive={activeView === 'runs' && run.run_id === selectedRunId}
                       isPinned={false}
                       isSettled={false}
-                      isUnseen={false}
-                      isRenaming={renamingRunId === run.run_id}
-                      renamingValue={renamingRunId === run.run_id ? renamingValue : ''}
-                      jumpLabel={showJumpHints ? jumpLabelByKey.get(`run:${run.run_id}`) ?? null : null}
-                      nowMs={nowMs}
-                      onSelect={openRun}
-                      onTogglePin={handleTogglePin}
-                      onSettle={handleSettle}
-                      onUnsettle={handleUnsettle}
-                      onStartRename={handleStartRename}
-                      onRenameChange={setRenamingValue}
-                      onCommitRename={handleCommitRename}
-                      onCancelRename={handleCancelRename}
-                      onContextMenu={openRunContextMenu}
-                      onHoverStart={scheduleHover}
-                      onHoverEnd={scheduleHoverClose}
-                    />
-                  ))}
-                </>
-              )}
-
-              {/* Collapsible Snoozed shelf (T3 Code AppSidebar.tsx lines 4014-4028) */}
-              {snoozedRuns.length > 0 && (
-                <>
-                  <CollapsibleSectionHeader
-                    className={workingRuns.length === 0 ? 'mt-auto pt-1' : undefined}
-                    expanded={snoozedExpanded}
-                    count={snoozedRuns.length}
-                    onToggle={() => setSnoozedExpanded((prev) => !prev)}
-                  >
-                    Snoozed
-                  </CollapsibleSectionHeader>
-                  {visibleSnoozedRuns.map((run) => (
-                    <SidebarRunRow
-                      key={run.run_id}
-                      run={run}
-                      customTitle={customTitlesById[run.run_id]}
-                      worker={workerById.get(run.assigned_worker_id || run.worker_id || '') ?? null}
-                      variant="slim"
-                      isActive={activeView === 'runs' && run.run_id === selectedRunId}
-                      isPinned={false}
-                      isSettled={false}
-                      isSnoozed
-                      snoozeWakeLabel={formatSnoozeWakeLabel(snoozedUntilById[run.run_id] ?? nowMs, nowMs)}
-                      isUnseen={false}
-                      isRenaming={renamingRunId === run.run_id}
-                      renamingValue={renamingRunId === run.run_id ? renamingValue : ''}
-                      jumpLabel={showJumpHints ? jumpLabelByKey.get(`run:${run.run_id}`) ?? null : null}
-                      nowMs={nowMs}
-                      onSelect={openRun}
-                      onTogglePin={handleTogglePin}
-                      onSettle={handleSettle}
-                      onUnsettle={handleUnsettle}
-                      onWake={handleWake}
-                      onStartRename={handleStartRename}
-                      onRenameChange={setRenamingValue}
-                      onCommitRename={handleCommitRename}
-                      onCancelRename={handleCancelRename}
-                      onContextMenu={openRunContextMenu}
-                      onHoverStart={scheduleHover}
-                      onHoverEnd={scheduleHoverClose}
-                    />
-                  ))}
-                </>
-              )}
-
-              {/* Collapsible Settled shelf pinned to bottom via mt-auto (T3 Code SidebarSectionHeader) */}
-              {(settledRuns.length > 0 || isDragging) && (
-                <>
-                  <CollapsibleSectionHeader
-                    className={workingRuns.length + snoozedRuns.length === 0 ? 'mt-auto pt-1' : undefined}
-                    expanded={settledExpanded}
-                    count={settledRuns.length}
-                    dragging={isDragging}
-                    isDropTarget={dropTarget === 'settled'}
-                    onToggle={() => setSettledExpanded((prev) => !prev)}
-                    onDragOver={allowDrop('settled')}
-                    onDrop={commitDrop('settled')}
-                  >
-                    Settled
-                  </CollapsibleSectionHeader>
-
-                  {isDragging && settledRuns.length === 0 && (
-                    <SidebarSectionPlaceholder
-                      label="Settled"
-                      isDropTarget={dropTarget === 'settled'}
-                      onDragOver={allowDrop('settled')}
-                      onDrop={commitDrop('settled')}
-                    />
-                  )}
-
-                  {visibleSettledRuns.map((run) => (
-                    <SidebarRunRow
-                      key={run.run_id}
-                      run={run}
-                      customTitle={customTitlesById[run.run_id]}
-                      worker={workerById.get(run.assigned_worker_id || run.worker_id || '') ?? null}
-                      variant="slim"
-                      isActive={activeView === 'runs' && run.run_id === selectedRunId}
-                      isPinned={false}
-                      isSettled
-                      isUnseen={false}
+                      isWoke={isRunWoke(run)}
+                      isUnseen={isRunUnseen(run)}
                       isRenaming={renamingRunId === run.run_id}
                       renamingValue={renamingRunId === run.run_id ? renamingValue : ''}
                       jumpLabel={showJumpHints ? jumpLabelByKey.get(`run:${run.run_id}`) ?? null : null}
                       draggable
                       isDragging={draggingRunId === run.run_id}
+                      dropIndicator={
+                        dropTarget === `active:${run.run_id}:before`
+                          ? 'before'
+                          : dropTarget === `active:${run.run_id}:after`
+                            ? 'after'
+                            : null
+                      }
                       nowMs={nowMs}
                       onSelect={openRun}
                       onTogglePin={handleTogglePin}
                       onSettle={handleSettle}
                       onUnsettle={handleUnsettle}
+                      onSnoozeQuick={(id) => handleSnooze(id, Date.now() + 60 * 60 * 1000)}
+                      onDismissWoke={handleDismissWoke}
                       onStartRename={handleStartRename}
                       onRenameChange={setRenamingValue}
                       onCommitRename={handleCommitRename}
                       onCancelRename={handleCancelRename}
                       onContextMenu={openRunContextMenu}
+                      onKeyboardContextMenu={openRunContextMenuAt}
                       onDragStart={(e) => startDrag(run.run_id, e)}
-                      onDragOver={allowDrop('settled')}
+                      onDragOver={allowRowDrop('active', run.run_id)}
                       onDragEnd={endDrag}
-                      onDrop={commitDrop('settled')}
+                      onDrop={commitRowDrop('active', run.run_id)}
                       onHoverStart={scheduleHover}
                       onHoverEnd={scheduleHoverClose}
                     />
-                  ))}
+                  ))
+                )}
 
-                  {settledExpanded && hiddenSettledCount > 0 && (
-                    <li className="list-none">
-                      <button
-                        type="button"
-                        onClick={() => setSettledVisibleCount((n) => n + SETTLED_PAGE_SIZE)}
-                        className={REVEAL_ROW_CLASS_NAME}
-                      >
-                        <ChevronDown aria-hidden="true" className="size-4 shrink-0" />
-                        Show {Math.min(hiddenSettledCount, SETTLED_PAGE_SIZE)} more
-                      </button>
-                    </li>
-                  )}
-                </>
-              )}
-            </ul>
-          )}
-        </div>
-      </nav>
+                {/* Collapsible Working shelf (disabled in repo-folder mode so running runs stay in folders) */}
+                {workingShelfEnabled && workingRuns.length > 0 && (
+                  <>
+                    <CollapsibleSectionHeader
+                      className="mt-auto"
+                      expanded={workingExpanded}
+                      count={workingRuns.length}
+                      onToggle={() => setWorkingExpanded((prev) => !prev)}
+                    >
+                      Working
+                    </CollapsibleSectionHeader>
+                    {visibleWorkingRuns.map((run) => (
+                      <SidebarRunRow
+                        key={run.run_id}
+                        run={run}
+                        customTitle={customTitlesById[run.run_id]}
+                        worker={workerById.get(run.assigned_worker_id || run.worker_id || '') ?? null}
+                        variant="card"
+                        isActive={activeView === 'runs' && run.run_id === selectedRunId}
+                        isPinned={false}
+                        isSettled={false}
+                        isUnseen={false}
+                        isRenaming={renamingRunId === run.run_id}
+                        renamingValue={renamingRunId === run.run_id ? renamingValue : ''}
+                        jumpLabel={showJumpHints ? jumpLabelByKey.get(`run:${run.run_id}`) ?? null : null}
+                        nowMs={nowMs}
+                        onSelect={openRun}
+                        onTogglePin={handleTogglePin}
+                        onSettle={handleSettle}
+                        onUnsettle={handleUnsettle}
+                        onStartRename={handleStartRename}
+                        onRenameChange={setRenamingValue}
+                        onCommitRename={handleCommitRename}
+                        onCancelRename={handleCancelRename}
+                        onContextMenu={openRunContextMenu}
+                        onKeyboardContextMenu={openRunContextMenuAt}
+                        onHoverStart={scheduleHover}
+                        onHoverEnd={scheduleHoverClose}
+                      />
+                    ))}
+                  </>
+                )}
 
-      <SidebarChromeFooter
-        activeView={activeView}
-        onlineWorkers={onlineWorkers}
-        recurringBlocks={recurringBlocks}
-        sseStatus={sseStatus}
-        connectionError={connectionError}
-        authRequired={authRequired}
-        undoNotice={undoNotice}
-        onUndo={onUndo}
-        onBackFromUtility={() => {
-          onCloseMobile?.();
-          if (onBackFromUtility) onBackFromUtility();
-          else onChangeView('runs');
-        }}
-        onChangeView={navigateView}
-        onOpenSettings={() => {
-          onCloseMobile?.();
-          onOpenSettings();
-        }}
-      />
-    </div>
-  );
+                {/* Collapsible Snoozed shelf (draggable to wake/pin/settle) */}
+                {snoozedRuns.length > 0 && (
+                  <>
+                    <CollapsibleSectionHeader
+                      className={!workingShelfEnabled || workingRuns.length === 0 ? 'mt-auto' : undefined}
+                      expanded={snoozedExpanded}
+                      count={snoozedRuns.length}
+                      onToggle={() => setSnoozedExpanded((prev) => !prev)}
+                    >
+                      Snoozed
+                    </CollapsibleSectionHeader>
+                    {visibleSnoozedRuns.map((run) => (
+                      <SidebarRunRow
+                        key={run.run_id}
+                        run={run}
+                        customTitle={customTitlesById[run.run_id]}
+                        worker={workerById.get(run.assigned_worker_id || run.worker_id || '') ?? null}
+                        variant="slim"
+                        isActive={activeView === 'runs' && run.run_id === selectedRunId}
+                        isPinned={false}
+                        isSettled={false}
+                        isSnoozed
+                        snoozeWakeLabel={formatSnoozeWakeLabel(snoozedUntilById[run.run_id] ?? nowMs, nowMs)}
+                        isUnseen={false}
+                        isRenaming={renamingRunId === run.run_id}
+                        renamingValue={renamingRunId === run.run_id ? renamingValue : ''}
+                        jumpLabel={showJumpHints ? jumpLabelByKey.get(`run:${run.run_id}`) ?? null : null}
+                        draggable
+                        isDragging={draggingRunId === run.run_id}
+                        nowMs={nowMs}
+                        onSelect={openRun}
+                        onTogglePin={handleTogglePin}
+                        onSettle={handleSettle}
+                        onUnsettle={handleUnsettle}
+                        onWake={handleWake}
+                        onStartRename={handleStartRename}
+                        onRenameChange={setRenamingValue}
+                        onCommitRename={handleCommitRename}
+                        onCancelRename={handleCancelRename}
+                        onContextMenu={openRunContextMenu}
+                        onKeyboardContextMenu={openRunContextMenuAt}
+                        onDragStart={(e) => startDrag(run.run_id, e)}
+                        onDragEnd={endDrag}
+                        onHoverStart={scheduleHover}
+                        onHoverEnd={scheduleHoverClose}
+                      />
+                    ))}
+                  </>
+                )}
+
+                {/* Collapsible Settled shelf pinned to bottom via mt-auto (T3 Code SidebarSectionHeader) */}
+                {(settledRuns.length > 0 || isDragging) && (
+                  <>
+                    <CollapsibleSectionHeader
+                      className={
+                        (!workingShelfEnabled || workingRuns.length === 0) && snoozedRuns.length === 0
+                          ? 'mt-auto'
+                          : undefined
+                      }
+                      expanded={settledExpanded}
+                      count={settledRuns.length}
+                      dragging={isDragging}
+                      isDropTarget={dropTarget === 'settled'}
+                      onToggle={() => setSettledExpanded((prev) => !prev)}
+                      onDragOver={allowDrop('settled')}
+                      onDrop={commitDrop('settled')}
+                    >
+                      Settled
+                    </CollapsibleSectionHeader>
+
+                    {isDragging && settledRuns.length === 0 && (
+                      <SidebarSectionPlaceholder
+                        label="Settled"
+                        isDropTarget={dropTarget === 'settled'}
+                        onDragOver={allowDrop('settled')}
+                        onDrop={commitDrop('settled')}
+                      />
+                    )}
+
+                    {visibleSettledRuns.map((run) => (
+                      <SidebarRunRow
+                        key={run.run_id}
+                        run={run}
+                        customTitle={customTitlesById[run.run_id]}
+                        worker={workerById.get(run.assigned_worker_id || run.worker_id || '') ?? null}
+                        variant="slim"
+                        isActive={activeView === 'runs' && run.run_id === selectedRunId}
+                        isPinned={false}
+                        isSettled
+                        isUnseen={false}
+                        isRenaming={renamingRunId === run.run_id}
+                        renamingValue={renamingRunId === run.run_id ? renamingValue : ''}
+                        jumpLabel={showJumpHints ? jumpLabelByKey.get(`run:${run.run_id}`) ?? null : null}
+                        draggable
+                        isDragging={draggingRunId === run.run_id}
+                        nowMs={nowMs}
+                        onSelect={openRun}
+                        onTogglePin={handleTogglePin}
+                        onSettle={handleSettle}
+                        onUnsettle={handleUnsettle}
+                        onStartRename={handleStartRename}
+                        onRenameChange={setRenamingValue}
+                        onCommitRename={handleCommitRename}
+                        onCancelRename={handleCancelRename}
+                        onContextMenu={openRunContextMenu}
+                        onKeyboardContextMenu={openRunContextMenuAt}
+                        onDragStart={(e) => startDrag(run.run_id, e)}
+                        onDragOver={allowDrop('settled')}
+                        onDragEnd={endDrag}
+                        onDrop={commitDrop('settled')}
+                        onHoverStart={scheduleHover}
+                        onHoverEnd={scheduleHoverClose}
+                      />
+                    ))}
+
+                    {settledExpanded && hiddenSettledCount > 0 && (
+                      <li className="list-none">
+                        <button
+                          type="button"
+                          data-sidebar-row="true"
+                          onClick={() => setSettledVisibleCount((n) => n + SETTLED_PAGE_SIZE)}
+                          className={REVEAL_ROW_CLASS_NAME}
+                        >
+                          <ChevronDown aria-hidden="true" className="size-4 shrink-0" />
+                          Show {Math.min(hiddenSettledCount, SETTLED_PAGE_SIZE)} more
+                        </button>
+                      </li>
+                    )}
+                  </>
+                )}
+              </ul>
+            )}
+          </div>
+        </nav>
+
+        <SidebarChromeFooter
+          activeView={activeView}
+          onlineWorkers={onlineWorkers}
+          recurringBlocks={recurringBlocks}
+          sseStatus={sseStatus}
+          connectionError={connectionError}
+          authRequired={authRequired}
+          undoNotice={undoNotice}
+          onUndo={onUndo}
+          onBackFromUtility={() => {
+            onCloseMobile?.();
+            if (onBackFromUtility) onBackFromUtility();
+            else onChangeView('runs');
+          }}
+          onChangeView={navigateView}
+          onOpenSettings={() => {
+            onCloseMobile?.();
+            onOpenSettings();
+          }}
+        />
+      </div>
+    );
+  }
 
   return (
     <>
@@ -1664,7 +2206,7 @@ export function Sidebar({
         onExpand={onExpand ?? onToggleCollapse}
         className="hidden h-full shrink-0 flex-col overflow-hidden bg-sidebar text-sidebar-fg transition-[width] duration-200 ease-out md:flex"
       >
-        <div className="h-full w-[var(--pane-width)]">{sidebarBody}</div>
+        <div className="h-full w-[var(--pane-width)]">{renderSidebarBody(false)}</div>
         {hoveredRun && !collapsed && !contextMenu && (
           <RunHoverCard
             run={hoveredRun.run}
@@ -1682,24 +2224,112 @@ export function Sidebar({
       </ResizablePane>
 
       {/* Mobile off-canvas slide-over sheet (< md, mirrors T3 Code SheetPopup sidebar) */}
-      {mobileOpen && (
-        <div className="fixed inset-0 z-40 flex md:hidden" data-testid="sidebar-mobile-sheet">
+      {(mobileOpen || mobileRendered) && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Factory navigation"
+          data-testid="sidebar-mobile-sheet"
+          className="fixed inset-0 z-40 flex md:hidden"
+        >
           <div
             aria-hidden="true"
             onClick={onCloseMobile}
-            className="animate-fade-in fixed inset-0 bg-[var(--bg-overlay)] backdrop-blur-[2px]"
+            className={`fixed inset-0 bg-[var(--bg-overlay)] backdrop-blur-[2px] transition-opacity duration-200 ease-out ${
+              mobileEntered ? 'opacity-100' : 'opacity-0'
+            }`}
           />
           <aside
             aria-label="Factory navigation"
-            className="relative z-10 flex h-full w-[min(18rem,85vw)] flex-col overflow-hidden border-r border-sidebar-border bg-sidebar shadow-2xl"
+            className={`relative z-10 flex h-full w-[min(18rem,calc(100vw-0.75rem))] flex-col overflow-hidden border-r border-sidebar-border bg-sidebar shadow-2xl transition-transform duration-200 ease-[var(--ease-drawer,cubic-bezier(0.32,0.72,0,1))] ${
+              mobileEntered ? 'translate-x-0' : '-translate-x-full'
+            }`}
           >
-            {sidebarBody}
+            {renderSidebarBody(true)}
           </aside>
         </div>
       )}
 
-      {/* Right-click context menu for runs, drafts, and folders */}
+      {/* Right-click / Shift+F10 context menu for runs, drafts, and folders */}
       <SidebarContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
+
+      {/* Custom snooze duration prompt */}
+      {customSnoozeRunId && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Custom snooze duration"
+          className="fixed inset-0 z-[160] flex items-center justify-center p-4"
+        >
+          <div
+            aria-hidden="true"
+            onClick={() => setCustomSnoozeRunId(null)}
+            className="fixed inset-0 bg-[var(--bg-overlay)] backdrop-blur-[2px]"
+          />
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (!parsedCustomSnoozeMs) return;
+              const targetId = customSnoozeRunId;
+              setCustomSnoozeRunId(null);
+              handleSnooze(targetId, Date.now() + parsedCustomSnoozeMs);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                setCustomSnoozeRunId(null);
+              }
+            }}
+            className="animate-pop-in dropdown-glass relative z-10 flex w-full max-w-xs flex-col gap-3 rounded-xl p-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm font-medium text-fg">Custom snooze</span>
+              <button
+                type="button"
+                aria-label="Close custom snooze"
+                onClick={() => setCustomSnoozeRunId(null)}
+                className="grid size-6 place-items-center rounded-md text-sidebar-muted hover:bg-sidebar-row-hover hover:text-fg"
+              >
+                <X className="size-3.5" />
+              </button>
+            </div>
+            <label className="flex flex-col gap-1 text-xs text-sidebar-muted">
+              <span>Duration (e.g. 30m, 2h, 1d)</span>
+              <input
+                type="text"
+                autoFocus
+                value={customSnoozeInput}
+                onChange={(event) => setCustomSnoozeInput(event.target.value)}
+                placeholder="2h"
+                className="h-8 rounded-md border border-sidebar-border bg-input px-2.5 text-sm text-fg outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+              />
+            </label>
+            <div className="flex items-center justify-between gap-2 text-[11px] text-sidebar-muted">
+              <span>
+                {parsedCustomSnoozeMs
+                  ? `Wakes ${formatSnoozeMenuTime(Date.now() + parsedCustomSnoozeMs, Date.now())}`
+                  : 'Enter a valid duration'}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setCustomSnoozeRunId(null)}
+                  className="h-7 rounded-md px-2.5 text-xs text-sidebar-muted hover:bg-sidebar-row-hover hover:text-fg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!parsedCustomSnoozeMs}
+                  className="h-7 rounded-md bg-accent px-2.5 text-xs font-medium text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-40"
+                >
+                  Snooze
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
     </>
   );
 }
@@ -1707,25 +2337,30 @@ export function Sidebar({
 function EmptyState({
   scopedRepos,
   statusFilter,
+  hasSettledOnly = false,
   onResetFilters,
   onOpenNewRun,
 }: {
   readonly scopedRepos: readonly string[];
   readonly statusFilter: string;
+  readonly hasSettledOnly?: boolean;
   readonly onResetFilters: () => void;
   readonly onOpenNewRun: () => void;
 }) {
   const hasFilter = scopedRepos.length > 0 || Boolean(statusFilter);
+  const noun = hasSettledOnly ? 'active runs' : 'runs';
   return (
     <div className="flex flex-col items-center gap-2 px-2 py-6 text-center text-xs text-sidebar-muted/75">
       <span>
         {scopedRepos.length > 1
-          ? 'No runs in these repositories'
+          ? `No ${noun} in these repositories`
           : scopedRepos.length === 1
-            ? `No runs in ${scopedRepos[0]}`
+            ? `No ${noun} in ${scopedRepos[0]}`
             : statusFilter
               ? 'No matching runs'
-              : 'No runs yet'}
+              : hasSettledOnly
+                ? 'No active runs'
+                : 'No runs yet'}
       </span>
       {hasFilter ? (
         <button
