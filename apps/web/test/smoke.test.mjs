@@ -2140,3 +2140,140 @@ test('Milestone 2B live provider models API, ModelEffortPicker priority + dynami
     assert.doesNotMatch(src, /\b(innerHTML|outerHTML|document\.write|eval)\b/, `${relPath} must not use unsafe DOM/eval APIs`);
   }
 });
+
+test('Remote vs Local ChatGPT OAuth buttons, numbered 3-step remote paste UX, and worker-preparing polling state', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { FactoryProvider } = await vite.ssrLoadModule('/src/store/FactoryContext.tsx');
+  const {
+    ProvidersSettingsSection,
+    isLocalCoordinatorUrl,
+  } = await vite.ssrLoadModule('/src/components/settings/ProvidersSettingsSection.tsx');
+
+  // 1. Local vs remote Coordinator URL detection (explicit URL, SSR fallback, and window.location).
+  assert.equal(isLocalCoordinatorUrl('http://localhost:8787'), true);
+  assert.equal(isLocalCoordinatorUrl('http://127.0.0.1:8787'), true);
+  assert.equal(isLocalCoordinatorUrl('http://[::1]:8787'), true);
+  assert.equal(isLocalCoordinatorUrl('https://localhost:8443'), true);
+  assert.equal(isLocalCoordinatorUrl('https://217.142.184.97.sslip.io'), false);
+  assert.equal(isLocalCoordinatorUrl('https://factory.example.com'), false);
+  assert.equal(isLocalCoordinatorUrl('http://localhost.evil.example.com'), false);
+  assert.equal(isLocalCoordinatorUrl(''), true);
+  assert.equal(isLocalCoordinatorUrl(undefined), true);
+
+  globalThis.window = {
+    location: { hostname: '217.142.184.97.sslip.io', origin: 'https://217.142.184.97.sslip.io' },
+  };
+  try {
+    assert.equal(isLocalCoordinatorUrl(''), false);
+    assert.equal(isLocalCoordinatorUrl('http://127.0.0.1:8787'), true);
+
+    // Same-origin remote console switches ChatGPT primary button to Device Code + secondary Browser sign-in (paste URL).
+    const sameOriginRemoteHtml = renderToStaticMarkup(createElement(
+      FactoryProvider,
+      null,
+      createElement(ProvidersSettingsSection),
+    ));
+    assert.match(sameOriginRemoteHtml, /data-oauth-method="oauth_device_code"[^>]*>.*?Sign in with ChatGPT/);
+    assert.match(sameOriginRemoteHtml, /data-oauth-method="oauth_pkce"[^>]*>.*?Browser sign-in \(paste URL\)/);
+    assert.doesNotMatch(sameOriginRemoteHtml, />Device code</);
+
+    globalThis.window.location = { hostname: 'localhost', origin: 'http://localhost:8787' };
+    assert.equal(isLocalCoordinatorUrl(''), true);
+    globalThis.window.location = { hostname: '[::1]', origin: 'http://[::1]:8787' };
+    assert.equal(isLocalCoordinatorUrl(''), true);
+  } finally {
+    delete globalThis.window;
+  }
+
+  // 2. Explicit remote Coordinator baseUrl (e.g. Desktop app) vs explicit local Coordinator baseUrl.
+  const remoteBaseHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    { baseUrl: 'https://217.142.184.97.sslip.io' },
+    createElement(ProvidersSettingsSection),
+  ));
+  assert.match(remoteBaseHtml, /data-oauth-method="oauth_device_code"[^>]*>.*?Sign in with ChatGPT/);
+  assert.match(remoteBaseHtml, /data-oauth-method="oauth_pkce"[^>]*>.*?Browser sign-in \(paste URL\)/);
+  assert.doesNotMatch(remoteBaseHtml, />Device code</);
+
+  const localBaseHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    { baseUrl: 'http://127.0.0.1:8787' },
+    createElement(ProvidersSettingsSection),
+  ));
+  assert.match(localBaseHtml, /data-oauth-method="oauth_pkce"[^>]*>.*?Sign in with ChatGPT/);
+  assert.match(localBaseHtml, /data-oauth-method="oauth_device_code"[^>]*>.*?Device code/);
+  assert.doesNotMatch(localBaseHtml, /Browser sign-in \(paste URL\)/);
+
+  // 3. Worker-preparing state (pending_browser with auth_url: null) + numbered 3-step remote Codex paste UX.
+  const activeUxHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    { baseUrl: 'https://217.142.184.97.sslip.io' },
+    createElement(ProvidersSettingsSection, {
+      initialActiveFlows: {
+        codex: {
+          flow_id: 'flow_codex_remote_paste',
+          provider: 'codex',
+          method: 'oauth_pkce',
+          status: 'pending_code_paste',
+          auth_url: 'https://auth.openai.com/oauth/authorize?client_id=oaiapp_test',
+          instructions: 'Sign in in your browser and paste the redirected URL.',
+          expires_at: 1_796_700_900,
+        },
+        claude: {
+          flow_id: 'flow_claude_worker_prep',
+          provider: 'claude',
+          method: 'oauth_code_paste',
+          status: 'pending_browser',
+          auth_url: null,
+          instructions: 'Starting sign-in via a connected worker…',
+          expires_at: 1_796_700_900,
+        },
+      },
+    }),
+  ));
+
+  // Worker-preparing spinner state for Claude while auth_url is null.
+  assert.match(activeUxHtml, /data-testid="provider-auth-flow-claude"[^>]*data-flow-status="pending_browser"/);
+  assert.match(activeUxHtml, /data-testid="oauth-worker-preparing"/);
+  assert.match(activeUxHtml, /Preparing sign-in link via connected worker…/);
+
+  // Numbered 3-step remote Codex paste callout + Open browser link.
+  assert.match(activeUxHtml, /data-testid="provider-auth-flow-codex"[^>]*data-flow-status="pending_code_paste"/);
+  assert.match(activeUxHtml, /data-testid="oauth-open-browser-link"[^>]*href="https:\/\/auth\.openai\.com\/oauth\/authorize\?client_id=oaiapp_test"/);
+  assert.match(activeUxHtml, /data-testid="oauth-paste-steps"/);
+  assert.match(activeUxHtml, />1\.<[\s\S]*?Sign in in the opened ChatGPT tab/);
+  assert.match(activeUxHtml, />2\.<[\s\S]*?http:\/\/127\.0\.0\.1:\.\.\.\/auth\/callback\?\.\.\.[\s\S]*?Unable to connect[\s\S]*?expected on a remote Coordinator/);
+  assert.match(activeUxHtml, />3\.<[\s\S]*?Paste that full URL below and click Complete sign-in/);
+
+  // 4. Once worker reports auth_url and transitions to pending_code_paste, spinner disappears and Open browser appears.
+  const workerReadyHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    { baseUrl: 'https://217.142.184.97.sslip.io' },
+    createElement(ProvidersSettingsSection, {
+      initialActiveFlows: {
+        claude: {
+          flow_id: 'flow_claude_worker_prep',
+          provider: 'claude',
+          method: 'oauth_code_paste',
+          status: 'pending_code_paste',
+          auth_url: 'https://claude.ai/oauth/authorize?state=worker123',
+          expires_at: 1_796_700_900,
+        },
+      },
+    }),
+  ));
+  assert.doesNotMatch(workerReadyHtml, /data-testid="oauth-worker-preparing"/);
+  assert.match(workerReadyHtml, /data-testid="oauth-open-browser-link"[^>]*href="https:\/\/claude\.ai\/oauth\/authorize\?state=worker123"/);
+  assert.match(workerReadyHtml, /data-testid="oauth-paste-steps"/);
+
+  // 5. Security check: zero forbidden DOM/eval APIs in updated OAuth UI files.
+  for (const relPath of [
+    'src/components/settings/ProvidersSettingsSection.tsx',
+    'src/api/client.ts',
+  ]) {
+    const src = readFileSync(new URL(`../${relPath}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /\b(innerHTML|outerHTML|document\.write|eval)\b/, `${relPath} must not use unsafe DOM/eval APIs`);
+  }
+});

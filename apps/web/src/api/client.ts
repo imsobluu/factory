@@ -109,6 +109,7 @@ export function createFactoryClient({ baseUrl = '', token }: FactoryClientOption
   }
 
   return {
+    baseUrl: base,
     health: (signal?: AbortSignal) => json<Health>('/health', { signal }),
     triggerUpdate: (signal?: AbortSignal) =>
       json<{ ok: boolean; triggered: boolean; throttled?: boolean }>('/system/update', { method: 'POST', signal }),

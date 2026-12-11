@@ -123,7 +123,44 @@ export function safeOAuthUrl(raw: unknown): string | null {
   }
 }
 
-function browserCallbackBaseUrl(): string | undefined {
+function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase();
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '[::1]' || lower === '::1';
+}
+
+/**
+ * Determine whether the UI is communicating with a local loopback Coordinator
+ * (`localhost`, `127.0.0.1`, or `[::1]`) vs a remote Coordinator.
+ * Defaults to `true` during SSR when `coordinatorBaseUrl` is unset for deterministic rendering.
+ */
+export function isLocalCoordinatorUrl(coordinatorBaseUrl?: string | null): boolean {
+  const trimmed = coordinatorBaseUrl?.trim() ?? '';
+  if (trimmed) {
+    try {
+      const parsed = new URL(trimmed);
+      return isLoopbackHost(parsed.hostname);
+    } catch {
+      return false;
+    }
+  }
+  if (typeof window === 'undefined') return true;
+  const host = window.location?.hostname;
+  if (!host) return true;
+  return isLoopbackHost(host);
+}
+
+function browserCallbackBaseUrl(coordinatorBaseUrl?: string | null): string | undefined {
+  const trimmed = coordinatorBaseUrl?.trim() ?? '';
+  if (trimmed) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+    } catch {
+      // Fall through to window.location.origin.
+    }
+  }
   if (typeof window === 'undefined') return undefined;
   const origin = window.location?.origin;
   if (typeof origin !== 'string' || !/^https?:\/\//i.test(origin)) return undefined;
@@ -274,6 +311,7 @@ export function ProvidersSettingsSection({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [rowNotices, setRowNotices] = useState<Record<string, RowNotice>>({});
+  const isLocalCoordinator = isLocalCoordinatorUrl(client?.baseUrl);
 
   useEffect(() => {
     if (!client) return;
@@ -358,7 +396,7 @@ export function ProvidersSettingsSection({
     setCardSuccess((prev) => ({ ...prev, [meta.id]: undefined }));
     if (openDrawer === meta.id) setOpenDrawer(null);
 
-    const callbackBase = method === 'oauth_pkce' ? browserCallbackBaseUrl() : undefined;
+    const callbackBase = method === 'oauth_pkce' ? browserCallbackBaseUrl(client.baseUrl) : undefined;
     const payload: StartProviderAuthRequest = {
       provider: meta.id,
       method,
@@ -501,8 +539,18 @@ export function ProvidersSettingsSection({
         const activeFlowEntry = activeFlows[meta.id];
         const successBanner = cardSuccess[meta.id];
         const errorBanner = cardError[meta.id];
-        const startingPrimary = startingFlowKey === `${meta.id}:${meta.defaultOAuthMethod}`;
-        const startingDevice = startingFlowKey === `${meta.id}:oauth_device_code`;
+        const primaryOAuthMethod: ProviderAuthMethod =
+          meta.id === 'codex' && !isLocalCoordinator ? 'oauth_device_code' : meta.defaultOAuthMethod;
+        const secondaryOAuthMethod: ProviderAuthMethod | null = meta.supportsDeviceCode
+          ? isLocalCoordinator
+            ? 'oauth_device_code'
+            : 'oauth_pkce'
+          : null;
+        const secondaryLabel =
+          secondaryOAuthMethod === 'oauth_pkce' ? 'Browser sign-in (paste URL)' : 'Device code';
+        const startingPrimary = startingFlowKey === `${meta.id}:${primaryOAuthMethod}`;
+        const startingSecondary =
+          secondaryOAuthMethod !== null && startingFlowKey === `${meta.id}:${secondaryOAuthMethod}`;
         const isStartingAny = Boolean(startingFlowKey);
 
         return (
@@ -535,8 +583,9 @@ export function ProvidersSettingsSection({
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
+                  data-oauth-method={primaryOAuthMethod}
                   disabled={isStartingAny}
-                  onClick={() => void handleStartOAuth(meta, meta.defaultOAuthMethod)}
+                  onClick={() => void handleStartOAuth(meta, primaryOAuthMethod)}
                   className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-accent px-3 text-xs font-medium text-accent-fg transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {startingPrimary ? (
@@ -547,19 +596,22 @@ export function ProvidersSettingsSection({
                   {startingPrimary ? 'Starting…' : meta.signInLabel}
                 </button>
 
-                {meta.supportsDeviceCode && (
+                {secondaryOAuthMethod !== null && (
                   <button
                     type="button"
+                    data-oauth-method={secondaryOAuthMethod}
                     disabled={isStartingAny}
-                    onClick={() => void handleStartOAuth(meta, 'oauth_device_code')}
+                    onClick={() => void handleStartOAuth(meta, secondaryOAuthMethod)}
                     className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-sidebar-border bg-input px-2.5 text-xs font-medium text-fg-secondary transition-colors hover:border-line hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-45"
                   >
-                    {startingDevice ? (
+                    {startingSecondary ? (
                       <RotateCw size={12} aria-hidden="true" className="animate-spin [animation-duration:700ms]" />
+                    ) : secondaryOAuthMethod === 'oauth_pkce' ? (
+                      <ExternalLink size={12} aria-hidden="true" />
                     ) : (
                       <Smartphone size={12} aria-hidden="true" />
                     )}
-                    {startingDevice ? 'Starting…' : 'Device code'}
+                    {startingSecondary ? 'Starting…' : secondaryLabel}
                   </button>
                 )}
 
@@ -712,7 +764,7 @@ export function ProvidersSettingsSection({
                               <button
                                 type="button"
                                 disabled={isStartingAny || isDeleting}
-                                onClick={() => void handleStartOAuth(meta, meta.defaultOAuthMethod, inst)}
+                                onClick={() => void handleStartOAuth(meta, primaryOAuthMethod, inst)}
                                 className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                                   needsReconnect
                                     ? inst.status === 'error'
@@ -818,6 +870,10 @@ export function ProviderAuthFlowPanel({
   onCancel,
 }: ProviderAuthFlowPanelProps) {
   const inputId = useId();
+  const pasteInputRef = useRef<HTMLInputElement | null>(null);
+  const lastFocusedFlowKeyRef = useRef<string | null>(null);
+  const sawPendingWithoutUrlRef = useRef<Set<string>>(new Set());
+  const autoOpenedFlowUrlRef = useRef<Set<string>>(new Set());
   const [codeOrUrl, setCodeOrUrl] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -825,17 +881,47 @@ export function ProviderAuthFlowPanel({
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const flowStatus = formatAuthFlowStatus(flow.status);
+  const safeAuthHref = safeOAuthUrl(flow.auth_url);
+  const safeVerificationHref = safeOAuthUrl(flow.verification_uri) ?? safeAuthHref;
+  const isPreparingWorkerLink = flow.status === 'pending_browser' && !safeAuthHref;
   const isPollingStatus = flow.status === 'pending_browser' || flow.status === 'pending_device_code';
   const showPasteInput = flow.status === 'pending_code_paste' || flow.status === 'pending_browser';
   const pollIntervalSec =
     typeof flow.poll_interval_sec === 'number' && Number.isFinite(flow.poll_interval_sec) && flow.poll_interval_sec > 0
       ? Math.max(1, Math.round(flow.poll_interval_sec))
       : 3;
-
-  const safeAuthHref = safeOAuthUrl(flow.auth_url);
-  const safeVerificationHref = safeOAuthUrl(flow.verification_uri) ?? safeAuthHref;
+  const pollIntervalMs = isPreparingWorkerLink ? 1500 : pollIntervalSec * 1000;
 
   useEffect(() => () => clearTimeout(copyTimerRef.current), []);
+
+  useEffect(() => {
+    if (flow.status !== 'pending_code_paste') return;
+    const focusKey = `${flow.flow_id}:${flow.status}`;
+    if (lastFocusedFlowKeyRef.current === focusKey) return;
+    lastFocusedFlowKeyRef.current = focusKey;
+    pasteInputRef.current?.focus();
+  }, [flow.flow_id, flow.status]);
+
+  useEffect(() => {
+    if (!safeAuthHref) {
+      if (flow.status === 'pending_browser') {
+        sawPendingWithoutUrlRef.current.add(flow.flow_id);
+      }
+      return;
+    }
+    if (
+      (flow.status === 'pending_browser' || flow.status === 'pending_code_paste') &&
+      sawPendingWithoutUrlRef.current.has(flow.flow_id)
+    ) {
+      const openKey = `${flow.flow_id}:${safeAuthHref}`;
+      if (!autoOpenedFlowUrlRef.current.has(openKey)) {
+        autoOpenedFlowUrlRef.current.add(openKey);
+        if (typeof window !== 'undefined' && typeof window.open === 'function') {
+          window.open(safeAuthHref, '_blank', 'noopener,noreferrer');
+        }
+      }
+    }
+  }, [flow.flow_id, flow.status, safeAuthHref]);
 
   useEffect(() => {
     if (!client || !isPollingStatus) return;
@@ -860,13 +946,13 @@ export function ProviderAuthFlowPanel({
         });
     };
 
-    const timer = setInterval(tick, pollIntervalSec * 1000);
+    const timer = setInterval(tick, pollIntervalMs);
     return () => {
       active = false;
       clearInterval(timer);
       inFlight?.abort();
     };
-  }, [client, flow.flow_id, isPollingStatus, pollIntervalSec, onFlowUpdate]);
+  }, [client, flow.flow_id, isPollingStatus, pollIntervalMs, onFlowUpdate]);
 
   async function handleCompleteSubmit(event: FormEvent) {
     event.preventDefault();
@@ -986,10 +1072,22 @@ export function ProviderAuthFlowPanel({
         </div>
       )}
 
-      {(flow.status === 'pending_browser' || flow.status === 'pending_code_paste') && (
+      {isPreparingWorkerLink && (
+        <div
+          data-testid="oauth-worker-preparing"
+          role="status"
+          className="flex items-center gap-2 rounded-lg border border-sidebar-border bg-surface px-3 py-2 text-xs text-fg-secondary"
+        >
+          <RotateCw size={12} aria-hidden="true" className="shrink-0 animate-spin [animation-duration:900ms]" />
+          <span>Preparing sign-in link via connected worker…</span>
+        </div>
+      )}
+
+      {(flow.status === 'pending_browser' || flow.status === 'pending_code_paste') && !isPreparingWorkerLink && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           {safeAuthHref && (
             <a
+              data-testid="oauth-open-browser-link"
               href={safeAuthHref}
               target="_blank"
               rel="noopener noreferrer"
@@ -1007,6 +1105,69 @@ export function ProviderAuthFlowPanel({
         </div>
       )}
 
+      {flow.status === 'pending_code_paste' && (
+        <div
+          data-testid="oauth-paste-steps"
+          className="rounded-lg border border-[var(--status-queued-border)] bg-[var(--status-queued-bg)] px-3.5 py-2.5 text-xs text-fg-secondary"
+        >
+          <p className="mb-1.5 font-medium text-fg">Complete sign-in in 3 steps</p>
+          <ol className="space-y-1 text-[11.5px] leading-relaxed">
+            {meta.id === 'codex' ? (
+              <>
+                <li className="flex items-start gap-2">
+                  <span className="metric shrink-0 font-semibold text-queued">1.</span>
+                  <span>Sign in in the opened ChatGPT tab</span>
+                </li>
+                <li className="flex items-start gap-2">
+                  <span className="metric shrink-0 font-semibold text-queued">2.</span>
+                  <span>
+                    Copy the{' '}
+                    <code className="metric rounded bg-surface px-1 py-0.5 text-[11px] text-fg">
+                      http://127.0.0.1:.../auth/callback?...
+                    </code>{' '}
+                    URL from your browser&apos;s address bar (seeing &ldquo;Unable to connect&rdquo; is expected on a remote Coordinator)
+                  </span>
+                </li>
+                <li className="flex items-start gap-2">
+                  <span className="metric shrink-0 font-semibold text-queued">3.</span>
+                  <span>Paste that full URL below and click Complete sign-in</span>
+                </li>
+              </>
+            ) : meta.id === 'claude' ? (
+              <>
+                <li className="flex items-start gap-2">
+                  <span className="metric shrink-0 font-semibold text-queued">1.</span>
+                  <span>Sign in in the opened Claude tab and authorize Factory</span>
+                </li>
+                <li className="flex items-start gap-2">
+                  <span className="metric shrink-0 font-semibold text-queued">2.</span>
+                  <span>Copy the one-time authorization code shown on claude.ai</span>
+                </li>
+                <li className="flex items-start gap-2">
+                  <span className="metric shrink-0 font-semibold text-queued">3.</span>
+                  <span>Paste that code below and click Complete sign-in</span>
+                </li>
+              </>
+            ) : (
+              <>
+                <li className="flex items-start gap-2">
+                  <span className="metric shrink-0 font-semibold text-queued">1.</span>
+                  <span>Sign in with Google in the opened browser tab</span>
+                </li>
+                <li className="flex items-start gap-2">
+                  <span className="metric shrink-0 font-semibold text-queued">2.</span>
+                  <span>Copy the authorization code or redirected callback URL from your browser&apos;s address bar</span>
+                </li>
+                <li className="flex items-start gap-2">
+                  <span className="metric shrink-0 font-semibold text-queued">3.</span>
+                  <span>Paste it below and click Complete sign-in</span>
+                </li>
+              </>
+            )}
+          </ol>
+        </div>
+      )}
+
       {showPasteInput && (
         <form onSubmit={(event) => void handleCompleteSubmit(event)} className="space-y-2 border-t border-sidebar-border/70 pt-3">
           <label htmlFor={inputId} className="block text-xs font-medium text-fg-secondary">
@@ -1020,6 +1181,7 @@ export function ProviderAuthFlowPanel({
           </label>
           <div className="flex flex-wrap gap-2">
             <input
+              ref={pasteInputRef}
               id={inputId}
               type="text"
               value={codeOrUrl}
