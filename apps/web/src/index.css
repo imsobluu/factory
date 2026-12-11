@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant light (&:where([data-theme="light"], [data-theme="light"] *));
 
 /* ──────────────────────────────────────────────────────────────────────────
  * Factory design tokens — quiet, dark-first workspace (T3 Code style).
@@ -11,13 +12,31 @@
 
   /* Surfaces — adapted from pingdotgg/t3code (MIT) dark theme */
   --bg-canvas: #000000;
-  --bg-sidebar: color-mix(in srgb, #0a0a0a 97%, #ffffff);
+  --bg-sidebar: #000000;
   --bg-surface: color-mix(in srgb, #0a0a0a 97%, #ffffff);
   --bg-elevated: #141414;
   --bg-hover: rgba(255, 255, 255, 0.04);
   --bg-active: rgba(255, 255, 255, 0.06);
   --bg-input: rgba(255, 255, 255, 0.03);
   --bg-overlay: rgba(0, 0, 0, 0.72);
+
+  /* T3 Code sidebar hierarchy ([data-app-sidebar] dark) */
+  --sidebar-fg: #f1f3f7;
+  --sidebar-muted: #a3a3a3;
+  --sidebar-icon-color: color-mix(in srgb, var(--sidebar-muted) 85%, var(--bg-sidebar));
+  --sidebar-row-hover: color-mix(in srgb, var(--sidebar-fg) 8%, transparent);
+  --sidebar-row-active: color-mix(in srgb, var(--sidebar-fg) 11%, transparent);
+  --sidebar-row-selected: color-mix(in srgb, var(--sidebar-fg) 7%, transparent);
+  --sidebar-border: rgb(255 255 255 / 8%);
+  --secondary-label: #a3a3a3;
+  --control-radius: 0.5rem;
+  --sidebar-content-inset: 0.5rem;
+  --sidebar-row-content-inset: 0.625rem;
+  --sidebar-control-gap: 0.5rem;
+  /* Center the 1rem toggle glyph on the sidebar's 1.5rem icon column (Search and footer). */
+  --workspace-controls-left-inset: calc(var(--sidebar-content-inset) + 0.5rem - (1.75rem - 1rem) / 2);
+  --workspace-controls-left: var(--workspace-controls-left-inset);
+  --workspace-titlebar-content-left: calc(var(--workspace-controls-left) + 1.75rem + 0.5rem);
 
   /* Hairlines */
   --border-subtle: rgba(255, 255, 255, 0.06);
@@ -68,6 +87,13 @@
   --shadow-pop: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 14px 32px -12px rgba(0, 0, 0, 0.8),
     0 4px 12px -4px rgba(0, 0, 0, 0.6);
 
+  /* T3 Code floating composer card (ComposerSurface.tsx dark) */
+  --composer-surface: #0e0e10;
+  --composer-outline: rgb(255 255 255 / 8%);
+  --composer-highlight: rgb(255 255 255 / 4%);
+  --shadow-composer: none;
+  --chat-content-max-width: 46rem;
+
   /* Scrollbar (T3 Code dark) */
   --scrollbar-track-color: rgb(255 255 255 / 24%);
   --scrollbar-thumb: rgb(255 255 255 / 36%);
@@ -86,6 +112,16 @@
   --bg-active: rgb(0 0 0 / 6.5%);
   --bg-input: rgb(0 0 0 / 2.5%);
   --bg-overlay: rgb(0 0 0 / 28%);
+
+  /* T3 Code sidebar hierarchy ([data-app-sidebar] light) */
+  --sidebar-fg: #18181b;
+  --sidebar-muted: #71717a;
+  --sidebar-icon-color: color-mix(in srgb, var(--sidebar-muted) 85%, var(--bg-sidebar));
+  --sidebar-row-hover: rgb(0 0 0 / 3.5%);
+  --sidebar-row-active: #ffffff;
+  --sidebar-row-selected: #ffffff;
+  --sidebar-border: #e4e4e7;
+  --secondary-label: #71717a;
 
   --border-subtle: rgb(0 0 0 / 7%);
   --border-default: #e4e4e7;
@@ -126,6 +162,12 @@
 
   --shadow-pop: 0 20px 50px rgba(0, 0, 0, 0.14), 0 0 0 1px rgba(0, 0, 0, 0.08);
 
+  /* T3 Code floating composer card (ComposerSurface.tsx light) */
+  --composer-surface: #ffffff;
+  --composer-outline: rgb(0 0 0 / 8%);
+  --composer-highlight: transparent;
+  --shadow-composer: 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px -12px rgba(0, 0, 0, 0.09);
+
   --scrollbar-track-color: rgb(217 217 217);
   --scrollbar-thumb: rgb(217 217 217);
   --scrollbar-thumb-hover: rgb(191 191 191);
@@ -134,6 +176,13 @@
 @theme inline {
   --color-canvas: var(--bg-canvas);
   --color-sidebar: var(--bg-sidebar);
+  --color-sidebar-fg: var(--sidebar-fg);
+  --color-sidebar-muted: var(--sidebar-muted);
+  --color-sidebar-row-hover: var(--sidebar-row-hover);
+  --color-sidebar-row-active: var(--sidebar-row-active);
+  --color-sidebar-row-selected: var(--sidebar-row-selected);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-secondary-label: var(--secondary-label);
   --color-surface: var(--bg-surface);
   --color-elevated: var(--bg-elevated);
   --color-hover: var(--bg-hover);
@@ -354,6 +403,29 @@
 @utility surface-glass {
   background: color-mix(in srgb, var(--bg-surface) 90%, transparent);
   backdrop-filter: blur(16px) saturate(1.08);
+}
+
+@utility dropdown-glass {
+  background: color-mix(in srgb, var(--bg-surface) 84%, transparent);
+  backdrop-filter: blur(16px) saturate(1.08);
+  border: 1px solid var(--sidebar-border);
+}
+
+@utility sidebar-scroll-fade {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 0.75rem,
+    #000 calc(100% - 0.75rem),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 0.75rem,
+    #000 calc(100% - 0.75rem),
+    transparent 100%
+  );
 }
 
 @utility no-scrollbar {

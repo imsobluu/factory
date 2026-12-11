@@ -34,7 +34,7 @@ export interface ConfigCatalog {
   etag: string | null;
 }
 
-export type ActiveView = 'runs' | 'issues' | 'fleet' | 'compaction' | 'usage' | 'config';
+export type ActiveView = 'runs' | 'new-run' | 'issues' | 'fleet' | 'compaction' | 'usage' | 'config' | 'settings';
 
 export interface EditableConfig extends ConfigCatalog {
   writable: boolean;
