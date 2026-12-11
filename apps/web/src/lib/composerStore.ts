@@ -111,11 +111,25 @@ export function removePromptStashEntry(
   return next;
 }
 
-export function stashSnippet(entry: Pick<PromptStashEntry, 'prompt' | 'issue'>, maxChars = 84): string {
+const SNIPPET_MAX_CHARS = 90;
+const snippetGraphemes =
+  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
+export function stashSnippet(
+  entry: Pick<PromptStashEntry, 'prompt' | 'issue'>,
+  maxChars = SNIPPET_MAX_CHARS,
+): string {
   const singleLine = entry.prompt.trim().replace(/\s+/g, ' ');
   if (singleLine) {
     if (singleLine.length <= maxChars) return singleLine;
-    return `${singleLine.slice(0, maxChars - 1).trimEnd()}…`;
+    const segmentedEnd = snippetGraphemes?.segment(singleLine).containing(maxChars)?.index;
+    const end =
+      segmentedEnd !== undefined && segmentedEnd > 0
+        ? segmentedEnd
+        : Math.max(1, maxChars - 1);
+    return `${singleLine.slice(0, end).trimEnd()}…`;
   }
   const issue = entry.issue.trim().replace(/^#/, '');
   return issue ? `Issue #${issue}` : 'Stashed prompt';

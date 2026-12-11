@@ -198,6 +198,9 @@ export function openDraftForRepo(
       options?.blueprint !== undefined ||
       options?.riskTier !== undefined ||
       options?.builder !== undefined ||
+      options?.model !== undefined ||
+      options?.effort !== undefined ||
+      options?.baseBranch !== undefined ||
       options?.draftPr !== undefined ||
       options?.tags !== undefined,
   );
@@ -303,7 +306,7 @@ export function retargetDraftRepo(
   return openDraftForRepo({ ...state, draftsById: remaining }, nextRepo);
 }
 
-/** Update a draft in place and sync sticky composer preferences when builder/blueprint/draftPr change. */
+/** Update a draft in place and sync sticky composer preferences only when sticky fields change. */
 export function updateDraft(
   state: DraftStoreState,
   draftId: string,
@@ -313,13 +316,22 @@ export function updateDraft(
   if (!existing) return state;
   const next = updater(existing);
   const stamped: RunDraft = { ...next, updatedAt: Date.now() };
-  const sticky: StickyComposerPrefs = {
-    builder: stamped.builder,
-    model: stamped.model,
-    effort: stamped.effort,
-    blueprint: stamped.blueprint,
-    draftPr: stamped.draftPr,
-  };
+  const builderChanged = stamped.builder !== existing.builder;
+  const modelChanged = stamped.model !== existing.model;
+  const effortChanged = stamped.effort !== existing.effort;
+  const blueprintChanged = stamped.blueprint !== existing.blueprint;
+  const draftPrChanged = stamped.draftPr !== existing.draftPr;
+  const stickyChanged =
+    builderChanged || modelChanged || effortChanged || blueprintChanged || draftPrChanged;
+  const sticky: StickyComposerPrefs = stickyChanged
+    ? {
+        builder: builderChanged ? stamped.builder : state.sticky.builder,
+        model: builderChanged || modelChanged ? stamped.model : state.sticky.model,
+        effort: effortChanged ? stamped.effort : state.sticky.effort,
+        blueprint: blueprintChanged ? stamped.blueprint : state.sticky.blueprint,
+        draftPr: draftPrChanged ? stamped.draftPr : state.sticky.draftPr,
+      }
+    : state.sticky;
   return {
     ...state,
     sticky,

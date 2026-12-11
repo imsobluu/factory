@@ -49,9 +49,11 @@ import type {
 } from '../types/factory';
 import {
   ComposerCommandMenu,
+  COMPOSER_COMMAND_LISTBOX_ID,
   buildMentionItems,
   buildSlashCommandItems,
   detectComposerTrigger,
+  getComposerCommandOptionId,
 } from './composer/ComposerCommandMenu';
 import type { ComposerCommandItem } from './composer/ComposerCommandMenu';
 import { ComposerStashBadge, ComposerStashMenu } from './composer/ComposerStash';
@@ -191,11 +193,35 @@ function workerRoutingTags(worker: Worker): string[] {
   return out;
 }
 
+function removeTriggerToken(
+  text: string,
+  start: number,
+  end: number,
+): { readonly text: string; readonly caret: number } {
+  const before = text.slice(0, start);
+  const after = text.slice(end);
+  if (/(?:^|\n)[ \t]*$/.test(before)) {
+    const trimmedAfter = after.replace(/^[ \t]+/, '');
+    return { text: `${before}${trimmedAfter}`, caret: before.length };
+  }
+  if (/[ \t]+$/.test(before) && /^[ \t]+/.test(after)) {
+    const trimmedBefore = before.replace(/[ \t]+$/, '');
+    const trimmedAfter = after.replace(/^[ \t]+/, '');
+    return { text: `${trimmedBefore} ${trimmedAfter}`, caret: trimmedBefore.length + 1 };
+  }
+  if (!after || /^\n/.test(after)) {
+    const trimmedBefore = before.replace(/[ \t]+$/, '');
+    return { text: `${trimmedBefore}${after}`, caret: trimmedBefore.length };
+  }
+  return { text: `${before}${after}`, caret: before.length };
+}
+
 export function NewRunComposer({
   draft,
   onChangeDraft,
   onSelectRepo,
   onEnqueued,
+  onDiscard,
 }: NewRunComposerProps) {
   const { status, config, runs, workers, filters, plan, enqueue } = useFactory();
 
@@ -276,7 +302,9 @@ export function NewRunComposer({
 
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [repoSearch, setRepoSearch] = useState('');
+  const [repoHighlightedIndex, setRepoHighlightedIndex] = useState(0);
   const [branchInput, setBranchInput] = useState('');
+  const [branchHighlightedIndex, setBranchHighlightedIndex] = useState(0);
   const [previewBlueprint, setPreviewBlueprint] = useState<BlueprintKind | null>(null);
   const [preview, setPreview] = useState<PlanResponse | null>(null);
   const [error, setError] = useState('');
@@ -295,10 +323,32 @@ export function NewRunComposer({
   const [stashMenuOpen, setStashMenuOpen] = useState(false);
 
   const stackRef = useRef<HTMLDivElement | null>(null);
+  const composerShellRef = useRef<HTMLDivElement | null>(null);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
   const repoSearchRef = useRef<HTMLInputElement | null>(null);
+  const repoListRef = useRef<HTMLDivElement | null>(null);
   const branchInputRef = useRef<HTMLInputElement | null>(null);
+  const branchListRef = useRef<HTMLDivElement | null>(null);
+  const blueprintGroupRef = useRef<HTMLDivElement | null>(null);
   const transitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  function toggleMenu(menu: Exclude<OpenMenu, null>) {
+    setStashMenuOpen(false);
+    setOpenMenu((prev) => (prev === menu ? null : menu));
+  }
+
+  function openMenuOnly(menu: OpenMenu) {
+    if (menu) setStashMenuOpen(false);
+    setOpenMenu(menu);
+  }
+
+  function toggleStashMenu() {
+    setStashMenuOpen((prev) => {
+      const next = !prev;
+      if (next) setOpenMenu(null);
+      return next;
+    });
+  }
 
   // Cleanup any pending submit transition timer on unmount.
   useEffect(() => {
@@ -320,19 +370,32 @@ export function NewRunComposer({
     el.style.height = `${Math.min(Math.max(el.scrollHeight, 52), 240)}px`;
   }, [draft.task]);
 
-  // Focus search input when repo or branch popover opens.
+  // Focus search input or active option when repo, branch, or blueprint popover opens.
   useEffect(() => {
     if (openMenu === 'repo') {
+      const initialIdx = repoNames.indexOf(repo);
+      setRepoHighlightedIndex(initialIdx >= 0 ? initialIdx : 0);
       const timer = setTimeout(() => repoSearchRef.current?.focus(), 10);
       return () => clearTimeout(timer);
     }
     if (openMenu === 'branch') {
       setBranchInput(draft.baseBranch ?? '');
+      const initialIdx = branchSuggestions.indexOf(activeBranchDisplay);
+      setBranchHighlightedIndex(initialIdx >= 0 ? initialIdx : 0);
       const timer = setTimeout(() => branchInputRef.current?.focus(), 10);
       return () => clearTimeout(timer);
     }
+    if (openMenu === 'blueprint') {
+      const timer = setTimeout(() => {
+        const selected = blueprintGroupRef.current?.querySelector<HTMLButtonElement>(
+          '[aria-checked="true"]',
+        );
+        selected?.focus();
+      }, 10);
+      return () => clearTimeout(timer);
+    }
     return undefined;
-  }, [openMenu, draft.baseBranch]);
+  }, [openMenu]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Dismiss any open popover or stash menu on outside click or Escape.
   useEffect(() => {
@@ -344,7 +407,7 @@ export function NewRunComposer({
       setStashMenuOpen(false);
     }
     function onKeyDown(event: globalThis.KeyboardEvent) {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !event.defaultPrevented) {
         event.stopPropagation();
         setOpenMenu(null);
         setStashMenuOpen(false);
@@ -365,11 +428,49 @@ export function NewRunComposer({
     return repoNames.filter((name) => name.toLowerCase().includes(q));
   }, [repoNames, repoSearch]);
 
+  const safeRepoHighlightedIndex =
+    filteredRepoNames.length > 0 ? Math.min(repoHighlightedIndex, filteredRepoNames.length - 1) : -1;
+
   const filteredBranches = useMemo(() => {
     const q = branchInput.trim().toLowerCase();
     if (!q) return branchSuggestions;
     return branchSuggestions.filter((b) => b.toLowerCase().includes(q));
   }, [branchInput, branchSuggestions]);
+
+  const branchMenuItems = useMemo(() => {
+    const items: Array<{ readonly kind: 'branch' | 'custom'; readonly value: string; readonly isDefault: boolean }> =
+      filteredBranches.map((branch) => ({
+        kind: 'branch',
+        value: branch,
+        isDefault: branch === repoDefaults?.default_branch,
+      }));
+    const trimmed = branchInput.trim();
+    if (trimmed && !branchSuggestions.includes(trimmed)) {
+      items.push({
+        kind: 'custom',
+        value: trimmed,
+        isDefault: trimmed === repoDefaults?.default_branch,
+      });
+    }
+    return items;
+  }, [branchInput, branchSuggestions, filteredBranches, repoDefaults?.default_branch]);
+
+  const safeBranchHighlightedIndex =
+    branchMenuItems.length > 0 ? Math.min(branchHighlightedIndex, branchMenuItems.length - 1) : -1;
+
+  useEffect(() => {
+    if (openMenu !== 'repo' || safeRepoHighlightedIndex < 0) return;
+    repoListRef.current
+      ?.querySelector<HTMLElement>('[data-highlighted="true"]')
+      ?.scrollIntoView({ block: 'nearest' });
+  }, [openMenu, safeRepoHighlightedIndex]);
+
+  useEffect(() => {
+    if (openMenu !== 'branch' || safeBranchHighlightedIndex < 0) return;
+    branchListRef.current
+      ?.querySelector<HTMLElement>('[data-highlighted="true"]')
+      ?.scrollIntoView({ block: 'nearest' });
+  }, [openMenu, safeBranchHighlightedIndex]);
 
   // Detect active `/` or `@` trigger at caret.
   const activeTrigger = useMemo(() => {
@@ -397,6 +498,26 @@ export function NewRunComposer({
   // Clamp highlight index whenever command items change.
   const safeCommandIndex =
     commandItems.length > 0 ? Math.min(commandMenuIndex, commandItems.length - 1) : 0;
+
+  const commandMenuOpen = Boolean(activeTrigger && commandItems.length > 0);
+  const activeCommandOptionId = commandMenuOpen
+    ? getComposerCommandOptionId(commandItems[safeCommandIndex].id)
+    : undefined;
+
+  // Dismiss slash/mention menu on outside pointerdown.
+  useEffect(() => {
+    if (!commandMenuOpen || !activeTrigger) return;
+    const triggerKey = `${activeTrigger.kind}:${activeTrigger.start}:${activeTrigger.query}`;
+    function onPointerDown(event: PointerEvent) {
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (target === promptRef.current) return;
+      if (target.closest('[data-testid="composer-command-menu"]')) return;
+      setCommandMenuDismissedAt(triggerKey);
+    }
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return () => window.removeEventListener('pointerdown', onPointerDown, true);
+  }, [activeTrigger, commandMenuOpen]);
 
   const activeBlueprintMeta = BLUEPRINT_BY_KIND[draft.blueprint];
   const shownBlueprintMeta = BLUEPRINT_BY_KIND[previewBlueprint ?? draft.blueprint];
@@ -430,7 +551,7 @@ export function NewRunComposer({
     onChangeDraft((prev) => ({
       ...prev,
       task: entry.prompt,
-      issue: entry.issue || prev.issue,
+      issue: entry.issue,
     }));
     historyCursorRef.current = null;
     setStashMenuOpen(false);
@@ -451,6 +572,34 @@ export function NewRunComposer({
     if (next.length === 0) setStashMenuOpen(false);
   }
 
+  function selectRepoName(name: string) {
+    if (onSelectRepo) {
+      onSelectRepo(name);
+    } else {
+      onChangeDraft((prev) => ({
+        ...prev,
+        repo: name,
+        riskTier: undefined,
+        baseBranch: undefined,
+        tags: undefined,
+      }));
+    }
+    clearFeedback();
+    setOpenMenu(null);
+    promptRef.current?.focus();
+  }
+
+  function selectBranchValue(branch: string, isDefault: boolean) {
+    const trimmed = branch.trim();
+    onChangeDraft((prev) => ({
+      ...prev,
+      baseBranch: !trimmed || isDefault || trimmed === repoDefaults?.default_branch ? undefined : trimmed,
+    }));
+    clearFeedback();
+    setOpenMenu(null);
+    promptRef.current?.focus();
+  }
+
   function selectWorkerTarget(worker: Worker | null) {
     const baseTags = repoDefaults?.required_tags ?? [];
     const stripped = baseTags.filter((tag) => !tag.startsWith('os:') && !tag.startsWith('arch:'));
@@ -468,7 +617,9 @@ export function NewRunComposer({
     if (!activeTrigger) return;
     const before = draft.task.slice(0, activeTrigger.start);
     const after = draft.task.slice(activeTrigger.end);
-    const strippedTask = `${before}${after}`.replace(/^\s+/, '');
+    const removed = removeTriggerToken(draft.task, activeTrigger.start, activeTrigger.end);
+    const strippedTask = removed.text;
+    let nextCaret = removed.caret;
 
     const { action } = item;
     if (action.type === 'blueprint') {
@@ -481,6 +632,7 @@ export function NewRunComposer({
       onChangeDraft((prev) => ({ ...prev, task: strippedTask, riskTier: action.riskTier }));
     } else if (action.type === 'clear') {
       onChangeDraft((prev) => ({ ...prev, task: '' }));
+      nextCaret = 0;
     } else if (action.type === 'stash') {
       const cleaned = strippedTask.trim();
       if (cleaned || draft.issue.trim()) {
@@ -488,6 +640,7 @@ export function NewRunComposer({
         setStashEntries(res.entries);
       }
       onChangeDraft((prev) => ({ ...prev, task: '', issue: '' }));
+      nextCaret = 0;
     } else if (action.type === 'plan') {
       onChangeDraft((prev) => ({ ...prev, task: strippedTask }));
       window.requestAnimationFrame(() => void submit('plan', strippedTask));
@@ -511,23 +664,28 @@ export function NewRunComposer({
       const insertion = action.run.issue
         ? `#${action.run.issue}`
         : `run ${action.run.run_id}`;
-      const nextText = `${before}${insertion} ${after.trimStart()}`;
-      const nextCaret = before.length + insertion.length + 1;
+      const afterClean = after.replace(/^[ \t]+/, '');
+      const prefix = before.length > 0 && !/\s$/.test(before) ? `${before} ` : before;
+      const nextText = afterClean ? `${prefix}${insertion} ${afterClean}` : `${prefix}${insertion} `;
+      nextCaret = prefix.length + insertion.length + 1;
       onChangeDraft((prev) => ({
         ...prev,
         task: nextText,
         ...(action.run.issue && !prev.issue ? { issue: String(action.run.issue) } : {}),
       }));
-      window.requestAnimationFrame(() => {
-        promptRef.current?.setSelectionRange(nextCaret, nextCaret);
-        setCaretIndex(nextCaret);
-      });
     }
 
     setCommandMenuIndex(0);
     setCommandMenuDismissedAt(null);
     clearFeedback();
-    promptRef.current?.focus();
+    window.requestAnimationFrame(() => {
+      const el = promptRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+        setCaretIndex(nextCaret);
+      }
+    });
   }
 
   async function submit(action: 'plan' | 'enqueue', taskOverride?: string) {
@@ -538,7 +696,7 @@ export function NewRunComposer({
     const issue = draft.issue.trim().replace(/^#/, '');
     if (!repo) {
       setError('Choose a repository for this run.');
-      setOpenMenu('repo');
+      openMenuOnly('repo');
       return;
     }
     if (!task && !issue) {
@@ -606,7 +764,14 @@ export function NewRunComposer({
     if (event.nativeEvent.isComposing) return;
 
     // ⌥S / Alt+S stashes the current prompt into the stash queue.
-    if (event.altKey && !event.metaKey && !event.ctrlKey && event.key.toLowerCase() === 's') {
+    // Check event.code === 'KeyS' so macOS Option+S (which emits 'ß') works reliably.
+    if (
+      event.altKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      (event.code === 'KeyS' || (!event.code && event.key.toLowerCase() === 's'))
+    ) {
       if (hasSendableContent) {
         event.preventDefault();
         stashCurrentPrompt();
@@ -699,8 +864,8 @@ export function NewRunComposer({
       }
     }
 
-    // Submit on Enter (without Shift) or Cmd/Ctrl+Enter, matching T3 Code's composer.
-    if (event.key === 'Enter' && (!event.shiftKey || event.metaKey || event.ctrlKey)) {
+    // Submit on Enter (without Shift/Alt) or Cmd/Ctrl+Enter, matching T3 Code's composer.
+    if (event.key === 'Enter' && !event.altKey && (!event.shiftKey || event.metaKey || event.ctrlKey)) {
       event.preventDefault();
       if (hasSendableContent && !busy && !transitioningOut) {
         void submit('enqueue');
@@ -714,6 +879,12 @@ export function NewRunComposer({
   const customTagsChanged =
     draft.tags !== undefined &&
     draft.tags.trim() !== (repoDefaults?.required_tags.join(', ') ?? '').trim();
+  const sendTooltip =
+    busy === 'enqueue'
+      ? 'Enqueuing run…'
+      : hasSendableContent
+        ? 'Enqueue run (Enter)'
+        : 'Describe a task or attach an issue to enqueue';
 
   return (
     <div
@@ -744,7 +915,7 @@ export function NewRunComposer({
                 aria-expanded={openMenu === 'repo'}
                 onClick={() => {
                   setRepoSearch('');
-                  setOpenMenu((prev) => (prev === 'repo' ? null : 'repo'));
+                  toggleMenu('repo');
                 }}
                 className="inline-flex max-w-[18rem] cursor-pointer items-baseline truncate border-b border-dotted border-fg-muted/45 font-medium text-fg transition-colors hover:border-fg-muted/85 focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
               >
@@ -763,7 +934,38 @@ export function NewRunComposer({
                       ref={repoSearchRef}
                       type="search"
                       value={repoSearch}
-                      onChange={(event) => setRepoSearch(event.target.value)}
+                      onChange={(event) => {
+                        setRepoSearch(event.target.value);
+                        setRepoHighlightedIndex(0);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.nativeEvent.isComposing) return;
+                        if (event.key === 'ArrowDown') {
+                          if (filteredRepoNames.length === 0) return;
+                          event.preventDefault();
+                          event.stopPropagation();
+                          setRepoHighlightedIndex((prev) => (prev + 1) % filteredRepoNames.length);
+                          return;
+                        }
+                        if (event.key === 'ArrowUp') {
+                          if (filteredRepoNames.length === 0) return;
+                          event.preventDefault();
+                          event.stopPropagation();
+                          setRepoHighlightedIndex(
+                            (prev) => (prev - 1 + filteredRepoNames.length) % filteredRepoNames.length,
+                          );
+                          return;
+                        }
+                        if (event.key === 'Enter') {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          const chosen =
+                            safeRepoHighlightedIndex >= 0
+                              ? filteredRepoNames[safeRepoHighlightedIndex]
+                              : undefined;
+                          if (chosen) selectRepoName(chosen);
+                        }
+                      }}
                       placeholder="Search repositories..."
                       aria-label="Search repositories"
                       spellCheck={false}
@@ -771,14 +973,15 @@ export function NewRunComposer({
                       className="min-w-0 flex-1 bg-transparent text-xs text-fg outline-none placeholder:text-sidebar-muted [&::-webkit-search-cancel-button]:hidden"
                     />
                   </div>
-                  <div className="max-h-60 overflow-y-auto p-1">
+                  <div ref={repoListRef} className="max-h-60 overflow-y-auto p-1">
                     {filteredRepoNames.length === 0 ? (
                       <p className="px-2 py-4 text-center text-xs text-sidebar-muted">
                         No matching repositories.
                       </p>
                     ) : (
-                      filteredRepoNames.map((name) => {
+                      filteredRepoNames.map((name, index) => {
                         const selected = name === repo;
+                        const highlighted = index === safeRepoHighlightedIndex;
                         const entry = status?.repos.find((item) => item.name === name);
                         return (
                           <button
@@ -786,26 +989,17 @@ export function NewRunComposer({
                             type="button"
                             role="menuitemradio"
                             aria-checked={selected}
-                            onClick={() => {
-                              if (onSelectRepo) {
-                                onSelectRepo(name);
-                              } else {
-                                onChangeDraft((prev) => ({
-                                  ...prev,
-                                  repo: name,
-                                  riskTier: undefined,
-                                  baseBranch: undefined,
-                                  tags: undefined,
-                                }));
-                              }
-                              clearFeedback();
-                              setOpenMenu(null);
-                              promptRef.current?.focus();
+                            data-highlighted={highlighted ? 'true' : undefined}
+                            onMouseMove={() => {
+                              if (repoHighlightedIndex !== index) setRepoHighlightedIndex(index);
                             }}
+                            onClick={() => selectRepoName(name)}
                             className={`flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-md px-2 text-left text-sm transition-colors ${
-                              selected
-                                ? 'bg-sidebar-row-active text-fg'
-                                : 'text-fg hover:bg-sidebar-row-hover'
+                              highlighted
+                                ? 'bg-active text-fg ring-1 ring-inset ring-line-subtle'
+                                : selected
+                                  ? 'bg-active/70 text-fg'
+                                  : 'text-fg hover:bg-hover'
                             }`}
                           >
                             <ProjectMonogram name={name} className="size-4 shrink-0" />
@@ -882,28 +1076,10 @@ export function NewRunComposer({
           </section>
         )}
 
-        {/* Prompt Stash shoulder badge & dropdown menu (T3 Code ComposerStashBadge / ComposerStashMenu) */}
-        <ComposerStashBadge
-          count={stashEntries.length}
-          menuOpen={stashMenuOpen}
-          onToggleMenu={() => setStashMenuOpen((prev) => !prev)}
-        />
-        {stashMenuOpen && (
-          <ComposerStashMenu
-            entries={stashEntries}
-            onRestore={restoreStashEntry}
-            onDelete={deleteStashEntry}
-            onClose={() => setStashMenuOpen(false)}
-          />
-        )}
-
-        {/* ComposerSurface.Shell + Host (exact T3 Code rounded-2xl floating card) */}
-        <form
+        {/* ComposerSurface.Shell + Host (exact T3 Code rounded-2xl floating card; non-form prevents accidental Enter submits from popovers) */}
+        <div
+          ref={composerShellRef}
           data-slot="composer-shell"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void submit('enqueue');
-          }}
           className="relative isolate w-full"
         >
           {/* Floating / slash commands and @ mentions menu */}
@@ -916,6 +1092,24 @@ export function NewRunComposer({
               onSelect={applyCommandItem}
             />
           )}
+
+          {/* Floating Prompt Stash overlay above composer card (never shifts layout vertically) */}
+          {stashMenuOpen && (
+            <ComposerStashMenu
+              entries={stashEntries}
+              composerContainerRef={composerShellRef}
+              onRestore={restoreStashEntry}
+              onDelete={deleteStashEntry}
+              onClose={() => setStashMenuOpen(false)}
+            />
+          )}
+
+          {/* Docked Prompt Stash right shoulder tab */}
+          <ComposerStashBadge
+            count={stashEntries.length}
+            menuOpen={stashMenuOpen}
+            onToggleMenu={toggleStashMenu}
+          />
 
           <div
             data-slot="composer-host"
@@ -970,6 +1164,10 @@ export function NewRunComposer({
                   name="task"
                   value={draft.task}
                   disabled={Boolean(busy) || transitioningOut}
+                  aria-autocomplete="list"
+                  aria-expanded={commandMenuOpen || undefined}
+                  aria-controls={commandMenuOpen ? COMPOSER_COMMAND_LISTBOX_ID : undefined}
+                  aria-activedescendant={activeCommandOptionId}
                   onChange={(event) => {
                     const value = event.target.value;
                     const nextCaret = event.target.selectionStart ?? value.length;
@@ -983,6 +1181,15 @@ export function NewRunComposer({
                   onClick={(event) => setCaretIndex(event.currentTarget.selectionStart ?? 0)}
                   onKeyUp={(event) => setCaretIndex(event.currentTarget.selectionStart ?? 0)}
                   onKeyDown={handlePromptKeyDown}
+                  onBlur={(event) => {
+                    const nextFocus = event.relatedTarget as HTMLElement | null;
+                    if (nextFocus?.closest('[data-testid="composer-command-menu"]')) return;
+                    if (activeTrigger) {
+                      setCommandMenuDismissedAt(
+                        `${activeTrigger.kind}:${activeTrigger.start}:${activeTrigger.query}`,
+                      );
+                    }
+                  }}
                   rows={2}
                   maxLength={32768}
                   placeholder="Ask anything… Type / for commands, @ to mention"
@@ -996,15 +1203,15 @@ export function NewRunComposer({
               data-chat-composer-footer="true"
               className="flex min-w-0 flex-nowrap items-center justify-between gap-2 px-2 pb-2"
             >
-              {/* Left: + attach / options menu */}
-              <div className="relative flex shrink-0 items-center gap-0.5" data-composer-popover>
+              {/* Left: + attach / options menu (only + on the left, matching T3 Code) */}
+              <div className="relative flex shrink-0 items-center" data-composer-popover>
                 <button
                   type="button"
                   aria-label="Attach issue or worker tags"
                   aria-haspopup="menu"
                   aria-expanded={openMenu === 'attach'}
                   disabled={Boolean(busy)}
-                  onClick={() => setOpenMenu((prev) => (prev === 'attach' ? null : 'attach'))}
+                  onClick={() => toggleMenu('attach')}
                   className={`grid size-8 cursor-pointer place-items-center rounded-lg transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] ${
                     openMenu === 'attach'
                       ? 'bg-active text-fg'
@@ -1013,19 +1220,6 @@ export function NewRunComposer({
                 >
                   <Plus className="size-4" />
                 </button>
-
-                {hasSendableContent && (
-                  <button
-                    type="button"
-                    aria-label="Stash prompt (⌥S)"
-                    title="Stash prompt for later (⌥S)"
-                    disabled={Boolean(busy)}
-                    onClick={stashCurrentPrompt}
-                    className="grid size-8 cursor-pointer place-items-center rounded-lg text-fg-muted transition-colors hover:bg-hover hover:text-fg outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)]"
-                  >
-                    <Bookmark className="size-3.5" />
-                  </button>
-                )}
 
                 {openMenu === 'attach' && (
                   <div
@@ -1043,6 +1237,14 @@ export function NewRunComposer({
                           onChangeDraft((prev) => ({ ...prev, issue: value }));
                           clearFeedback();
                         }}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            setOpenMenu(null);
+                            promptRef.current?.focus();
+                          }
+                        }}
                         placeholder="#123"
                         maxLength={256}
                         className="h-8 w-full rounded-md border border-sidebar-border bg-input px-2.5 text-xs text-fg placeholder:text-fg-faint focus:border-line-strong"
@@ -1058,15 +1260,55 @@ export function NewRunComposer({
                           onChangeDraft((prev) => ({ ...prev, tags: value }));
                           clearFeedback();
                         }}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            setOpenMenu(null);
+                            promptRef.current?.focus();
+                          }
+                        }}
                         placeholder="rust, os:macos"
                         className="h-8 w-full rounded-md border border-sidebar-border bg-input px-2.5 text-xs text-fg placeholder:text-fg-faint focus:border-line-strong"
                       />
                     </label>
+                    {hasSendableContent && (
+                      <div className="space-y-0.5 border-t border-sidebar-border pt-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            stashCurrentPrompt();
+                          }}
+                          className="flex h-7 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-xs text-fg-secondary transition-colors hover:bg-hover hover:text-fg"
+                        >
+                          <Bookmark className="size-3.5 shrink-0 text-fg-muted" aria-hidden="true" />
+                          <span className="min-w-0 flex-1">Stash prompt</span>
+                          <span className="text-[10.5px] text-fg-faint">⌥S</span>
+                        </button>
+                        {onDiscard && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOpenMenu(null);
+                              onDiscard();
+                            }}
+                            className="flex h-7 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-xs text-block transition-colors hover:bg-hover"
+                          >
+                            <Trash2 className="size-3.5 shrink-0" aria-hidden="true" />
+                            <span className="min-w-0 flex-1">Discard draft</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
                     <div className="flex items-center justify-between border-t border-sidebar-border pt-2">
                       <span className="text-[11px] text-fg-faint">Allow config edit: CLI only</span>
                       <button
                         type="button"
-                        onClick={() => setOpenMenu(null)}
+                        onClick={() => {
+                          setOpenMenu(null);
+                          promptRef.current?.focus();
+                        }}
                         className="cursor-pointer rounded-md px-2 py-1 text-xs font-medium text-fg-secondary hover:bg-hover hover:text-fg"
                       >
                         Done
@@ -1085,7 +1327,7 @@ export function NewRunComposer({
                   model={draft.model}
                   effort={draft.effort}
                   catalogToml={config?.toml}
-                  onToggleOpen={() => setOpenMenu((prev) => (prev === 'builder' ? null : 'builder'))}
+                  onToggleOpen={() => toggleMenu('builder')}
                   onClose={() => {
                     setOpenMenu(null);
                     promptRef.current?.focus();
@@ -1106,7 +1348,7 @@ export function NewRunComposer({
                     disabled={Boolean(busy)}
                     onClick={() => {
                       setPreviewBlueprint(null);
-                      setOpenMenu((prev) => (prev === 'blueprint' ? null : 'blueprint'));
+                      toggleMenu('blueprint');
                     }}
                     className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] ${
                       openMenu === 'blueprint'
@@ -1127,8 +1369,41 @@ export function NewRunComposer({
                     >
                       <div className="text-xs font-medium text-fg-muted">Blueprint</div>
                       <div
+                        ref={blueprintGroupRef}
                         role="radiogroup"
                         aria-label="Blueprint workflow"
+                        onKeyDown={(event) => {
+                          if (
+                            event.key !== 'ArrowLeft' &&
+                            event.key !== 'ArrowRight' &&
+                            event.key !== 'Home' &&
+                            event.key !== 'End'
+                          ) {
+                            return;
+                          }
+                          const buttons = Array.from(
+                            blueprintGroupRef.current?.querySelectorAll<HTMLButtonElement>(
+                              '[role="menuitemradio"]',
+                            ) ?? [],
+                          );
+                          if (buttons.length === 0) return;
+                          event.preventDefault();
+                          event.stopPropagation();
+                          const currentIdx = buttons.findIndex((btn) => btn === document.activeElement);
+                          let nextIdx = currentIdx >= 0 ? currentIdx : 0;
+                          if (event.key === 'ArrowRight') {
+                            nextIdx = (nextIdx + 1) % buttons.length;
+                          } else if (event.key === 'ArrowLeft') {
+                            nextIdx = (nextIdx - 1 + buttons.length) % buttons.length;
+                          } else if (event.key === 'Home') {
+                            nextIdx = 0;
+                          } else if (event.key === 'End') {
+                            nextIdx = buttons.length - 1;
+                          }
+                          buttons[nextIdx]?.focus();
+                          const nextBp = BLUEPRINTS[nextIdx];
+                          if (nextBp) setPreviewBlueprint(nextBp.kind);
+                        }}
                         className="flex rounded-lg bg-input p-0.5"
                       >
                         {BLUEPRINTS.map((bp) => {
@@ -1152,9 +1427,9 @@ export function NewRunComposer({
                                 setOpenMenu(null);
                                 promptRef.current?.focus();
                               }}
-                              className={`flex h-7 flex-1 cursor-pointer items-center justify-center rounded-md transition-colors outline-none ${
+                              className={`flex h-7 flex-1 cursor-pointer items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] ${
                                 selected
-                                  ? 'bg-active text-fg shadow-xs'
+                                  ? 'bg-active text-fg shadow-xs ring-1 ring-inset ring-line-subtle'
                                   : 'text-fg-muted hover:bg-hover hover:text-fg'
                               }`}
                             >
@@ -1188,44 +1463,46 @@ export function NewRunComposer({
                 </div>
 
                 {/* Circular primary Send button (exact T3 Code ComposerPrimaryActions) */}
-                <button
-                  type="submit"
-                  disabled={Boolean(busy) || transitioningOut || !hasSendableContent}
-                  aria-label={busy === 'enqueue' ? 'Enqueuing run' : 'Enqueue run'}
-                  title="Enqueue run (Enter)"
-                  className="relative isolate flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-accent text-accent-fg shadow-xs transition-all duration-150 enabled:cursor-pointer hover:scale-105 disabled:pointer-events-none disabled:bg-fg/12 disabled:text-fg-muted disabled:shadow-none disabled:hover:scale-100"
-                >
-                  {busy === 'enqueue' ? (
-                    <Loader2 className="size-4 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-                      <path
-                        d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5"
-                        stroke="currentColor"
-                        strokeWidth="1.75"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                  )}
-                </button>
+                <span className="inline-flex shrink-0" title={sendTooltip}>
+                  <button
+                    type="button"
+                    disabled={Boolean(busy) || transitioningOut || !hasSendableContent}
+                    aria-label={busy === 'enqueue' ? 'Enqueuing run' : 'Enqueue run'}
+                    onClick={() => void submit('enqueue')}
+                    className="relative isolate flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-accent text-accent-fg shadow-xs transition-all duration-150 enabled:cursor-pointer hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:pointer-events-none disabled:bg-fg/12 disabled:text-fg-muted disabled:shadow-none disabled:hover:scale-100 sm:h-8 sm:w-8"
+                  >
+                    {busy === 'enqueue' ? (
+                      <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                        <path
+                          d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5"
+                          stroke="currentColor"
+                          strokeWidth="1.75"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    )}
+                  </button>
+                </span>
               </div>
             </div>
           </div>
 
-          {/* ComposerSurface.ContextStrip (exact T3 Code BranchToolbar strip below card) */}
+          {/* ComposerSurface.ContextStrip (exact T3 Code BranchToolbar single-line strip below card; popovers open upward) */}
           <div
             data-slot="composer-context-strip"
-            className="flex flex-wrap items-center gap-1 px-2 pt-2 text-xs font-normal text-fg-muted"
+            className="flex min-w-0 flex-nowrap items-center gap-1 whitespace-nowrap px-2 pt-2 text-xs font-normal text-fg-muted"
           >
             {/* Delivery mode: Local commit vs Draft PR (mirrors T3 Code Local / Worktree pill) */}
-            <div className="relative flex items-center" data-composer-popover>
+            <div className="relative flex shrink-0 items-center" data-composer-popover>
               <button
                 type="button"
                 aria-haspopup="menu"
                 aria-expanded={openMenu === 'delivery'}
                 disabled={Boolean(busy)}
-                onClick={() => setOpenMenu((prev) => (prev === 'delivery' ? null : 'delivery'))}
+                onClick={() => toggleMenu('delivery')}
                 className="inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-fg-muted transition-colors hover:bg-hover hover:text-fg"
               >
                 {draft.draftPr ? (
@@ -1241,7 +1518,7 @@ export function NewRunComposer({
                 <div
                   role="menu"
                   aria-label="Delivery mode"
-                  className="animate-pop-in dropdown-glass absolute left-0 top-full z-50 mt-1.5 w-60 overflow-hidden rounded-xl p-1 shadow-xl shadow-black/25"
+                  className="animate-pop-in dropdown-glass absolute bottom-full left-0 z-50 mb-1.5 w-60 overflow-hidden rounded-xl p-1 whitespace-normal shadow-xl shadow-black/25"
                 >
                   <button
                     type="button"
@@ -1253,7 +1530,9 @@ export function NewRunComposer({
                       setOpenMenu(null);
                     }}
                     className={`flex w-full cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
-                      !draft.draftPr ? 'bg-sidebar-row-active text-fg' : 'text-fg hover:bg-sidebar-row-hover'
+                      !draft.draftPr
+                        ? 'bg-active text-fg ring-1 ring-inset ring-line-subtle'
+                        : 'text-fg hover:bg-hover'
                     }`}
                   >
                     <GitCommitHorizontal className="mt-0.5 size-3.5 shrink-0 text-fg-muted" />
@@ -1273,7 +1552,9 @@ export function NewRunComposer({
                       setOpenMenu(null);
                     }}
                     className={`flex w-full cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
-                      draft.draftPr ? 'bg-sidebar-row-active text-fg' : 'text-fg hover:bg-sidebar-row-hover'
+                      draft.draftPr
+                        ? 'bg-active text-fg ring-1 ring-inset ring-line-subtle'
+                        : 'text-fg hover:bg-hover'
                     }`}
                   >
                     <GitPullRequest className="mt-0.5 size-3.5 shrink-0 text-fg-muted" />
@@ -1288,7 +1569,7 @@ export function NewRunComposer({
             </div>
 
             {/* Editable Base Branch picker (mirrors T3 Code BranchToolbarBranchSelector) */}
-            <div className="relative flex items-center" data-composer-popover>
+            <div className="relative flex min-w-0 shrink items-center" data-composer-popover>
               <button
                 type="button"
                 data-testid="composer-base-branch-trigger"
@@ -1296,7 +1577,7 @@ export function NewRunComposer({
                 aria-haspopup="dialog"
                 aria-expanded={openMenu === 'branch'}
                 disabled={Boolean(busy)}
-                onClick={() => setOpenMenu((prev) => (prev === 'branch' ? null : 'branch'))}
+                onClick={() => toggleMenu('branch')}
                 className={`inline-flex h-6 max-w-44 cursor-pointer items-center gap-1 rounded-md px-1.5 font-mono text-[11.5px] transition-colors hover:bg-hover hover:text-fg ${
                   isCustomBranch ? 'text-fg' : 'text-fg-muted'
                 }`}
@@ -1311,7 +1592,7 @@ export function NewRunComposer({
                   role="dialog"
                   aria-label="Choose base branch"
                   data-testid="composer-base-branch-menu"
-                  className="animate-pop-in dropdown-glass absolute left-0 top-full z-50 mt-1.5 flex w-64 flex-col overflow-hidden rounded-xl shadow-xl shadow-black/25"
+                  className="animate-pop-in dropdown-glass absolute bottom-full left-0 z-50 mb-1.5 flex w-64 flex-col overflow-hidden rounded-xl whitespace-normal shadow-xl shadow-black/25"
                 >
                   <div className="flex items-center gap-2 border-b border-sidebar-border px-2.5 py-2">
                     <GitBranch className="size-3.5 shrink-0 text-sidebar-muted" aria-hidden="true" />
@@ -1319,18 +1600,40 @@ export function NewRunComposer({
                       ref={branchInputRef}
                       type="text"
                       value={branchInput}
-                      onChange={(event) => setBranchInput(event.target.value)}
+                      onChange={(event) => {
+                        setBranchInput(event.target.value);
+                        setBranchHighlightedIndex(0);
+                      }}
                       onKeyDown={(event) => {
+                        if (event.nativeEvent.isComposing) return;
+                        if (event.key === 'ArrowDown') {
+                          if (branchMenuItems.length === 0) return;
+                          event.preventDefault();
+                          event.stopPropagation();
+                          setBranchHighlightedIndex((prev) => (prev + 1) % branchMenuItems.length);
+                          return;
+                        }
+                        if (event.key === 'ArrowUp') {
+                          if (branchMenuItems.length === 0) return;
+                          event.preventDefault();
+                          event.stopPropagation();
+                          setBranchHighlightedIndex(
+                            (prev) => (prev - 1 + branchMenuItems.length) % branchMenuItems.length,
+                          );
+                          return;
+                        }
                         if (event.key === 'Enter') {
                           event.preventDefault();
-                          const trimmed = branchInput.trim();
-                          onChangeDraft((prev) => ({
-                            ...prev,
-                            baseBranch: trimmed && trimmed !== repoDefaults?.default_branch ? trimmed : undefined,
-                          }));
-                          clearFeedback();
-                          setOpenMenu(null);
-                          promptRef.current?.focus();
+                          event.stopPropagation();
+                          const chosen =
+                            safeBranchHighlightedIndex >= 0
+                              ? branchMenuItems[safeBranchHighlightedIndex]
+                              : undefined;
+                          if (chosen) {
+                            selectBranchValue(chosen.value, chosen.isDefault);
+                          } else {
+                            selectBranchValue(branchInput.trim(), false);
+                          }
                         }
                       }}
                       placeholder="Base branch or ref..."
@@ -1340,58 +1643,57 @@ export function NewRunComposer({
                       className="min-w-0 flex-1 bg-transparent font-mono text-xs text-fg outline-none placeholder:font-sans placeholder:text-sidebar-muted"
                     />
                   </div>
-                  <div className="max-h-48 overflow-y-auto p-1">
-                    {filteredBranches.map((branch) => {
-                      const isDefault = branch === repoDefaults?.default_branch;
-                      const selected = activeBranchDisplay === branch;
+                  <div ref={branchListRef} className="max-h-48 overflow-y-auto p-1">
+                    {branchMenuItems.map((item, index) => {
+                      const highlighted = index === safeBranchHighlightedIndex;
+                      if (item.kind === 'custom') {
+                        return (
+                          <button
+                            key={`custom:${item.value}`}
+                            type="button"
+                            data-highlighted={highlighted ? 'true' : undefined}
+                            onMouseMove={() => {
+                              if (branchHighlightedIndex !== index) setBranchHighlightedIndex(index);
+                            }}
+                            onClick={() => selectBranchValue(item.value, item.isDefault)}
+                            className={`mt-1 flex h-7 w-full cursor-pointer items-center gap-2 rounded-lg border border-dashed border-sidebar-border px-2 text-left text-xs text-fg transition-colors ${
+                              highlighted ? 'bg-active' : 'hover:bg-hover'
+                            }`}
+                          >
+                            <span className="min-w-0 flex-1 truncate">
+                              Use ref <span className="font-mono font-medium">{item.value}</span>
+                            </span>
+                          </button>
+                        );
+                      }
+                      const selected = activeBranchDisplay === item.value;
                       return (
                         <button
-                          key={branch}
+                          key={item.value}
                           type="button"
                           role="menuitemradio"
                           aria-checked={selected}
-                          onClick={() => {
-                            onChangeDraft((prev) => ({
-                              ...prev,
-                              baseBranch: isDefault ? undefined : branch,
-                            }));
-                            clearFeedback();
-                            setOpenMenu(null);
-                            promptRef.current?.focus();
+                          data-highlighted={highlighted ? 'true' : undefined}
+                          onMouseMove={() => {
+                            if (branchHighlightedIndex !== index) setBranchHighlightedIndex(index);
                           }}
+                          onClick={() => selectBranchValue(item.value, item.isDefault)}
                           className={`flex h-7 w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-left text-xs transition-colors ${
-                            selected ? 'bg-sidebar-row-active text-fg' : 'text-fg hover:bg-sidebar-row-hover'
+                            highlighted
+                              ? 'bg-active text-fg ring-1 ring-inset ring-line-subtle'
+                              : selected
+                                ? 'bg-active/70 text-fg'
+                                : 'text-fg hover:bg-hover'
                           }`}
                         >
-                          <span className="min-w-0 flex-1 truncate font-mono">{branch}</span>
-                          {isDefault && (
+                          <span className="min-w-0 flex-1 truncate font-mono">{item.value}</span>
+                          {item.isDefault && (
                             <span className="shrink-0 text-[10px] text-fg-faint">default</span>
                           )}
                           {selected && <Check className="size-3.5 shrink-0" />}
                         </button>
                       );
                     })}
-                    {branchInput.trim() &&
-                      !branchSuggestions.includes(branchInput.trim()) && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const trimmed = branchInput.trim();
-                            onChangeDraft((prev) => ({
-                              ...prev,
-                              baseBranch: trimmed === repoDefaults?.default_branch ? undefined : trimmed,
-                            }));
-                            clearFeedback();
-                            setOpenMenu(null);
-                            promptRef.current?.focus();
-                          }}
-                          className="mt-1 flex h-7 w-full cursor-pointer items-center gap-2 rounded-lg border border-dashed border-sidebar-border px-2 text-left text-xs text-fg hover:bg-sidebar-row-hover"
-                        >
-                          <span className="min-w-0 flex-1 truncate">
-                            Use ref <span className="font-mono font-medium">{branchInput.trim()}</span>
-                          </span>
-                        </button>
-                      )}
                   </div>
                 </div>
               )}
@@ -1399,7 +1701,7 @@ export function NewRunComposer({
 
             {/* Worker / Machine selector (mirrors T3 Code BranchToolbarEnvironmentSelector) */}
             {workers.length > 0 && (
-              <div className="relative flex items-center" data-composer-popover>
+              <div className="relative flex min-w-0 shrink items-center" data-composer-popover>
                 <button
                   type="button"
                   data-testid="composer-worker-trigger"
@@ -1407,7 +1709,7 @@ export function NewRunComposer({
                   aria-haspopup="menu"
                   aria-expanded={openMenu === 'worker'}
                   disabled={Boolean(busy)}
-                  onClick={() => setOpenMenu((prev) => (prev === 'worker' ? null : 'worker'))}
+                  onClick={() => toggleMenu('worker')}
                   className={`inline-flex h-6 max-w-44 cursor-pointer items-center gap-1 rounded-md px-1.5 text-xs transition-colors hover:bg-hover hover:text-fg ${
                     matchedWorker ? 'text-fg' : 'text-fg-muted'
                   }`}
@@ -1423,7 +1725,7 @@ export function NewRunComposer({
                   <div
                     role="menu"
                     aria-label="Target worker machine"
-                    className="animate-pop-in dropdown-glass absolute left-0 top-full z-50 mt-1.5 w-64 overflow-hidden rounded-xl p-1 shadow-xl shadow-black/25"
+                    className="animate-pop-in dropdown-glass absolute bottom-full left-0 z-50 mb-1.5 w-64 overflow-hidden rounded-xl p-1 whitespace-normal shadow-xl shadow-black/25"
                   >
                     <button
                       type="button"
@@ -1431,7 +1733,9 @@ export function NewRunComposer({
                       aria-checked={!matchedWorker}
                       onClick={() => selectWorkerTarget(null)}
                       className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
-                        !matchedWorker ? 'bg-sidebar-row-active text-fg' : 'text-fg hover:bg-sidebar-row-hover'
+                        !matchedWorker
+                          ? 'bg-active text-fg ring-1 ring-inset ring-line-subtle'
+                          : 'text-fg hover:bg-hover'
                       }`}
                     >
                       <Server className="size-3.5 shrink-0 text-fg-muted" />
@@ -1458,7 +1762,9 @@ export function NewRunComposer({
                           aria-checked={selected}
                           onClick={() => selectWorkerTarget(worker)}
                           className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
-                            selected ? 'bg-sidebar-row-active text-fg' : 'text-fg hover:bg-sidebar-row-hover'
+                            selected
+                              ? 'bg-active text-fg ring-1 ring-inset ring-line-subtle'
+                              : 'text-fg hover:bg-hover'
                           }`}
                         >
                           <WorkerGlyph os={worker.os} className="size-3.5 shrink-0 text-fg-muted" />
@@ -1481,13 +1787,13 @@ export function NewRunComposer({
             )}
 
             {/* Risk tier selector */}
-            <div className="relative flex items-center" data-composer-popover>
+            <div className="relative flex shrink-0 items-center" data-composer-popover>
               <button
                 type="button"
                 aria-haspopup="menu"
                 aria-expanded={openMenu === 'risk'}
                 disabled={Boolean(busy)}
-                onClick={() => setOpenMenu((prev) => (prev === 'risk' ? null : 'risk'))}
+                onClick={() => toggleMenu('risk')}
                 className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 text-xs text-fg-muted transition-colors hover:bg-hover hover:text-fg"
               >
                 <Shield className="size-3 shrink-0" aria-hidden="true" />
@@ -1499,7 +1805,7 @@ export function NewRunComposer({
                 <div
                   role="menu"
                   aria-label="Risk tier"
-                  className="animate-pop-in dropdown-glass absolute left-0 top-full z-50 mt-1.5 w-56 overflow-hidden rounded-xl p-1 shadow-xl shadow-black/25"
+                  className="animate-pop-in dropdown-glass absolute bottom-full left-0 z-50 mb-1.5 w-56 overflow-hidden rounded-xl p-1 whitespace-normal shadow-xl shadow-black/25"
                 >
                   {RISK_OPTIONS.map((option) => {
                     const disabled = Boolean(minimumRisk && option.tier < minimumRisk);
@@ -1517,7 +1823,9 @@ export function NewRunComposer({
                           setOpenMenu(null);
                         }}
                         className={`flex w-full cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors disabled:opacity-40 ${
-                          selected ? 'bg-sidebar-row-active text-fg' : 'text-fg hover:bg-sidebar-row-hover'
+                          selected
+                            ? 'bg-active text-fg ring-1 ring-inset ring-line-subtle'
+                            : 'text-fg hover:bg-hover'
                         }`}
                       >
                         <span className="flex min-w-0 flex-1 flex-col">
@@ -1536,8 +1844,8 @@ export function NewRunComposer({
             {parsedTagList.length > 0 && (
               <button
                 type="button"
-                onClick={() => setOpenMenu((prev) => (prev === 'attach' ? null : 'attach'))}
-                className="inline-flex h-6 max-w-44 cursor-pointer items-center gap-1 rounded-md px-1.5 text-xs text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+                onClick={() => toggleMenu('attach')}
+                className="inline-flex h-6 min-w-0 max-w-36 shrink cursor-pointer items-center gap-1 rounded-md px-1.5 text-xs text-fg-muted transition-colors hover:bg-hover hover:text-fg sm:max-w-44"
               >
                 <Tag className="size-3 shrink-0 opacity-75" aria-hidden="true" />
                 <span className="truncate">{parsedTagList.join(', ')}</span>
@@ -1549,13 +1857,13 @@ export function NewRunComposer({
               type="button"
               disabled={Boolean(busy) || !hasSendableContent}
               onClick={() => void submit('plan')}
-              className="ml-auto inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 text-xs text-fg-muted transition-colors hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-40"
+              className="ml-auto inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md px-1.5 text-xs text-fg-muted transition-colors hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-40"
             >
               <ListTree className="size-3 shrink-0" aria-hidden="true" />
               <span>{busy === 'plan' ? 'Planning…' : 'Preview plan'}</span>
             </button>
           </div>
-        </form>
+        </div>
       </div>
     </div>
   );

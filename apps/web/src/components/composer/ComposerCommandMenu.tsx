@@ -15,6 +15,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import { useEffect, useRef } from 'react';
 import type { ReactNode } from 'react';
 import type { AgentCli, BlueprintKind, RiskTier, RunSummary, Worker } from '../../types/factory';
 import { ProviderIcon } from '../ProviderIcon';
@@ -235,7 +236,7 @@ export function buildSlashCommandItems(query: string): ComposerCommandItem[] {
     },
   ];
 
-  if (!query) return all.slice(0, 8);
+  if (!query) return all;
   return all.filter(
     (item) =>
       item.label.toLowerCase().includes(query) ||
@@ -306,6 +307,12 @@ export function buildMentionItems({
   return items.slice(0, 8);
 }
 
+export const COMPOSER_COMMAND_LISTBOX_ID = 'composer-command-menu-listbox';
+
+export function getComposerCommandOptionId(itemId: string): string {
+  return `composer-cmd-opt-${itemId.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+}
+
 export function ComposerCommandMenu({
   triggerKind,
   items,
@@ -319,10 +326,20 @@ export function ComposerCommandMenu({
   readonly onHoverIndex: (index: number) => void;
   readonly onSelect: (item: ComposerCommandItem) => void;
 }) {
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    const activeEl = list.querySelector<HTMLElement>('[aria-selected="true"]');
+    activeEl?.scrollIntoView({ block: 'nearest' });
+  }, [selectedIndex, items]);
+
   if (items.length === 0) return null;
 
   return (
     <div
+      id={COMPOSER_COMMAND_LISTBOX_ID}
       role="listbox"
       aria-label={triggerKind === 'slash' ? 'Slash commands' : 'Mentions'}
       data-testid="composer-command-menu"
@@ -332,12 +349,13 @@ export function ComposerCommandMenu({
         <span>{triggerKind === 'slash' ? 'Slash commands' : 'Mention repo, worker, or run'}</span>
         <span>↑↓ navigate · ↵ apply</span>
       </div>
-      <div className="max-h-56 overflow-y-auto">
+      <div ref={listRef} className="max-h-56 overflow-y-auto">
         {items.map((item, index) => {
           const active = index === selectedIndex;
           return (
             <button
               key={item.id}
+              id={getComposerCommandOptionId(item.id)}
               type="button"
               role="option"
               aria-selected={active}
@@ -348,7 +366,7 @@ export function ComposerCommandMenu({
                 onSelect(item);
               }}
               className={`flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 text-left text-xs transition-colors ${
-                active ? 'bg-sidebar-row-active text-fg' : 'text-fg hover:bg-sidebar-row-hover'
+                active ? 'bg-active text-fg' : 'text-fg hover:bg-hover'
               }`}
             >
               <span className="grid size-4 shrink-0 place-items-center text-fg-muted">

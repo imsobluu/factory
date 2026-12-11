@@ -1,6 +1,6 @@
 // Two-column Provider + Model + Docked Effort picker adapted from pingdotgg/t3code (MIT):
 // ProviderModelPicker.tsx & ModelPickerContent.tsx.
-import { Check, ChevronDown, Search, Sparkles } from 'lucide-react';
+import { Check, Search, Sparkles } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import type { AgentCli } from '../../types/factory';
@@ -151,6 +151,12 @@ export function formatModelTriggerLabel(
 
 type ProviderTab = 'all' | AgentCli;
 
+interface NavigableModelItem {
+  readonly key: string;
+  readonly builder: AgentCli | '';
+  readonly model: string;
+}
+
 export function ModelEffortPicker({
   open,
   disabled,
@@ -174,15 +180,25 @@ export function ModelEffortPicker({
 }) {
   const [providerTab, setProviderTab] = useState<ProviderTab>(builder || 'all');
   const [search, setSearch] = useState('');
+  const [highlightedIndex, setHighlightedIndex] = useState(0);
+  const wasOpenRef = useRef(false);
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
   const effortColRef = useRef<HTMLDivElement | null>(null);
 
+  // Only reset tab/search and focus search on initial open (false -> true),
+  // never when builder changes while already open (which would steal focus from Effort).
   useEffect(() => {
-    if (!open) return;
-    setProviderTab(builder || 'all');
-    setSearch('');
-    const timer = setTimeout(() => searchRef.current?.focus(), 10);
-    return () => clearTimeout(timer);
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (open && !wasOpen) {
+      setProviderTab(builder || 'all');
+      setSearch('');
+      setHighlightedIndex(0);
+      const timer = setTimeout(() => searchRef.current?.focus(), 10);
+      return () => clearTimeout(timer);
+    }
+    return undefined;
   }, [open, builder]);
 
   const catalogModels = useMemo(() => extractCatalogModels(catalogToml), [catalogToml]);
@@ -254,6 +270,40 @@ export function ModelEffortPicker({
     return { provider: targetCli, model: raw };
   }, [builder, modelsByProvider, providerTab, search]);
 
+  const { flatModelItems, indexByKey } = useMemo(() => {
+    const items: NavigableModelItem[] = [];
+    const byKey = new Map<string, number>();
+    const push = (item: NavigableModelItem) => {
+      byKey.set(item.key, items.length);
+      items.push(item);
+    };
+    if (showAutoRoute) {
+      push({ key: 'auto', builder: '', model: '' });
+    }
+    for (const { cli, items: groupItems } of filteredGroups) {
+      for (const opt of groupItems) {
+        push({ key: `${cli}:${opt.model || 'default'}`, builder: cli, model: opt.model });
+      }
+    }
+    if (customModelCandidate) {
+      push({
+        key: `custom:${customModelCandidate.provider}:${customModelCandidate.model}`,
+        builder: customModelCandidate.provider,
+        model: customModelCandidate.model,
+      });
+    }
+    return { flatModelItems: items, indexByKey: byKey };
+  }, [customModelCandidate, filteredGroups, showAutoRoute]);
+
+  const safeHighlightedIndex =
+    flatModelItems.length > 0 ? Math.min(highlightedIndex, flatModelItems.length - 1) : -1;
+
+  useEffect(() => {
+    if (!open || safeHighlightedIndex < 0) return;
+    const activeRow = listRef.current?.querySelector<HTMLElement>('[data-highlighted="true"]');
+    activeRow?.scrollIntoView({ block: 'nearest' });
+  }, [open, safeHighlightedIndex]);
+
   const { primary, suffix } = formatModelTriggerLabel(builder, model, effort);
 
   function focusEffortColumn() {
@@ -263,6 +313,7 @@ export function ModelEffortPicker({
       col.querySelector<HTMLButtonElement>('[data-effort-level][aria-checked="true"]') ??
       col.querySelector<HTMLButtonElement>('[data-effort-level]');
     target?.focus();
+    target?.scrollIntoView({ block: 'nearest' });
   }
 
   function handleSelectModel(nextBuilder: AgentCli | '', nextModel: string) {
@@ -275,11 +326,105 @@ export function ModelEffortPicker({
     window.requestAnimationFrame(() => focusEffortColumn());
   }
 
+  function handleSelectEffort(nextEffort: string) {
+    onChangeSelection({
+      builder,
+      model,
+      effort: nextEffort || undefined,
+    });
+    onClose();
+  }
+
+  function handleSearchKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === 'ArrowDown') {
+      if (flatModelItems.length === 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setHighlightedIndex((prev) => (prev + 1) % flatModelItems.length);
+      return;
+    }
+    if (event.key === 'ArrowUp') {
+      if (flatModelItems.length === 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setHighlightedIndex((prev) => (prev - 1 + flatModelItems.length) % flatModelItems.length);
+      return;
+    }
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      event.stopPropagation();
+      const chosen = safeHighlightedIndex >= 0 ? flatModelItems[safeHighlightedIndex] : undefined;
+      if (chosen) {
+        handleSelectModel(chosen.builder, chosen.model);
+      }
+      return;
+    }
+    if (
+      event.key === 'ArrowRight' &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey
+    ) {
+      const start = event.currentTarget.selectionStart ?? search.length;
+      const end = event.currentTarget.selectionEnd ?? search.length;
+      if (search.length === 0 || (start === search.length && end === search.length)) {
+        event.preventDefault();
+        event.stopPropagation();
+        focusEffortColumn();
+      }
+    }
+  }
+
   function handleEffortKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.nativeEvent.isComposing) return;
     if (event.key === 'ArrowLeft' && !event.altKey && !event.ctrlKey && !event.metaKey) {
       event.preventDefault();
       event.stopPropagation();
       searchRef.current?.focus();
+      return;
+    }
+    if (
+      (event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey
+    ) {
+      const col = effortColRef.current;
+      if (!col) return;
+      const buttons = Array.from(col.querySelectorAll<HTMLButtonElement>('[data-effort-level]'));
+      if (buttons.length === 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const currentIdx = buttons.findIndex((btn) => btn === document.activeElement);
+      const offset = event.key === 'ArrowDown' ? 1 : -1;
+      const baseIdx = currentIdx >= 0 ? currentIdx : offset === 1 ? -1 : 0;
+      const nextBtn = buttons[(baseIdx + offset + buttons.length) % buttons.length];
+      nextBtn?.focus();
+      nextBtn?.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    if (
+      event.key === 'Enter' &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      const col = effortColRef.current;
+      const focused =
+        document.activeElement instanceof HTMLButtonElement &&
+        col?.contains(document.activeElement)
+          ? document.activeElement
+          : null;
+      const value = focused?.dataset.effortValue;
+      if (value !== undefined) {
+        handleSelectEffort(value);
+      }
     }
   }
 
@@ -308,7 +453,6 @@ export function ModelEffortPicker({
         {suffix && (
           <span className="shrink-0 text-[11px] font-normal text-fg-faint">· {suffix}</span>
         )}
-        <ChevronDown className="size-3 shrink-0 opacity-65" aria-hidden="true" />
       </button>
 
       {open && (
@@ -316,9 +460,9 @@ export function ModelEffortPicker({
           role="dialog"
           aria-label="Model and reasoning effort"
           data-testid="model-effort-picker"
-          className="animate-pop-in dropdown-glass absolute bottom-full right-0 z-50 mb-2 flex w-[27rem] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-xl shadow-xl shadow-black/30 max-sm:w-80"
+          className="animate-pop-in dropdown-glass absolute bottom-full right-0 z-50 mb-2 flex w-[28.5rem] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-xl shadow-xl shadow-black/30 max-sm:w-80"
         >
-          <div className="flex h-80 min-h-0 max-sm:h-auto max-sm:flex-col">
+          <div className="flex h-86.5 min-h-0 max-sm:h-auto max-sm:flex-col">
             {/* Left column: Provider rail + Search + Model list */}
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
               {/* Search bar */}
@@ -328,13 +472,11 @@ export function ModelEffortPicker({
                   ref={searchRef}
                   type="search"
                   value={search}
-                  onChange={(event) => setSearch(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'ArrowRight' && search.length === 0) {
-                      event.preventDefault();
-                      focusEffortColumn();
-                    }
+                  onChange={(event) => {
+                    setSearch(event.target.value);
+                    setHighlightedIndex(0);
                   }}
+                  onKeyDown={handleSearchKeyDown}
                   placeholder="Search models or enter ID..."
                   aria-label="Search models"
                   spellCheck={false}
@@ -351,11 +493,14 @@ export function ModelEffortPicker({
                     <button
                       key={tab}
                       type="button"
-                      onClick={() => setProviderTab(tab)}
+                      onClick={() => {
+                        setProviderTab(tab);
+                        setHighlightedIndex(0);
+                      }}
                       className={`inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors ${
                         active
-                          ? 'bg-sidebar-row-active text-fg'
-                          : 'text-sidebar-muted hover:bg-sidebar-row-hover hover:text-fg'
+                          ? 'bg-active text-fg ring-1 ring-inset ring-line-subtle'
+                          : 'text-sidebar-muted hover:bg-hover hover:text-fg'
                       }`}
                     >
                       {tab === 'all' ? (
@@ -372,29 +517,44 @@ export function ModelEffortPicker({
               </div>
 
               {/* Scrollable model list */}
-              <div data-model-picker-content="" className="min-h-0 flex-1 overflow-y-auto p-1">
-                {showAutoRoute && (
-                  <button
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={builder === '' && !model}
-                    onClick={() => handleSelectModel('', '')}
-                    className={`mb-1 flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
-                      builder === '' && !model
-                        ? 'bg-sidebar-row-active text-fg'
-                        : 'text-fg hover:bg-sidebar-row-hover'
-                    }`}
-                  >
-                    <Sparkles className="size-3.5 shrink-0 text-fg-muted" aria-hidden="true" />
-                    <span className="flex min-w-0 flex-1 flex-col">
-                      <span className="text-xs font-medium">Auto route</span>
-                      <span className="truncate text-[10.5px] text-fg-muted">
-                        Use coordinator routing policy
+              <div
+                ref={listRef}
+                data-model-picker-content=""
+                className="min-h-0 flex-1 overflow-y-auto p-1"
+              >
+                {showAutoRoute && (() => {
+                  const idx = indexByKey.get('auto') ?? -1;
+                  const selected = builder === '' && !model;
+                  const highlighted = idx === safeHighlightedIndex;
+                  return (
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      data-highlighted={highlighted ? 'true' : undefined}
+                      onMouseMove={() => {
+                        if (idx >= 0 && highlightedIndex !== idx) setHighlightedIndex(idx);
+                      }}
+                      onClick={() => handleSelectModel('', '')}
+                      className={`mb-1 flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                        highlighted
+                          ? 'bg-active text-fg ring-1 ring-inset ring-line-subtle'
+                          : selected
+                            ? 'bg-active/70 text-fg'
+                            : 'text-fg hover:bg-hover'
+                      }`}
+                    >
+                      <Sparkles className="size-3.5 shrink-0 text-fg-muted" aria-hidden="true" />
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="text-xs font-medium">Auto route</span>
+                        <span className="truncate text-[10.5px] text-fg-muted">
+                          Use coordinator routing policy
+                        </span>
                       </span>
-                    </span>
-                    {builder === '' && !model && <Check className="size-3.5 shrink-0" />}
-                  </button>
-                )}
+                      {selected && <Check className="size-3.5 shrink-0" />}
+                    </button>
+                  );
+                })()}
 
                 {filteredGroups.map(({ cli, items }) => (
                   <div key={cli} className="mt-1 first:mt-0">
@@ -403,18 +563,27 @@ export function ModelEffortPicker({
                       <span>{PROVIDER_META[cli].label}</span>
                     </div>
                     {items.map((opt) => {
+                      const itemKey = `${cli}:${opt.model || 'default'}`;
+                      const idx = indexByKey.get(itemKey) ?? -1;
                       const selected = builder === cli && (model ?? '') === opt.model;
+                      const highlighted = idx === safeHighlightedIndex;
                       return (
                         <button
-                          key={`${cli}:${opt.model || 'default'}`}
+                          key={itemKey}
                           type="button"
                           role="menuitemradio"
                           aria-checked={selected}
+                          data-highlighted={highlighted ? 'true' : undefined}
+                          onMouseMove={() => {
+                            if (idx >= 0 && highlightedIndex !== idx) setHighlightedIndex(idx);
+                          }}
                           onClick={() => handleSelectModel(cli, opt.model)}
                           className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
-                            selected
-                              ? 'bg-sidebar-row-active text-fg'
-                              : 'text-fg hover:bg-sidebar-row-hover'
+                            highlighted
+                              ? 'bg-active text-fg ring-1 ring-inset ring-line-subtle'
+                              : selected
+                                ? 'bg-active/70 text-fg'
+                                : 'text-fg hover:bg-hover'
                           }`}
                         >
                           <span className="flex min-w-0 flex-1 flex-col">
@@ -432,20 +601,31 @@ export function ModelEffortPicker({
                   </div>
                 ))}
 
-                {customModelCandidate && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleSelectModel(customModelCandidate.provider, customModelCandidate.model)
-                    }
-                    className="mt-1 flex w-full cursor-pointer items-center gap-2 rounded-lg border border-dashed border-sidebar-border px-2 py-1.5 text-left text-xs text-fg hover:bg-sidebar-row-hover"
-                  >
-                    <ProviderIcon provider={customModelCandidate.provider} className="size-3.5 shrink-0" />
-                    <span className="min-w-0 flex-1 truncate">
-                      Use <span className="font-mono font-medium">{customModelCandidate.model}</span>
-                    </span>
-                  </button>
-                )}
+                {customModelCandidate && (() => {
+                  const customKey = `custom:${customModelCandidate.provider}:${customModelCandidate.model}`;
+                  const idx = indexByKey.get(customKey) ?? -1;
+                  const highlighted = idx === safeHighlightedIndex;
+                  return (
+                    <button
+                      type="button"
+                      data-highlighted={highlighted ? 'true' : undefined}
+                      onMouseMove={() => {
+                        if (idx >= 0 && highlightedIndex !== idx) setHighlightedIndex(idx);
+                      }}
+                      onClick={() =>
+                        handleSelectModel(customModelCandidate.provider, customModelCandidate.model)
+                      }
+                      className={`mt-1 flex w-full cursor-pointer items-center gap-2 rounded-lg border border-dashed border-sidebar-border px-2 py-1.5 text-left text-xs text-fg transition-colors ${
+                        highlighted ? 'bg-active' : 'hover:bg-hover'
+                      }`}
+                    >
+                      <ProviderIcon provider={customModelCandidate.provider} className="size-3.5 shrink-0" />
+                      <span className="min-w-0 flex-1 truncate">
+                        Use <span className="font-mono font-medium">{customModelCandidate.model}</span>
+                      </span>
+                    </button>
+                  );
+                })()}
 
                 {filteredGroups.length === 0 && !showAutoRoute && !customModelCandidate && (
                   <p className="px-2 py-6 text-center text-xs text-sidebar-muted">
@@ -460,7 +640,7 @@ export function ModelEffortPicker({
               ref={effortColRef}
               data-model-picker-effort=""
               onKeyDown={handleEffortKeyDown}
-              className="flex min-h-0 w-44 shrink-0 flex-col border-l border-sidebar-border bg-input/40 p-1.5 max-sm:h-auto max-sm:w-full max-sm:border-l-0 max-sm:border-t"
+              className="flex min-h-0 w-48 shrink-0 flex-col border-l border-sidebar-border bg-input/40 p-1.5 max-sm:h-auto max-sm:w-full max-sm:border-l-0 max-sm:border-t"
             >
               <div className="px-2 py-1 text-[10.5px] font-medium uppercase tracking-wider text-fg-faint">
                 Reasoning Effort
@@ -474,19 +654,13 @@ export function ModelEffortPicker({
                       type="button"
                       role="radio"
                       data-effort-level=""
+                      data-effort-value={opt.value}
                       aria-checked={selected}
-                      onClick={() => {
-                        onChangeSelection({
-                          builder,
-                          model,
-                          effort: opt.value || undefined,
-                        });
-                        onClose();
-                      }}
+                      onClick={() => handleSelectEffort(opt.value)}
                       className={`flex w-full cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] ${
                         selected
-                          ? 'bg-sidebar-row-active text-fg'
-                          : 'text-fg hover:bg-sidebar-row-hover'
+                          ? 'bg-active text-fg ring-1 ring-inset ring-line-subtle'
+                          : 'text-fg hover:bg-hover'
                       }`}
                     >
                       <span className="flex min-w-0 flex-1 flex-col">

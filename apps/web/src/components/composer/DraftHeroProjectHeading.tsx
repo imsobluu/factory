@@ -13,7 +13,7 @@ export function DraftHeroProjectHeading({
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const inlineRef = useRef<HTMLSpanElement | null>(null);
-  const [fitsInline, setFitsInline] = useState(true);
+  const [fitsInline, setFitsInline] = useState(false);
 
   useLayoutEffect(() => {
     const container = containerRef.current;
