@@ -590,3 +590,41 @@ export interface ProviderTestResponse {
   message: string;
   provider: ProviderInstanceSummary;
 }
+
+export type ProviderAuthMethod = 'oauth_pkce' | 'oauth_device_code' | 'oauth_code_paste';
+
+export type ProviderAuthFlowStatus =
+  | 'pending_browser'
+  | 'pending_device_code'
+  | 'pending_code_paste'
+  | 'completed'
+  | 'failed'
+  | 'expired';
+
+export interface StartProviderAuthRequest {
+  provider: AgentCli;
+  method?: ProviderAuthMethod;
+  label?: string;
+  priority?: number;
+  reconnect_instance_id?: string;
+  callback_base_url?: string;
+}
+
+export interface CompleteProviderAuthRequest {
+  code_or_url: string;
+}
+
+export interface ProviderAuthFlowSnapshot {
+  flow_id: string;
+  provider: AgentCli;
+  method: ProviderAuthMethod;
+  status: ProviderAuthFlowStatus;
+  auth_url?: string | null;
+  verification_uri?: string | null;
+  user_code?: string | null;
+  poll_interval_sec?: number | null;
+  instructions?: string | null;
+  expires_at: number;
+  instance?: ProviderInstanceSummary | null;
+  error?: string | null;
+}

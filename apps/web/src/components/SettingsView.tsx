@@ -21,7 +21,8 @@ import { DEFAULT_COORDINATOR_URL, getDesktopEnv, isMacPlatform, normalizeCoordin
 import type { DesktopEnv } from '../lib/desktop';
 import type { ThemePreference } from '../lib/theme';
 import { useFactory } from '../store/FactoryContext';
-import { ProvidersSettingsSection } from './settings/ProvidersSettingsSection';
+import { ProvidersSettingsSection, providerHealthSeverity } from './settings/ProvidersSettingsSection';
+import type { ProviderHealthSeverity } from './settings/ProvidersSettingsSection';
 import { WorkspacePageHeader } from './WorkspacePageHeader';
 
 export type SettingsSectionId = 'general' | 'providers' | 'connection' | 'authentication' | 'about';
@@ -44,6 +45,7 @@ export interface SettingsSidebarProps {
   readonly activeSection: SettingsSectionId;
   readonly onSelectSection: (section: SettingsSectionId) => void;
   readonly onBack?: () => void;
+  readonly providerHealth?: ProviderHealthSeverity;
   readonly className?: string;
 }
 
@@ -66,10 +68,13 @@ export function SettingsSidebar({
   activeSection,
   onSelectSection,
   onBack,
+  providerHealth: providerHealthOverride,
   className,
 }: SettingsSidebarProps) {
-  const { authToken, authRequired } = useFactory();
+  const { authToken, authRequired, providers } = useFactory();
   const hasToken = Boolean(authToken);
+  const providerHealth =
+    providerHealthOverride !== undefined ? providerHealthOverride : providerHealthSeverity(providers);
 
   return (
     <nav
@@ -107,6 +112,18 @@ export function SettingsSidebar({
           >
             <Icon className="size-3.5 shrink-0 opacity-85" />
             <span className="truncate">{item.label}</span>
+            {item.id === 'providers' && providerHealth && (
+              <span
+                data-testid="sidebar-providers-health-dot"
+                className={`dot ${providerHealth === 'error' ? 'dot-block' : 'dot-queued'} ml-auto size-1.5!`}
+                aria-label={providerHealth === 'error' ? 'Provider account error' : 'Provider account expired'}
+                title={
+                  providerHealth === 'error'
+                    ? 'One or more provider accounts have an error'
+                    : 'One or more provider accounts need reconnection'
+                }
+              />
+            )}
             {item.id === 'authentication' && authRequired && !hasToken && (
               <span className="dot dot-queued ml-auto size-1.5!" aria-label="Token required" />
             )}

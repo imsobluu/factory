@@ -1,9 +1,10 @@
 import type {
-  CancelResponse, ConfigCatalog, ConfigDiagnostic, ConfigValidation, ConnectApiKeyPayload,
-  EditableConfig, EnqueuePayload, FindingsQuery, FindingsResponse, Health, IssueDetail,
-  IssueListSort, IssueListState, IssuesResponse, LimitsReport, PlanResponse, ProofPacket,
-  ProviderInstanceSummary, ProviderTestResponse, RunDetail, RunsQuery, RunSummary, Stats,
-  StatsQuery, Status, UpdateProviderPayload, UsageProvider, UsageReport, UsageWindow, Worker,
+  CancelResponse, CompleteProviderAuthRequest, ConfigCatalog, ConfigDiagnostic, ConfigValidation,
+  ConnectApiKeyPayload, EditableConfig, EnqueuePayload, FindingsQuery, FindingsResponse, Health,
+  IssueDetail, IssueListSort, IssueListState, IssuesResponse, LimitsReport, PlanResponse,
+  ProofPacket, ProviderAuthFlowSnapshot, ProviderInstanceSummary, ProviderTestResponse, RunDetail,
+  RunsQuery, RunSummary, StartProviderAuthRequest, Stats, StatsQuery, Status, UpdateProviderPayload,
+  UsageProvider, UsageReport, UsageWindow, Worker,
 } from '../types/factory';
 
 const tokenKey = 'factory_server_token';
@@ -53,6 +54,11 @@ function runPath(id: string) {
 function providerPath(id: string) {
   if (!id || id === '.' || id === '..') throw new TypeError('Invalid provider ID');
   return `/providers/${encodeURIComponent(id)}`;
+}
+
+function authFlowPath(flowId: string) {
+  if (!flowId || flowId === '.' || flowId === '..') throw new TypeError('Invalid auth flow ID');
+  return `/providers/auth/${encodeURIComponent(flowId)}`;
 }
 
 export function createFactoryClient({ baseUrl = '', token }: FactoryClientOptions = {}) {
@@ -170,6 +176,34 @@ export function createFactoryClient({ baseUrl = '', token }: FactoryClientOption
       json<ProviderTestResponse>(`${providerPath(id)}/test`, { method: 'POST', signal }),
     deleteProvider: (id: string, signal?: AbortSignal) =>
       json<{ deleted: boolean }>(providerPath(id), { method: 'DELETE', signal }),
+    async startProviderAuth(
+      payload: StartProviderAuthRequest,
+      signal?: AbortSignal,
+    ): Promise<ProviderAuthFlowSnapshot> {
+      const res = await json<{ flow: ProviderAuthFlowSnapshot }>('/providers/auth/start', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        signal,
+      });
+      return res.flow;
+    },
+    async pollProviderAuth(flowId: string, signal?: AbortSignal): Promise<ProviderAuthFlowSnapshot> {
+      const res = await json<{ flow: ProviderAuthFlowSnapshot }>(authFlowPath(flowId), { signal });
+      return res.flow;
+    },
+    async completeProviderAuth(
+      flowId: string,
+      codeOrUrl: string,
+      signal?: AbortSignal,
+    ): Promise<ProviderAuthFlowSnapshot> {
+      const body: CompleteProviderAuthRequest = { code_or_url: codeOrUrl };
+      const res = await json<{ flow: ProviderAuthFlowSnapshot }>(`${authFlowPath(flowId)}/complete`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+        signal,
+      });
+      return res.flow;
+    },
     events: (signal: AbortSignal) => request('/events/stream', { signal }, 'text/event-stream'),
   };
 }

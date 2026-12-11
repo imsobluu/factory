@@ -20,6 +20,7 @@ import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { SseStatus } from '../../api/sse';
 import { isMacPlatform } from '../../lib/desktop';
+import type { ProviderHealthSeverity } from '../settings/ProvidersSettingsSection';
 import type { ActiveView } from '../../types/factory';
 import { SidebarTooltip } from './SidebarTooltip';
 
@@ -185,6 +186,7 @@ export function SidebarChromeFooter({
   activeView,
   onlineWorkers,
   recurringBlocks,
+  providerHealth = null,
   sseStatus,
   connectionError,
   authRequired,
@@ -197,6 +199,7 @@ export function SidebarChromeFooter({
   readonly activeView: ActiveView;
   readonly onlineWorkers: number;
   readonly recurringBlocks: number;
+  readonly providerHealth?: ProviderHealthSeverity;
   readonly sseStatus: SseStatus;
   readonly connectionError: string | null;
   readonly authRequired: boolean;
@@ -276,8 +279,21 @@ export function SidebarChromeFooter({
           <>
             <UtilityItem
               icon={<Settings className="size-4" />}
-              label="Connection Settings"
+              label={
+                providerHealth === 'error'
+                  ? 'Connection Settings (provider error)'
+                  : providerHealth === 'expired'
+                    ? 'Connection Settings (provider expired)'
+                    : 'Connection Settings'
+              }
               active={false}
+              dotClass={
+                providerHealth === 'error'
+                  ? 'dot-block'
+                  : providerHealth === 'expired'
+                    ? 'dot-queued'
+                    : undefined
+              }
               onClick={onOpenSettings}
             />
             <UtilityItem

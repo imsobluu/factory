@@ -26,6 +26,7 @@ import { togglePinnedRepo, usePinnedRepos } from '../lib/pinnedReposStore';
 import { useFactory } from '../store/FactoryContext';
 import type { ActiveView, RunSummary, Worker } from '../types/factory';
 import { ResizablePane } from './ResizablePane';
+import { providerHealthSeverity } from './settings/ProvidersSettingsSection';
 import { ProjectMonogram } from './sidebar/ProjectMonogram';
 import { SidebarChromeFooter, SidebarChromeHeader } from './sidebar/SidebarChrome';
 import type { SidebarUndoNotice } from './sidebar/SidebarChrome';
@@ -254,6 +255,7 @@ export function Sidebar({
     filteredRuns,
     status,
     workers,
+    providers,
     compactStats,
     globalStats,
     selectedRunId,
@@ -650,6 +652,7 @@ export function Sidebar({
     ? workers.filter((worker) => normalizeKey(worker.status) === 'online').length
     : status?.workers_online ?? 0;
   const recurringBlocks = (compactStats ?? globalStats)?.top_recurring_findings?.length ?? 0;
+  const providerHealth = useMemo(() => providerHealthSeverity(providers), [providers]);
 
   const visibleDrafts = useMemo(() => {
     if (selectedRepoSet.size === 0) return drafts;
@@ -2175,6 +2178,7 @@ export function Sidebar({
           activeView={activeView}
           onlineWorkers={onlineWorkers}
           recurringBlocks={recurringBlocks}
+          providerHealth={providerHealth}
           sseStatus={sseStatus}
           connectionError={connectionError}
           authRequired={authRequired}

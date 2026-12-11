@@ -1534,7 +1534,11 @@ test('Settings Providers client API and SSR view render Codex, Claude, and Antig
   assert.match(settingsProvidersHtml, /data-testid="provider-card-claude"[\s\S]*?Claude[\s\S]*?Anthropic/);
   assert.match(settingsProvidersHtml, /data-testid="provider-card-antigravity"[\s\S]*?Antigravity[\s\S]*?Google Gemini/);
   assert.equal(settingsProvidersHtml.match(/Connect API Key/g)?.length, 3);
-  assert.match(settingsProvidersHtml, /ChatGPT \/ Claude \/ Google OAuth sign-in coming in Milestone 1B/);
+  assert.doesNotMatch(settingsProvidersHtml, /coming in Milestone 1B/);
+  assert.match(settingsProvidersHtml, /Sign in with ChatGPT/);
+  assert.match(settingsProvidersHtml, /Device code/);
+  assert.match(settingsProvidersHtml, /Sign in with Claude/);
+  assert.match(settingsProvidersHtml, /Sign in with Google/);
 
   const populatedHtml = renderToStaticMarkup(createElement(
     FactoryProvider,
@@ -1578,8 +1582,258 @@ test('Settings Providers client API and SSR view render Codex, Claude, and Antig
   assert.match(populatedHtml, /acct_claude_fp/);
   assert.match(populatedHtml, /Cooldown 3m/);
   assert.match(populatedHtml, /429 rate limited/);
+  assert.match(populatedHtml, />Reconnect</);
   assert.match(populatedHtml, />Test</);
   assert.match(populatedHtml, />Disable</);
   assert.match(populatedHtml, />Enable</);
   assert.match(populatedHtml, />Remove</);
+});
+
+test('Milestone 1B OAuth client API, safe URL validation, interactive flow panels, Reconnect, and sidebar provider health indicator', async (t) => {
+  const { readFileSync } = await import('node:fs');
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { createFactoryClient } = await vite.ssrLoadModule('/src/api/client.ts');
+  const { FactoryProvider } = await vite.ssrLoadModule('/src/store/FactoryContext.tsx');
+  const { SettingsSidebar } = await vite.ssrLoadModule('/src/components/SettingsView.tsx');
+  const { Sidebar } = await vite.ssrLoadModule('/src/components/Sidebar.tsx');
+  const {
+    ProvidersSettingsSection,
+    safeOAuthUrl,
+    providerHealthSeverity,
+    formatAuthFlowStatus,
+  } = await vite.ssrLoadModule('/src/components/settings/ProvidersSettingsSection.tsx');
+
+  // 1. OAuth client methods use exact wire strings and unwrap `{ flow }`.
+  const startedFlow = {
+    flow_id: 'flow_codex_1',
+    provider: 'codex',
+    method: 'oauth_pkce',
+    status: 'pending_browser',
+    auth_url: 'https://auth.openai.com/oauth/authorize?client_id=test',
+    poll_interval_sec: 2,
+    instructions: 'Complete sign-in in your browser.',
+    expires_at: 1_796_700_600,
+  };
+  const deviceFlow = {
+    flow_id: 'flow_device_2',
+    provider: 'codex',
+    method: 'oauth_device_code',
+    status: 'pending_device_code',
+    verification_uri: 'https://auth.openai.com/codex/device',
+    user_code: 'ABCD-1234',
+    poll_interval_sec: 5,
+    instructions: 'Enter the code on OpenAI to authorize.',
+    expires_at: 1_796_700_900,
+  };
+  const completedInstance = {
+    id: 'codex-oauth-1',
+    provider: 'codex',
+    label: 'ChatGPT Plus',
+    auth_kind: 'oauth',
+    display_identity: 'dev@example.com',
+    priority: 10,
+    enabled: true,
+    status: 'connected',
+    created_at: 1_796_700_000,
+    updated_at: 1_796_700_050,
+  };
+  const completedFlow = {
+    ...startedFlow,
+    status: 'completed',
+    instance: completedInstance,
+  };
+  const responses = [
+    Response.json({ flow: startedFlow }, { status: 201 }),
+    Response.json({ flow: deviceFlow }, { status: 201 }),
+    Response.json({ flow: completedFlow }),
+    Response.json({ flow: completedFlow }),
+  ];
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => responses.shift());
+  const client = createFactoryClient({ baseUrl: 'http://127.0.0.1:8787', token: 'fixture-token' });
+
+  const startReq = {
+    provider: 'codex',
+    method: 'oauth_pkce',
+    reconnect_instance_id: 'codex-oauth-1',
+    callback_base_url: 'https://console.example.com',
+  };
+  assert.deepEqual(await client.startProviderAuth(startReq), startedFlow);
+  assert.deepEqual(
+    await client.startProviderAuth({ provider: 'codex', method: 'oauth_device_code' }),
+    deviceFlow,
+  );
+  assert.deepEqual(await client.pollProviderAuth('flow_codex_1'), completedFlow);
+  assert.deepEqual(
+    await client.completeProviderAuth('flow_codex_1', 'https://console.example.com/callback?code=abc&state=xyz'),
+    completedFlow,
+  );
+  await assert.rejects(client.pollProviderAuth('..'), TypeError);
+  await assert.rejects(client.completeProviderAuth('', 'abc'), TypeError);
+
+  const calls = fetchMock.mock.calls.map((call) => call.arguments);
+  assert.deepEqual(
+    calls.map(([url, init]) => [new URL(url).pathname, init.method ?? 'GET']),
+    [
+      ['/api/v1/providers/auth/start', 'POST'],
+      ['/api/v1/providers/auth/start', 'POST'],
+      ['/api/v1/providers/auth/flow_codex_1', 'GET'],
+      ['/api/v1/providers/auth/flow_codex_1/complete', 'POST'],
+    ],
+  );
+  assert.deepEqual(JSON.parse(calls[0][1].body), startReq);
+  assert.deepEqual(JSON.parse(calls[1][1].body), { provider: 'codex', method: 'oauth_device_code' });
+  assert.deepEqual(JSON.parse(calls[3][1].body), {
+    code_or_url: 'https://console.example.com/callback?code=abc&state=xyz',
+  });
+  for (const [, init] of calls) {
+    assert.equal(init.headers.get('authorization'), 'Bearer fixture-token');
+  }
+
+  // 2. Strict safeOAuthUrl validation.
+  assert.equal(safeOAuthUrl('https://claude.ai/oauth/authorize?code=1'), 'https://claude.ai/oauth/authorize?code=1');
+  assert.equal(safeOAuthUrl('http://localhost:8787/callback'), 'http://localhost:8787/callback');
+  assert.equal(safeOAuthUrl('http://127.0.0.1:8787/callback'), 'http://127.0.0.1:8787/callback');
+  assert.equal(safeOAuthUrl('http://evil.example.com/oauth'), null);
+  assert.equal(safeOAuthUrl('http://localhost.evil.example.com/oauth'), null);
+  assert.equal(safeOAuthUrl('javascript:alert(1)'), null);
+  assert.equal(safeOAuthUrl('data:text/html,<script>alert(1)</script>'), null);
+  assert.equal(safeOAuthUrl('https://user:pass@example.com/oauth'), null);
+  assert.equal(safeOAuthUrl('/relative/path'), null);
+  assert.equal(formatAuthFlowStatus('pending_device_code').pending, true);
+  assert.equal(formatAuthFlowStatus('expired').pending, false);
+
+  // 3. Active flow panels render device code, code paste, PKCE fallback, error state, and strip unsafe URLs.
+  const expiredOAuth = {
+    ...completedInstance,
+    id: 'codex-expired',
+    label: 'ChatGPT Expired',
+    status: 'expired',
+  };
+  const erroredOAuth = {
+    ...completedInstance,
+    id: 'claude-err',
+    provider: 'claude',
+    label: 'Claude Pro',
+    status: 'error',
+    last_error: 'refresh token revoked',
+  };
+  const flowsHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(ProvidersSettingsSection, {
+      initialProviders: [expiredOAuth, erroredOAuth],
+      initialActiveFlows: {
+        codex: deviceFlow,
+        claude: {
+          flow_id: 'flow_claude_3',
+          provider: 'claude',
+          method: 'oauth_code_paste',
+          status: 'pending_code_paste',
+          auth_url: 'https://claude.ai/oauth/authorize?state=abc',
+          instructions: 'Sign in with Claude and paste the authorization code.',
+          expires_at: 1_796_700_900,
+        },
+        antigravity: {
+          flow_id: 'flow_agy_4',
+          provider: 'antigravity',
+          method: 'oauth_pkce',
+          status: 'pending_browser',
+          auth_url: 'javascript:alert(1)',
+          poll_interval_sec: 4,
+          expires_at: 1_796_700_900,
+        },
+      },
+    }),
+  ));
+  assert.match(flowsHtml, /data-testid="provider-auth-flow-codex"/);
+  assert.match(flowsHtml, /data-testid="device-user-code"[^>]*>ABCD-1234</);
+  assert.match(flowsHtml, /Open verification page/);
+  assert.match(flowsHtml, /href="https:\/\/auth\.openai\.com\/codex\/device"/);
+  assert.match(flowsHtml, /rel="noopener noreferrer"/);
+  assert.match(flowsHtml, /Checking authorization every 5s/);
+  assert.match(flowsHtml, /data-testid="provider-auth-flow-claude"/);
+  assert.match(flowsHtml, /Paste authorization code or callback URL/);
+  assert.match(flowsHtml, /Complete sign-in/);
+  assert.match(flowsHtml, /href="https:\/\/claude\.ai\/oauth\/authorize\?state=abc"/);
+  assert.match(flowsHtml, /data-testid="provider-auth-flow-antigravity"/);
+  assert.doesNotMatch(flowsHtml, /javascript:/);
+  assert.match(flowsHtml, /Fallback: Paste authorization code or callback URL/);
+  assert.match(flowsHtml, /Cancel flow/);
+  assert.equal(flowsHtml.match(/>Reconnect</g)?.length, 2);
+
+  // 4. Failed/expired flow alert renders clearly.
+  const failedFlowHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(ProvidersSettingsSection, {
+      initialActiveFlows: {
+        codex: {
+          ...startedFlow,
+          status: 'failed',
+          error: 'OAuth state mismatch',
+        },
+      },
+    }),
+  ));
+  assert.match(failedFlowHtml, /OAuth state mismatch/);
+  assert.match(failedFlowHtml, /Dismiss/);
+
+  // 5. Sidebar provider health indicator shows amber dot for expired, red dot for error, and none when healthy.
+  assert.equal(providerHealthSeverity([completedInstance]), null);
+  assert.equal(providerHealthSeverity([completedInstance, expiredOAuth]), 'expired');
+  assert.equal(providerHealthSeverity([expiredOAuth, erroredOAuth]), 'error');
+
+  const noop = () => {};
+  const healthySidebar = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    { initialProviders: [completedInstance] },
+    createElement(SettingsSidebar, { activeSection: 'general', onSelectSection: noop }),
+  ));
+  assert.doesNotMatch(healthySidebar, /data-testid="sidebar-providers-health-dot"/);
+
+  const expiredSidebar = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    { initialProviders: [expiredOAuth] },
+    createElement(SettingsSidebar, { activeSection: 'general', onSelectSection: noop }),
+  ));
+  assert.match(expiredSidebar, /data-testid="sidebar-providers-health-dot"[^>]*dot-queued/);
+  assert.match(expiredSidebar, /aria-label="Provider account expired"/);
+
+  const errorSidebar = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    { initialProviders: [expiredOAuth, erroredOAuth] },
+    createElement(SettingsSidebar, { activeSection: 'general', onSelectSection: noop }),
+  ));
+  assert.match(errorSidebar, /data-testid="sidebar-providers-health-dot"[^>]*dot-block/);
+  assert.match(errorSidebar, /aria-label="Provider account error"/);
+
+  const mainSidebarWithError = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    { initialProviders: [erroredOAuth] },
+    createElement(Sidebar, {
+      activeView: 'runs',
+      onChangeView: noop,
+      onOpenNewRun: noop,
+      onOpenCommandPalette: noop,
+      onOpenSettings: noop,
+      isDesktop: false,
+      collapsed: false,
+      onToggleCollapse: noop,
+    }),
+  ));
+  assert.match(mainSidebarWithError, /Connection Settings \(provider error\)/);
+
+  // 6. Security check: zero innerHTML, outerHTML, document.write, or eval in provider auth UI sources.
+  const webRoot = fileURLToPath(new URL('..', import.meta.url));
+  for (const relPath of [
+    'src/components/settings/ProvidersSettingsSection.tsx',
+    'src/components/SettingsView.tsx',
+    'src/api/client.ts',
+    'src/components/sidebar/SidebarChrome.tsx',
+  ]) {
+    const src = readFileSync(new URL(`../${relPath}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /\b(innerHTML|outerHTML|document\.write|eval)\b/, `${relPath} must not use unsafe DOM/eval APIs`);
+  }
+  assert.ok(webRoot.length > 0);
 });

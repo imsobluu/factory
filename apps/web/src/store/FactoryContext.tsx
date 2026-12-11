@@ -11,8 +11,8 @@ import type { RunNotification } from '../lib/desktop';
 import { normalizeKey, statusMeta } from '../lib/format';
 import type {
   ConfigCatalog, EnqueuePayload, Finding, Health, IssueDetail, IssueListSort, IssueListState,
-  IssuesResponse, LimitsReport, PlanResponse, ProofPacket, RunDetail, RunSummary, Stats, Status,
-  UsageProvider, UsageReport, UsageWindow, Worker,
+  IssuesResponse, LimitsReport, PlanResponse, ProofPacket, ProviderInstanceSummary, RunDetail,
+  RunSummary, Stats, Status, UsageProvider, UsageReport, UsageWindow, Worker,
 } from '../types/factory';
 
 interface Filters {
@@ -31,6 +31,7 @@ interface Dashboard {
   status: Status | null;
   config: ConfigCatalog | null;
   workers: Worker[];
+  providers: ProviderInstanceSummary[];
   runs: RunSummary[];
   globalStats: Stats | null;
   compactStats: Stats | null;
@@ -40,7 +41,7 @@ interface Dashboard {
 }
 
 const emptyDashboard: Dashboard = {
-  health: null, status: null, config: null, workers: [], runs: [],
+  health: null, status: null, config: null, workers: [], providers: [], runs: [],
   globalStats: null, compactStats: null, findings: [], connectionError: null, authRequired: false,
 };
 
@@ -66,6 +67,8 @@ interface FactoryState extends Dashboard {
   selectedRunError: string | null;
   selectedRunLoading: boolean;
   refresh: () => void;
+  refreshProviders: () => void;
+  syncProviders: (providers: ProviderInstanceSummary[]) => void;
   triggerUpdate: () => Promise<{ ok: boolean; triggered: boolean; throttled?: boolean }>;
   usageRevision: number;
   loadUsage: (window: UsageWindow, provider: UsageProvider, signal: AbortSignal) => Promise<UsageReport>;
@@ -96,11 +99,14 @@ function isUnauthorized(reason: unknown) {
 interface FactoryProviderProps extends FactoryClientOptions {
   children: ReactNode;
   initialAuthToken?: string;
+  initialProviders?: readonly ProviderInstanceSummary[];
   persistAuthToken?: (token: string) => Promise<void>;
   onRunComplete?: (run: RunNotification) => Promise<void>;
 }
 
-export function FactoryProvider({ children, baseUrl, token, initialAuthToken, persistAuthToken, onRunComplete }: FactoryProviderProps) {
+export function FactoryProvider({
+  children, baseUrl, token, initialAuthToken, initialProviders, persistAuthToken, onRunComplete,
+}: FactoryProviderProps) {
   const [authToken, setStoredToken] = useState(() => initialAuthToken ?? loadSessionToken());
   const client = useMemo(() => createFactoryClient({ baseUrl, token: token ?? authToken }), [baseUrl, token, authToken]);
   const completions = useMemo(
@@ -133,7 +139,10 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
   );
   const [filters, setFilters] = useState<Filters>({ repo: '', status: '', search: '' });
   const [compactFilters, setCompactFilters] = useState<CompactFilters>({ repo: '', days: 30 });
-  const [live, setLive] = useState({ client, data: emptyDashboard });
+  const [live, setLive] = useState(() => ({
+    client,
+    data: initialProviders ? { ...emptyDashboard, providers: [...initialProviders] } : emptyDashboard,
+  }));
   const [connection, setConnection] = useState<{ client: FactoryClient; status: SseStatus }>(
     { client, status: 'connecting' },
   );
@@ -157,6 +166,23 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
     setRevision((value) => value + 1);
     setDetailRevision((value) => value + 1);
   }, []);
+
+  const refreshProviders = useCallback(() => {
+    setFleetRevision((value) => value + 1);
+  }, []);
+
+  const syncProviders = useCallback((nextProviders: ProviderInstanceSummary[]) => {
+    setLive((previous) => {
+      const data = previous.client === client ? previous.data : emptyDashboard;
+      return {
+        client,
+        data: {
+          ...data,
+          providers: nextProviders,
+        },
+      };
+    });
+  }, [client]);
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -241,16 +267,25 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    void Promise.allSettled([client.status(false, signal), client.workers(signal)]).then(([status, workers]) => {
+    void Promise.allSettled([
+      client.status(false, signal),
+      client.workers(signal),
+      client.providers(signal),
+    ]).then(([status, workers, providersRes]) => {
       if (signal.aborted) return;
       setLive((previous) => {
         const data = previous.client === client ? previous.data : emptyDashboard;
+        const nextProviders =
+          providersRes.status === 'fulfilled' && Array.isArray(providersRes.value.providers)
+            ? providersRes.value.providers
+            : data.providers;
         return {
           client,
           data: {
             ...data,
             status: status.status === 'fulfilled' ? status.value : data.status,
             workers: workers.status === 'fulfilled' ? workers.value : data.workers,
+            providers: nextProviders,
           },
         };
       });
@@ -319,6 +354,8 @@ export function FactoryProvider({ children, baseUrl, token, initialAuthToken, pe
       selectedRunLoading: Boolean(selectedRunId &&
         (loadingDetail || detail?.client !== client || detail.id !== selectedRunId)),
       refresh,
+      refreshProviders,
+      syncProviders,
       triggerUpdate,
       usageRevision: revision,
       loadUsage,
