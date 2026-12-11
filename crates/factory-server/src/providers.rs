@@ -12,14 +12,16 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use factory_core::{
-    AccountKind, AgentCli, LeaseCredentialGrant, LeaseCredentialRequest, LeaseQuotaHitRequest,
-    ProviderInstanceRecord, ProviderSecretPayload, Uuid, sha256, valid_provider_instance_id,
-    valid_worker_id,
+    AccountKind, AgentCli, Lease, LeaseCredentialGrant, LeaseCredentialRequest,
+    LeaseQuotaDeferRequest, LeaseQuotaHitRequest, ProviderInstanceRecord, ProviderModelCatalog,
+    ProviderModelInfo, ProviderModelsResponse, ProviderSecretPayload, StateStore, Uuid, sha256,
+    valid_provider_instance_id, valid_worker_id,
 };
 use factory_proxy::{
     RelayTarget, constant_time_eq, relay_provider_request, validate_provider_api_key,
     validate_upstream_url,
 };
+use factory_store::StoreError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -34,6 +36,7 @@ const MAX_LABEL_CHARS: usize = 128;
 const MAX_REASON_CHARS: usize = 512;
 const DEFAULT_COOLDOWN_SEC: u64 = 300;
 const MAX_COOLDOWN_SEC: u64 = 86_400;
+const MODEL_CATALOG_STALE_SEC: i64 = 3600;
 pub(crate) const DEFAULT_PROVIDER_PRIORITY: i32 = 100;
 
 /// Short-lived lease-scoped relay token (`fpl_<uuid>`) held in Coordinator memory.
@@ -194,6 +197,60 @@ pub(crate) async fn list(State(s): State<AppState>) -> Result<Json<Value>, ApiEr
     let now = now_epoch();
     let providers: Vec<_> = records.iter().map(|rec| rec.summary(now)).collect();
     Ok(Json(json!({ "providers": providers })))
+}
+
+fn merge_configured_model(
+    by_provider: &mut BTreeMap<AgentCli, ProviderModelCatalog>,
+    provider: AgentCli,
+    raw_model: &str,
+) {
+    let id = raw_model.trim();
+    if id.is_empty() {
+        return;
+    }
+    let catalog = by_provider
+        .entry(provider)
+        .or_insert_with(|| ProviderModelCatalog {
+            provider,
+            models: Vec::new(),
+            updated_at: 0,
+        });
+    if catalog.models.iter().any(|model| model.id == id) {
+        return;
+    }
+    catalog.models.push(ProviderModelInfo {
+        id: id.to_owned(),
+        display_name: None,
+        is_default: false,
+        supported_efforts: Vec::new(),
+        default_effort: None,
+    });
+}
+
+pub(crate) async fn list_provider_models(
+    State(s): State<AppState>,
+) -> Result<Json<ProviderModelsResponse>, ApiError> {
+    let live = s
+        .db(|st| st.aggregated_provider_models(MODEL_CATALOG_STALE_SEC))
+        .await?;
+    let mut by_provider: BTreeMap<AgentCli, ProviderModelCatalog> = live
+        .into_iter()
+        .map(|catalog| (catalog.provider, catalog))
+        .collect();
+    let config = s.config();
+    for (&provider, defaults) in &config.builder.defaults {
+        if let Some(model) = defaults.model.as_deref() {
+            merge_configured_model(&mut by_provider, provider, model);
+        }
+    }
+    for route in &config.builder.routes {
+        if let Some(model) = route.model.as_deref() {
+            let provider = route.cli.unwrap_or(config.factory.default_builder);
+            merge_configured_model(&mut by_provider, provider, model);
+        }
+    }
+    let providers = by_provider.into_values().collect();
+    Ok(Json(ProviderModelsResponse { providers }))
 }
 
 #[derive(Deserialize)]
@@ -683,11 +740,19 @@ pub(crate) async fn lease_quota_hit(
     validate_instance_id(&req.instance_id)?;
     let run_id_str = run_id.to_string();
     let now = now_epoch();
-    let cooldown_sec = req
-        .cooldown_sec
-        .unwrap_or(DEFAULT_COOLDOWN_SEC)
-        .min(MAX_COOLDOWN_SEC) as i64;
-    let until_epoch = now.saturating_add(cooldown_sec);
+    let cooldown_until = match req.resets_at {
+        Some(ts) if ts > now => ts.clamp(
+            now.saturating_add(1),
+            now.saturating_add(MAX_COOLDOWN_SEC as i64),
+        ),
+        _ => {
+            let cooldown_sec = req
+                .cooldown_sec
+                .unwrap_or(DEFAULT_COOLDOWN_SEC)
+                .clamp(1, MAX_COOLDOWN_SEC) as i64;
+            now.saturating_add(cooldown_sec)
+        }
+    };
     let reason = sanitize_reason(req.reason.as_deref());
     let worker_id = req.worker_id;
     let instance_id = req.instance_id;
@@ -700,7 +765,7 @@ pub(crate) async fn lease_quota_hit(
                 return Ok((false, false));
             }
             let ok =
-                st.record_provider_cooldown(&instance_for_db, until_epoch, reason.as_deref())?;
+                st.record_provider_cooldown(&instance_for_db, cooldown_until, reason.as_deref())?;
             Ok((true, ok))
         })
         .await?;
@@ -720,10 +785,82 @@ pub(crate) async fn lease_quota_hit(
         json!({
             "type": "provider_cooldown",
             "id": instance_id,
-            "cooldown_until": until_epoch,
+            "cooldown_until": cooldown_until,
         }),
     );
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(
+        json!({ "ok": true, "cooldown_until": cooldown_until }),
+    ))
+}
+
+pub(crate) async fn lease_defer_quota(
+    State(s): State<AppState>,
+    Path(run_id): Path<Uuid>,
+    Json(req): Json<LeaseQuotaDeferRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if !valid_worker_id(&req.worker_id) {
+        return Err(ApiError::bad_request(
+            "worker_id must be 1-128 chars of [A-Za-z0-9._:-]",
+        ));
+    }
+    if req.retry_after <= 0 {
+        return Err(ApiError::bad_request(
+            "retry_after must be a positive Unix epoch timestamp",
+        ));
+    }
+    let reason = sanitize_reason(req.reason.as_deref())
+        .unwrap_or_else(|| "provider quota exhausted".to_owned());
+    let worker_id = req.worker_id;
+    let lease_token = req.lease_token;
+    let retry_after = req.retry_after;
+
+    let store = s.store.clone();
+    let outcome = tokio::task::spawn_blocking(move || -> Result<Option<i64>, StoreError> {
+        let Some(run) = store.get_run(run_id)? else {
+            return Ok(None);
+        };
+        let lease = Lease {
+            worktree_key: run.request.worktree_key,
+            run_id,
+            worker_id,
+            token: lease_token,
+            acquired_at: 0,
+            expires_at: 0,
+        };
+        let clamped = store.defer_run_for_quota(run_id, &lease, retry_after, &reason)?;
+        Ok(Some(clamped))
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "store task failed");
+        ApiError::internal()
+    })?;
+
+    let clamped = match outcome {
+        Ok(Some(clamped)) => clamped,
+        Ok(None) => return Err(ApiError::not_found("run not found")),
+        Err(StoreError::LostLease) => {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "worker does not hold an active lease for this run",
+            ));
+        }
+        Err(err) => return Err(ApiError::from(err)),
+    };
+
+    s.emit(
+        "run_updated",
+        json!({
+            "type": "run_quota_deferred",
+            "run_id": run_id.to_string(),
+            "retry_after": clamped,
+        }),
+    );
+    Ok(Json(json!({
+        "deferred": true,
+        "run_id": run_id.to_string(),
+        "retry_after": clamped,
+    })))
 }
 
 fn candidate_lease_tokens(provider: AgentCli, headers: &HeaderMap) -> [Option<&str>; 3] {

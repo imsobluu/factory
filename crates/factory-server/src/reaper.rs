@@ -27,16 +27,37 @@ pub fn spawn_lease_reaper(
                 _ = shutdown.wait_for(|stop| *stop) => break,
             }
             let store = store.clone();
-            match tokio::task::spawn_blocking(move || store.reap_expired_leases()).await {
-                Ok(Ok(0)) => {}
-                Ok(Ok(reaped)) => {
-                    tracing::info!(reaped, "reaped expired run leases");
-                    let _ = events.send(ServerEvent {
-                        kind: "run_updated",
-                        data: json!({ "type": "leases_reaped", "reaped": reaped }),
-                    });
+            match tokio::task::spawn_blocking(move || {
+                let reaped = store.reap_expired_leases();
+                let woken = store.wake_quota_deferred_runs();
+                (reaped, woken)
+            })
+            .await
+            {
+                Ok((reaped_res, woken_res)) => {
+                    match reaped_res {
+                        Ok(0) => {}
+                        Ok(reaped) => {
+                            tracing::info!(reaped, "reaped expired run leases");
+                            let _ = events.send(ServerEvent {
+                                kind: "run_updated",
+                                data: json!({ "type": "leases_reaped", "reaped": reaped }),
+                            });
+                        }
+                        Err(e) => tracing::warn!(error = %e, "lease reaper failed"),
+                    }
+                    match woken_res {
+                        Ok(0) => {}
+                        Ok(woken) => {
+                            tracing::info!(woken, "woke quota-deferred runs");
+                            let _ = events.send(ServerEvent {
+                                kind: "run_updated",
+                                data: json!({ "type": "quota_runs_woken", "woken": woken }),
+                            });
+                        }
+                        Err(e) => tracing::warn!(error = %e, "quota run wake failed"),
+                    }
                 }
-                Ok(Err(e)) => tracing::warn!(error = %e, "lease reaper failed"),
                 Err(e) => tracing::error!(error = %e, "lease reaper task panicked"),
             }
         }

@@ -3487,3 +3487,433 @@ async fn lease_credentials_refreshes_expiring_oauth_once_under_lock_and_hides_re
     fx.stop().await;
     mock_task.abort();
 }
+
+#[tokio::test]
+async fn heartbeat_model_catalog_ingestion_and_provider_models_api_merge_live_and_config() {
+    let fx = Fx::start(Some("coord-tok"), |cfg| {
+        cfg.builder.defaults.insert(
+            AgentCli::Codex,
+            BuilderDefaults {
+                model: Some("gpt-5.4".into()),
+                effort: Some("high".into()),
+            },
+        );
+        cfg.builder.defaults.insert(
+            AgentCli::Claude,
+            BuilderDefaults {
+                model: Some("claude-toml-only".into()),
+                effort: None,
+            },
+        );
+        cfg.builder.routes.push(BuilderRoute {
+            name: Some("codex-route".into()),
+            repo: Some("factory".into()),
+            blueprint: None,
+            risk_tier: None,
+            ui: None,
+            cli: Some(AgentCli::Codex),
+            model: Some("gpt-route-only".into()),
+            effort: None,
+            repair_effort: None,
+        });
+        cfg.builder.routes.push(BuilderRoute {
+            name: Some("default-cli-route".into()),
+            repo: None,
+            blueprint: Some(BlueprintKind::Bugfix),
+            risk_tier: None,
+            ui: None,
+            cli: None,
+            model: Some("gpt-default-cli-route".into()),
+            effort: None,
+            repair_effort: None,
+        });
+    })
+    .await;
+
+    // Endpoint is bearer-protected.
+    let unauth = fx
+        .http
+        .get(format!("{}/api/v1/providers/models", fx.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), Status::UNAUTHORIZED);
+
+    fx.register("worker-1", &["rust"]).await;
+    fx.register("worker-2", &["rust"]).await;
+
+    let (status, hb1) = fx
+        .post(
+            "/api/v1/workers/worker-1/heartbeat",
+            json!({
+                "model_catalogs": [{
+                    "provider": "codex",
+                    "updated_at": 1_700_000_100,
+                    "models": [{
+                        "id": "gpt-5.4",
+                        "display_name": "GPT-5.4",
+                        "is_default": true,
+                        "supported_efforts": ["low", "medium"],
+                        "default_effort": "medium"
+                    }]
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{hb1}");
+    assert_eq!(hb1["plan_limits_telemetry"], true);
+    assert_eq!(hb1["model_catalog_telemetry"], true);
+
+    let (status, hb2) = fx
+        .post(
+            "/api/v1/workers/worker-2/heartbeat",
+            json!({
+                "model_catalogs": [
+                    {
+                        "provider": "codex",
+                        "updated_at": 1_700_000_200,
+                        "models": [
+                            {
+                                "id": "gpt-5.4",
+                                "display_name": "GPT-5.4 Live",
+                                "is_default": false,
+                                "supported_efforts": ["medium", "high"],
+                                "default_effort": "high"
+                            },
+                            {
+                                "id": "o3-mini",
+                                "display_name": "o3-mini",
+                                "is_default": false,
+                                "supported_efforts": ["low"],
+                                "default_effort": "low"
+                            }
+                        ]
+                    },
+                    {
+                        "provider": "antigravity",
+                        "updated_at": 1_700_000_200,
+                        "models": [{
+                            "id": "gemini-2.5-pro",
+                            "display_name": "Gemini 2.5 Pro",
+                            "is_default": true,
+                            "supported_efforts": ["medium"],
+                            "default_effort": "medium"
+                        }]
+                    }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{hb2}");
+    assert_eq!(hb2["model_catalog_telemetry"], true);
+
+    // Malformed model_catalogs must be ignored leniently without failing heartbeat or wiping valid data.
+    let (status, hb_bad) = fx
+        .post(
+            "/api/v1/workers/worker-1/heartbeat",
+            json!({
+                "model_catalogs": [{
+                    "provider": "codex",
+                    "updated_at": 1_700_000_300,
+                    "models": [{ "id": "bad\nmodel" }]
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{hb_bad}");
+
+    let (status, raw) = fx.get("/api/v1/providers/models").await;
+    assert_eq!(status, Status::OK, "{raw}");
+    let resp: ProviderModelsResponse = serde_json::from_value(raw).expect("ProviderModelsResponse");
+
+    let providers: Vec<AgentCli> = resp.providers.iter().map(|c| c.provider).collect();
+    assert_eq!(
+        providers,
+        vec![AgentCli::Codex, AgentCli::Claude, AgentCli::Antigravity]
+    );
+
+    let codex = &resp.providers[0];
+    assert_eq!(codex.updated_at, 1_700_000_200);
+    let gpt54 = codex
+        .models
+        .iter()
+        .find(|m| m.id == "gpt-5.4")
+        .expect("gpt-5.4");
+    // Live fleet metadata must be preserved, not overwritten by TOML default.
+    assert_eq!(gpt54.display_name.as_deref(), Some("GPT-5.4 Live"));
+    assert!(gpt54.is_default);
+    assert_eq!(gpt54.default_effort.as_deref(), Some("high"));
+    for effort in ["low", "medium", "high"] {
+        assert!(
+            gpt54.supported_efforts.iter().any(|e| e == effort),
+            "missing effort {effort}: {:?}",
+            gpt54.supported_efforts
+        );
+    }
+    assert!(codex.models.iter().any(|m| m.id == "o3-mini"));
+    for toml_id in ["gpt-route-only", "gpt-default-cli-route"] {
+        let model = codex
+            .models
+            .iter()
+            .find(|m| m.id == toml_id)
+            .unwrap_or_else(|| panic!("missing TOML model {toml_id}"));
+        assert!(model.supported_efforts.is_empty());
+        assert_eq!(model.display_name, None);
+        assert!(!model.is_default);
+    }
+
+    let claude = &resp.providers[1];
+    assert_eq!(claude.models.len(), 1);
+    assert_eq!(claude.models[0].id, "claude-toml-only");
+    assert!(claude.models[0].supported_efforts.is_empty());
+
+    let agy = &resp.providers[2];
+    assert_eq!(agy.models.len(), 1);
+    assert_eq!(agy.models[0].id, "gemini-2.5-pro");
+    assert!(agy.models[0].is_default);
+
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn lease_quota_hit_uses_live_resets_at_and_clamps_excessive_timestamps() {
+    let fx = Fx::start(Some("coord-tok"), |_| {}).await;
+    fx.register("worker-a", &["rust"]).await;
+
+    let run = fx
+        .enqueue(json!({ "repo": "factory", "task": "Live resets_at cooldown test" }))
+        .await;
+    let run_id = run["run_id"].as_str().unwrap().to_owned();
+    let (status, _) = fx.post("/api/v1/workers/worker-a/claim", json!({})).await;
+    assert_eq!(status, Status::OK);
+
+    let (status, created) = fx
+        .post(
+            "/api/v1/providers",
+            json!({
+                "provider": "codex",
+                "label": "Codex Reset Test",
+                "api_key": "dummy-provider-key-0001",
+                "priority": 10,
+                "validate": false
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED, "{created}");
+    let instance_id = created["provider"]["id"].as_str().unwrap().to_owned();
+    let quota_path = format!("/api/v1/worker/leases/{run_id}/quota-hit");
+
+    // Future resets_at takes precedence over cooldown_sec.
+    let target_resets_at = providers::now_epoch() + 900;
+    let (status, hit) = fx
+        .post(
+            &quota_path,
+            json!({
+                "worker_id": "worker-a",
+                "instance_id": instance_id,
+                "cooldown_sec": 60,
+                "resets_at": target_resets_at,
+                "reason": "usage limit resets in 15m"
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{hit}");
+    assert_eq!(hit["ok"], true);
+    assert_eq!(hit["cooldown_until"], target_resets_at);
+
+    let (status, list) = fx.get("/api/v1/providers").await;
+    assert_eq!(status, Status::OK);
+    let summary = list["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == instance_id)
+        .unwrap();
+    assert_eq!(summary["status"], "cooldown");
+    assert_eq!(summary["cooldown_until"], target_resets_at);
+
+    // Huge resets_at is clamped to <= now + 86_400.
+    let before = providers::now_epoch();
+    let huge_ts = before + 500_000;
+    let (status, clamped_hit) = fx
+        .post(
+            &quota_path,
+            json!({
+                "worker_id": "worker-a",
+                "instance_id": instance_id,
+                "resets_at": huge_ts,
+                "reason": "far future reset"
+            }),
+        )
+        .await;
+    let after = providers::now_epoch();
+    assert_eq!(status, Status::OK, "{clamped_hit}");
+    let clamped_until = clamped_hit["cooldown_until"].as_i64().unwrap();
+    assert!(
+        clamped_until >= before + 86_400 && clamped_until <= after + 86_400,
+        "expected clamp to now + 86400, got {clamped_until} (before={before}, after={after})"
+    );
+
+    // Past resets_at falls back to cooldown_sec.
+    let before_fb = providers::now_epoch();
+    let (status, fallback_hit) = fx
+        .post(
+            &quota_path,
+            json!({
+                "worker_id": "worker-a",
+                "instance_id": instance_id,
+                "cooldown_sec": 120,
+                "resets_at": before_fb - 60,
+                "reason": "stale reset timestamp"
+            }),
+        )
+        .await;
+    let after_fb = providers::now_epoch();
+    assert_eq!(status, Status::OK, "{fallback_hit}");
+    let fallback_until = fallback_hit["cooldown_until"].as_i64().unwrap();
+    assert!(
+        fallback_until >= before_fb + 120 && fallback_until <= after_fb + 120,
+        "expected fallback to now + 120, got {fallback_until}"
+    );
+
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn lease_defer_quota_enforces_lease_blocks_reclaim_and_reaper_auto_wakes() {
+    let fx = Fx::start(Some("coord-tok"), |_| {}).await;
+    let mut events = fx.handle.as_ref().unwrap().state.events.subscribe();
+    fx.register("worker-a", &["rust"]).await;
+    fx.register("worker-b", &["rust"]).await;
+
+    let run = fx
+        .enqueue(json!({ "repo": "factory", "task": "Quota defer auto-wake test" }))
+        .await;
+    let run_id = run["run_id"].as_str().unwrap().to_owned();
+
+    let (status, claimed) = fx.post("/api/v1/workers/worker-a/claim", json!({})).await;
+    assert_eq!(status, Status::OK, "{claimed}");
+    assert_eq!(claimed["run"]["attempts"], 1);
+    let lease_token = claimed["lease"]["token"].as_str().unwrap().to_owned();
+    let defer_path = format!("/api/v1/worker/leases/{run_id}/defer-quota");
+
+    // Invalid retry_after rejected with 400.
+    let (status, _) = fx
+        .post(
+            &defer_path,
+            json!({
+                "worker_id": "worker-a",
+                "lease_token": lease_token,
+                "retry_after": 0
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::BAD_REQUEST);
+
+    // Unknown run returns 404.
+    let (status, _) = fx
+        .post(
+            &format!("/api/v1/worker/leases/{}/defer-quota", Uuid::new_v4()),
+            json!({
+                "worker_id": "worker-a",
+                "lease_token": lease_token,
+                "retry_after": providers::now_epoch() + 10
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::NOT_FOUND);
+
+    // Wrong worker rejected with 403.
+    let (status, _) = fx
+        .post(
+            &defer_path,
+            json!({
+                "worker_id": "worker-b",
+                "lease_token": lease_token,
+                "retry_after": providers::now_epoch() + 10
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::FORBIDDEN);
+
+    // Wrong lease token rejected with 403.
+    let (status, _) = fx
+        .post(
+            &defer_path,
+            json!({
+                "worker_id": "worker-a",
+                "lease_token": Uuid::new_v4(),
+                "retry_after": providers::now_epoch() + 10
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::FORBIDDEN);
+
+    // Valid lease defers the run for ~2 seconds.
+    let retry_after = providers::now_epoch() + 2;
+    let (status, deferred) = fx
+        .post(
+            &defer_path,
+            json!({
+                "worker_id": "worker-a",
+                "lease_token": lease_token,
+                "retry_after": retry_after,
+                "reason": "usage limit reached"
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{deferred}");
+    assert_eq!(deferred["deferred"], true);
+    assert_eq!(deferred["run_id"], run_id);
+    let clamped_retry_after = deferred["retry_after"].as_i64().unwrap();
+    assert!(clamped_retry_after >= retry_after);
+
+    // Run is queued with retry_after set and attempts decremented back to 0.
+    let (status, run_detail) = fx.get(&format!("/api/v1/runs/{run_id}")).await;
+    assert_eq!(status, Status::OK, "{run_detail}");
+    assert_eq!(run_detail["status"], "queued");
+    assert_eq!(run_detail["attempts"], 0);
+    assert_eq!(run_detail["retry_after"], clamped_retry_after);
+    assert_eq!(run_detail["assigned_worker_id"], Value::Null);
+
+    // Immediate re-claim is blocked while retry_after > now.
+    let (status, _) = fx.post("/api/v1/workers/worker-a/claim", json!({})).await;
+    assert_eq!(status, Status::NO_CONTENT);
+
+    // Observe run_quota_deferred and then quota_runs_woken from the background reaper.
+    let mut saw_deferred = false;
+    let mut saw_woken = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(saw_deferred && saw_woken) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for SSE events (saw_deferred={saw_deferred}, saw_woken={saw_woken})"
+        );
+        if let Ok(Ok(ev)) = tokio::time::timeout(remaining, events.recv()).await
+            && ev.kind == "run_updated"
+        {
+            if ev.data["type"] == "run_quota_deferred" && ev.data["run_id"] == run_id {
+                saw_deferred = true;
+            } else if ev.data["type"] == "quota_runs_woken"
+                && ev.data["woken"].as_u64().unwrap_or(0) >= 1
+            {
+                saw_woken = true;
+            }
+        }
+    }
+
+    // After reaper wake, retry_after is cleared and worker can re-claim the run.
+    let (status, woken_detail) = fx.get(&format!("/api/v1/runs/{run_id}")).await;
+    assert_eq!(status, Status::OK, "{woken_detail}");
+    assert!(
+        woken_detail.get("retry_after").is_none() || woken_detail["retry_after"].is_null(),
+        "{woken_detail}"
+    );
+    let (status, reclaimed) = fx.post("/api/v1/workers/worker-a/claim", json!({})).await;
+    assert_eq!(status, Status::OK, "{reclaimed}");
+    assert_eq!(reclaimed["run"]["run_id"], run_id);
+    assert_eq!(reclaimed["run"]["attempts"], 1);
+
+    fx.stop().await;
+}

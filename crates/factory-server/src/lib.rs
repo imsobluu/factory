@@ -337,6 +337,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/providers",
             get(providers::list).post(providers::create),
         )
+        .route(
+            "/api/v1/providers/models",
+            get(providers::list_provider_models),
+        )
         .route("/api/v1/providers/auth/start", post(oauth::start))
         .route("/api/v1/providers/auth/callback", get(oauth::callback))
         .route("/api/v1/providers/auth/{flow_id}", get(oauth::status))
@@ -359,6 +363,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/worker/leases/{run_id}/quota-hit",
             post(providers::lease_quota_hit),
+        )
+        .route(
+            "/api/v1/worker/leases/{run_id}/defer-quota",
+            post(providers::lease_defer_quota),
         )
         .route(
             "/api/v1/worker/proxy/{provider}/{*path}",

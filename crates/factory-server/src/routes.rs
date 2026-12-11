@@ -530,6 +530,7 @@ struct HeartbeatBody {
     resources: Option<Value>,
     accounts: Option<Value>,
     plan_limits: Option<Value>,
+    model_catalogs: Option<Value>,
 }
 
 pub(crate) async fn heartbeat(
@@ -543,6 +544,7 @@ pub(crate) async fn heartbeat(
         resources,
         accounts,
         plan_limits,
+        model_catalogs,
     } = optional_body(&body)?;
     if leases.len() > 64 {
         return Err(ApiError::bad_request("too many leases"));
@@ -588,6 +590,16 @@ pub(crate) async fn heartbeat(
                     .iter()
                     .all(|entry| entry.is_valid() && providers.insert(entry.provider))
         });
+    let model_catalogs = model_catalogs
+        .and_then(|sample| serde_json::from_value::<Vec<ProviderModelCatalog>>(sample).ok())
+        .filter(|catalogs| {
+            let mut providers = BTreeSet::new();
+            !catalogs.is_empty()
+                && catalogs.len() <= AgentCli::ALL.len()
+                && catalogs
+                    .iter()
+                    .all(|catalog| catalog.is_valid() && providers.insert(catalog.provider))
+        });
     let probe_plan_limits = s.plan_limits_heartbeat(&worker_id, plan_limits.as_deref());
     let worker_tags = snapshot
         .effective
@@ -609,6 +621,9 @@ pub(crate) async fn heartbeat(
                 accounts.as_deref(),
                 plan_limits.as_deref(),
             )?;
+            if let Some(catalogs) = model_catalogs.as_deref() {
+                st.record_worker_model_catalog(&id, catalogs)?;
+            }
             let (mut renewed, mut lost) = (Vec::new(), Vec::new());
             for lease in &leases {
                 match st.renew_lease(lease, ttl) {
@@ -629,6 +644,7 @@ pub(crate) async fn heartbeat(
         "leases": renewed,
         "account_telemetry": true,
         "plan_limits_telemetry": true,
+        "model_catalog_telemetry": true,
         "probe_plan_limits": probe_plan_limits,
         "sync_issues_repos": sync_issues_repos,
         "transcript_storage": true,
