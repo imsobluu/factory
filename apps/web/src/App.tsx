@@ -22,12 +22,13 @@ import {
   updateDraft,
 } from './lib/draftStore';
 import type { DraftStoreState, RunDraft } from './lib/draftStore';
+import { ResizablePane } from './components/ResizablePane';
 import { RunInspector } from './components/RunInspector';
 import { RunThreadView } from './components/RunThreadView';
-import { SettingsView } from './components/SettingsView';
+import { SettingsSidebar, SettingsView } from './components/SettingsView';
 import type { SettingsSectionId } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
-import { SidebarControl } from './components/sidebar/SidebarChrome';
+import { SidebarChromeHeader, SidebarControl } from './components/sidebar/SidebarChrome';
 import { TopBar } from './components/TopBar';
 import { UsageView, usageTabs } from './components/UsageView';
 import {
@@ -57,6 +58,42 @@ interface ComposerDraft {
 }
 
 const BROWSER_COORDINATOR_KEY = 'factory_coordinator_url';
+const SIDEBAR_COLLAPSED_KEY = 'factory:sidebar:collapsed:v1';
+
+function loadSidebarCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function saveSidebarCollapsed(collapsed: boolean): void {
+  try {
+    window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(collapsed));
+  } catch {
+    // Ignore restricted storage.
+  }
+}
+
+function useIsFullscreen(): boolean {
+  const [fullscreen, setFullscreen] = useState(() => {
+    if (typeof document === 'undefined') return false;
+    return Boolean(document.fullscreenElement) || Boolean(window.matchMedia?.('(display-mode: fullscreen)').matches);
+  });
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const media = typeof window.matchMedia === 'function' ? window.matchMedia('(display-mode: fullscreen)') : null;
+    const sync = () => setFullscreen(Boolean(document.fullscreenElement) || Boolean(media?.matches));
+    document.addEventListener('fullscreenchange', sync);
+    media?.addEventListener('change', sync);
+    return () => {
+      document.removeEventListener('fullscreenchange', sync);
+      media?.removeEventListener('change', sync);
+    };
+  }, []);
+  return fullscreen;
+}
 
 function loadBrowserCoordinatorUrl(): string {
   try {
@@ -133,13 +170,31 @@ function WorkspaceShell({
   } = useFactory();
 
   const isMobile = useIsMobileViewport();
+  const isFullscreen = useIsFullscreen();
   const [activeView, setActiveView] = useState<ActiveView>('runs');
   const [usageTab, setUsageTab] = useState<UsageTab>('limits');
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => loadSidebarCollapsed());
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1180 : true,
   );
+  const inspectorManualRef = useRef(false);
+  const toggleInspector = useCallback(() => {
+    inspectorManualRef.current = true;
+    setInspectorOpen((prev) => !prev);
+  }, []);
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const media = window.matchMedia('(min-width: 1180px)');
+    const onChange = () => {
+      if (!inspectorManualRef.current) setInspectorOpen(media.matches);
+    };
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
+  }, []);
+  useEffect(() => {
+    saveSidebarCollapsed(sidebarCollapsed);
+  }, [sidebarCollapsed]);
   const [paletteMode, setPaletteMode] = useState<CommandPaletteMode | null>(null);
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('general');
   const [draftStore, setDraftStore] = useState<DraftStoreState>(() => loadDraftStoreState());
@@ -268,11 +323,12 @@ function WorkspaceShell({
 
   const openNewRun = useCallback((initial: ComposerDraft | null = null) => {
     const currentStore = draftStoreRef.current;
+    const currentDraftRepo = activeDraftId ? currentStore.draftsById[activeDraftId]?.repo : undefined;
     const defaultRepo =
       initial?.repo ??
       (initial?.blueprint === 'compact'
         ? ''
-        : selectedRun?.repo || currentStore.lastUsedRepo || status?.repos[0]?.name || 'factory');
+        : currentDraftRepo || selectedRun?.repo || currentStore.lastUsedRepo || status?.repos[0]?.name || 'factory');
     const opened = openDraftForRepo(currentStore, defaultRepo, {
       repo: defaultRepo,
       ...(initial?.task !== undefined ? { task: initial.task } : {}),
@@ -289,7 +345,7 @@ function WorkspaceShell({
     setFrozenOpenDraft(arrival && draftHasUserContent(arrival) ? arrival : null);
     setActiveView('new-run');
     pushHistory({ view: 'new-run', runId: selectedRunId, draftId: opened.draftId });
-  }, [pushHistory, selectedRun?.repo, selectedRunId, status?.repos]);
+  }, [activeDraftId, pushHistory, selectedRun?.repo, selectedRunId, status?.repos]);
 
   const openNewRunPicker = useCallback(() => {
     if ((status?.repos.length ?? 0) > 1) {
@@ -336,10 +392,19 @@ function WorkspaceShell({
     if (!activeDraftId) return;
     const moved = retargetDraftRepo(draftStoreRef.current, activeDraftId, nextRepo);
     setDraftStore(moved.state);
+    const arrival = moved.state.draftsById[moved.draftId] ?? null;
     if (moved.draftId !== activeDraftId) {
-      const arrival = moved.state.draftsById[moved.draftId] ?? null;
       setActiveDraftId(moved.draftId);
       setFrozenOpenDraft(arrival && draftHasUserContent(arrival) ? arrival : null);
+      setHistory((prev) => ({
+        ...prev,
+        entries: prev.entries.map((entry) =>
+          entry.draftId === activeDraftId ? { ...entry, draftId: moved.draftId } : entry,
+        ),
+      }));
+    } else if (arrival && draftHasUserContent(arrival)) {
+      // Keep the frozen sidebar draft row's repo synced when moving a contentful draft.
+      setFrozenOpenDraft((prev) => (prev ? { ...prev, repo: arrival.repo } : prev));
     }
   }, [activeDraftId]);
 
@@ -398,80 +463,99 @@ function WorkspaceShell({
   const handleEnqueued = useCallback(
     (runId: string) => {
       if (activeDraftId) {
-        setDraftStore((prev) => removeDraft(prev, activeDraftId));
+        const retiredDraftId = activeDraftId;
+        setDraftStore((prev) => removeDraft(prev, retiredDraftId));
+        setHistory((prev) => ({
+          ...prev,
+          entries: prev.entries.map((entry) =>
+            entry.draftId === retiredDraftId ? { view: 'runs', runId, draftId: null } : entry,
+          ),
+        }));
       }
       setActiveDraftId(null);
       setFrozenOpenDraft(null);
       selectRun(runId);
       setActiveView('runs');
+      pushHistory({ view: 'runs', runId, draftId: null });
     },
-    [activeDraftId, selectRun],
+    [activeDraftId, pushHistory, selectRun],
   );
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       const mod = event.metaKey || event.ctrlKey;
       const key = event.key.toLowerCase();
 
-      if (mod && key === 'k') {
+      if (mod && !event.shiftKey && !event.altKey && key === 'k') {
         event.preventDefault();
+        event.stopPropagation();
         setPaletteMode((prev) => (prev === 'search' ? null : 'search'));
         return;
       }
 
-      if (mod && key === 'n') {
+      if (mod && !event.altKey && key === 'n') {
         event.preventDefault();
+        event.stopPropagation();
         if (event.shiftKey) {
-          openNewRun(selectedRun?.repo ? { repo: selectedRun.repo } : null);
+          const currentDraftRepo = activeDraftId ? draftStoreRef.current.draftsById[activeDraftId]?.repo : undefined;
+          const targetRepo = currentDraftRepo || selectedRun?.repo;
+          openNewRun(targetRepo ? { repo: targetRepo } : null);
         } else {
           openNewRunPicker();
         }
         return;
       }
 
-      if (mod && key === 'b') {
+      if (mod && !event.shiftKey && !event.altKey && key === 'b') {
         event.preventDefault();
+        event.stopPropagation();
         if (isMobile) setMobileSidebarOpen((prev) => !prev);
         else setSidebarCollapsed((prev) => !prev);
         return;
       }
 
-      if (mod && key === 'i') {
+      if (mod && !event.shiftKey && !event.altKey && key === 'i') {
         event.preventDefault();
-        setInspectorOpen((prev) => !prev);
+        event.stopPropagation();
+        toggleInspector();
         return;
       }
 
-      if ((mod && key === '[') || (event.altKey && event.key === 'ArrowLeft')) {
+      if ((mod && !event.shiftKey && !event.altKey && key === '[') || (!mod && !event.shiftKey && event.altKey && event.key === 'ArrowLeft')) {
         if (!isEditableTarget(event.target) && canGoBack) {
           event.preventDefault();
+          event.stopPropagation();
           goBack();
           return;
         }
       }
 
-      if ((mod && key === ']') || (event.altKey && event.key === 'ArrowRight')) {
+      if ((mod && !event.shiftKey && !event.altKey && key === ']') || (!mod && !event.shiftKey && event.altKey && event.key === 'ArrowRight')) {
         if (!isEditableTarget(event.target) && canGoForward) {
           event.preventDefault();
+          event.stopPropagation();
           goForward();
           return;
         }
       }
 
-      if (mod && !event.shiftKey && key === 'z' && undoEntry && !isEditableTarget(event.target)) {
+      if (mod && !event.shiftKey && !event.altKey && key === 'z' && undoEntry && !isEditableTarget(event.target)) {
         event.preventDefault();
+        event.stopPropagation();
         triggerUndo();
         return;
       }
 
       if (event.key === 'Escape' && mobileSidebarOpen) {
         event.preventDefault();
+        event.stopPropagation();
         setMobileSidebarOpen(false);
         return;
       }
 
       if (paletteMode !== null) return;
-      if (isEditableTarget(event.target) || mod || event.altKey) return;
+      if (isEditableTarget(event.target) || mod || event.altKey || event.shiftKey) return;
 
       if (key === 'r') {
         event.preventDefault();
@@ -523,9 +607,10 @@ function WorkspaceShell({
       }
     };
 
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [
+    activeDraftId,
     activeView,
     canGoBack,
     canGoForward,
@@ -542,6 +627,7 @@ function WorkspaceShell({
     selectRun,
     selectedRun?.repo,
     selectedRunId,
+    toggleInspector,
     triggerUndo,
     undoEntry,
   ]);
@@ -566,47 +652,81 @@ function WorkspaceShell({
     else setSidebarCollapsed((prev) => !prev);
   }, [isMobile]);
 
+  const needsMacTrafficLightInset = isDesktop && isMacPlatform() && !isFullscreen;
   const shellStyle = (
-    isDesktop
+    needsMacTrafficLightInset
       ? { '--workspace-controls-left': 'var(--traffic-light-inset)' }
       : {}
   ) as CSSProperties;
 
   return (
-    <div style={shellStyle} className="flex h-screen w-screen overflow-hidden bg-canvas text-fg">
-      <SidebarControl isOpen={sidebarVisible} onToggle={toggleSidebar} />
-
-      <Sidebar
-        activeView={activeView}
-        onChangeView={handleChangeView}
-        onBackFromUtility={handleBackFromUtility}
-        onOpenNewRun={() => openNewRun(null)}
-        onOpenNewRunPicker={openNewRunPicker}
-        onOpenNewRunForRepo={(repo) => openNewRun({ repo })}
-        onOpenCommandPalette={() => setPaletteMode('search')}
-        onOpenSettings={() => {
-          setSettingsSection(authRequired ? 'authentication' : 'general');
-          handleChangeView('settings');
-        }}
-        drafts={sidebarDrafts}
-        activeDraftId={activeDraftId}
-        onOpenDraft={handleOpenDraft}
-        onDiscardDraft={handleDiscardDraft}
-        canGoBack={canGoBack}
-        canGoForward={canGoForward}
-        onGoBack={goBack}
-        onGoForward={goForward}
-        undoNotice={undoEntry ? { summary: undoEntry.summary, actionLabel: 'Undo' } : null}
-        onUndo={triggerUndo}
-        onNotifyUndo={notifyUndo}
-        isDesktop={isDesktop}
-        collapsed={sidebarCollapsed}
-        mobileOpen={mobileSidebarOpen}
-        onCloseMobile={() => setMobileSidebarOpen(false)}
-        onCollapse={() => setSidebarCollapsed(true)}
-        onExpand={() => setSidebarCollapsed(false)}
-        onToggleCollapse={toggleSidebar}
+    <div
+      data-workspace-shell=""
+      style={shellStyle}
+      className="flex h-dvh w-screen overflow-hidden bg-canvas text-fg"
+    >
+      <SidebarControl
+        isOpen={sidebarVisible}
+        onToggle={toggleSidebar}
+        hidden={isMobile && mobileSidebarOpen}
       />
+
+      {activeView === 'settings' && !isMobile ? (
+        <ResizablePane
+          pane="sidebar"
+          label="Settings navigation"
+          collapsed={sidebarCollapsed}
+          onCollapse={() => setSidebarCollapsed(true)}
+          onExpand={() => setSidebarCollapsed(false)}
+          className="surface-grain flex min-h-0 shrink-0 flex-col bg-sidebar text-sidebar-fg select-none"
+        >
+          <SidebarChromeHeader
+            canGoBack={canGoBack}
+            canGoForward={canGoForward}
+            onGoBack={goBack}
+            onGoForward={goForward}
+            onGoHome={handleBackFromUtility}
+          />
+          <SettingsSidebar
+            activeSection={settingsSection}
+            onSelectSection={setSettingsSection}
+            onBack={handleBackFromUtility}
+            className="flex min-h-0 flex-1 flex-col gap-1 px-2.5 py-2 text-sidebar-fg"
+          />
+        </ResizablePane>
+      ) : (
+        <Sidebar
+          activeView={activeView}
+          onChangeView={handleChangeView}
+          onBackFromUtility={handleBackFromUtility}
+          onOpenNewRun={() => openNewRun(null)}
+          onOpenNewRunPicker={openNewRunPicker}
+          onOpenNewRunForRepo={(repo) => openNewRun({ repo })}
+          onOpenCommandPalette={() => setPaletteMode('search')}
+          onOpenSettings={() => {
+            setSettingsSection(authRequired ? 'authentication' : 'general');
+            handleChangeView('settings');
+          }}
+          drafts={sidebarDrafts}
+          activeDraftId={activeDraftId}
+          onOpenDraft={handleOpenDraft}
+          onDiscardDraft={handleDiscardDraft}
+          canGoBack={canGoBack}
+          canGoForward={canGoForward}
+          onGoBack={goBack}
+          onGoForward={goForward}
+          undoNotice={undoEntry ? { summary: undoEntry.summary, actionLabel: 'Undo' } : null}
+          onUndo={triggerUndo}
+          onNotifyUndo={notifyUndo}
+          isDesktop={isDesktop}
+          collapsed={sidebarCollapsed}
+          mobileOpen={mobileSidebarOpen}
+          onCloseMobile={() => setMobileSidebarOpen(false)}
+          onCollapse={() => setSidebarCollapsed(true)}
+          onExpand={() => setSidebarCollapsed(false)}
+          onToggleCollapse={toggleSidebar}
+        />
+      )}
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {(activeView === 'runs' || activeView === 'new-run') && (
@@ -614,7 +734,7 @@ function WorkspaceShell({
             activeView={activeView}
             sidebarCollapsed={sidebarCollapsed}
             inspectorOpen={inspectorOpen}
-            onToggleInspector={() => setInspectorOpen((prev) => !prev)}
+            onToggleInspector={toggleInspector}
           />
         )}
 
@@ -714,14 +834,15 @@ function WorkspaceShell({
             )}
             {activeView === 'settings' && (
               <SettingsView
-                key={settingsSection}
                 isDesktop={isDesktop}
                 coordinatorUrl={coordinatorUrl}
                 onSaveCoordinatorUrl={onSaveCoordinatorUrl}
                 theme={theme}
                 onChangeTheme={setTheme}
                 sidebarCollapsed={sidebarCollapsed}
-                initialSection={settingsSection}
+                section={settingsSection}
+                onChangeSection={setSettingsSection}
+                showInlineSidebar={isMobile}
                 onOpenConfig={() => handleChangeView('config')}
               />
             )}

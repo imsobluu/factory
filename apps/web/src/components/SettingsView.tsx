@@ -1,6 +1,6 @@
-// Full-page Settings view with secondary settings sidebar adapted from pingdotgg/t3code (MIT):
-// routes/_chat.settings.tsx & SettingsSidebar.tsx.
+// Full-page Settings view with reusable SettingsSidebar for single-sidebar or standalone layouts.
 import {
+  ArrowLeft,
   Check,
   Eye,
   EyeOff,
@@ -32,7 +32,17 @@ export interface SettingsViewProps {
   readonly onChangeTheme: (theme: ThemePreference) => void;
   readonly sidebarCollapsed?: boolean;
   readonly initialSection?: SettingsSectionId;
+  readonly section?: SettingsSectionId;
+  readonly onChangeSection?: (section: SettingsSectionId) => void;
+  readonly showInlineSidebar?: boolean;
   readonly onOpenConfig?: () => void;
+}
+
+export interface SettingsSidebarProps {
+  readonly activeSection: SettingsSectionId;
+  readonly onSelectSection: (section: SettingsSectionId) => void;
+  readonly onBack?: () => void;
+  readonly className?: string;
 }
 
 type SaveState = { kind: 'idle' } | { kind: 'saving' } | { kind: 'saved' } | { kind: 'error'; message: string };
@@ -49,6 +59,61 @@ const SETTINGS_NAV: readonly {
   { id: 'about', label: 'About', description: 'Runtime info & coordinator config', icon: Info },
 ];
 
+export function SettingsSidebar({
+  activeSection,
+  onSelectSection,
+  onBack,
+  className,
+}: SettingsSidebarProps) {
+  const { authToken, authRequired } = useFactory();
+  const hasToken = Boolean(authToken);
+
+  return (
+    <nav
+      aria-label="Settings sections"
+      data-testid="settings-sidebar"
+      className={
+        className ??
+        'flex h-full min-h-0 flex-col gap-1 bg-sidebar px-2.5 py-3 text-sidebar-fg'
+      }
+    >
+      {onBack && (
+        <button
+          type="button"
+          onClick={onBack}
+          className="mb-2 flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-left text-[13px] font-medium text-fg-secondary transition-colors hover:bg-sidebar-row-hover hover:text-fg"
+        >
+          <ArrowLeft className="size-3.5 shrink-0" aria-hidden="true" />
+          <span>Back</span>
+        </button>
+      )}
+      {SETTINGS_NAV.map((item) => {
+        const Icon = item.icon;
+        const active = activeSection === item.id;
+        return (
+          <button
+            key={item.id}
+            type="button"
+            aria-current={active ? 'page' : undefined}
+            onClick={() => onSelectSection(item.id)}
+            className={`flex h-8 shrink-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] ${
+              active
+                ? 'bg-sidebar-row-active font-medium text-fg'
+                : 'text-fg-muted hover:bg-sidebar-row-hover hover:text-fg'
+            }`}
+          >
+            <Icon className="size-3.5 shrink-0 opacity-85" />
+            <span className="truncate">{item.label}</span>
+            {item.id === 'authentication' && authRequired && !hasToken && (
+              <span className="dot dot-queued ml-auto size-1.5!" aria-label="Token required" />
+            )}
+          </button>
+        );
+      })}
+    </nav>
+  );
+}
+
 export function SettingsView({
   isDesktop,
   coordinatorUrl,
@@ -57,11 +122,19 @@ export function SettingsView({
   onChangeTheme,
   sidebarCollapsed = false,
   initialSection = 'general',
+  section: controlledSection,
+  onChangeSection,
+  showInlineSidebar = true,
   onOpenConfig,
 }: SettingsViewProps) {
   const { authToken, setAuthToken, runtimeToken, authRequired, health, status, sseStatus, refresh, triggerUpdate } =
     useFactory();
-  const [section, setSection] = useState<SettingsSectionId>(initialSection);
+  const [uncontrolledSection, setUncontrolledSection] = useState<SettingsSectionId>(initialSection);
+  const section = controlledSection ?? uncontrolledSection;
+  const setSection = (next: SettingsSectionId) => {
+    if (controlledSection === undefined) setUncontrolledSection(next);
+    onChangeSection?.(next);
+  };
   const titleId = useId();
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateNotice, setUpdateNotice] = useState<string | null>(null);
@@ -178,36 +251,13 @@ export function SettingsView({
       />
 
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
-        {/* Secondary Settings Sidebar (T3 Code SettingsSidebar pattern) */}
-        <nav
-          aria-label="Settings sections"
-          data-testid="settings-sidebar"
-          className="flex shrink-0 gap-1 overflow-x-auto border-b border-sidebar-border/70 px-4 py-2 md:w-56 md:flex-col md:border-b-0 md:border-r md:px-3 md:py-4"
-        >
-          {SETTINGS_NAV.map((item) => {
-            const Icon = item.icon;
-            const active = section === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                aria-current={active ? 'page' : undefined}
-                onClick={() => setSection(item.id)}
-                className={`flex h-8 shrink-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] ${
-                  active
-                    ? 'bg-sidebar-row-active font-medium text-fg'
-                    : 'text-fg-muted hover:bg-sidebar-row-hover hover:text-fg'
-                }`}
-              >
-                <Icon className="size-3.5 shrink-0 opacity-85" />
-                <span className="truncate">{item.label}</span>
-                {item.id === 'authentication' && authRequired && !hasToken && (
-                  <span className="dot dot-queued ml-auto size-1.5!" aria-label="Token required" />
-                )}
-              </button>
-            );
-          })}
-        </nav>
+        {showInlineSidebar && (
+          <SettingsSidebar
+            activeSection={section}
+            onSelectSection={setSection}
+            className="flex shrink-0 gap-1 overflow-x-auto border-b border-sidebar-border/70 bg-sidebar px-4 py-2 text-sidebar-fg md:w-56 md:flex-col md:border-r md:border-b-0 md:px-3 md:py-4"
+          />
+        )}
 
         {/* Scrollable settings body */}
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-6 sm:px-8">
@@ -226,7 +276,7 @@ export function SettingsView({
                     <div
                       role="radiogroup"
                       aria-label="Theme preference"
-                      className="inline-flex items-center gap-0.5 rounded-lg border border-sidebar-border bg-canvas p-0.5"
+                      className="inline-flex items-center gap-0.5 rounded-lg bg-input p-0.5"
                     >
                       {(
                         [
@@ -244,7 +294,7 @@ export function SettingsView({
                             aria-checked={selected}
                             onClick={() => onChangeTheme(value)}
                             className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors ${
-                              selected ? 'bg-active text-fg shadow-xs' : 'text-fg-muted hover:text-fg-secondary'
+                              selected ? 'bg-active text-fg shadow-xs' : 'text-fg-muted hover:text-fg'
                             }`}
                           >
                             <Icon size={12} aria-hidden="true" />
@@ -258,7 +308,7 @@ export function SettingsView({
 
                 <SettingsCard
                   title="Keyboard shortcuts"
-                  description="T3 Code-aligned navigation and composer shortcuts."
+                  description="Workspace navigation and composer shortcuts."
                 >
                   <dl className="divide-y divide-sidebar-border/70 text-xs">
                     {[
@@ -538,7 +588,7 @@ function SettingsCard({
   readonly children: ReactNode;
 }) {
   return (
-    <section className="rounded-xl border border-sidebar-border bg-elevated/60 p-5">
+    <section className="rounded-xl border border-sidebar-border bg-surface p-5">
       <div className="mb-4">
         <h2 className="text-sm font-semibold tracking-tight text-fg">{title}</h2>
         {description && <p className="mt-0.5 text-xs text-fg-muted">{description}</p>}
