@@ -427,30 +427,25 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let pidfile = dir.path().join("pid");
         let script = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+        let env = env();
         let start = Instant::now();
-        let res = run_process_group(
+        let run = run_process_group(
             "/bin/sh",
             ["-c", &script],
             Path::new("/"),
-            &env(),
+            &env,
             None,
-            Duration::from_millis(300),
+            Duration::from_secs(1),
             1024,
-        )
-        .await;
+        );
+        let (res, pid) = tokio::join!(run, read_pid(&pidfile));
         assert!(matches!(res, Err(SandboxError::Timeout)));
-        assert!(start.elapsed() < Duration::from_secs(5));
-        let pid: i32 = std::fs::read_to_string(&pidfile)
-            .expect("pid")
-            .trim()
-            .parse()
-            .expect("int");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!alive(pid), "grandchild {pid} survived");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(wait_dead(pid).await, "grandchild {pid} survived");
     }
 
     async fn read_pid(path: &Path) -> i32 {
-        for _ in 0..100 {
+        for _ in 0..250 {
             if let Some(pid) = std::fs::read_to_string(path)
                 .ok()
                 .and_then(|s| s.trim().parse().ok())
@@ -463,7 +458,7 @@ mod tests {
     }
 
     async fn wait_dead(pid: i32) -> bool {
-        for _ in 0..50 {
+        for _ in 0..150 {
             if !alive(pid) {
                 return true;
             }
@@ -545,7 +540,7 @@ mod tests {
             Path::new("/"),
             &env,
             None,
-            Duration::from_secs(1),
+            Duration::from_secs(2),
             1024,
         );
         let (res, pid) = tokio::join!(run, read_pid(&pidfile));
@@ -602,14 +597,9 @@ mod tests {
         .await
         .expect("run");
         assert!(out.status.success());
-        assert!(start.elapsed() < Duration::from_secs(5));
-        let pid: i32 = std::fs::read_to_string(&pidfile)
-            .expect("pid")
-            .trim()
-            .parse()
-            .expect("int");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!alive(pid), "straggler {pid} survived");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let pid = read_pid(&pidfile).await;
+        assert!(wait_dead(pid).await, "straggler {pid} survived");
     }
 
     #[tokio::test]

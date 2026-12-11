@@ -1,6 +1,6 @@
 use crate::{Result, WorkerError};
 use factory_core::{
-    BUILD_ID, MAX_RELEASE_ASSET_BYTES, RELEASE_ASSETS, ReleaseManifest, sha256,
+    MAX_RELEASE_ASSET_BYTES, RELEASE_ASSETS, ReleaseManifest, build_id, sha256,
     valid_release_version,
 };
 use reqwest::{Client, StatusCode, Url};
@@ -134,7 +134,7 @@ pub(crate) async fn install_release(
             "invalid release origin or build ID".into(),
         ));
     }
-    if manifest.target_version == BUILD_ID {
+    if manifest.target_version == build_id() {
         return Ok(false);
     }
     let asset = release_asset()?;

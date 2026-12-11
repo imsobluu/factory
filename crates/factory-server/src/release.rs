@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use factory_core::{
-    BUILD_ID, MAX_RELEASE_ASSET_BYTES, RELEASE_ASSETS, ReleaseManifest, sha256,
+    MAX_RELEASE_ASSET_BYTES, RELEASE_ASSETS, ReleaseManifest, build_id, sha256,
     valid_release_version,
 };
 use std::{collections::BTreeMap, fs, io, path::PathBuf};
@@ -22,7 +22,7 @@ impl Release {
     pub(crate) fn load(dir: PathBuf) -> io::Result<Self> {
         let malformed = || io::Error::new(io::ErrorKind::InvalidData, "invalid release SHA256SUMS");
         let mut checksums = BTreeMap::new();
-        if !valid_release_version(BUILD_ID) {
+        if !valid_release_version(build_id()) {
             return Err(malformed());
         }
         for line in fs::read_to_string(dir.join("SHA256SUMS"))?.lines() {
@@ -51,7 +51,7 @@ impl Release {
         Ok(Self {
             dir,
             manifest: ReleaseManifest {
-                target_version: BUILD_ID.into(),
+                target_version: build_id().into(),
                 sha256: checksums,
             },
         })

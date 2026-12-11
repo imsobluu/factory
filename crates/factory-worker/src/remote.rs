@@ -70,7 +70,7 @@ pub(crate) fn registration(id: &str, cfg: &FactoryConfig) -> WorkerRegistration 
     }
     WorkerRegistration {
         worker_id: id.into(),
-        build_id: Some(BUILD_ID.into()),
+        build_id: Some(build_id().into()),
         label: device.map_or(id, |d| &d.label).into(),
         os,
         arch,
@@ -1282,7 +1282,7 @@ async fn run_daemon(
                 if jobs.is_empty()
                     && let (Some((executable, _lock, client)), Some(update)) =
                         (&updater, beat.update)
-                    && update.target_version != BUILD_ID
+                    && update.target_version != build_id()
                     && !*shutdown_rx.borrow()
                     && tokio::time::Instant::now() >= retry_upgrade_at
                 {
@@ -1798,7 +1798,7 @@ mod health_tests {
             json!({
                 "ok": false, "connected": false, "active_runs": 0,
                 "worker_id": "fixture-worker", "last_heartbeat_at": null,
-                "build_id": BUILD_ID,
+                "build_id": build_id(),
             })
         );
 
@@ -1811,7 +1811,7 @@ mod health_tests {
             json!({
                 "ok": true, "connected": true, "active_runs": 0,
                 "worker_id": "fixture-worker", "last_heartbeat_at": healthy["last_heartbeat_at"],
-                "build_id": BUILD_ID,
+                "build_id": build_id(),
             })
         );
 

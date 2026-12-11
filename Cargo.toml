@@ -44,3 +44,12 @@ toml = "=1.2.3"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 uuid = { version = "=1.29.3", features = ["v4", "serde"] }
+
+[profile.dev.package."*"]
+# Skip DWARF generation for third-party crates in dev/test builds.
+# Keeps workspace crate debuginfo intact while slashing compile, link, and cache size.
+debug = false
+
+[profile.release]
+# Strip symbol tables from shipped binaries to cut artifact/upgrade/container transfer size.
+strip = "symbols"

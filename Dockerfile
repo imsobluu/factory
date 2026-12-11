@@ -8,7 +8,8 @@ FROM ${NODE_IMAGE} AS web-builder
 WORKDIR /web
 RUN corepack enable
 COPY apps/web/package.json apps/web/pnpm-lock.yaml apps/web/pnpm-workspace.yaml ./
-RUN pnpm install --frozen-lockfile
+RUN --mount=type=cache,id=factory-pnpm-store,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile
 COPY apps/web ./
 RUN pnpm run build
 
@@ -21,8 +22,12 @@ COPY config ./config
 COPY --from=web-builder /web/dist ./apps/web/dist
 COPY crates ./crates
 
-RUN cargo build --release --locked -p factory-cli \
-    && strip /app/target/release/factory
+RUN --mount=type=cache,id=factory-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=factory-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=factory-cargo-target,target=/app/target \
+    cargo build --release --locked -p factory-cli \
+    && cp /app/target/release/factory /usr/local/bin/factory \
+    && strip /usr/local/bin/factory
 
 FROM debian:bookworm-slim AS runtime
 
@@ -55,4 +60,4 @@ COPY --from=release_assets --chmod=0755 /factory-aarch64-unknown-linux-gnu /usr/
 CMD ["server", "--root", "/data", "--bind", "0.0.0.0:8787", "--release-dir", "/opt/factory-release"]
 
 FROM runtime AS local
-COPY --from=builder /app/target/release/factory /usr/local/bin/factory
+COPY --from=builder /usr/local/bin/factory /usr/local/bin/factory

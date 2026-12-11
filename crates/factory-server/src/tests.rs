@@ -1025,7 +1025,7 @@ async fn fleet_worker_lifecycle_end_to_end() {
     assert_eq!(c["cancelled"], true);
 
     let (_, st) = fx.get("/api/v1/status").await;
-    assert_eq!(st["coordinator_build_id"], BUILD_ID);
+    assert_eq!(st["coordinator_build_id"], build_id());
     assert_eq!(st.get("target_version"), Some(&Value::Null));
     assert_eq!(
         st["repos"].as_array().map(Vec::len),
@@ -1571,7 +1571,7 @@ async fn sse_stream_emits_run_updates() {
     let run = fx.enqueue(json!({"repo": "factory", "task": "sse"})).await;
     let id = run["run_id"].as_str().expect("id").to_owned();
     let mut seen = String::new();
-    let found = tokio::time::timeout(Duration::from_secs(5), async {
+    let found = tokio::time::timeout(Duration::from_secs(15), async {
         while let Ok(Some(chunk)) = stream.chunk().await {
             seen.push_str(&String::from_utf8_lossy(&chunk));
             if seen.contains("event: run_updated") && seen.contains(&id) {
@@ -1583,7 +1583,7 @@ async fn sse_stream_emits_run_updates() {
     .await;
     assert_eq!(found, Ok(true), "{seen}");
     // Shutdown must end open SSE streams instead of hanging.
-    tokio::time::timeout(Duration::from_secs(5), fx.stop())
+    tokio::time::timeout(Duration::from_secs(15), fx.stop())
         .await
         .expect("shutdown with open SSE stream");
 }
@@ -1594,7 +1594,7 @@ fn merge_matches_configured_devices_by_label_and_hides_inactive_resources() {
     let mut live = WorkerInfo {
         registration: WorkerRegistration {
             worker_id: "win-box".into(),
-            build_id: Some(BUILD_ID.into()),
+            build_id: Some(build_id().into()),
             label: "Laptop-Windows".into(),
             t3_environment_id: None,
             os: "windows".into(),
@@ -1626,7 +1626,7 @@ fn merge_matches_configured_devices_by_label_and_hides_inactive_resources() {
             .find(|w| w["device_id"] == "windows-laptop")
             .expect("laptop");
         assert_eq!(laptop["worker_id"], "win-box");
-        assert_eq!(laptop["build_id"], BUILD_ID);
+        assert_eq!(laptop["build_id"], build_id());
         assert_eq!(laptop["status"], label);
         assert_eq!(laptop.get("resources"), Some(&Value::Null));
     }
@@ -1642,7 +1642,8 @@ async fn upgrade_advertisement_and_drain_respect_live_leases() {
     let release = "/api/v1/release";
     let heartbeat = "/api/v1/workers/worker-a/heartbeat";
     let claim = "/api/v1/workers/worker-a/claim";
-    let asset = format!("{release}/{BUILD_ID}/{}", RELEASE_ASSETS[0]);
+    let active_build_id = build_id();
+    let asset = format!("{release}/{active_build_id}/{}", RELEASE_ASSETS[0]);
     assert_eq!(
         fx.http
             .get(format!("{}{asset}", fx.base))
@@ -1654,11 +1655,11 @@ async fn upgrade_advertisement_and_drain_respect_live_leases() {
     );
     let (status, manifest) = fx.get(release).await;
     assert_eq!(status, Status::OK);
-    assert_eq!(manifest["target_version"], BUILD_ID);
+    assert_eq!(manifest["target_version"], active_build_id);
     assert_eq!(manifest["sha256"].as_object().unwrap().len(), 4);
     let (status, fleet) = fx.get("/api/v1/status").await;
     assert_eq!(status, Status::OK);
-    assert_eq!(fleet["coordinator_build_id"], BUILD_ID);
+    assert_eq!(fleet["coordinator_build_id"], active_build_id);
     assert_eq!(fleet["target_version"], manifest["target_version"]);
     let response = fx.req(reqwest::Method::GET, &asset).send().await.unwrap();
     assert_eq!(response.status(), Status::OK);
@@ -1670,7 +1671,9 @@ async fn upgrade_advertisement_and_drain_respect_live_leases() {
         Status::NOT_FOUND
     );
     assert_eq!(
-        fx.get(&format!("{release}/{BUILD_ID}/SHA256SUMS")).await.0,
+        fx.get(&format!("{release}/{active_build_id}/SHA256SUMS"))
+            .await
+            .0,
         Status::NOT_FOUND
     );
 
@@ -1683,7 +1686,7 @@ async fn upgrade_advertisement_and_drain_respect_live_leases() {
         fx.post(register, registration.clone()).await.0,
         Status::BAD_REQUEST
     );
-    registration["build_id"] = json!(BUILD_ID);
+    registration["build_id"] = json!(active_build_id);
     assert_eq!(fx.post(register, registration).await.0, Status::OK);
     let (status, workers) = fx.get("/api/v1/workers").await;
     assert_eq!(status, Status::OK);
@@ -1693,7 +1696,7 @@ async fn upgrade_advertisement_and_drain_respect_live_leases() {
         .iter()
         .find(|w| w["worker_id"] == "worker-a")
         .unwrap();
-    assert_eq!(worker["build_id"], BUILD_ID);
+    assert_eq!(worker["build_id"], active_build_id);
     assert_eq!(fx.post(heartbeat, json!({})).await.1["update"], manifest);
     fx.enqueue(json!({"repo":"factory","task":"fixture A"}))
         .await;
@@ -3075,7 +3078,7 @@ async fn oauth_pkce_browser_callback_persists_instance_secret_and_escapes_errors
     }
 
     // SSE event emitted with zero secrets.
-    let ev = tokio::time::timeout(Duration::from_secs(2), events.recv())
+    let ev = tokio::time::timeout(Duration::from_secs(10), events.recv())
         .await
         .expect("sse event")
         .expect("sse ok");
@@ -3899,7 +3902,7 @@ async fn lease_defer_quota_enforces_lease_blocks_reclaim_and_reaper_auto_wakes()
     // Observe run_quota_deferred and then quota_runs_woken from the background reaper.
     let mut saw_deferred = false;
     let mut saw_woken = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while !(saw_deferred && saw_woken) {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(

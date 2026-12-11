@@ -183,7 +183,7 @@ pub(crate) async fn health(State(s): State<AppState>) -> Result<Json<Value>, Api
         "mode": &*s.mode,
         "uptime_sec": s.started.elapsed().as_secs(),
         "db_backend": "sqlite-wal",
-        "build_id": BUILD_ID,
+        "build_id": build_id(),
         "drain_supported": s.drain_file.is_some(),
         "update_trigger_supported": s.update_trigger_file.is_some(),
         "draining": draining,
@@ -324,7 +324,7 @@ pub(crate) async fn status(
         "active_runs": active,
         "queued_runs": queued,
         "workers_online": online,
-        "coordinator_build_id": BUILD_ID,
+        "coordinator_build_id": build_id(),
         "target_version": s.advertised_release().map(|release| &release.target_version),
     })))
 }

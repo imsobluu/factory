@@ -18,7 +18,13 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 
 const STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
 
+pub(crate) const CLI_BUILD_ID: &str = match option_env!("FACTORY_BUILD_ID") {
+    Some(id) => id,
+    None => factory_core::DEFAULT_BUILD_ID,
+};
+
 fn main() -> ExitCode {
+    factory_core::set_build_id(CLI_BUILD_ID);
     let cli = Cli::parse();
     if let Command::BrokerToken { socket_path, nonce } = cli.command {
         return match broker_token::run(&socket_path, &nonce) {

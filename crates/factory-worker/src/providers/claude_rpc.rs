@@ -1497,15 +1497,22 @@ sleep 30
         );
 
         // Verify descendant process in the process group was reaped.
-        if let Ok(pid_str) = std::fs::read_to_string(&pid_path)
-            && let Ok(pid) = pid_str.trim().parse::<i32>()
-            && pid > 1
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        let pid: i32 = std::fs::read_to_string(&pid_path)
+            .expect("read descendant pid")
+            .trim()
+            .parse()
+            .expect("valid descendant pid");
+        assert!(pid > 1);
+        let mut alive = true;
+        for _ in 0..100 {
             // SAFETY: kill(pid, 0) checks process existence without sending a signal.
-            let alive = unsafe { libc::kill(pid, 0) == 0 };
-            assert!(!alive, "descendant process {pid} should have been reaped");
+            if unsafe { libc::kill(pid, 0) != 0 } {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        assert!(!alive, "descendant process {pid} should have been reaped");
     }
 
     #[tokio::test]

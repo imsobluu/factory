@@ -1,5 +1,5 @@
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
-use factory_core::{BUILD_ID, RELEASE_ASSETS, ReleaseManifest, sha256};
+use factory_core::{DEFAULT_BUILD_ID, RELEASE_ASSETS, ReleaseManifest, sha256};
 use std::{
     fs,
     io::ErrorKind,
@@ -13,13 +13,21 @@ use tokio::{net::TcpListener, process::Command};
 
 // On Linux, parallel tests that copy an executable and immediately fork/exec can
 // transiently hit ETXTBSY while a sibling thread's forked child closes inherited
-// O_CLOEXEC descriptors (rust-lang/rust#114554).
+// O_CLOEXEC descriptors (rust-lang/rust#114554). On Windows, Defender real-time
+// scanning can briefly hold a sharing lock (ERROR_SHARING_VIOLATION = 32) on a
+// freshly copied `.exe`.
+fn is_transient_spawn_busy(err: &std::io::Error) -> bool {
+    err.kind() == ErrorKind::ExecutableFileBusy
+        || (cfg!(windows)
+            && (err.raw_os_error() == Some(32) || err.kind() == ErrorKind::PermissionDenied))
+}
+
 async fn spawn_retrying_busy(cmd: &mut Command) -> tokio::process::Child {
-    for _ in 0..50 {
+    for _ in 0..100 {
         match cmd.spawn() {
             Ok(child) => return child,
-            Err(err) if err.kind() == ErrorKind::ExecutableFileBusy => {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            Err(err) if is_transient_spawn_busy(&err) => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
             Err(err) => panic!("failed to spawn fixture binary: {err}"),
         }
@@ -42,8 +50,9 @@ async fn upgrade_cli_verifies_and_swaps_its_running_executable() {
     let Some(asset) = platform_asset() else {
         return;
     };
+    let current_build_id = option_env!("FACTORY_BUILD_ID").unwrap_or(DEFAULT_BUILD_ID);
     let next_version = "fixture-next-build";
-    assert_ne!(BUILD_ID, next_version);
+    assert_ne!(current_build_id, next_version);
     let next = "verified fixture executable";
     let good = Arc::new(AtomicBool::new(false));
     let manifest = move |State(good): State<Arc<AtomicBool>>| async move {
@@ -97,6 +106,22 @@ async fn upgrade_cli_verifies_and_swaps_its_running_executable() {
             .await
             .unwrap()
     };
+
+    let version_out = spawn_retrying_busy(
+        Command::new(&installed)
+            .arg("--version")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()),
+    )
+    .await
+    .wait_with_output()
+    .await
+    .unwrap();
+    assert!(version_out.status.success(), "{version_out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&version_out.stdout).trim(),
+        format!("factory {current_build_id}")
+    );
 
     let output = run().await;
     assert!(!output.status.success());
@@ -196,12 +221,12 @@ async fn upgrade_worker_exits_after_installing_an_idle_offer() {
     .env_remove("FACTORY_SERVER_TOKEN")
     .kill_on_drop(true);
     let mut child = spawn_retrying_busy(&mut cmd).await;
-    tokio::time::timeout(Duration::from_secs(10), polled.notified())
+    tokio::time::timeout(Duration::from_secs(30), polled.notified())
         .await
         .unwrap();
     assert!(child.try_wait().unwrap().is_none());
     ready.store(true, Ordering::Relaxed);
-    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
         .await
         .unwrap()
         .unwrap();

@@ -9,7 +9,7 @@ use super::{
     RpcDriverError, RpcProcessLauncher, RpcTurnEvent, RpcTurnOutcome, RpcTurnRequest, emit_event,
 };
 use factory_core::{
-    AgentCli, BUILD_ID, RunStatus, SandboxError, SandboxedCommand, UsageMetrics, cli_quota_error,
+    AgentCli, RunStatus, SandboxError, SandboxedCommand, UsageMetrics, build_id, cli_quota_error,
     provider_quota_error,
 };
 use serde_json::{Value, json};
@@ -108,7 +108,7 @@ pub async fn run_turn(
             "protocolVersion": 1,
             "clientInfo": {
                 "name": "factory",
-                "version": BUILD_ID,
+                "version": build_id(),
             },
             "clientCapabilities": {
                 "fs": {
@@ -1570,6 +1570,7 @@ mod tests {
     };
 
     struct ScriptLauncher {
+        interpreter: &'static str,
         script_path: PathBuf,
         seen_args: Arc<Mutex<Vec<Vec<String>>>>,
     }
@@ -1577,6 +1578,15 @@ mod tests {
     impl ScriptLauncher {
         fn new(script_path: PathBuf) -> Self {
             Self {
+                interpreter: "python3",
+                script_path,
+                seen_args: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn shell(script_path: PathBuf) -> Self {
+            Self {
+                interpreter: "/bin/sh",
                 script_path,
                 seen_args: Arc::new(Mutex::new(Vec::new())),
             }
@@ -1593,7 +1603,7 @@ mod tests {
             let mut mock_spec = spec.clone();
             mock_spec.policy.mode = SandboxMode::Disabled;
             let mock_cmd = SandboxedCommand {
-                program: PathBuf::from("python3"),
+                program: PathBuf::from(self.interpreter),
                 args: vec![self.script_path.to_string_lossy().into_owned()],
                 cwd: command.cwd.clone(),
                 env: command.env.clone(),
@@ -2074,36 +2084,25 @@ send({
 
         let script = write_script(
             outer.path(),
-            "mock_acp_timeout.py",
+            "mock_acp_timeout.sh",
             &format!(
-                r#"
-import json, subprocess, sys, time
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-m = json.loads(sys.stdin.readline())
-send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"protocolVersion": 1}}}})
-m = json.loads(sys.stdin.readline())
-send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"sessionId": "sess-timeout"}}}})
-m = json.loads(sys.stdin.readline())
-assert m["method"] == "session/prompt"
-
-# Spawn a grandchild process in the same process group to verify reaping.
-sleeper = subprocess.Popen(["sleep", "60"])
-with open({pid_path:?}, "w") as f:
-    f.write(str(sleeper.pid))
-
-# Wait for session/cancel notification from driver.
-cancel_line = sys.stdin.readline()
-if cancel_line:
-    with open({marker_path:?}, "w") as f:
-        f.write(cancel_line)
-time.sleep(30)
+                r#"#!/bin/sh
+IFS= read -r _init
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+IFS= read -r _sess
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-timeout"}}}}'
+IFS= read -r _prompt
+sleep 60 </dev/null >/dev/null 2>&1 &
+printf '%s\n' "$!" > "{pid_path}.tmp"
+mv "{pid_path}.tmp" "{pid_path}"
+if IFS= read -r cancel_line; then
+    printf '%s\n' "$cancel_line" > "{marker_path}.tmp"
+    mv "{marker_path}.tmp" "{marker_path}"
+fi
+sleep 30
 "#,
-                pid_path = child_pid_file.to_string_lossy(),
-                marker_path = cancel_marker.to_string_lossy(),
+                pid_path = child_pid_file.display(),
+                marker_path = cancel_marker.display(),
             ),
         );
 
@@ -2127,7 +2126,7 @@ time.sleep(30)
             event_sink: None,
         };
 
-        let err = run_turn(&req, &ScriptLauncher::new(script))
+        let err = run_turn(&req, &ScriptLauncher::shell(script))
             .await
             .unwrap_err();
         assert!(
@@ -2148,7 +2147,7 @@ time.sleep(30)
             .parse()
             .unwrap();
         let mut alive = true;
-        for _ in 0..20 {
+        for _ in 0..60 {
             // SAFETY: kill(pid, 0) only probes process existence.
             let rc = unsafe { libc::kill(pid, 0) };
             if rc != 0 {

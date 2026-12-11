@@ -47,10 +47,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     ];
 
-    println!("cargo:rerun-if-changed=../../apps/web/dist");
+    let dist_dir = manifest_dir.join("../../apps/web/dist");
     let dist_ready = assets
         .iter()
         .all(|(_, dist, _, _)| manifest_dir.join(dist).is_file());
+
+    // Only register rerun-if-changed on existing paths. Registering nonexistent
+    // files forces Cargo to re-run build.rs and recompile factory-server +
+    // factory-cli on every single build/clippy/test invocation.
+    if dist_ready {
+        println!("cargo:rerun-if-changed=../../apps/web/dist");
+        for (_, dist, _, _) in assets {
+            println!("cargo:rerun-if-changed={dist}");
+        }
+    } else if dist_dir.exists() {
+        println!("cargo:rerun-if-changed=../../apps/web/dist");
+        if dist_dir.join("assets").exists() {
+            println!("cargo:rerun-if-changed=../../apps/web/dist/assets");
+        }
+    } else if manifest_dir.join("../../apps/web").exists() {
+        println!("cargo:rerun-if-changed=../../apps/web");
+    }
 
     let fallback_dir = out_dir.join("ui-fallback");
     if !dist_ready {
@@ -58,12 +75,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     for (key, dist, fallback_name, fallback_body) in assets {
-        println!("cargo:rerun-if-changed={dist}");
         let path = if dist_ready {
             manifest_dir.join(dist)
         } else {
             let p = fallback_dir.join(fallback_name);
-            fs::write(&p, fallback_body)?;
+            if fs::read_to_string(&p).ok().as_deref() != Some(fallback_body) {
+                fs::write(&p, fallback_body)?;
+            }
             p
         };
         println!("cargo:rustc-env={key}={}", path.display());

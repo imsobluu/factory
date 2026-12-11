@@ -209,14 +209,21 @@ async fn fixture_process() {
         script(&bin.join("gh"), "exit 78");
     }
     if case == "slow_scanner" {
-        cfg.factory.lease_ttl_sec = 3;
+        cfg.factory.lease_ttl_sec = 2;
         let real = factory_sandbox::find_on_path("gitleaks").unwrap();
         script(
             &bin.join("gitleaks"),
             &format!(
-                "if [ \"$1\" = version ]; then sleep 4; fi\nexec '{}' \"$@\"",
+                "if [ \"$1\" = version ]; then sleep 3; fi\nexec '{}' \"$@\"",
                 real.display()
             ),
+        );
+    } else if case != "feature" {
+        // Real gitleaks is exercised in `feature`, `slow_scanner`, `e2e`, and `factory-verify`.
+        // Stubbing it for unrelated runner cases avoids ~100 redundant Go binary launches.
+        script(
+            &bin.join("gitleaks"),
+            "if [ \"$1\" = version ]; then echo 8.30.1; else echo '[]'; fi",
         );
     }
     let normal = "echo patched > value";

@@ -1,10 +1,22 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::OnceLock};
 
-pub const BUILD_ID: &str = match option_env!("FACTORY_BUILD_ID") {
-    Some(id) => id,
-    None => env!("CARGO_PKG_VERSION"),
-};
+pub const DEFAULT_BUILD_ID: &str = env!("CARGO_PKG_VERSION");
+
+static BUILD_ID_OVERRIDE: OnceLock<&'static str> = OnceLock::new();
+
+/// Set the process-wide build identifier (called once at `factory-cli` startup).
+///
+/// Keeping `option_env!("FACTORY_BUILD_ID")` out of `factory-core` prevents
+/// per-commit release SHAs from invalidating the entire workspace crate graph.
+pub fn set_build_id(id: &'static str) {
+    let _ = BUILD_ID_OVERRIDE.set(id);
+}
+
+/// Active build identifier for the running binary (defaults to the crate version).
+pub fn build_id() -> &'static str {
+    BUILD_ID_OVERRIDE.get().copied().unwrap_or(DEFAULT_BUILD_ID)
+}
 
 pub const RELEASE_ASSETS: [&str; 4] = [
     "factory-aarch64-apple-darwin",

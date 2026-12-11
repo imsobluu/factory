@@ -11,11 +11,11 @@ permissions:
 
 concurrency:
   group: fleet-release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
 
 jobs:
   web:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,7 +58,15 @@ jobs:
     env:
       FACTORY_BUILD_ID: ${{ github.sha }}
       TARGET: ${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: '1.99.1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
     steps:
+      - name: Exclude workspace from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE", "$env:USERPROFILE\.cargo", "$env:RUNNER_TEMP" -ErrorAction SilentlyContinue
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -67,9 +75,40 @@ jobs:
           name: web-dist
           path: apps/web/dist
       - name: Install Rust
-        run: rustup toolchain install 1.99.1 --profile minimal --target "${{ matrix.target }}"
-      - name: Test updater
-        run: cargo +1.99.1 test --locked -p factory-cli -p factory-worker -p factory-server --target "${{ matrix.target }}" upgrade
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --target "${{ matrix.target }}"
+          rustup override set 1.99.1
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-reg-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-reg-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache Cargo release artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/${{ matrix.target }}/release/.fingerprint
+            target/${{ matrix.target }}/release/deps
+            target/${{ matrix.target }}/release/build
+            target/${{ matrix.target }}/release/.cache-manifest.json
+            target/release/.fingerprint
+            target/release/deps
+            target/release/build
+          key: release-bin-v1-${{ matrix.target }}-1.99.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}-${{ hashFiles('crates/**/*.rs', 'crates/**/*.sql', 'crates/**/*.json', 'config/**', 'factory.toml', 'apps/web/src/**', 'apps/web/index.html', 'apps/web/vite.config.ts', 'apps/web/package.json', 'apps/web/pnpm-lock.yaml') }}
+          restore-keys: |
+            release-bin-v1-${{ matrix.target }}-1.99.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}-
+      - name: Restore cached source timestamps
+        shell: bash
+        run: |
+          PYTHON=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then PYTHON=python; fi
+          "$PYTHON" scripts/ci-cache-mtimes.py restore "target/$TARGET/release/.cache-manifest.json" \
+            Cargo.toml Cargo.lock factory.toml crates config apps/web/dist
       - name: Build binary
         shell: bash
         run: |
@@ -78,6 +117,19 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
           mkdir -p release
           cp "target/$TARGET/release/factory$suffix" "release/factory-$TARGET$suffix"
+      - name: Test updater
+        shell: bash
+        run: |
+          cargo +1.99.1 test --release --locked --target "$TARGET" -p factory-cli --test upgrade upgrade
+          cargo +1.99.1 test --release --locked --target "$TARGET" -p factory-worker -p factory-server --lib upgrade
+      - name: Record source timestamps for cache
+        if: always()
+        shell: bash
+        run: |
+          PYTHON=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then PYTHON=python; fi
+          "$PYTHON" scripts/ci-cache-mtimes.py save "target/$TARGET/release/.cache-manifest.json" \
+            Cargo.toml Cargo.lock factory.toml crates config apps/web/dist
       - uses: actions/upload-artifact@v4
         with:
           name: factory-${{ matrix.target }}
@@ -104,10 +156,19 @@ jobs:
             platform: linux-x64
             bundles: appimage,deb
     runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: '1.99.1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
     defaults:
       run:
         shell: bash
     steps:
+      - name: Exclude workspace from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE", "$env:USERPROFILE\.cargo", "$env:RUNNER_TEMP" -ErrorAction SilentlyContinue
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -130,11 +191,18 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 patchelf
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 patchelf
       - name: Install desktop build tools
         run: |
           rustup toolchain install 1.99.1 --profile minimal --target "${{ matrix.target }}"
+          rustup override set 1.99.1
           pnpm --dir apps/desktop install --frozen-lockfile
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+          shared-key: release-desktop-${{ matrix.target }}
+          cache-workspace-crates: true
+          cache-on-failure: true
       - name: Configure desktop release
         env:
           TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
@@ -255,11 +323,22 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Publish Coordinator image
+      - name: Build Coordinator image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          target: fleet
+          load: true
+          build-args: |
+            RELEASE_BUILD_ID=${{ github.sha }}
+          build-contexts: |
+            release_assets=./release
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          cache-from: type=gha,scope=coordinator-image
+          cache-to: type=gha,mode=max,scope=coordinator-image
+      - name: Verify and push Coordinator image
         run: |
-          docker buildx build --platform linux/arm64 --target fleet --load \
-            --build-arg "RELEASE_BUILD_ID=$GITHUB_SHA" --build-context release_assets=./release \
-            --tag "$IMAGE:$GITHUB_SHA" .
           test "$(docker run --rm "$IMAGE:$GITHUB_SHA" --version)" = "factory $GITHUB_SHA"
           docker push "$IMAGE:$GITHUB_SHA"
           if [[ "$GITHUB_REF" == refs/heads/main ]] &&

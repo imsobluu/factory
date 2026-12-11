@@ -30,7 +30,7 @@ fn seconds(s: &str) -> Result<u32, String> {
 #[derive(Parser)]
 #[command(
     name = "factory",
-    version = BUILD_ID,
+    version = crate::CLI_BUILD_ID,
     about = "Run and inspect verified changes locally or on a worker fleet"
 )]
 pub struct Cli {

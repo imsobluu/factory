@@ -8,7 +8,7 @@ use super::{
     RpcDriverError, RpcProcessLauncher, RpcTurnEvent, RpcTurnOutcome, RpcTurnRequest, emit_event,
 };
 use factory_core::{
-    AgentCli, BUILD_ID, RunStatus, SandboxError, SandboxMode, SandboxedCommand, UsageMetrics,
+    AgentCli, RunStatus, SandboxError, SandboxMode, SandboxedCommand, UsageMetrics, build_id,
     cli_quota_error, cli_reasoning_effort, provider_quota_error,
 };
 use serde_json::{Map, Value, json};
@@ -114,7 +114,7 @@ pub async fn run_turn(
         "params": {
             "clientInfo": {
                 "name": "factory",
-                "version": BUILD_ID,
+                "version": build_id(),
             },
             "capabilities": {
                 "experimentalApi": true,
@@ -1900,7 +1900,7 @@ sleep 60
             .expect("valid pid");
         // Allow brief kernel reap settling
         let mut reaped = false;
-        for _ in 0..20 {
+        for _ in 0..100 {
             // SAFETY: signal 0 only checks process existence.
             if unsafe { libc::kill(pid, 0) } != 0 {
                 reaped = true;

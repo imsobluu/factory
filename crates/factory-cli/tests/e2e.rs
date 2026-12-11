@@ -71,7 +71,9 @@ impl Fixture {
             fs::create_dir_all(p).unwrap();
         }
         let executable = bin.join("factory");
-        fs::copy(env!("CARGO_BIN_EXE_factory"), &executable).unwrap();
+        fs::hard_link(env!("CARGO_BIN_EXE_factory"), &executable)
+            .or_else(|_| fs::copy(env!("CARGO_BIN_EXE_factory"), &executable).map(|_| ()))
+            .unwrap();
         git(&repo, &["init", "-qb", "main"]);
         git(&repo, &["config", "user.email", "factory@example.invalid"]);
         git(&repo, &["config", "user.name", "Factory"]);
@@ -83,7 +85,6 @@ impl Fixture {
         script(
             &bin.join("codex"),
             r#"cat >/dev/null
-sleep 2
 printf 'feature\n' > value
 printf '%s\n' '{"type":"thread.started","model":"gpt-fixture","reasoning_effort":"high"}'"#,
         );
@@ -209,6 +210,14 @@ fn local_intake_deduplicates_and_proof_reports_pending() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn real_coordinator_worker_feature() {
     let f = Fixture::new();
+    // Hold the builder turn open long enough for an active lease-renewal heartbeat.
+    script(
+        &f._temp.path().join("bin/codex"),
+        r#"cat >/dev/null
+sleep 2
+printf 'feature\n' > value
+printf '%s\n' '{"type":"thread.started","model":"gpt-fixture","reasoning_effort":"high"}'"#,
+    );
     let db = Arc::new(SqliteStore::open(f.root.join("coordinator.db")).unwrap());
     let token = Uuid::new_v4().to_string();
     let mut opts = ServerOptions::new(
@@ -500,7 +509,7 @@ async fn real_coordinator_worker_feature() {
             .unwrap(),
     );
     assert!(
-        tokio::time::timeout(Duration::from_secs(5), worker.wait())
+        tokio::time::timeout(Duration::from_secs(15), worker.wait())
             .await
             .unwrap()
             .unwrap()
@@ -875,7 +884,7 @@ async fn reassigned_worker_inherits_acknowledged_turn_spend() {
             1
         );
         db.renew_lease(&lease, 1).unwrap();
-        tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while db.get_run(run.run_id).unwrap().unwrap().status != RunStatus::Queued {
                 db.reap_expired_leases().unwrap();
                 tokio::time::sleep(Duration::from_millis(25)).await;

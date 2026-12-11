@@ -1,7 +1,7 @@
 use crate::{Result, WorkerError};
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use chrono::{DateTime, Utc};
-use factory_core::BUILD_ID;
+use factory_core::build_id;
 use serde::Serialize;
 use std::{future::IntoFuture, net::SocketAddr, time::Duration};
 use tokio::{net::TcpListener, sync::watch, time::Instant};
@@ -71,7 +71,7 @@ async fn health(
             connected: ok,
             active_runs: state.active_runs,
             last_heartbeat_at: state.last_heartbeat.map(|(at, _)| at),
-            build_id: BUILD_ID,
+            build_id: build_id(),
         }),
     )
 }
