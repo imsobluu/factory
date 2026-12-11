@@ -91,7 +91,8 @@ fn mask(path: &Path, args: &mut Vec<OsString>) {
 #[derive(Default)]
 struct Mounts {
     args: Vec<OsString>,
-    visible: Vec<PathBuf>,
+    /// `(path, writable)` in mount order so later mounts shadow earlier ones.
+    visible: Vec<(PathBuf, bool)>,
 }
 
 impl Mounts {
@@ -101,17 +102,25 @@ impl Mounts {
             path.as_os_str().into(),
             path.as_os_str().into(),
         ]);
-        self.visible.push(path.to_path_buf());
+        self.visible.push((path.to_path_buf(), flag == "--bind"));
     }
     /// `path` lies inside something already mounted.
     fn covers(&self, path: &Path) -> bool {
-        self.visible.iter().any(|m| path.starts_with(m))
+        self.visible.iter().any(|(m, _)| path.starts_with(m))
+    }
+    /// True when the latest mount covering `path` is writable (`--bind`).
+    fn is_writable(&self, path: &Path) -> bool {
+        self.visible
+            .iter()
+            .rev()
+            .find(|(m, _)| path.starts_with(m))
+            .is_some_and(|(_, writable)| *writable)
     }
     /// `path` or something beneath it is mounted.
     fn exposes(&self, path: &Path) -> bool {
         self.visible
             .iter()
-            .any(|m| path.starts_with(m) || m.starts_with(path))
+            .any(|(m, _)| path.starts_with(m) || m.starts_with(path))
     }
 }
 
@@ -203,7 +212,27 @@ pub fn bwrap_args(
     }
     m.args
         .extend(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"].map(OsString::from));
-    for (kind, path) in ordered_rules(spec) {
+    let mut rules = ordered_rules(spec);
+    if let SandboxNetwork::LoopbackOnly { unix_socket_dirs } = &spec.policy.network
+        && !unix_socket_dirs.is_empty()
+    {
+        // Linux pathname AF_UNIX sockets follow the mount namespace, not `--unshare-net`.
+        // Bind explicit `unix_socket_dirs` read-only so `UnixStream::connect` succeeds while
+        // equal-or-deeper `deny_read` and `writable` rules keep their normal precedence.
+        rules.extend(
+            unix_socket_dirs
+                .iter()
+                .map(|dir| (RuleKind::ReadOnly, dir.clone())),
+        );
+        rules.sort_by_key(|(kind, path)| (path.components().count(), *kind));
+        rules.dedup();
+    }
+    let writable_exact: std::collections::BTreeSet<PathBuf> = rules
+        .iter()
+        .filter(|(kind, _)| *kind == RuleKind::Allow)
+        .map(|(_, path)| path.clone())
+        .collect();
+    for (kind, path) in rules {
         // ponytail: a missing deny_write target inside a writable bind (e.g. ~/.claude/hooks) can
         // still be created; Seatbelt covers this, bwrap would need a placeholder file.
         // `--dev /dev` already populates safe minimal device nodes (`/dev/null`, `/dev/zero`, ...);
@@ -217,12 +246,16 @@ pub fn bwrap_args(
             continue;
         }
         match kind {
-            RuleKind::ReadOnly => m.bind("--ro-bind", &path),
+            RuleKind::ReadOnly => {
+                if !writable_exact.contains(&path) {
+                    m.bind("--ro-bind", &path);
+                }
+            }
             RuleKind::Allow => m.bind("--bind", &path),
-            // Re-protect inside a visible mount; Git metadata (worktree common dir) is exposed
+            // Re-protect inside a writable mount; Git metadata (worktree common dir) is exposed
             // read-only so `git` works. Any other denied path stays unmounted, hence invisible.
             RuleKind::DenyWrite => {
-                if m.covers(&path) || path.file_name().is_some_and(|n| n == ".git") {
+                if m.is_writable(&path) || path.file_name().is_some_and(|n| n == ".git") {
                     m.bind("--ro-bind", &path);
                 }
             }
@@ -486,6 +519,146 @@ mod tests {
             !a.windows(3)
                 .any(|w| w == ["--bind", "/dev/null", "/dev/null"]),
             "host /dev/null must not be bind-mounted over --dev /dev: {a:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allow_outbound_mounts_readonly_broker_socket_dir_once() {
+        let root = tempfile::tempdir().expect("root");
+        let home = root.path().join("home");
+        let wt = root.path().join("wt");
+        let ephem = root.path().join("ephem");
+        let broker = root.path().join("broker");
+        for d in [
+            &home.join(".codex"),
+            &home.join(".claude"),
+            &home.join(".gemini"),
+            &home.join(".config/antigravity"),
+            &wt,
+            &ephem,
+            &broker,
+        ] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let mut spec = SandboxSpec {
+            worktree: wt.clone(),
+            policy: crate::build_default_policy(
+                &wt,
+                &[],
+                None,
+                None,
+                &[],
+                SandboxMode::Strict,
+                SandboxNetwork::Denied,
+            ),
+        };
+        let mut env = BTreeMap::from([
+            ("HOME".into(), home.display().to_string()),
+            ("PATH".into(), "/usr/bin".into()),
+        ]);
+        crate::configure_managed_codex(&mut spec, &mut env, &ephem, Some(broker.clone()))
+            .expect("configure managed codex");
+
+        let mut command = cmd(&wt);
+        command.env = env;
+        let a = strs(&bwrap_args(&spec, &command).expect("args"));
+        let ephem_real = ephem.canonicalize().expect("ephem").display().to_string();
+        let broker_real = broker.canonicalize().expect("broker").display().to_string();
+
+        assert!(
+            !a.contains(&"--unshare-net".to_string()),
+            "AllowOutbound must not pass --unshare-net"
+        );
+        let tmpfs_pos = a
+            .windows(2)
+            .position(|w| w == ["--tmpfs", "/tmp"])
+            .expect("tmpfs /tmp");
+        let broker_binds: Vec<usize> = a
+            .windows(3)
+            .enumerate()
+            .filter_map(|(idx, w)| (w == ["--ro-bind", &broker_real, &broker_real]).then_some(idx))
+            .collect();
+        assert_eq!(
+            broker_binds.len(),
+            1,
+            "broker socket dir should be --ro-bind mounted exactly once: {a:?}"
+        );
+        assert!(
+            tmpfs_pos < broker_binds[0],
+            "broker socket dir must be mounted after --tmpfs /tmp"
+        );
+        assert!(
+            !a.windows(3)
+                .any(|w| w == ["--bind", &broker_real, &broker_real]),
+            "broker socket dir must not be writable"
+        );
+        assert!(
+            a.windows(3)
+                .any(|w| w == ["--bind", &ephem_real, &ephem_real]),
+            "ephemeral CODEX_HOME must be bound writable"
+        );
+        assert!(
+            !a.windows(3)
+                .any(|w| w == ["--ro-bind", &ephem_real, &ephem_real]),
+            "ephemeral CODEX_HOME should not have a redundant --ro-bind"
+        );
+        for ambient in [".codex", ".claude", ".gemini", ".config/antigravity"] {
+            let p = home.join(ambient).canonicalize().expect("ambient");
+            let s = p.display().to_string();
+            assert!(
+                !a.windows(3)
+                    .any(|w| (w[0] == "--bind" || w[0] == "--ro-bind") && w[1] == s),
+                "ambient {ambient} must never be bound: {a:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loopback_only_binds_unix_socket_dirs_readonly_unless_writable_or_denied() {
+        let root = tempfile::tempdir().expect("root");
+        let wt = root.path().join("wt");
+        let ro_sock = root.path().join("ro-sock");
+        let rw_sock = root.path().join("rw-sock");
+        let denied_sock = root.path().join("denied-sock");
+        for d in [&wt, &ro_sock, &rw_sock, &denied_sock] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let spec = SandboxSpec {
+            worktree: wt.clone(),
+            policy: SandboxPolicy {
+                mode: SandboxMode::Strict,
+                readable: vec![],
+                writable: vec![rw_sock.clone()],
+                deny_read: vec![denied_sock.clone()],
+                deny_write: vec![],
+                network: SandboxNetwork::LoopbackOnly {
+                    unix_socket_dirs: vec![ro_sock.clone(), rw_sock.clone(), denied_sock.clone()],
+                },
+            },
+        };
+        let a = strs(&bwrap_args(&spec, &cmd(&wt)).expect("args"));
+        let s = |p: &Path| p.display().to_string();
+        assert!(a.contains(&"--unshare-net".to_string()));
+        assert!(
+            a.windows(3)
+                .any(|w| w == ["--ro-bind", &s(&ro_sock), &s(&ro_sock)]),
+            "ro_sock must be mounted read-only: {a:?}"
+        );
+        assert!(
+            a.windows(3)
+                .any(|w| w == ["--bind", &s(&rw_sock), &s(&rw_sock)]),
+            "rw_sock must be mounted writable: {a:?}"
+        );
+        assert!(
+            !a.windows(3)
+                .any(|w| w == ["--ro-bind", &s(&rw_sock), &s(&rw_sock)]),
+            "rw_sock must not get a redundant --ro-bind: {a:?}"
+        );
+        assert!(
+            a.windows(2).any(|w| w == ["--tmpfs", &s(&denied_sock)]),
+            "denied_sock must be masked by deny_read: {a:?}"
         );
     }
 

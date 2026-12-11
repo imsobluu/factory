@@ -10,7 +10,9 @@ mod windows;
 pub use backend::{DisabledBackend, default_backend, find_on_path, is_native_sandbox_available};
 pub use bwrap::{LinuxBwrapBackend, bwrap_args};
 pub use env::{
-    build_default_policy, configure_antigravity, is_sensitive_env_key, sanitize_env,
+    ANTIGRAVITY_SYNTHETIC_SSH_CONNECTION, ManagedOAuthSandboxConfig, build_default_policy,
+    configure_antigravity, configure_managed_antigravity, configure_managed_claude,
+    configure_managed_codex, configure_managed_oauth, is_sensitive_env_key, sanitize_env,
     sanitized_host_env,
 };
 pub use hydrate::{

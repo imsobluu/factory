@@ -108,14 +108,14 @@ pub fn seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxError> {
         .flat_map(|(_, path)| variants(path))
         .collect();
     let mut traversal_allowed = std::collections::BTreeSet::new();
-    for (kind, path) in rules {
+    for (kind, path) in &rules {
         let op = match kind {
             RuleKind::ReadOnly => "allow file-read*",
             RuleKind::Allow => "allow file-write*",
             RuleKind::DenyWrite => "deny file-write*",
             RuleKind::DenyAll => "deny file-read* file-write*",
         };
-        for v in variants(&path) {
+        for v in variants(path) {
             // Allow stat() traversal through exact ancestor directories between a `deny_read`
             // parent and a deeper allowed child (e.g. `runs/<id>/evidence` under `deny runs/`)
             // so `mkdir -p`, Node `mkdir({recursive:true})`, and Playwright work while `readdir`
@@ -148,7 +148,37 @@ pub fn seatbelt_profile(spec: &SandboxSpec) -> Result<String, SandboxError> {
         }
     }
     match &spec.policy.network {
-        SandboxNetwork::AllowOutbound => {}
+        SandboxNetwork::AllowOutbound => {
+            // Seatbelt's `file-read*` denies do not block `connect(2)` on AF_UNIX sockets, so
+            // mirror path rules onto Unix-socket network ops in depth order: `deny_read` roots
+            // block local socket access, while explicit `readable` socket dirs (e.g. the Codex
+            // token broker dir) allow `network-outbound` connect without permitting `bind`.
+            for (kind, path) in &rules {
+                for v in variants(path) {
+                    let s = sb_str(&v)?;
+                    match kind {
+                        RuleKind::DenyAll => {
+                            // Use explicit leaf ops (not `network*`) so last-match-wins ordering
+                            // against earlier `(allow network-outbound ...)` rules is preserved.
+                            lines.push(format!(
+                                "(deny network-bind network-inbound network-outbound (subpath {s}))"
+                            ));
+                        }
+                        RuleKind::ReadOnly => {
+                            lines.push(format!("(allow network-outbound (subpath {s}))"));
+                        }
+                        RuleKind::Allow => {
+                            lines.push(format!("(allow network-bind (subpath {s}))"));
+                            lines.push(format!("(allow network-inbound (subpath {s}))"));
+                            lines.push(format!("(allow network-outbound (subpath {s}))"));
+                        }
+                        RuleKind::DenyWrite => {
+                            lines.push(format!("(deny network-bind (subpath {s}))"));
+                        }
+                    }
+                }
+            }
+        }
         SandboxNetwork::Denied => lines.push("(deny network*)".into()),
         SandboxNetwork::LoopbackOnly { unix_socket_dirs } => {
             lines.push("(deny network*)".into());
@@ -287,6 +317,32 @@ mod tests {
             sb_regex(Path::new("/a.b+c(d)")).expect("re"),
             r"/a\.b\+c\(d\)"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allow_outbound_scopes_unix_sockets_to_policy_rules() {
+        let mut s = spec(Path::new("/w/t"), SandboxNetwork::AllowOutbound);
+        s.policy.deny_read = vec![PathBuf::from("/x/denied")];
+        s.policy.readable.push(PathBuf::from("/tmp/broker-sock"));
+        s.policy.deny_write.push(PathBuf::from("/tmp/broker-sock"));
+        s.policy.readable.push(PathBuf::from("/x/denied/broker"));
+        s.policy.deny_write.push(PathBuf::from("/x/denied/broker"));
+
+        let p = seatbelt_profile(&s).expect("allow outbound profile");
+        assert!(!p.contains("\n(deny network*)\n"));
+        assert!(p.contains(
+            r#"(deny network-bind network-inbound network-outbound (subpath "/x/denied"))"#
+        ));
+        assert!(p.contains(r#"(allow network-outbound (subpath "/tmp/broker-sock"))"#));
+        assert!(p.contains(r#"(deny network-bind (subpath "/tmp/broker-sock"))"#));
+        let denied_pos = p
+            .find(r#"(deny network-bind network-inbound network-outbound (subpath "/x/denied"))"#)
+            .expect("denied network");
+        let nested_ok = p
+            .find(r#"(allow network-outbound (subpath "/x/denied/broker"))"#)
+            .expect("nested broker outbound");
+        assert!(denied_pos < nested_ok);
     }
 
     #[cfg(target_os = "macos")]
@@ -554,6 +610,165 @@ mod tests {
             assert!(!sh(&s, &format!("ls {r}")).await.status.success());
             assert!(!sh(&s, &format!("cat {o}/secret")).await.status.success());
             assert!(!sh(&s, &format!("touch {r}/evil")).await.status.success());
+        }
+
+        #[tokio::test]
+        async fn allow_outbound_permits_readonly_broker_socket_and_blocks_denied_sockets() {
+            use std::io::Write as _;
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let broker_dir = tempfile::Builder::new()
+                .prefix("sb-brk-")
+                .tempdir_in("/tmp")
+                .expect("broker dir");
+            std::fs::set_permissions(broker_dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod broker dir");
+            let broker_sock = broker_dir.path().join("tok.sock");
+            let broker_listener =
+                std::os::unix::net::UnixListener::bind(&broker_sock).expect("bind broker");
+            std::fs::set_permissions(&broker_sock, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod broker sock");
+            let broker_server = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = broker_listener.accept() {
+                    let _ = stream.write_all(b"BROKER_OK");
+                }
+            });
+
+            let denied_dir = tempfile::Builder::new()
+                .prefix("sb-den-")
+                .tempdir_in("/tmp")
+                .expect("denied dir");
+            let denied_sock = denied_dir.path().join("sec.sock");
+            let _denied_listener =
+                std::os::unix::net::UnixListener::bind(&denied_sock).expect("bind denied");
+
+            let wt = tempfile::tempdir().expect("wt");
+            let ephem = tempfile::tempdir().expect("ephem");
+            let mut policy = crate::build_default_policy(
+                wt.path(),
+                &[],
+                None,
+                None,
+                &[],
+                SandboxMode::Strict,
+                SandboxNetwork::Denied,
+            );
+            policy.deny_read.push(denied_dir.path().to_path_buf());
+            let mut s = SandboxSpec {
+                worktree: wt.path().to_path_buf(),
+                policy,
+            };
+            let mut env = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+            crate::configure_managed_codex(
+                &mut s,
+                &mut env,
+                ephem.path(),
+                Some(broker_dir.path().to_path_buf()),
+            )
+            .expect("configure managed codex");
+
+            let connect_cmd = format!(
+                "/usr/bin/perl -MIO::Socket::UNIX -e 'my $c=IO::Socket::UNIX->new(Type=>SOCK_STREAM,Peer=>shift) or die \"conn:$!\"; print <$c>;' '{}'",
+                broker_sock.to_str().expect("utf8")
+            );
+            let ok = sh(&s, &connect_cmd).await;
+            if host_rejected(&ok) {
+                return;
+            }
+            assert!(
+                ok.status.success(),
+                "broker socket connect failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&ok.stdout),
+                String::from_utf8_lossy(&ok.stderr),
+            );
+            assert_eq!(String::from_utf8_lossy(&ok.stdout), "BROKER_OK");
+            let _ = broker_server.join();
+
+            // Broker directory must stay read-only (no writes or unlinks even though `/tmp` is writable).
+            assert!(
+                !sh(&s, &format!("touch '{}/evil'", broker_dir.path().display()))
+                    .await
+                    .status
+                    .success(),
+                "must not write inside broker socket dir"
+            );
+            assert!(
+                !sh(&s, &format!("rm -f '{}'", broker_sock.display()))
+                    .await
+                    .status
+                    .success(),
+                "must not unlink broker socket"
+            );
+
+            // Unix sockets inside `deny_read` directories must stay blocked under AllowOutbound.
+            let denied_cmd = format!(
+                "/usr/bin/perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Type=>SOCK_STREAM,Peer=>shift) or die \"conn:$!\"' '{}'",
+                denied_sock.to_str().expect("utf8")
+            );
+            assert!(
+                !sh(&s, &denied_cmd).await.status.success(),
+                "must not connect to Unix socket inside deny_read dir under AllowOutbound"
+            );
+        }
+
+        #[tokio::test]
+        async fn loopback_only_allows_readonly_unix_socket_dir() {
+            use std::io::Write as _;
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let broker_dir = tempfile::Builder::new()
+                .prefix("sb-lro-")
+                .tempdir_in("/tmp")
+                .expect("broker dir");
+            std::fs::set_permissions(broker_dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod broker dir");
+            let broker_sock = broker_dir.path().join("tok.sock");
+            let broker_listener =
+                std::os::unix::net::UnixListener::bind(&broker_sock).expect("bind broker");
+            std::fs::set_permissions(&broker_sock, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod broker sock");
+            let broker_server = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = broker_listener.accept() {
+                    let _ = stream.write_all(b"LOOPBACK_RO_OK");
+                }
+            });
+
+            let wt = tempfile::tempdir().expect("wt");
+            let s = SandboxSpec {
+                worktree: wt.path().to_path_buf(),
+                policy: SandboxPolicy {
+                    mode: SandboxMode::Strict,
+                    readable: vec![broker_dir.path().to_path_buf()],
+                    writable: vec![PathBuf::from("/tmp"), PathBuf::from("/private/tmp")],
+                    deny_read: vec![],
+                    deny_write: vec![broker_dir.path().to_path_buf()],
+                    network: SandboxNetwork::LoopbackOnly {
+                        unix_socket_dirs: vec![broker_dir.path().to_path_buf()],
+                    },
+                },
+            };
+            let connect_cmd = format!(
+                "/usr/bin/perl -MIO::Socket::UNIX -e 'my $c=IO::Socket::UNIX->new(Type=>SOCK_STREAM,Peer=>shift) or die \"conn:$!\"; print <$c>;' '{}'",
+                broker_sock.to_str().expect("utf8")
+            );
+            let ok = sh(&s, &connect_cmd).await;
+            if host_rejected(&ok) {
+                return;
+            }
+            assert!(
+                ok.status.success(),
+                "readonly loopback unix socket connect failed: stderr={}",
+                String::from_utf8_lossy(&ok.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&ok.stdout), "LOOPBACK_RO_OK");
+            let _ = broker_server.join();
+            assert!(
+                !sh(&s, &format!("touch '{}/evil'", broker_dir.path().display()))
+                    .await
+                    .status
+                    .success(),
+                "must not write inside readonly loopback unix socket dir"
+            );
         }
     }
 }
