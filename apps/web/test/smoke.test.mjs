@@ -1307,3 +1307,128 @@ test('Section 5 renders full-page SettingsView with secondary sidebar, borderles
   assert.match(topBarHtml, /data-slot="chat-header"/);
   assert.doesNotMatch(topBarHtml, /border-b border-line-subtle/);
 });
+
+test('Audit parity fixes keep shared repo pins, single Settings sidebar, flush dialog-glass palette, non-form composer shell, and borderless Issues/Usage headers', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { FactoryProvider } = await vite.ssrLoadModule('/src/store/FactoryContext.tsx');
+  const { CommandPalette } = await vite.ssrLoadModule('/src/components/CommandPalette.tsx');
+  const { NewRunComposer, EMPTY_NEW_RUN_DRAFT } = await vite.ssrLoadModule('/src/components/NewRunComposer.tsx');
+  const { buildSlashCommandItems } = await vite.ssrLoadModule('/src/components/composer/ComposerCommandMenu.tsx');
+  const { SettingsView, SettingsSidebar } = await vite.ssrLoadModule('/src/components/SettingsView.tsx');
+  const { RunInspector } = await vite.ssrLoadModule('/src/components/RunInspector.tsx');
+  const { IssuesView } = await vite.ssrLoadModule('/src/components/IssuesView.tsx');
+  const { UsageView } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
+  const pinnedStore = await vite.ssrLoadModule('/src/lib/pinnedReposStore.ts');
+  const draftStore = await vite.ssrLoadModule('/src/lib/draftStore.ts');
+  const noop = () => {};
+
+  // 1. Shared pinnedReposStore syncs and deduplicates across consumers.
+  const values = new Map();
+  globalThis.window = {
+    localStorage: {
+      getItem: (key) => values.get(key) ?? null,
+      setItem: (key, value) => values.set(key, value),
+    },
+  };
+  try {
+    pinnedStore.setPinnedRepos(['factory', 'factory', 'deploydeck']);
+    assert.deepEqual(pinnedStore.getPinnedReposSnapshot(), ['factory', 'deploydeck']);
+    pinnedStore.togglePinnedRepo('factory');
+    assert.deepEqual(pinnedStore.getPinnedReposSnapshot(), ['deploydeck']);
+
+    // 2. Typing text in updateDraft does not clobber sticky preferences.
+    let dState = draftStore.loadDraftStoreState();
+    const d1 = draftStore.openDraftForRepo(dState, 'factory');
+    dState = draftStore.updateDraft(d1.state, d1.draftId, (d) => ({ ...d, builder: 'claude', blueprint: 'security' }));
+    const stickyBefore = dState.sticky;
+    dState = draftStore.updateDraft(dState, d1.draftId, (d) => ({ ...d, task: 'Just typing' }));
+    assert.equal(dState.sticky, stickyBefore);
+  } finally {
+    delete globalThis.window;
+  }
+
+  // 3. Slash command menu exposes all 17 commands without truncating to 8.
+  assert.ok(buildSlashCommandItems('').length >= 17);
+
+  // 4. NewRunComposer uses <div data-slot="composer-shell"> (not <form>) so Enter in popovers never submits.
+  const composerHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(NewRunComposer, {
+      draft: { ...EMPTY_NEW_RUN_DRAFT, repo: 'factory' },
+      onChangeDraft: noop,
+      onEnqueued: noop,
+    }),
+  ));
+  assert.match(composerHtml, /<div[^>]*data-slot="composer-shell"/);
+  assert.doesNotMatch(composerHtml, /<form[^>]*data-slot="composer-shell"/);
+
+  // 5. CommandPalette uses dialog-glass + dialog-backdrop and flush transparent CommandPanel.
+  const paletteHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(CommandPalette, {
+      open: true,
+      mode: 'search',
+      currentRepo: 'factory',
+      onClose: noop,
+      onSelectRun: noop,
+      onChangeView: noop,
+      onOpenNewRun: noop,
+      onOpenNewRunForRepo: noop,
+      onOpenSettings: noop,
+      theme: 'light',
+      onChangeTheme: noop,
+    }),
+  ));
+  assert.match(paletteHtml, /dialog-backdrop/);
+  assert.match(paletteHtml, /dialog-glass/);
+  assert.match(paletteHtml, /data-slot="command-panel"[^>]*bg-transparent/);
+
+  // 6. SettingsView hides inline sidebar when hosted in App's single sidebar slot and omits reference product copy.
+  const settingsNoInline = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(SettingsView, {
+      isDesktop: false,
+      coordinatorUrl: '',
+      onSaveCoordinatorUrl: async () => {},
+      theme: 'light',
+      onChangeTheme: noop,
+      showInlineSidebar: false,
+    }),
+  ));
+  assert.doesNotMatch(settingsNoInline, /data-testid="settings-sidebar"/);
+  assert.doesNotMatch(settingsNoInline, /T3 Code-aligned/);
+  const settingsSidebarHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(SettingsSidebar, { activeSection: 'general', onSelectSection: noop, onBack: noop }),
+  ));
+  assert.match(settingsSidebarHtml, /data-testid="settings-sidebar"/);
+  assert.match(settingsSidebarHtml, />Back</);
+
+  // 7. RunInspector uses dropdown-glass without double vertical seam; Issues & Usage use borderless WorkspacePageHeader.
+  const inspectorHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(RunInspector, { open: true, onClose: noop }),
+  ));
+  assert.match(inspectorHtml, /data-thread-details-card=""[^>]*dropdown-glass/);
+  assert.match(inspectorHtml, /data-no-seam="true"/);
+
+  const issuesHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(IssuesView, { onRunIssue: noop, onSelectRun: noop }),
+  ));
+  assert.match(issuesHtml, /data-slot="workspace-page-header"/);
+
+  const usageHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(UsageView, { tab: 'cost', onTab: noop }),
+  ));
+  assert.match(usageHtml, /data-slot="workspace-page-header"/);
+});
