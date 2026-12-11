@@ -29,9 +29,13 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fmt,
+    path::{Path as StdPath, PathBuf},
+    process::Stdio,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 pub(crate) const OAUTH_REFRESH_WINDOW_SEC: i64 = 180;
 const FLOW_TTL_SEC: i64 = 15 * 60;
@@ -49,7 +53,14 @@ const DEFAULT_CODEX_AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authori
 const DEFAULT_CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const DEFAULT_CODEX_DEVICE_AUTH_URL: &str =
     "https://auth.openai.com/api/accounts/deviceauth/usercode";
-const DEFAULT_CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const DEFAULT_CODEX_DEVICE_TOKEN_URL: &str =
+    "https://auth.openai.com/api/accounts/deviceauth/token";
+const DEFAULT_CODEX_DEVICE_CALLBACK_URI: &str = "https://auth.openai.com/deviceauth/callback";
+const DEFAULT_CODEX_DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
+const DEFAULT_CODEX_DEVICE_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const DEFAULT_CODEX_RESOURCE: &str = "https://api.openai.com/v1";
+const DEFAULT_CODEX_DYNAMIC_SCOPES: &str =
+    "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const DEFAULT_CODEX_SCOPES: &str = "openid profile email offline_access";
 
 const DEFAULT_CLAUDE_AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
@@ -62,6 +73,9 @@ const DEFAULT_ANTIGRAVITY_AUTHORIZE_URL: &str = "https://accounts.google.com/o/o
 const DEFAULT_ANTIGRAVITY_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DEFAULT_ANTIGRAVITY_SCOPES: &str =
     "openid email profile https://www.googleapis.com/auth/cloud-platform";
+const CLI_LOGIN_URL_TIMEOUT: Duration = Duration::from_secs(15);
+const CLI_LOGIN_COMPLETE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CLI_CREDENTIAL_BYTES: u64 = 256 * 1024;
 
 /// OAuth 2.0 endpoint and client configuration for a single provider.
 #[derive(Clone)]
@@ -69,14 +83,25 @@ pub struct OAuthProviderConfig {
     pub authorize_url: String,
     pub token_url: String,
     pub device_auth_url: Option<String>,
+    /// Optional OpenAI-style device token polling URL (`/api/accounts/deviceauth/token`).
+    pub device_token_url: Option<String>,
+    /// Optional separate client_id for device-code auth (used when browser flow uses `dynamic_agent_client`).
+    pub device_client_id: Option<String>,
     pub client_id: String,
     pub client_secret: Option<String>,
     pub scopes: String,
+    /// Optional OAuth `resource` indicator (e.g. `https://api.openai.com/v1` for Codex managed token sharing).
+    pub resource: Option<String>,
     pub default_method: ProviderAuthMethod,
     pub supports_device_code: bool,
     pub default_redirect_uri: Option<String>,
     /// When `true`, token exchange and refresh requests are sent as JSON (used by Anthropic).
     pub json_token_requests: bool,
+    /// When `true`, initiate subscription sign-in via the local provider CLI (`claude auth login` / `agy acp --login`),
+    /// matching T3 Code Nightly (`ClaudeAuth.ts` / `AntigravityDriver.ts`).
+    pub use_cli_login: bool,
+    /// Optional explicit binary path override for CLI login (primarily for tests).
+    pub cli_login_bin: Option<PathBuf>,
 }
 
 impl fmt::Debug for OAuthProviderConfig {
@@ -85,16 +110,21 @@ impl fmt::Debug for OAuthProviderConfig {
             .field("authorize_url", &self.authorize_url)
             .field("token_url", &self.token_url)
             .field("device_auth_url", &self.device_auth_url)
+            .field("device_token_url", &self.device_token_url)
+            .field("device_client_id", &self.device_client_id)
             .field("client_id", &self.client_id)
             .field(
                 "client_secret",
                 &self.client_secret.as_ref().map(|_| "[REDACTED]"),
             )
             .field("scopes", &self.scopes)
+            .field("resource", &self.resource)
             .field("default_method", &self.default_method)
             .field("supports_device_code", &self.supports_device_code)
             .field("default_redirect_uri", &self.default_redirect_uri)
             .field("json_token_requests", &self.json_token_requests)
+            .field("use_cli_login", &self.use_cli_login)
+            .field("cli_login_bin", &self.cli_login_bin)
             .finish()
     }
 }
@@ -123,9 +153,14 @@ impl OAuthConfigMap {
     pub fn from_env() -> Self {
         let mut configs = BTreeMap::new();
 
-        // Codex (OpenAI ChatGPT OAuth)
+        // Codex (OpenAI ChatGPT OAuth — T3 Code Nightly `dynamic_agent_client` + device auth)
         let codex_issuer =
             env_non_empty("FACTORY_OAUTH_CODEX_ISSUER").map(|u| u.trim_end_matches('/').to_owned());
+        let codex_custom_client_id = env_non_empty("FACTORY_OAUTH_CODEX_CLIENT_ID");
+        let codex_is_dynamic = codex_custom_client_id
+            .as_deref()
+            .is_none_or(|id| id == DEFAULT_CODEX_DYNAMIC_CLIENT_ID)
+            && codex_issuer.is_none();
         let codex_device_url = env_non_empty("FACTORY_OAUTH_CODEX_DEVICE_AUTH_URL")
             .or_else(|| {
                 codex_issuer
@@ -133,6 +168,13 @@ impl OAuthConfigMap {
                     .map(|i| format!("{i}/api/accounts/deviceauth/usercode"))
             })
             .or_else(|| Some(DEFAULT_CODEX_DEVICE_AUTH_URL.to_owned()));
+        let codex_device_token_url = env_non_empty("FACTORY_OAUTH_CODEX_DEVICE_TOKEN_URL")
+            .or_else(|| {
+                codex_issuer
+                    .as_ref()
+                    .map(|i| format!("{i}/api/accounts/deviceauth/token"))
+            })
+            .or_else(|| Some(DEFAULT_CODEX_DEVICE_TOKEN_URL.to_owned()));
         configs.insert(
             AgentCli::Codex,
             OAuthProviderConfig {
@@ -147,26 +189,51 @@ impl OAuthConfigMap {
                     .or_else(|| codex_issuer.as_ref().map(|i| format!("{i}/oauth/token")))
                     .unwrap_or_else(|| DEFAULT_CODEX_TOKEN_URL.to_owned()),
                 device_auth_url: codex_device_url,
-                client_id: env_non_empty("FACTORY_OAUTH_CODEX_CLIENT_ID")
-                    .unwrap_or_else(|| DEFAULT_CODEX_CLIENT_ID.to_owned()),
+                device_token_url: codex_device_token_url,
+                device_client_id: Some(
+                    env_non_empty("FACTORY_OAUTH_CODEX_DEVICE_CLIENT_ID")
+                        .unwrap_or_else(|| DEFAULT_CODEX_DEVICE_CLIENT_ID.to_owned()),
+                ),
+                client_id: codex_custom_client_id.unwrap_or_else(|| {
+                    if codex_is_dynamic {
+                        DEFAULT_CODEX_DYNAMIC_CLIENT_ID.to_owned()
+                    } else {
+                        DEFAULT_CODEX_DEVICE_CLIENT_ID.to_owned()
+                    }
+                }),
                 client_secret: env_non_empty("FACTORY_OAUTH_CODEX_CLIENT_SECRET"),
-                scopes: env_non_empty("FACTORY_OAUTH_CODEX_SCOPES")
-                    .unwrap_or_else(|| DEFAULT_CODEX_SCOPES.to_owned()),
-                default_method: ProviderAuthMethod::OAuthPkce,
+                scopes: env_non_empty("FACTORY_OAUTH_CODEX_SCOPES").unwrap_or_else(|| {
+                    if codex_is_dynamic {
+                        DEFAULT_CODEX_DYNAMIC_SCOPES.to_owned()
+                    } else {
+                        DEFAULT_CODEX_SCOPES.to_owned()
+                    }
+                }),
+                resource: env_non_empty("FACTORY_OAUTH_CODEX_RESOURCE")
+                    .or_else(|| codex_is_dynamic.then(|| DEFAULT_CODEX_RESOURCE.to_owned())),
+                default_method: if codex_is_dynamic {
+                    ProviderAuthMethod::OAuthCodePaste
+                } else {
+                    ProviderAuthMethod::OAuthPkce
+                },
                 supports_device_code: true,
                 default_redirect_uri: env_non_empty("FACTORY_OAUTH_CODEX_REDIRECT_URI"),
                 json_token_requests: false,
+                use_cli_login: false,
+                cli_login_bin: None,
             },
         );
 
-        // Claude (Anthropic OAuth)
+        // Claude (Anthropic OAuth — T3 Code Nightly `claude auth login` CLI flow by default)
         let claude_issuer = env_non_empty("FACTORY_OAUTH_CLAUDE_ISSUER")
             .map(|u| u.trim_end_matches('/').to_owned());
+        let claude_custom_authorize = env_non_empty("FACTORY_OAUTH_CLAUDE_AUTHORIZE_URL");
         let claude_device_url = env_non_empty("FACTORY_OAUTH_CLAUDE_DEVICE_AUTH_URL");
+        let claude_use_cli = claude_issuer.is_none() && claude_custom_authorize.is_none();
         configs.insert(
             AgentCli::Claude,
             OAuthProviderConfig {
-                authorize_url: env_non_empty("FACTORY_OAUTH_CLAUDE_AUTHORIZE_URL")
+                authorize_url: claude_custom_authorize
                     .or_else(|| {
                         claude_issuer
                             .as_ref()
@@ -182,22 +249,30 @@ impl OAuthConfigMap {
                     .unwrap_or_else(|| DEFAULT_CLAUDE_TOKEN_URL.to_owned()),
                 supports_device_code: claude_device_url.is_some(),
                 device_auth_url: claude_device_url,
+                device_token_url: None,
+                device_client_id: None,
                 client_id: env_non_empty("FACTORY_OAUTH_CLAUDE_CLIENT_ID")
                     .unwrap_or_else(|| DEFAULT_CLAUDE_CLIENT_ID.to_owned()),
                 client_secret: env_non_empty("FACTORY_OAUTH_CLAUDE_CLIENT_SECRET"),
                 scopes: env_non_empty("FACTORY_OAUTH_CLAUDE_SCOPES")
                     .unwrap_or_else(|| DEFAULT_CLAUDE_SCOPES.to_owned()),
+                resource: None,
                 default_method: ProviderAuthMethod::OAuthCodePaste,
                 default_redirect_uri: env_non_empty("FACTORY_OAUTH_CLAUDE_REDIRECT_URI")
                     .or_else(|| Some(DEFAULT_CLAUDE_REDIRECT_URI.to_owned())),
                 json_token_requests: true,
+                use_cli_login: claude_use_cli,
+                cli_login_bin: env_non_empty("FACTORY_OAUTH_CLAUDE_BIN").map(PathBuf::from),
             },
         );
 
-        // Antigravity (Google OAuth)
+        // Antigravity (Google OAuth — T3 Code Nightly `agy acp --login` CLI flow when client_id unset)
         let agy_issuer = env_non_empty("FACTORY_OAUTH_ANTIGRAVITY_ISSUER")
             .map(|u| u.trim_end_matches('/').to_owned());
         let agy_device_url = env_non_empty("FACTORY_OAUTH_ANTIGRAVITY_DEVICE_AUTH_URL");
+        let agy_client_id =
+            env_non_empty("FACTORY_OAUTH_ANTIGRAVITY_CLIENT_ID").unwrap_or_default();
+        let agy_use_cli = agy_client_id.is_empty() && agy_issuer.is_none();
         configs.insert(
             AgentCli::Antigravity,
             OAuthProviderConfig {
@@ -209,13 +284,22 @@ impl OAuthConfigMap {
                     .unwrap_or_else(|| DEFAULT_ANTIGRAVITY_TOKEN_URL.to_owned()),
                 supports_device_code: agy_device_url.is_some(),
                 device_auth_url: agy_device_url,
-                client_id: env_non_empty("FACTORY_OAUTH_ANTIGRAVITY_CLIENT_ID").unwrap_or_default(),
+                device_token_url: None,
+                device_client_id: None,
+                client_id: agy_client_id,
                 client_secret: env_non_empty("FACTORY_OAUTH_ANTIGRAVITY_CLIENT_SECRET"),
                 scopes: env_non_empty("FACTORY_OAUTH_ANTIGRAVITY_SCOPES")
                     .unwrap_or_else(|| DEFAULT_ANTIGRAVITY_SCOPES.to_owned()),
-                default_method: ProviderAuthMethod::OAuthPkce,
+                resource: None,
+                default_method: if agy_use_cli {
+                    ProviderAuthMethod::OAuthCodePaste
+                } else {
+                    ProviderAuthMethod::OAuthPkce
+                },
                 default_redirect_uri: env_non_empty("FACTORY_OAUTH_ANTIGRAVITY_REDIRECT_URI"),
                 json_token_requests: false,
+                use_cli_login: agy_use_cli,
+                cli_login_bin: env_non_empty("FACTORY_OAUTH_ANTIGRAVITY_BIN").map(PathBuf::from),
             },
         );
 
@@ -233,6 +317,16 @@ impl OAuthConfigMap {
 
 // ---------------------------------------------------------------- in-memory auth flow store
 
+struct CliLoginSession {
+    provider: AgentCli,
+    child: tokio::process::Child,
+    stdin: Option<tokio::process::ChildStdin>,
+    temp_dir: TempDir,
+    captured_client_id: Option<String>,
+}
+
+type SharedCliLogin = Arc<tokio::sync::Mutex<Option<CliLoginSession>>>;
+
 #[derive(Clone)]
 struct PendingAuthFlow {
     flow_id: String,
@@ -240,6 +334,10 @@ struct PendingAuthFlow {
     code_verifier: Option<String>,
     redirect_uri: Option<String>,
     device_code: Option<String>,
+    device_user_code: Option<String>,
+    dynamic_agent_client: bool,
+    resource: Option<String>,
+    cli_session: Option<SharedCliLogin>,
     last_poll_at: Option<Instant>,
     exchanging: bool,
     label: Option<String>,
@@ -279,6 +377,7 @@ impl AuthFlowStore {
                 flow.snapshot.status = ProviderAuthFlowStatus::Expired;
                 flow.snapshot.error = Some("OAuth authorization session expired".to_owned());
                 flow.exchanging = false;
+                flow.cli_session = None;
                 flow.terminal_at.get_or_insert(now);
             }
         }
@@ -363,16 +462,22 @@ impl AuthFlowStore {
                 "OAuth flow completion is already in progress",
             ));
         }
-        if let Some(candidate) = pasted_state {
-            let matches = flow.state.as_deref().is_some_and(|expected| {
-                constant_time_eq(expected.as_bytes(), candidate.as_bytes())
-            });
-            if !matches {
-                return Err(ApiError::bad_request("OAuth state parameter mismatch"));
-            }
+        if let (Some(expected), Some(candidate)) = (flow.state.as_deref(), pasted_state)
+            && !constant_time_eq(expected.as_bytes(), candidate.as_bytes())
+        {
+            return Err(ApiError::bad_request("OAuth state parameter mismatch"));
         }
         flow.exchanging = true;
         Ok(flow.clone())
+    }
+
+    fn cancel_code_exchange(&self, flow_id: &str) {
+        let mut flows = self.lock();
+        if let Some(flow) = flows.get_mut(flow_id)
+            && !flow.is_terminal()
+        {
+            flow.exchanging = false;
+        }
     }
 
     fn begin_callback_by_state(
@@ -474,6 +579,7 @@ impl AuthFlowStore {
         let mut flows = self.lock();
         let flow = flows.get_mut(flow_id)?;
         flow.exchanging = false;
+        flow.cli_session = None;
         flow.terminal_at = Some(now);
         flow.snapshot.status = ProviderAuthFlowStatus::Completed;
         flow.snapshot.instance = Some(instance);
@@ -491,6 +597,7 @@ impl AuthFlowStore {
         let mut flows = self.lock();
         let flow = flows.get_mut(flow_id)?;
         flow.exchanging = false;
+        flow.cli_session = None;
         flow.terminal_at = Some(now);
         flow.snapshot.status = if expired {
             ProviderAuthFlowStatus::Expired
@@ -731,6 +838,41 @@ fn resolve_callback_url(
     }
 }
 
+fn is_codex_dynamic_agent_client(provider: AgentCli, cfg: &OAuthProviderConfig) -> bool {
+    provider == AgentCli::Codex && cfg.client_id == DEFAULT_CODEX_DYNAMIC_CLIENT_ID
+}
+
+fn is_openai_deviceauth_endpoint(url: &str) -> bool {
+    url.trim_end_matches('/').ends_with("/deviceauth/usercode")
+}
+
+fn ephemeral_loopback_callback_uri() -> String {
+    let bytes = Uuid::new_v4().into_bytes();
+    let raw = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let port = 49_152 + (raw % 16_383);
+    format!("http://127.0.0.1:{port}/auth/callback")
+}
+
+fn extract_callback_client_id(code_or_url: &str) -> Option<String> {
+    let trimmed = code_or_url.trim();
+    let parsed = if trimmed.contains("://") {
+        reqwest::Url::parse(trimmed).ok()?
+    } else if trimmed.contains("client_id=") {
+        let synthetic = format!(
+            "https://callback.invalid/?{}",
+            trimmed.trim_start_matches('?')
+        );
+        reqwest::Url::parse(&synthetic).ok()?
+    } else {
+        return None;
+    };
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == "client_id")
+        .map(|(_, v)| v.trim().to_owned())
+        .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
+}
+
 fn build_authorize_url(
     provider: AgentCli,
     cfg: &OAuthProviderConfig,
@@ -738,6 +880,7 @@ fn build_authorize_url(
     redirect_uri: &str,
     state: &str,
     code_verifier: &str,
+    nonce: Option<&str>,
 ) -> Result<String, ApiError> {
     let mut url = reqwest::Url::parse(&cfg.authorize_url).map_err(|_| ApiError::internal())?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -758,7 +901,22 @@ fn build_authorize_url(
         qp.append_pair("code_challenge", &challenge);
         qp.append_pair("code_challenge_method", "S256");
         match provider {
+            AgentCli::Codex if is_codex_dynamic_agent_client(provider, cfg) => {
+                // Exact T3 Code Nightly CodexChatGptAuth.ts dynamic_agent_client parameters.
+                let host_id = format!("urn:uuid:{}", Uuid::new_v4());
+                qp.append_pair("agent_name_hint", "Factory");
+                qp.append_pair("ext_agent_host_id", &host_id);
+                if let Some(resource) = cfg.resource.as_deref() {
+                    qp.append_pair("resource", resource);
+                }
+                if let Some(n) = nonce {
+                    qp.append_pair("nonce", n);
+                }
+            }
             AgentCli::Codex => {
+                if let Some(resource) = cfg.resource.as_deref() {
+                    qp.append_pair("resource", resource);
+                }
                 qp.append_pair("id_token_add_organizations", "true");
                 qp.append_pair("codex_cli_simplified_flow", "true");
             }
@@ -774,6 +932,420 @@ fn build_authorize_url(
         }
     }
     Ok(url.into())
+}
+
+fn validate_cli_sign_in_url(provider: AgentCli, raw: &str, allow_loopback: bool) -> Option<String> {
+    let token = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';'));
+    if token.is_empty() || token.len() > 16_384 || token.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(token).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if parsed.scheme() == "http" {
+        if allow_loopback && matches!(host.as_str(), "127.0.0.1" | "localhost") {
+            return Some(token.to_owned());
+        }
+        return None;
+    }
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let allowed = match provider {
+        AgentCli::Claude => {
+            host == "claude.ai"
+                || host.ends_with(".claude.ai")
+                || host == "claude.com"
+                || host.ends_with(".claude.com")
+                || host == "anthropic.com"
+                || host.ends_with(".anthropic.com")
+        }
+        AgentCli::Antigravity => {
+            host == "accounts.google.com" || host.ends_with(".accounts.google.com")
+        }
+        AgentCli::Codex => host == "auth.openai.com",
+    };
+    allowed.then(|| token.to_owned())
+}
+
+fn extract_sign_in_url_from_line(
+    provider: AgentCli,
+    line: &str,
+    allow_loopback: bool,
+) -> Option<String> {
+    for part in line.split_whitespace() {
+        if (part.starts_with("https://") || (allow_loopback && part.starts_with("http://")))
+            && let Some(valid) = validate_cli_sign_in_url(provider, part, allow_loopback)
+        {
+            return Some(valid);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn set_dir_mode_0700(path: &StdPath) -> Result<(), ApiError> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+        tracing::error!(error = %e, "failed to chmod CLI login tempdir");
+        ApiError::internal()
+    })
+}
+
+#[cfg(not(unix))]
+fn set_dir_mode_0700(_path: &StdPath) -> Result<(), ApiError> {
+    Ok(())
+}
+
+fn read_regular_json_file(path: &StdPath) -> Result<Value, ApiError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "provider CLI finished without writing credentials",
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "provider CLI credential path is not a regular file",
+        ));
+    }
+    if meta.len() > MAX_CLI_CREDENTIAL_BYTES {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "provider CLI credential file exceeds maximum allowed size",
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|_| ApiError::internal())?;
+    serde_json::from_slice(&bytes).map_err(|_| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "provider CLI credential file is not valid JSON",
+        )
+    })
+}
+
+fn read_claude_cli_credentials(dir: &StdPath) -> Result<TokenEndpointResponse, ApiError> {
+    let creds = read_regular_json_file(&dir.join(".credentials.json"))?;
+    let oauth = creds.get("claudeAiOauth").ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Claude login did not produce claudeAiOauth credentials",
+        )
+    })?;
+    let access_token = oauth
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Claude credentials missing accessToken",
+            )
+        })?;
+    let refresh_token = oauth
+        .get("refreshToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(str::to_owned);
+    let expires_at = oauth
+        .get("expiresAt")
+        .and_then(Value::as_i64)
+        .filter(|&v| v > 0)
+        .map(|v| if v > 10_000_000_000 { v / 1000 } else { v });
+
+    let mut email = None;
+    let mut account_id = None;
+    let claude_json = dir.join(".claude.json");
+    if let Ok(meta_json) = read_regular_json_file(&claude_json)
+        && let Some(acct) = meta_json.get("oauthAccount")
+    {
+        email = clean_identity_field(acct.get("emailAddress").and_then(Value::as_str));
+        account_id = clean_identity_field(
+            acct.get("organizationUuid")
+                .or_else(|| acct.get("accountUuid"))
+                .and_then(Value::as_str),
+        );
+    }
+
+    let mut extra = BTreeMap::new();
+    if let Some(sub_type) = oauth.get("subscriptionType").and_then(Value::as_str)
+        && !sub_type.trim().is_empty()
+    {
+        extra.insert("subscription_type".to_owned(), sub_type.trim().to_owned());
+    }
+    Ok(TokenEndpointResponse {
+        access_token,
+        refresh_token,
+        id_token: None,
+        expires_in: None,
+        expires_at,
+        account_id,
+        email,
+        extra,
+    })
+}
+
+fn read_antigravity_cli_credentials(
+    dir: &StdPath,
+    captured_client_id: Option<&str>,
+) -> Result<TokenEndpointResponse, ApiError> {
+    let token_path = dir.join("antigravity-acp").join("antigravity-oauth-token");
+    let val = read_regular_json_file(&token_path)?;
+    let access_token = val
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Antigravity credentials missing access_token",
+            )
+        })?;
+    let refresh_token = val
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(str::to_owned);
+    let id_token = val
+        .get("id_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(str::to_owned);
+    let expires_at = val
+        .get("expiry_date")
+        .or_else(|| val.get("expires_at"))
+        .and_then(Value::as_i64)
+        .filter(|&v| v > 0)
+        .map(|v| if v > 10_000_000_000 { v / 1000 } else { v });
+    let email = clean_identity_field(
+        val.get("id_token_email")
+            .or_else(|| val.get("email"))
+            .and_then(Value::as_str),
+    );
+    let mut extra = BTreeMap::new();
+    if let Some(cid) = captured_client_id.filter(|s| !s.trim().is_empty()) {
+        extra.insert("client_id".to_owned(), cid.trim().to_owned());
+    }
+    if let Some(tt) = val.get("token_type").and_then(Value::as_str)
+        && !tt.trim().is_empty()
+    {
+        extra.insert("token_type".to_owned(), tt.trim().to_owned());
+    }
+    Ok(TokenEndpointResponse {
+        access_token,
+        refresh_token,
+        id_token,
+        expires_in: None,
+        expires_at,
+        account_id: None,
+        email,
+        extra,
+    })
+}
+
+async fn start_cli_login(
+    provider: AgentCli,
+    cfg: &OAuthProviderConfig,
+) -> Result<(String, CliLoginSession), ApiError> {
+    let temp_dir = tempfile::Builder::new()
+        .prefix("factory-oauth-cli-")
+        .tempdir()
+        .map_err(|_| ApiError::internal())?;
+    set_dir_mode_0700(temp_dir.path())?;
+
+    let allow_loopback = cfg.cli_login_bin.is_some();
+    let binary = cfg
+        .cli_login_bin
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(provider.binary()));
+
+    let mut cmd = tokio::process::Command::new(&binary);
+    cmd.current_dir(temp_dir.path())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_SSE_PORT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    match provider {
+        AgentCli::Claude => {
+            cmd.args(["auth", "login", "--claudeai"])
+                .env("CLAUDE_CONFIG_DIR", temp_dir.path())
+                .env("BROWSER", "true");
+        }
+        AgentCli::Antigravity => {
+            cmd.args([
+                "acp",
+                "--gemini-dir",
+                &temp_dir.path().to_string_lossy(),
+                "--app-data-dir",
+                "antigravity-acp",
+                "--login",
+            ])
+            .env("GEMINI_HOME", temp_dir.path())
+            .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
+            .env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22");
+        }
+        AgentCli::Codex => {
+            return Err(ApiError::bad_request(
+                "CLI login is not used for Codex; use ChatGPT OAuth or device code",
+            ));
+        }
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            let hint = match provider {
+                AgentCli::Claude => {
+                    "The 'claude' CLI is not installed on the Coordinator host. Install Claude Code on the Coordinator or connect an Anthropic API key."
+                }
+                AgentCli::Antigravity => {
+                    "The 'agy' CLI is not installed on the Coordinator host. Install Antigravity CLI ('agy') on the Coordinator or configure FACTORY_OAUTH_ANTIGRAVITY_CLIENT_ID."
+                }
+                AgentCli::Codex => "Codex CLI not found.",
+            };
+            ApiError::bad_request(hint)
+        } else {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                format!("failed to start {} CLI sign-in: {e}", provider.binary()),
+            )
+        }
+    })?;
+
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().ok_or_else(ApiError::internal)?;
+    let stderr = child.stderr.take();
+    // Drain stderr in background so the CLI never blocks on a full stderr pipe.
+    if let Some(mut err_pipe) = stderr {
+        tokio::spawn(async move {
+            let mut sink = [0u8; 4096];
+            while let Ok(n) = tokio::io::AsyncReadExt::read(&mut err_pipe, &mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+    }
+
+    let mut lines = BufReader::new(stdout).lines();
+    let found_url = tokio::time::timeout(CLI_LOGIN_URL_TIMEOUT, async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(url) = extract_sign_in_url_from_line(provider, &line, allow_loopback) {
+                return Some(url);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(auth_url) = found_url else {
+        let _ = child.kill().await;
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "{} CLI stopped before printing an OAuth sign-in URL",
+                provider_display_name(provider)
+            ),
+        ));
+    };
+
+    // Keep draining stdout in background so the child never stalls on output after printing the URL.
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+
+    let captured_client_id = extract_callback_client_id(&auth_url);
+    Ok((
+        auth_url,
+        CliLoginSession {
+            provider,
+            child,
+            stdin,
+            temp_dir,
+            captured_client_id,
+        },
+    ))
+}
+
+async fn complete_cli_login(
+    session: &mut CliLoginSession,
+    raw_input: &str,
+) -> Result<TokenEndpointResponse, ApiError> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() || trimmed.len() > 8_192 || trimmed.chars().any(char::is_control) {
+        return Err(ApiError::bad_request(
+            "invalid authorization code or callback URL",
+        ));
+    }
+    let Some(mut stdin) = session.stdin.take() else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "sign-in code was already submitted",
+        ));
+    };
+    let line = format!("{trimmed}\n");
+    if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+        let _ = session.child.kill().await;
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "sign-in session ended before the code could be delivered; start again",
+        ));
+    }
+    drop(stdin);
+
+    let status = match tokio::time::timeout(CLI_LOGIN_COMPLETE_TIMEOUT, session.child.wait()).await
+    {
+        Ok(Ok(status)) => status,
+        Ok(Err(_)) => {
+            let _ = session.child.kill().await;
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "sign-in process failed unexpectedly",
+            ));
+        }
+        Err(_) => {
+            let _ = session.child.kill().await;
+            return Err(ApiError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "timed out waiting for provider CLI to finish sign-in",
+            ));
+        }
+    };
+
+    if !status.success() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "{} sign-in rejected the pasted code or URL; start sign-in again",
+                provider_display_name(session.provider)
+            ),
+        ));
+    }
+
+    match session.provider {
+        AgentCli::Claude => read_claude_cli_credentials(session.temp_dir.path()),
+        AgentCli::Antigravity => read_antigravity_cli_credentials(
+            session.temp_dir.path(),
+            session.captured_client_id.as_deref(),
+        ),
+        AgentCli::Codex => Err(ApiError::internal()),
+    }
 }
 
 // ---------------------------------------------------------------- OAuth HTTP exchange
@@ -1112,21 +1684,28 @@ async fn post_token_request(
     parse_token_response(status, &body, secrets_to_redact)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn exchange_authorization_code(
     client: &reqwest::Client,
     cfg: &OAuthProviderConfig,
+    client_id_override: Option<&str>,
+    resource_override: Option<&str>,
     code: &str,
     redirect_uri: &str,
     code_verifier: &str,
     state: Option<&str>,
 ) -> Result<TokenEndpointResponse, OAuthExchangeError> {
+    let effective_client_id = client_id_override.unwrap_or(&cfg.client_id);
     let mut pairs: Vec<(&str, &str)> = vec![
         ("grant_type", "authorization_code"),
         ("code", code),
         ("redirect_uri", redirect_uri),
-        ("client_id", &cfg.client_id),
+        ("client_id", effective_client_id),
         ("code_verifier", code_verifier),
     ];
+    if let Some(res) = resource_override.or(cfg.resource.as_deref()) {
+        pairs.push(("resource", res));
+    }
     if cfg.json_token_requests
         && let Some(st) = state
     {
@@ -1143,18 +1722,102 @@ async fn exchange_authorization_code(
     .into_iter()
     .flatten()
     .collect();
-    post_token_request(client, cfg, pairs, &redact).await
+    let mut resp = post_token_request(client, cfg, pairs, &redact).await?;
+    if let Some(cid) = client_id_override
+        && !cid.trim().is_empty()
+    {
+        resp.extra.insert("client_id".to_owned(), cid.to_owned());
+    }
+    if let Some(res) = resource_override.or(cfg.resource.as_deref()) {
+        resp.extra.insert("resource".to_owned(), res.to_owned());
+    }
+    Ok(resp)
 }
 
 async fn poll_device_code_token(
     client: &reqwest::Client,
     cfg: &OAuthProviderConfig,
     device_code: &str,
+    user_code: Option<&str>,
 ) -> Result<TokenEndpointResponse, OAuthExchangeError> {
+    let effective_client_id = cfg.device_client_id.as_deref().unwrap_or(&cfg.client_id);
+    if cfg
+        .device_auth_url
+        .as_deref()
+        .is_some_and(is_openai_deviceauth_endpoint)
+        && let Some(device_token_url) = cfg.device_token_url.as_deref()
+    {
+        let validated_url = validate_upstream_url(device_token_url)
+            .map_err(|e| OAuthExchangeError::Failed(sanitize_oauth_error(&e.to_string(), &[])))?;
+        let resp = client
+            .post(&validated_url)
+            .timeout(OAUTH_HTTP_TIMEOUT)
+            .header(header::ACCEPT, "application/json")
+            .json(&json!({
+                "device_auth_id": device_code,
+                "user_code": user_code.unwrap_or_default(),
+            }))
+            .send()
+            .await
+            .map_err(|e| {
+                OAuthExchangeError::Failed(sanitize_oauth_error(
+                    &format!("device token poll failed: {e}"),
+                    &[device_code],
+                ))
+            })?;
+        let status = resp.status();
+        if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
+            return Err(OAuthExchangeError::Pending { slow_down: false });
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Err(OAuthExchangeError::Pending { slow_down: true });
+        }
+        let body = read_bounded_body(resp)
+            .await
+            .map_err(OAuthExchangeError::Failed)?;
+        if !status.is_success() {
+            return Err(parse_oauth_error(status, &body, &[device_code]));
+        }
+        let val: Value = serde_json::from_slice(&body).map_err(|_| {
+            OAuthExchangeError::Failed("OpenAI device token response was not valid JSON".to_owned())
+        })?;
+        let auth_code = val
+            .get("authorization_code")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                OAuthExchangeError::Failed(
+                    "OpenAI device token response missing authorization_code".to_owned(),
+                )
+            })?;
+        let verifier = val
+            .get("code_verifier")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                OAuthExchangeError::Failed(
+                    "OpenAI device token response missing code_verifier".to_owned(),
+                )
+            })?;
+        return exchange_authorization_code(
+            client,
+            cfg,
+            Some(effective_client_id),
+            None,
+            auth_code,
+            DEFAULT_CODEX_DEVICE_CALLBACK_URI,
+            verifier,
+            None,
+        )
+        .await;
+    }
+
     let mut pairs: Vec<(&str, &str)> = vec![
         ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
         ("device_code", device_code),
-        ("client_id", &cfg.client_id),
+        ("client_id", effective_client_id),
     ];
     if let Some(secret) = cfg.client_secret.as_deref() {
         pairs.push(("client_secret", secret));
@@ -1163,7 +1826,12 @@ async fn poll_device_code_token(
         .into_iter()
         .flatten()
         .collect();
-    post_token_request(client, cfg, pairs, &redact).await
+    let mut resp = post_token_request(client, cfg, pairs, &redact).await?;
+    if !effective_client_id.trim().is_empty() {
+        resp.extra
+            .insert("client_id".to_owned(), effective_client_id.to_owned());
+    }
+    Ok(resp)
 }
 
 async fn request_device_code(
@@ -1175,25 +1843,32 @@ async fn request_device_code(
     })?;
     let device_url =
         validate_upstream_url(raw_url).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let effective_client_id = cfg.device_client_id.as_deref().unwrap_or(&cfg.client_id);
 
-    let mut pairs: Vec<(&str, &str)> = vec![("client_id", &cfg.client_id)];
-    if !cfg.scopes.trim().is_empty() {
-        pairs.push(("scope", &cfg.scopes));
-    }
-    let resp = client
-        .post(&device_url)
-        .timeout(OAUTH_HTTP_TIMEOUT)
-        .header(header::ACCEPT, "application/json")
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(encode_form_body(&pairs))
-        .send()
-        .await
-        .map_err(|e| {
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                sanitize_oauth_error(&format!("device authorization request failed: {e}"), &[]),
-            )
-        })?;
+    let req = if is_openai_deviceauth_endpoint(&device_url) {
+        client
+            .post(&device_url)
+            .timeout(OAUTH_HTTP_TIMEOUT)
+            .header(header::ACCEPT, "application/json")
+            .json(&json!({ "client_id": effective_client_id }))
+    } else {
+        let mut pairs: Vec<(&str, &str)> = vec![("client_id", effective_client_id)];
+        if !cfg.scopes.trim().is_empty() {
+            pairs.push(("scope", &cfg.scopes));
+        }
+        client
+            .post(&device_url)
+            .timeout(OAUTH_HTTP_TIMEOUT)
+            .header(header::ACCEPT, "application/json")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(encode_form_body(&pairs))
+    };
+    let resp = req.send().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            sanitize_oauth_error(&format!("device authorization request failed: {e}"), &[]),
+        )
+    })?;
 
     let status = resp.status();
     if status.is_redirection() {
@@ -1494,8 +2169,23 @@ pub(crate) async fn ensure_fresh_oauth_token(
         record_refresh_error(s, &rec.id, &msg, now).await;
         return Err(msg);
     };
-    if cfg.client_id.trim().is_empty() {
-        let msg = "OAuth client_id is not configured for provider".to_owned();
+    let effective_client_id = extra
+        .get("client_id")
+        .map(String::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or(&cfg.client_id);
+    if effective_client_id.trim().is_empty()
+        || effective_client_id == DEFAULT_CODEX_DYNAMIC_CLIENT_ID
+    {
+        if expires_at.is_some_and(|exp| exp > now) {
+            return Ok(RefreshedOAuthToken {
+                access_token,
+                account_id,
+                email: rec.display_identity.clone(),
+                expires_at,
+            });
+        }
+        let msg = "OAuth token expired; reconnect this account in Settings -> Providers".to_owned();
         record_refresh_error(s, &rec.id, &msg, now).await;
         return Err(msg);
     }
@@ -1512,8 +2202,15 @@ pub(crate) async fn ensure_fresh_oauth_token(
     let mut pairs: Vec<(&str, &str)> = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", current_refresh_token),
-        ("client_id", &cfg.client_id),
+        ("client_id", effective_client_id),
     ];
+    if let Some(resource) = extra
+        .get("resource")
+        .map(String::as_str)
+        .or(cfg.resource.as_deref())
+    {
+        pairs.push(("resource", resource));
+    }
     if let Some(secret) = cfg.client_secret.as_deref() {
         pairs.push(("client_secret", secret));
     }
@@ -1680,7 +2377,15 @@ pub(crate) async fn start(
         .oauth_configs
         .get(req.provider)
         .ok_or_else(|| ApiError::bad_request("OAuth is not configured for this provider"))?;
-    if cfg.client_id.trim().is_empty() {
+    let method = req.method.unwrap_or(cfg.default_method);
+    if !cfg.use_cli_login
+        && cfg.client_id.trim().is_empty()
+        && (method != ProviderAuthMethod::OAuthDeviceCode
+            || cfg
+                .device_client_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty()))
+    {
         return Err(ApiError::bad_request(format!(
             "OAuth client_id is not configured for {}; set FACTORY_OAUTH_{}_CLIENT_ID",
             provider_display_name(req.provider),
@@ -1688,7 +2393,6 @@ pub(crate) async fn start(
         )));
     }
 
-    let method = req.method.unwrap_or(cfg.default_method);
     let now = now_epoch();
     let flow_id = format!("flow_{}", Uuid::new_v4().simple());
 
@@ -1710,7 +2414,7 @@ pub(crate) async fn start(
                 status: ProviderAuthFlowStatus::PendingDeviceCode,
                 auth_url: None,
                 verification_uri: Some(started.verification_uri),
-                user_code: Some(started.user_code),
+                user_code: Some(started.user_code.clone()),
                 poll_interval_sec: Some(started.interval),
                 instructions: Some(format!(
                     "Open the verification page and enter the code to connect {}. Factory will complete sign-in automatically once authorized.",
@@ -1726,6 +2430,57 @@ pub(crate) async fn start(
                 code_verifier: None,
                 redirect_uri: None,
                 device_code: Some(started.device_code),
+                device_user_code: Some(started.user_code),
+                dynamic_agent_client: false,
+                resource: None,
+                cli_session: None,
+                last_poll_at: None,
+                exchanging: false,
+                label,
+                priority: req.priority,
+                reconnect_instance_id: req.reconnect_instance_id,
+                terminal_at: None,
+                snapshot,
+            }
+        }
+        ProviderAuthMethod::OAuthPkce | ProviderAuthMethod::OAuthCodePaste if cfg.use_cli_login => {
+            let (auth_url, cli_session) = start_cli_login(req.provider, cfg).await?;
+            let expires_at = now.saturating_add(FLOW_TTL_SEC);
+            let instructions = match req.provider {
+                AgentCli::Claude => {
+                    "Sign in with Claude in the opened browser tab, copy the one-time code shown by claude.ai, and paste it below."
+                }
+                AgentCli::Antigravity => {
+                    "Sign in with Google in the opened browser tab, then copy the authorization code (or full landing URL) and paste it below."
+                }
+                AgentCli::Codex => {
+                    "Sign in in the opened browser tab, then paste the authorization code or callback URL below."
+                }
+            };
+            let snapshot = ProviderAuthFlowSnapshot {
+                flow_id: flow_id.clone(),
+                provider: req.provider,
+                method: ProviderAuthMethod::OAuthCodePaste,
+                status: ProviderAuthFlowStatus::PendingCodePaste,
+                auth_url: Some(auth_url),
+                verification_uri: None,
+                user_code: None,
+                poll_interval_sec: None,
+                instructions: Some(instructions.to_owned()),
+                expires_at,
+                instance: None,
+                error: None,
+            };
+            PendingAuthFlow {
+                flow_id,
+                state: None,
+                code_verifier: None,
+                redirect_uri: None,
+                device_code: None,
+                device_user_code: None,
+                dynamic_agent_client: false,
+                resource: None,
+                cli_session: Some(Arc::new(tokio::sync::Mutex::new(Some(cli_session)))),
                 last_poll_at: None,
                 exchanging: false,
                 label,
@@ -1736,12 +2491,22 @@ pub(crate) async fn start(
             }
         }
         ProviderAuthMethod::OAuthPkce | ProviderAuthMethod::OAuthCodePaste => {
-            let redirect_uri = match (method, cfg.default_redirect_uri.as_deref()) {
-                (ProviderAuthMethod::OAuthCodePaste, Some(default_uri)) => default_uri.to_owned(),
-                _ => resolve_callback_url(req.callback_base_url.as_deref(), &headers)?,
+            let dynamic_codex = is_codex_dynamic_agent_client(req.provider, cfg);
+            let redirect_uri = if dynamic_codex {
+                cfg.default_redirect_uri
+                    .clone()
+                    .unwrap_or_else(ephemeral_loopback_callback_uri)
+            } else {
+                match (method, cfg.default_redirect_uri.as_deref()) {
+                    (ProviderAuthMethod::OAuthCodePaste, Some(default_uri)) => {
+                        default_uri.to_owned()
+                    }
+                    _ => resolve_callback_url(req.callback_base_url.as_deref(), &headers)?,
+                }
             };
             let state_nonce = random_url_token();
             let code_verifier = random_url_token();
+            let oidc_nonce = dynamic_codex.then(random_url_token);
             let auth_url = build_authorize_url(
                 req.provider,
                 cfg,
@@ -1749,31 +2514,44 @@ pub(crate) async fn start(
                 &redirect_uri,
                 &state_nonce,
                 &code_verifier,
+                oidc_nonce.as_deref(),
             )?;
             let expires_at = now.saturating_add(FLOW_TTL_SEC);
-            let (status, instructions) = match method {
-                ProviderAuthMethod::OAuthPkce => (
-                    ProviderAuthFlowStatus::PendingBrowser,
-                    format!(
-                        "Open the sign-in link in your browser to authorize {}. Your browser will redirect back automatically, or you can paste the callback URL or authorization code below.",
-                        provider_display_name(req.provider)
-                    ),
-                ),
-                ProviderAuthMethod::OAuthCodePaste => (
+            let (effective_method, status, instructions) = if dynamic_codex {
+                (
+                    ProviderAuthMethod::OAuthCodePaste,
                     ProviderAuthFlowStatus::PendingCodePaste,
-                    format!(
-                        "Open the sign-in link in your browser, authorize {}, and paste the authorization code or callback URL below to finish connecting.",
-                        provider_display_name(req.provider)
+                    "Sign in with ChatGPT in the opened tab. After authorizing, your browser will redirect to http://127.0.0.1:.../auth/callback?... (it may show 'Unable to connect'). Copy that full URL from your browser's address bar and paste it below.".to_owned(),
+                )
+            } else {
+                match method {
+                    ProviderAuthMethod::OAuthPkce => (
+                        method,
+                        ProviderAuthFlowStatus::PendingBrowser,
+                        format!(
+                            "Open the sign-in link in your browser to authorize {}. Your browser will redirect back automatically, or you can paste the callback URL or authorization code below.",
+                            provider_display_name(req.provider)
+                        ),
                     ),
-                ),
-                ProviderAuthMethod::OAuthDeviceCode => {
-                    (ProviderAuthFlowStatus::PendingDeviceCode, String::new())
+                    ProviderAuthMethod::OAuthCodePaste => (
+                        method,
+                        ProviderAuthFlowStatus::PendingCodePaste,
+                        format!(
+                            "Open the sign-in link in your browser, authorize {}, and paste the authorization code or callback URL below to finish connecting.",
+                            provider_display_name(req.provider)
+                        ),
+                    ),
+                    ProviderAuthMethod::OAuthDeviceCode => (
+                        method,
+                        ProviderAuthFlowStatus::PendingDeviceCode,
+                        String::new(),
+                    ),
                 }
             };
             let snapshot = ProviderAuthFlowSnapshot {
                 flow_id: flow_id.clone(),
                 provider: req.provider,
-                method,
+                method: effective_method,
                 status,
                 auth_url: Some(auth_url),
                 verification_uri: None,
@@ -1790,6 +2568,10 @@ pub(crate) async fn start(
                 code_verifier: Some(code_verifier),
                 redirect_uri: Some(redirect_uri),
                 device_code: None,
+                device_user_code: None,
+                dynamic_agent_client: dynamic_codex,
+                resource: cfg.resource.clone(),
+                cli_session: None,
                 last_poll_at: None,
                 exchanging: false,
                 label,
@@ -1850,7 +2632,7 @@ pub(crate) async fn status(
     };
     let client = s.relay_client()?;
 
-    match poll_device_code_token(client, cfg, device_code).await {
+    match poll_device_code_token(client, cfg, device_code, flow.device_user_code.as_deref()).await {
         Ok(token_resp) => {
             let done_now = now_epoch();
             match persist_completed_oauth(&s, &flow, token_resp, done_now).await {
@@ -1902,51 +2684,98 @@ pub(crate) async fn complete(
     if !valid_flow_id(&flow_id) {
         return Err(ApiError::bad_request("invalid OAuth flow_id"));
     }
-    let (code, pasted_state) =
-        parse_oauth_callback_input(&req.code_or_url).map_err(ApiError::bad_request)?;
     let now = now_epoch();
-    let flow =
-        s.auth_flows
-            .begin_code_exchange_by_flow_id(&flow_id, pasted_state.as_deref(), now)?;
 
-    let Some(cfg) = s.oauth_configs.get(flow.snapshot.provider) else {
-        s.auth_flows.mark_failed(
-            &flow_id,
-            "OAuth configuration missing".to_owned(),
-            false,
-            now,
-        );
-        return Err(ApiError::bad_request("OAuth configuration missing"));
-    };
-    let (Some(code_verifier), Some(redirect_uri)) =
-        (flow.code_verifier.as_deref(), flow.redirect_uri.as_deref())
-    else {
-        s.auth_flows.mark_failed(
-            &flow_id,
-            "OAuth PKCE parameters missing".to_owned(),
-            false,
-            now,
-        );
-        return Err(ApiError::internal());
-    };
-    let client = s.relay_client()?;
+    let parsed_http_input = parse_oauth_callback_input(&req.code_or_url);
+    let pasted_state = parsed_http_input
+        .as_ref()
+        .ok()
+        .and_then(|(_, st)| st.as_deref());
+    let flow = s
+        .auth_flows
+        .begin_code_exchange_by_flow_id(&flow_id, pasted_state, now)?;
 
-    let token_resp = match exchange_authorization_code(
-        client,
-        cfg,
-        &code,
-        redirect_uri,
-        code_verifier,
-        flow.state.as_deref(),
-    )
-    .await
-    {
-        Ok(resp) => resp,
-        Err(err) => {
-            let msg = err.message().to_owned();
+    let token_resp = if let Some(cli_arc) = flow.cli_session.clone() {
+        let maybe_session = {
+            let mut guard = cli_arc.lock().await;
+            guard.take()
+        };
+        let Some(mut session) = maybe_session else {
+            let msg = "CLI sign-in session is no longer active; start sign-in again".to_owned();
             s.auth_flows
                 .mark_failed(&flow_id, msg.clone(), false, now_epoch());
-            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, msg));
+            return Err(ApiError::new(StatusCode::CONFLICT, msg));
+        };
+        match complete_cli_login(&mut session, &req.code_or_url).await {
+            Ok(resp) => resp,
+            Err(api_err) => {
+                s.auth_flows
+                    .mark_failed(&flow_id, api_err.1.clone(), false, now_epoch());
+                return Err(api_err);
+            }
+        }
+    } else {
+        let (code, _) = match parsed_http_input {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                s.auth_flows.cancel_code_exchange(&flow_id);
+                return Err(ApiError::bad_request(err));
+            }
+        };
+        let Some(cfg) = s.oauth_configs.get(flow.snapshot.provider) else {
+            s.auth_flows.mark_failed(
+                &flow_id,
+                "OAuth configuration missing".to_owned(),
+                false,
+                now,
+            );
+            return Err(ApiError::bad_request("OAuth configuration missing"));
+        };
+        let (Some(code_verifier), Some(redirect_uri)) =
+            (flow.code_verifier.as_deref(), flow.redirect_uri.as_deref())
+        else {
+            s.auth_flows.mark_failed(
+                &flow_id,
+                "OAuth PKCE parameters missing".to_owned(),
+                false,
+                now,
+            );
+            return Err(ApiError::internal());
+        };
+        let dynamic_client_id = if flow.dynamic_agent_client {
+            match extract_callback_client_id(&req.code_or_url) {
+                Some(cid) if cid.starts_with("oaiapp_") => Some(cid),
+                _ => {
+                    s.auth_flows.cancel_code_exchange(&flow_id);
+                    return Err(ApiError::bad_request(
+                        "Paste the full redirect URL from your browser's address bar (including code, state, and client_id=oaiapp_...).",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        let client = s.relay_client()?;
+
+        match exchange_authorization_code(
+            client,
+            cfg,
+            dynamic_client_id.as_deref(),
+            flow.resource.as_deref(),
+            &code,
+            redirect_uri,
+            code_verifier,
+            flow.state.as_deref(),
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                let msg = err.message().to_owned();
+                s.auth_flows
+                    .mark_failed(&flow_id, msg.clone(), false, now_epoch());
+                return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, msg));
+            }
         }
     };
 
@@ -2190,6 +3019,8 @@ pub(crate) async fn callback(
     let token_resp = match exchange_authorization_code(
         client,
         cfg,
+        None,
+        flow.resource.as_deref(),
         code,
         redirect_uri,
         code_verifier,

@@ -2859,13 +2859,18 @@ fn mock_oauth_configs(base: &str) -> OAuthConfigMap {
             authorize_url: format!("{base}/oauth/authorize"),
             token_url: format!("{base}/oauth/token"),
             device_auth_url: Some(format!("{base}/device/code")),
+            device_token_url: None,
+            device_client_id: None,
             client_id: "test-codex-client".to_owned(),
             client_secret: None,
             scopes: "openid profile email offline_access".to_owned(),
+            resource: None,
             default_method: ProviderAuthMethod::OAuthPkce,
             supports_device_code: true,
             default_redirect_uri: None,
             json_token_requests: false,
+            use_cli_login: false,
+            cli_login_bin: None,
         },
     );
     map.insert(
@@ -2874,15 +2879,20 @@ fn mock_oauth_configs(base: &str) -> OAuthConfigMap {
             authorize_url: format!("{base}/oauth/authorize"),
             token_url: format!("{base}/oauth/token"),
             device_auth_url: None,
+            device_token_url: None,
+            device_client_id: None,
             client_id: "test-claude-client".to_owned(),
             client_secret: None,
             scopes: "user:profile user:inference".to_owned(),
+            resource: None,
             default_method: ProviderAuthMethod::OAuthCodePaste,
             supports_device_code: false,
             default_redirect_uri: Some(
                 "https://console.anthropic.com/oauth/code/callback".to_owned(),
             ),
             json_token_requests: true,
+            use_cli_login: false,
+            cli_login_bin: None,
         },
     );
     map.insert(
@@ -2891,13 +2901,18 @@ fn mock_oauth_configs(base: &str) -> OAuthConfigMap {
             authorize_url: format!("{base}/o/oauth2/v2/auth"),
             token_url: format!("{base}/oauth/token"),
             device_auth_url: None,
+            device_token_url: None,
+            device_client_id: None,
             client_id: "test-agy-client".to_owned(),
             client_secret: None,
             scopes: "openid email profile".to_owned(),
+            resource: None,
             default_method: ProviderAuthMethod::OAuthPkce,
             supports_device_code: false,
             default_redirect_uri: None,
             json_token_requests: false,
+            use_cli_login: false,
+            cli_login_bin: None,
         },
     );
     map
@@ -3914,6 +3929,267 @@ async fn lease_defer_quota_enforces_lease_blocks_reclaim_and_reaper_auto_wakes()
     assert_eq!(status, Status::OK, "{reclaimed}");
     assert_eq!(reclaimed["run"]["run_id"], run_id);
     assert_eq!(reclaimed["run"]["attempts"], 1);
+
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn codex_dynamic_agent_client_builds_t3_authorize_url_and_exchanges_dynamic_client_id() {
+    let mock_state = Arc::new(std::sync::Mutex::new(MockOAuthState {
+        next_access_token: "oauth-dyn-access-0001".to_owned(),
+        next_refresh_token: "oauth-dyn-refresh-0001".to_owned(),
+        next_email: "chatgpt@example.com".to_owned(),
+        next_account_id: "acct_dyn_01".to_owned(),
+        ..Default::default()
+    }));
+    let (mock_url, mock_task) = spawn_mock_oauth_server(mock_state.clone()).await;
+
+    let mut oauth_configs = mock_oauth_configs(&mock_url);
+    oauth_configs.insert(
+        AgentCli::Codex,
+        OAuthProviderConfig {
+            authorize_url: format!("{mock_url}/oauth/authorize"),
+            token_url: format!("{mock_url}/oauth/token"),
+            device_auth_url: Some(format!("{mock_url}/api/accounts/deviceauth/usercode")),
+            device_token_url: Some(format!("{mock_url}/api/accounts/deviceauth/token")),
+            device_client_id: Some("app_test_device_client".to_owned()),
+            client_id: "dynamic_agent_client".to_owned(),
+            client_secret: None,
+            scopes: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+                .to_owned(),
+            resource: Some("https://api.openai.com/v1".to_owned()),
+            default_method: ProviderAuthMethod::OAuthCodePaste,
+            supports_device_code: true,
+            default_redirect_uri: None,
+            json_token_requests: false,
+            use_cli_login: false,
+            cli_login_bin: None,
+        },
+    );
+
+    let fx = Fx::start_with_oauth(Some("coord-tok"), oauth_configs).await;
+    let (status, started) = fx
+        .post(
+            "/api/v1/providers/auth/start",
+            json!({
+                "provider": "codex",
+                "method": "oauth_pkce",
+                "callback_base_url": "https://coord.example.com"
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED, "{started}");
+    let flow = &started["flow"];
+    assert_eq!(flow["status"], "pending_code_paste");
+    let flow_id = flow["flow_id"].as_str().unwrap().to_owned();
+    let auth_url = reqwest::Url::parse(flow["auth_url"].as_str().unwrap()).unwrap();
+    let qp: std::collections::BTreeMap<String, String> = auth_url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    assert_eq!(qp["client_id"], "dynamic_agent_client");
+    assert_eq!(qp["agent_name_hint"], "Factory");
+    assert!(qp["ext_agent_host_id"].starts_with("urn:uuid:"));
+    assert_eq!(qp["resource"], "https://api.openai.com/v1");
+    assert!(qp["scope"].contains("chatgpt.tokens.use.direct"));
+    assert!(qp["redirect_uri"].starts_with("http://127.0.0.1:"));
+    assert!(qp["redirect_uri"].ends_with("/auth/callback"));
+    assert!(!qp["nonce"].is_empty());
+
+    // Raw code without oaiapp_ client_id is rejected without poisoning the flow.
+    let (bad_status, _) = fx
+        .post(
+            &format!("/api/v1/providers/auth/{flow_id}/complete"),
+            json!({ "code_or_url": "only_a_raw_code" }),
+        )
+        .await;
+    assert_eq!(bad_status, Status::BAD_REQUEST);
+
+    // Pasting the full callback URL with oaiapp_ client_id completes the flow.
+    let callback_url = format!(
+        "{}?code=dyn_code_1&state={}&client_id=oaiapp_test12345",
+        qp["redirect_uri"], qp["state"]
+    );
+    let (status, completed) = fx
+        .post(
+            &format!("/api/v1/providers/auth/{flow_id}/complete"),
+            json!({ "code_or_url": callback_url }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{completed}");
+    assert_eq!(completed["flow"]["status"], "completed");
+    let instance_id = completed["flow"]["instance"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Token exchange used the dynamically registered oaiapp_ client_id + resource.
+    {
+        let st = mock_state.lock().unwrap();
+        let req = st.token_requests.last().unwrap();
+        assert_eq!(req["client_id"], "oaiapp_test12345");
+        assert_eq!(req["resource"], "https://api.openai.com/v1");
+    }
+
+    // Force stored token near expiry to verify refresh reuses the persisted oaiapp_ client_id + resource.
+    {
+        let secrets = &fx.handle.as_ref().unwrap().state.secrets;
+        let mut payload = secrets.get(AgentCli::Codex, &instance_id).unwrap().unwrap();
+        if let ProviderSecretPayload::OAuth {
+            ref mut expires_at, ..
+        } = payload
+        {
+            *expires_at = Some(chrono::Utc::now().timestamp() + 30);
+        }
+        secrets
+            .put(AgentCli::Codex, &instance_id, &payload)
+            .unwrap();
+    }
+    {
+        let mut st = mock_state.lock().unwrap();
+        st.next_access_token = "oauth-dyn-access-0002".to_owned();
+        st.next_refresh_token = "oauth-dyn-refresh-0002".to_owned();
+    }
+    let (status, tested) = fx
+        .post(
+            &format!("/api/v1/providers/{instance_id}/test"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{tested}");
+    assert_eq!(tested["ok"], true);
+    {
+        let st = mock_state.lock().unwrap();
+        let refresh = st.token_requests.last().unwrap();
+        assert_eq!(refresh["grant_type"], "refresh_token");
+        assert_eq!(refresh["client_id"], "oaiapp_test12345");
+        assert_eq!(refresh["resource"], "https://api.openai.com/v1");
+    }
+
+    mock_task.abort();
+    fx.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_backed_oauth_flows_work_for_claude_and_antigravity() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script_dir = tempfile::tempdir().unwrap();
+
+    // Mock `claude` CLI matching `claude auth login --claudeai`.
+    let mock_claude = script_dir.path().join("mock-claude");
+    std::fs::write(
+        &mock_claude,
+        r#"#!/bin/sh
+echo "Opening browser to sign in..."
+echo "https://claude.ai/oauth/authorize?z-mocktoken123"
+read -r code
+if [ "$code" != "claude-otp-0001" ]; then
+  exit 1
+fi
+cat > "$CLAUDE_CONFIG_DIR/.credentials.json" <<'EOF'
+{"claudeAiOauth":{"accessToken":"claude-cli-access-0001","refreshToken":"claude-cli-refresh-0001","expiresAt":4102444800000,"subscriptionType":"max"}}
+EOF
+cat > "$CLAUDE_CONFIG_DIR/.claude.json" <<'EOF'
+{"oauthAccount":{"emailAddress":"claude-dev@example.com","organizationUuid":"org_claude_001"}}
+EOF
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Mock `agy` CLI matching `agy acp --gemini-dir <dir> --app-data-dir antigravity-acp --login`.
+    let mock_agy = script_dir.path().join("mock-agy");
+    std::fs::write(
+        &mock_agy,
+        r#"#!/bin/sh
+echo "Open this link in a browser to log in with Google:"
+echo "  https://accounts.google.com/o/oauth2/auth?client_id=mock-google-client&state=agy_state_1"
+read -r pasted
+case "$pasted" in
+  *agy_code_0001*) ;;
+  *) exit 1 ;;
+esac
+mkdir -p "$GEMINI_HOME/antigravity-acp"
+cat > "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token" <<'EOF'
+{"access_token":"agy-cli-access-0001","refresh_token":"agy-cli-refresh-0001","expiry_date":4102444800000,"token_type":"Bearer","id_token_email":"agy-dev@example.com"}
+EOF
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut oauth_configs = OAuthConfigMap::from_env();
+    let mut claude_cfg = oauth_configs.get(AgentCli::Claude).unwrap().clone();
+    claude_cfg.use_cli_login = true;
+    claude_cfg.cli_login_bin = Some(mock_claude);
+    oauth_configs.insert(AgentCli::Claude, claude_cfg);
+
+    let mut agy_cfg = oauth_configs.get(AgentCli::Antigravity).unwrap().clone();
+    agy_cfg.use_cli_login = true;
+    agy_cfg.client_id = String::new();
+    agy_cfg.cli_login_bin = Some(mock_agy);
+    oauth_configs.insert(AgentCli::Antigravity, agy_cfg);
+
+    let fx = Fx::start_with_oauth(Some("coord-tok"), oauth_configs).await;
+
+    // 1. Claude CLI login flow
+    let (status, started) = fx
+        .post(
+            "/api/v1/providers/auth/start",
+            json!({ "provider": "claude", "method": "oauth_code_paste" }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED, "{started}");
+    assert_eq!(
+        started["flow"]["auth_url"],
+        "https://claude.ai/oauth/authorize?z-mocktoken123"
+    );
+    let claude_flow_id = started["flow"]["flow_id"].as_str().unwrap().to_owned();
+    let (status, done) = fx
+        .post(
+            &format!("/api/v1/providers/auth/{claude_flow_id}/complete"),
+            json!({ "code_or_url": "claude-otp-0001" }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{done}");
+    assert_eq!(done["flow"]["status"], "completed");
+    assert_eq!(
+        done["flow"]["instance"]["display_identity"],
+        "claude-dev@example.com"
+    );
+
+    // 2. Antigravity CLI login flow (accepting full Google callback URL including agy's state!)
+    let (status, agy_started) = fx
+        .post(
+            "/api/v1/providers/auth/start",
+            json!({ "provider": "antigravity", "method": "oauth_pkce" }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED, "{agy_started}");
+    assert_eq!(agy_started["flow"]["status"], "pending_code_paste");
+    assert!(
+        agy_started["flow"]["auth_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://accounts.google.com/")
+    );
+    let agy_flow_id = agy_started["flow"]["flow_id"].as_str().unwrap().to_owned();
+    let (status, agy_done) = fx
+        .post(
+            &format!("/api/v1/providers/auth/{agy_flow_id}/complete"),
+            json!({
+                "code_or_url": "https://antigravity.google/oauth-callback?code=agy_code_0001&state=agy_state_1"
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{agy_done}");
+    assert_eq!(agy_done["flow"]["status"], "completed");
+    assert_eq!(
+        agy_done["flow"]["instance"]["display_identity"],
+        "agy-dev@example.com"
+    );
 
     fx.stop().await;
 }
