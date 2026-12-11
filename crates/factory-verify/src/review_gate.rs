@@ -401,8 +401,11 @@ async fn review(
     if let Some(model) = &config.model {
         cmd.args(["--model", model]);
     }
+    if !limits.extra_cli_args.is_empty() {
+        cmd.args(&limits.extra_cli_args);
+    }
     if cli == AgentCli::Codex {
-        if sandbox.is_some() {
+        if sandbox.is_some() && !limits.managed_oauth {
             cmd.args(["-c", "cli_auth_credentials_store=\"file\""]);
         }
         cmd.arg("-");
@@ -421,7 +424,9 @@ async fn review(
         spec.policy.writable.push(tmp.path().canonicalize()?);
         if direct {
             spec.policy.writable.retain(|path| !path.starts_with(&dir));
-            factory_sandbox::configure_antigravity(&mut spec, &mut env)?;
+            if !limits.managed_oauth {
+                factory_sandbox::configure_antigravity(&mut spec, &mut env)?;
+            }
         }
         let cmd = cmd.as_std();
         let args = cmd
@@ -558,6 +563,8 @@ struct ReviewerInput {
     images: Vec<PathBuf>,
     timeout: Duration,
     env: BTreeMap<String, String>,
+    extra_cli_args: Vec<String>,
+    managed_oauth: bool,
 }
 
 pub async fn run_sandboxed_review_role(
@@ -568,7 +575,39 @@ pub async fn run_sandboxed_review_role(
     spec: &SandboxSpec,
     env: BTreeMap<String, String>,
 ) -> Result<(ReviewerSummary, CliTelemetry, bool)> {
-    run_review_role_inner(opts, item, cli, Some((backend, spec)), env).await
+    run_review_role_inner(
+        opts,
+        item,
+        cli,
+        Some((backend, spec)),
+        env,
+        Vec::new(),
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_sandboxed_review_role_with_options(
+    opts: &ReviewGateOptions<'_>,
+    item: &ReviewPlanItem,
+    cli: AgentCli,
+    backend: &dyn SandboxBackend,
+    spec: &SandboxSpec,
+    env: BTreeMap<String, String>,
+    extra_cli_args: Vec<String>,
+    managed_oauth: bool,
+) -> Result<(ReviewerSummary, CliTelemetry, bool)> {
+    run_review_role_inner(
+        opts,
+        item,
+        cli,
+        Some((backend, spec)),
+        env,
+        extra_cli_args,
+        managed_oauth,
+    )
+    .await
 }
 
 pub async fn run_review_role_with_optional_sandbox(
@@ -582,7 +621,16 @@ pub async fn run_review_role_with_optional_sandbox(
     let backend = spec
         .map(|spec| factory_sandbox::default_backend(spec.policy.mode))
         .transpose()?;
-    run_review_role_inner(opts, item, cli, backend.as_deref().zip(spec), env).await
+    run_review_role_inner(
+        opts,
+        item,
+        cli,
+        backend.as_deref().zip(spec),
+        env,
+        Vec::new(),
+        false,
+    )
+    .await
 }
 
 async fn run_review_role_inner(
@@ -591,6 +639,8 @@ async fn run_review_role_inner(
     cli: AgentCli,
     sandbox: Option<(&dyn SandboxBackend, &SandboxSpec)>,
     env: BTreeMap<String, String>,
+    extra_cli_args: Vec<String>,
+    managed_oauth: bool,
 ) -> Result<(ReviewerSummary, CliTelemetry, bool)> {
     let role = item.role;
     let config = opts.review_config.roles.get(&role).cloned();
@@ -616,6 +666,8 @@ async fn run_review_role_inner(
             .unwrap_or_default(),
         timeout: Duration::from_secs(opts.review_config.default_timeout_sec.into()),
         env,
+        extra_cli_args,
+        managed_oauth,
     };
     let mut telemetry = CliTelemetry::default();
     let result = review(
@@ -721,6 +773,8 @@ pub async fn run_metered_review_gate_with_sandbox(
             images: images.clone(),
             env: opts.env.clone(),
             timeout: Duration::from_secs(opts.review_config.default_timeout_sec.into()),
+            extra_cli_args: Vec::new(),
+            managed_oauth: false,
         };
         let dir = dir.clone();
         let spec = spec.filter(|_| cli == AgentCli::Antigravity).cloned();
