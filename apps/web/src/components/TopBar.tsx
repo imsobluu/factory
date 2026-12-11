@@ -1,5 +1,5 @@
 import {
-  ChevronRight, Command, PanelLeftOpen, PanelRightClose, PanelRightOpen, Square, SquarePen,
+  ChevronRight, PanelRightClose, PanelRightOpen, Square,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -7,18 +7,14 @@ import {
   formatDurationMs, formatUsd, normalizeKey, parseTimestampMs, shortId, statusMeta,
 } from '../lib/format';
 import { useFactory } from '../store/FactoryContext';
-
 import type { ActiveView } from '../types/factory';
+import { ProjectMonogram } from './sidebar/ProjectMonogram';
 
 export interface TopBarProps {
   activeView: ActiveView;
   sidebarCollapsed: boolean;
-  onToggleSidebar: () => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
-  onOpenNewRun: () => void;
-  onOpenCommandPalette: () => void;
-  isDesktop: boolean;
 }
 
 /** Re-render once per second while `enabled` (live durations for active runs). */
@@ -33,8 +29,7 @@ function useNow(enabled: boolean) {
 }
 
 export function TopBar({
-  activeView, sidebarCollapsed, onToggleSidebar, inspectorOpen, onToggleInspector,
-  onOpenNewRun, onOpenCommandPalette, isDesktop,
+  activeView, sidebarCollapsed, inspectorOpen, onToggleInspector,
 }: TopBarProps) {
   const {
     selectedRun, selectedRunLoading, cancel, workers, status, compactStats, globalStats, compactFilters,
@@ -94,35 +89,24 @@ export function TopBar({
     : status?.workers_online ?? 0;
   const recurring = (compactStats ?? globalStats)?.top_recurring_findings?.length ?? 0;
 
-  const insetLeft = isDesktop && sidebarCollapsed;
-
   return (
     <header
       data-tauri-drag-region
-      className={`flex h-[var(--topbar-height)] shrink-0 items-center gap-2 border-b border-line-subtle bg-canvas pr-2 ${
-        insetLeft ? 'pl-[var(--traffic-light-inset)]' : 'pl-2'
+      data-slot="chat-header"
+      className={`flex h-[var(--topbar-height)] shrink-0 items-center gap-2 bg-canvas pr-3 ${
+        sidebarCollapsed
+          ? 'pl-[var(--workspace-titlebar-content-left)]'
+          : 'pl-[var(--workspace-titlebar-content-left)] md:pl-4'
       }`}
     >
-      {sidebarCollapsed && (
-        <div className="flex items-center gap-0.5">
-          <GhostIcon label="Expand sidebar" onClick={onToggleSidebar}>
-            <PanelLeftOpen size={15} />
-          </GhostIcon>
-          <GhostIcon label="Command palette (⌘K)" onClick={onOpenCommandPalette}>
-            <Command size={14} />
-          </GhostIcon>
-          <GhostIcon label="New run (⌘N)" onClick={onOpenNewRun}>
-            <SquarePen size={15} />
-          </GhostIcon>
-        </div>
-      )}
 
       {/* Breadcrumb */}
-      <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2.5 pl-1.5">
+      <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2.5 pl-1">
         {activeView === 'runs' && (
           run ? (
             <>
-              <nav data-tauri-drag-region aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1 text-[13px]">
+              <nav data-tauri-drag-region aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1.5 text-[13px]">
+                <ProjectMonogram name={run.repo} className="size-4 shrink-0" />
                 <span data-tauri-drag-region className="truncate text-fg-muted">{run.repo}</span>
                 <ChevronRight data-tauri-drag-region size={12} className="shrink-0 text-fg-faint" aria-hidden="true" />
                 <span
@@ -161,6 +145,9 @@ export function TopBar({
               {selectedRunLoading ? 'Loading run…' : 'Runs'}
             </span>
           )
+        )}
+        {activeView === 'new-run' && (
+          <span data-tauri-drag-region className="sr-only">New run</span>
         )}
         {activeView === 'issues' && (
           <span data-tauri-drag-region className="text-[13px] font-medium text-fg">Issues</span>
@@ -253,7 +240,7 @@ function GhostIcon({
       aria-label={label}
       aria-pressed={pressed}
       title={label}
-      className={`grid size-7 place-items-center rounded-md transition-colors ${
+      className={`grid size-7 place-items-center rounded-[var(--control-radius)] transition-colors ${
         pressed ? 'bg-active text-fg' : 'text-fg-muted hover:bg-hover hover:text-fg'
       }`}
     >

@@ -1,372 +1,1562 @@
-import { Fragment, useEffect, useRef, useState } from 'react';
+// Full-canvas New Run composer adapted from pingdotgg/t3code (MIT):
+// DraftHeroHeadline.tsx, DraftHeroProjectHeading.tsx, ComposerSurface.tsx,
+// ComposerFooterControls.tsx, ComposerPrimaryActions.tsx, ProviderModelPicker.tsx,
+// ComposerStashBadge.tsx, ComposerStashMenu.tsx, and BranchToolbar.tsx.
 import {
-  ArrowUp,
+  Bookmark,
+  Bug,
+  Check,
   ChevronDown,
   ChevronRight,
+  CircleDot,
   GitBranch,
+  GitCommitHorizontal,
   GitPullRequest,
+  Laptop,
+  Layers,
   ListTree,
-  SlidersHorizontal,
+  Loader2,
+  Monitor,
+  Plus,
+  Search,
+  Server,
+  Shield,
+  ShieldAlert,
+  Sparkles,
+  Tag,
+  Trash2,
   X,
 } from 'lucide-react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import type { ComponentType, KeyboardEvent } from 'react';
+import {
+  addPromptStashEntry,
+  loadPromptHistory,
+  loadPromptStash,
+  pushPromptHistory,
+  removePromptStashEntry,
+} from '../lib/composerStore';
+import type { PromptStashEntry } from '../lib/composerStore';
 import { useFactory } from '../store/FactoryContext';
-import type { AgentCli, BlueprintKind, EnqueuePayload, PlanResponse, RiskTier } from '../types/factory';
+import type {
+  AgentCli,
+  BlueprintKind,
+  EnqueuePayload,
+  ExecutionOptions,
+  PlanResponse,
+  RiskTier,
+  Worker,
+} from '../types/factory';
+import {
+  ComposerCommandMenu,
+  buildMentionItems,
+  buildSlashCommandItems,
+  detectComposerTrigger,
+} from './composer/ComposerCommandMenu';
+import type { ComposerCommandItem } from './composer/ComposerCommandMenu';
+import { ComposerStashBadge, ComposerStashMenu } from './composer/ComposerStash';
+import { DraftHeroProjectHeading } from './composer/DraftHeroProjectHeading';
+import { ModelEffortPicker } from './composer/ModelEffortPicker';
+import { ProjectMonogram } from './sidebar/ProjectMonogram';
 
-export interface NewRunComposerProps {
-  open: boolean;
-  onClose: () => void;
-  initialDraft?: { repo?: string; issue?: number; blueprint?: BlueprintKind; task?: string; riskTier?: RiskTier } | null;
-  onEnqueued?: (runId: string) => void;
+export interface NewRunDraft {
+  repo?: string;
+  task: string;
+  issue: string;
+  blueprint: BlueprintKind;
+  riskTier?: RiskTier;
+  builder: AgentCli | '';
+  model?: string;
+  effort?: string;
+  baseBranch?: string;
+  draftPr: boolean;
+  tags?: string;
 }
 
-const steps: Record<BlueprintKind, string[]> = {
-  bugfix: ['Hydrate', 'Reproduce', 'Implement', 'Verify', 'Holdout', 'Seal', 'Review', 'Commit'],
-  feature: ['Hydrate', 'Implement', 'Verify', 'Holdout', 'Seal', 'Review', 'Commit'],
-  security: ['Hydrate', 'Security regression', 'Patch', 'Verify', 'Holdout', 'Seal', 'Review', 'Commit'],
-  gc: ['Hydrate', 'Scan drift', 'Fix', 'Verify', 'Seal', 'Review', 'Commit'],
-  compact: ['Analyze findings', 'Generate rule', 'Verify', 'Seal', 'Review', 'Commit'],
+export const EMPTY_NEW_RUN_DRAFT: NewRunDraft = {
+  task: '',
+  issue: '',
+  blueprint: 'bugfix',
+  builder: '',
+  draftPr: false,
 };
 
-const pillSelect =
-  'h-7 rounded-md border border-line-subtle bg-input px-2 text-xs font-medium text-fg-secondary transition-colors hover:border-line hover:text-fg focus:border-line-strong';
-const fieldInput =
-  'h-8 w-full rounded-md border border-line-subtle bg-input px-2.5 text-xs text-fg placeholder:text-fg-faint transition-colors hover:border-line focus:border-line-strong';
-
-export function NewRunComposer({ open, ...props }: NewRunComposerProps) {
-  return open ? <ComposerDialog {...props} /> : null;
+export interface NewRunComposerProps {
+  draft: NewRunDraft;
+  onChangeDraft: (updater: (prev: NewRunDraft) => NewRunDraft) => void;
+  onSelectRepo?: (repo: string) => void;
+  onEnqueued: (runId: string) => void;
+  onDiscard?: () => void;
 }
 
-function ComposerDialog({ initialDraft, onClose, onEnqueued }: Omit<NewRunComposerProps, 'open'>) {
-  const { status, config, runs, filters, plan, enqueue } = useFactory();
-  const catalogNames = Array.from(
-    (config?.toml ?? '').matchAll(/^\s*\[repos\.(?:"([^"\n]+)"|'([^'\n]+)'|([\w-]+))\][ \t]*(?:#.*)?$/gm),
-    (entry) => entry[1] ?? entry[2] ?? entry[3],
-  );
-  const repoNames = [
-    ...new Set(
-      [
-        ...(status?.repos.map((entry) => entry.name) ?? []),
-        ...catalogNames,
-        ...runs.map((entry) => entry.repo),
-        initialDraft?.repo,
-        filters.repo,
-      ].filter((name): name is string => Boolean(name)),
-    ),
-  ].sort();
-  if (!repoNames.length) repoNames.push('factory');
+interface BlueprintMeta {
+  readonly kind: BlueprintKind;
+  readonly label: string;
+  readonly description: string;
+  readonly icon: ComponentType<{ className?: string }>;
+  readonly steps: readonly string[];
+}
 
-  const [selectedRepo, setSelectedRepo] = useState(initialDraft?.repo);
-  const repo = selectedRepo ?? (initialDraft?.blueprint === 'compact' ? '' : filters.repo || repoNames[0]);
+const BLUEPRINTS: readonly BlueprintMeta[] = [
+  {
+    kind: 'bugfix',
+    label: 'Bugfix',
+    description: 'Reproduces the failing case on base first, then fixes and verifies.',
+    icon: Bug,
+    steps: ['Hydrate', 'Reproduce', 'Implement', 'Verify', 'Holdout', 'Seal', 'Review', 'Commit'],
+  },
+  {
+    kind: 'feature',
+    label: 'Feature',
+    description: 'Implements a new capability with deterministic checks and cross-model review.',
+    icon: Sparkles,
+    steps: ['Hydrate', 'Implement', 'Verify', 'Holdout', 'Seal', 'Review', 'Commit'],
+  },
+  {
+    kind: 'security',
+    label: 'Security',
+    description: 'Proves a security regression on base before patching and running strict review.',
+    icon: ShieldAlert,
+    steps: ['Hydrate', 'Security regression', 'Patch', 'Verify', 'Holdout', 'Seal', 'Review', 'Commit'],
+  },
+  {
+    kind: 'gc',
+    label: 'GC',
+    description: 'Scans repository drift and cleans up dead or stale artifacts.',
+    icon: Trash2,
+    steps: ['Hydrate', 'Scan drift', 'Fix', 'Verify', 'Seal', 'Review', 'Commit'],
+  },
+  {
+    kind: 'compact',
+    label: 'Compact',
+    description: 'Promotes recurring reviewer BLOCK findings into static repository rules.',
+    icon: Layers,
+    steps: ['Analyze findings', 'Generate rule', 'Verify', 'Seal', 'Review', 'Commit'],
+  },
+];
+
+const BLUEPRINT_BY_KIND = Object.fromEntries(
+  BLUEPRINTS.map((entry) => [entry.kind, entry]),
+) as Record<BlueprintKind, BlueprintMeta>;
+
+const RISK_OPTIONS: readonly { readonly tier: RiskTier; readonly label: string; readonly hint: string }[] = [
+  { tier: 't0', label: 'T0', hint: 'Low-risk localized change' },
+  { tier: 't1', label: 'T1', hint: 'Standard review & verification' },
+  { tier: 't2', label: 'T2', hint: 'High-risk security / core boundary' },
+];
+
+type OpenMenu =
+  | 'repo'
+  | 'attach'
+  | 'builder'
+  | 'blueprint'
+  | 'delivery'
+  | 'risk'
+  | 'branch'
+  | 'worker'
+  | null;
+
+function WorkerGlyph({ os, className = 'size-3 shrink-0' }: { readonly os?: string; readonly className?: string }) {
+  const lower = (os ?? '').toLowerCase();
+  if (lower.includes('mac') || lower.includes('darwin')) {
+    return <Laptop className={className} aria-hidden="true" />;
+  }
+  if (lower.includes('win')) {
+    return <Monitor className={className} aria-hidden="true" />;
+  }
+  return <Server className={className} aria-hidden="true" />;
+}
+
+/** Build the ExecutionOptions object only when at least one override is present. */
+export function buildExecutionOptions(
+  draft: Pick<NewRunDraft, 'model' | 'effort' | 'baseBranch'>,
+  defaultBranch?: string | null,
+): ExecutionOptions | undefined {
+  const model = draft.model?.trim() || undefined;
+  const effort = draft.effort?.trim() || undefined;
+  const rawBase = draft.baseBranch?.trim() || undefined;
+  const base = rawBase && rawBase !== defaultBranch ? rawBase : undefined;
+  if (!model && !effort && !base) return undefined;
+  return {
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(base ? { base } : {}),
+  };
+}
+
+function workerRoutingTags(worker: Worker): string[] {
+  const out: string[] = [];
+  if (worker.os) out.push(`os:${worker.os.toLowerCase()}`);
+  if (worker.arch) out.push(`arch:${worker.arch.toLowerCase()}`);
+  return out;
+}
+
+export function NewRunComposer({
+  draft,
+  onChangeDraft,
+  onSelectRepo,
+  onEnqueued,
+}: NewRunComposerProps) {
+  const { status, config, runs, workers, filters, plan, enqueue } = useFactory();
+
+  const repoNames = useMemo(() => {
+    const catalogNames = Array.from(
+      (config?.toml ?? '').matchAll(/^\s*\[repos\.(?:"([^"\n]+)"|'([^'\n]+)'|([\w-]+))\][ \t]*(?:#.*)?$/gm),
+      (entry) => entry[1] ?? entry[2] ?? entry[3],
+    );
+    const merged = [
+      ...new Set(
+        [
+          ...(status?.repos.map((entry) => entry.name) ?? []),
+          ...catalogNames,
+          ...runs.map((entry) => entry.repo),
+          draft.repo,
+          filters.repo,
+        ].filter((name): name is string => Boolean(name)),
+      ),
+    ].sort();
+    return merged.length > 0 ? merged : ['factory'];
+  }, [config?.toml, draft.repo, filters.repo, runs, status?.repos]);
+
+  const repo = draft.repo ?? (draft.blueprint === 'compact' ? '' : filters.repo || repoNames[0]);
   const repoDefaults = status?.repos.find((entry) => entry.name === repo);
-  const [blueprint, setBlueprint] = useState<BlueprintKind>(initialDraft?.blueprint ?? 'bugfix');
-  const [riskOverride, setRiskOverride] = useState(initialDraft?.riskTier);
   const minimumRisk = repoDefaults?.risk_tier;
-  const riskTier = minimumRisk && (!riskOverride || riskOverride < minimumRisk) ? minimumRisk : riskOverride ?? 't1';
-  const [tags, setTags] = useState<string>();
-  const [advancedOpen, setAdvancedOpen] = useState(Boolean(initialDraft?.issue));
+  const riskTier: RiskTier =
+    minimumRisk && (!draft.riskTier || draft.riskTier < minimumRisk)
+      ? minimumRisk
+      : draft.riskTier ?? 't1';
+  const effectiveTags = draft.tags ?? repoDefaults?.required_tags.join(', ') ?? '';
+  const parsedTagList = useMemo(
+    () =>
+      [
+        ...new Set(
+          effectiveTags
+            .split(',')
+            .map((tag) => tag.trim())
+            .filter(Boolean),
+        ),
+      ],
+    [effectiveTags],
+  );
+
+  // Known branches for the selected repo (default branch + checkout branch + recent run branches).
+  const branchSuggestions = useMemo(() => {
+    const list: string[] = [];
+    const seen = new Set<string>();
+    const add = (value: string | null | undefined) => {
+      const trimmed = value?.trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      list.push(trimmed);
+    };
+    add(repoDefaults?.default_branch);
+    add(repoDefaults?.checkout?.branch);
+    add(draft.baseBranch);
+    for (const run of runs) {
+      if (run.repo === repo && run.branch) add(run.branch);
+      if (list.length >= 10) break;
+    }
+    return list.length > 0 ? list : ['main'];
+  }, [draft.baseBranch, repo, repoDefaults?.checkout?.branch, repoDefaults?.default_branch, runs]);
+
+  const activeBranchDisplay = draft.baseBranch?.trim() || repoDefaults?.default_branch || 'main';
+  const isCustomBranch =
+    Boolean(draft.baseBranch?.trim()) && draft.baseBranch?.trim() !== repoDefaults?.default_branch;
+
+  // Match the currently selected worker if its os:/arch: tags are all present in parsedTagList.
+  const matchedWorker = useMemo(() => {
+    if (workers.length === 0) return null;
+    return (
+      workers.find((w) => {
+        const wTags = workerRoutingTags(w);
+        return wTags.length > 0 && wTags.every((t) => parsedTagList.includes(t));
+      }) ?? null
+    );
+  }, [parsedTagList, workers]);
+
+  const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
+  const [repoSearch, setRepoSearch] = useState('');
+  const [branchInput, setBranchInput] = useState('');
+  const [previewBlueprint, setPreviewBlueprint] = useState<BlueprintKind | null>(null);
   const [preview, setPreview] = useState<PlanResponse | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState<'plan' | 'enqueue' | null>(null);
-  const dialog = useRef<HTMLDialogElement>(null);
-  const form = useRef<HTMLFormElement>(null);
-  const prompt = useRef<HTMLTextAreaElement>(null);
+  const [transitioningOut, setTransitioningOut] = useState(false);
 
+  // Slash commands & @ mentions state.
+  const [caretIndex, setCaretIndex] = useState(0);
+  const [commandMenuIndex, setCommandMenuIndex] = useState(0);
+  const [commandMenuDismissedAt, setCommandMenuDismissedAt] = useState<string | null>(null);
+
+  // Prompt history recall (↑/↓) and Prompt Stash queue (⌥S).
+  const [promptHistory, setPromptHistory] = useState<string[]>(() => loadPromptHistory());
+  const historyCursorRef = useRef<{ index: number; savedDraft: string } | null>(null);
+  const [stashEntries, setStashEntries] = useState<PromptStashEntry[]>(() => loadPromptStash());
+  const [stashMenuOpen, setStashMenuOpen] = useState(false);
+
+  const stackRef = useRef<HTMLDivElement | null>(null);
+  const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const repoSearchRef = useRef<HTMLInputElement | null>(null);
+  const branchInputRef = useRef<HTMLInputElement | null>(null);
+  const transitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Cleanup any pending submit transition timer on unmount.
   useEffect(() => {
-    const modal = dialog.current;
-    modal?.showModal();
-    prompt.current?.focus();
-    return () => modal?.close();
+    return () => {
+      if (transitionTimerRef.current) clearTimeout(transitionTimerRef.current);
+    };
   }, []);
 
+  // Focus prompt on mount.
+  useEffect(() => {
+    promptRef.current?.focus();
+  }, []);
+
+  // Auto-size textarea like T3 Code's composer input.
+  useEffect(() => {
+    const el = promptRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(Math.max(el.scrollHeight, 52), 240)}px`;
+  }, [draft.task]);
+
+  // Focus search input when repo or branch popover opens.
+  useEffect(() => {
+    if (openMenu === 'repo') {
+      const timer = setTimeout(() => repoSearchRef.current?.focus(), 10);
+      return () => clearTimeout(timer);
+    }
+    if (openMenu === 'branch') {
+      setBranchInput(draft.baseBranch ?? '');
+      const timer = setTimeout(() => branchInputRef.current?.focus(), 10);
+      return () => clearTimeout(timer);
+    }
+    return undefined;
+  }, [openMenu, draft.baseBranch]);
+
+  // Dismiss any open popover or stash menu on outside click or Escape.
+  useEffect(() => {
+    if (!openMenu && !stashMenuOpen) return;
+    function onPointerDown(event: PointerEvent) {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('[data-composer-popover]')) return;
+      setOpenMenu(null);
+      setStashMenuOpen(false);
+    }
+    function onKeyDown(event: globalThis.KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        setOpenMenu(null);
+        setStashMenuOpen(false);
+        promptRef.current?.focus();
+      }
+    }
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [openMenu, stashMenuOpen]);
+
+  const filteredRepoNames = useMemo(() => {
+    const q = repoSearch.trim().toLowerCase();
+    if (!q) return repoNames;
+    return repoNames.filter((name) => name.toLowerCase().includes(q));
+  }, [repoNames, repoSearch]);
+
+  const filteredBranches = useMemo(() => {
+    const q = branchInput.trim().toLowerCase();
+    if (!q) return branchSuggestions;
+    return branchSuggestions.filter((b) => b.toLowerCase().includes(q));
+  }, [branchInput, branchSuggestions]);
+
+  // Detect active `/` or `@` trigger at caret.
+  const activeTrigger = useMemo(() => {
+    if (openMenu || stashMenuOpen || busy) return null;
+    const match = detectComposerTrigger(draft.task, caretIndex);
+    if (!match) return null;
+    const key = `${match.kind}:${match.start}:${match.query}`;
+    if (commandMenuDismissedAt === key) return null;
+    return match;
+  }, [busy, caretIndex, commandMenuDismissedAt, draft.task, openMenu, stashMenuOpen]);
+
+  const commandItems = useMemo(() => {
+    if (!activeTrigger) return [];
+    if (activeTrigger.kind === 'slash') {
+      return buildSlashCommandItems(activeTrigger.query);
+    }
+    return buildMentionItems({
+      query: activeTrigger.query,
+      repoNames,
+      workers,
+      runs,
+    });
+  }, [activeTrigger, repoNames, runs, workers]);
+
+  // Clamp highlight index whenever command items change.
+  const safeCommandIndex =
+    commandItems.length > 0 ? Math.min(commandMenuIndex, commandItems.length - 1) : 0;
+
+  const activeBlueprintMeta = BLUEPRINT_BY_KIND[draft.blueprint];
+  const shownBlueprintMeta = BLUEPRINT_BY_KIND[previewBlueprint ?? draft.blueprint];
+  const ActiveBlueprintIcon = activeBlueprintMeta.icon;
+  const hasSendableContent = Boolean(draft.task.trim() || draft.issue.trim());
+
   function clearFeedback() {
-    setError('');
-    setPreview(null);
+    if (error) setError('');
+    if (preview) setPreview(null);
   }
 
-  async function submit(action: 'plan' | 'enqueue') {
-    if (!form.current || busy) return;
-    clearFeedback();
-    const fields = new FormData(form.current);
-    const task = String(fields.get('task') ?? '').trim();
-    const issue = String(fields.get('issue') ?? '').trim();
-    const builder = fields.get('builder') as AgentCli | '';
-    const rawTags = tags ?? repoDefaults?.required_tags.join(', ') ?? '';
-    const requiredTags = [
-      ...new Set(
-        rawTags
-          .split(',')
-          .map((tag) => tag.trim())
-          .filter(Boolean),
-      ),
-    ];
-    if (!repo) return setError('Choose a repository for this run.');
-    if (!task && !issue) return setError('Enter a task or an issue/MR number.');
-    if (requiredTags.length > 32 || requiredTags.some((tag) => !/^[a-zA-Z0-9:._+-]{1,64}$/.test(tag))) {
-      return setError('Use up to 32 comma-separated tags, each with 1–64 letters, digits, or : . _ + - characters.');
+  function stashCurrentPrompt() {
+    if (!draft.task.trim() && !draft.issue.trim()) return;
+    const result = addPromptStashEntry(stashEntries, draft.task, draft.issue);
+    setStashEntries(result.entries);
+    if (result.added) {
+      onChangeDraft((prev) => ({ ...prev, task: '', issue: '' }));
+      historyCursorRef.current = null;
+      clearFeedback();
+      promptRef.current?.focus();
     }
+  }
+
+  function restoreStashEntry(entry: PromptStashEntry) {
+    let nextEntries = removePromptStashEntry(stashEntries, entry.id);
+    if (draft.task.trim() || draft.issue.trim()) {
+      const stashed = addPromptStashEntry(nextEntries, draft.task, draft.issue);
+      nextEntries = stashed.entries;
+    }
+    setStashEntries(nextEntries);
+    onChangeDraft((prev) => ({
+      ...prev,
+      task: entry.prompt,
+      issue: entry.issue || prev.issue,
+    }));
+    historyCursorRef.current = null;
+    setStashMenuOpen(false);
+    clearFeedback();
+    window.requestAnimationFrame(() => {
+      const el = promptRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(entry.prompt.length, entry.prompt.length);
+        setCaretIndex(entry.prompt.length);
+      }
+    });
+  }
+
+  function deleteStashEntry(entry: PromptStashEntry) {
+    const next = removePromptStashEntry(stashEntries, entry.id);
+    setStashEntries(next);
+    if (next.length === 0) setStashMenuOpen(false);
+  }
+
+  function selectWorkerTarget(worker: Worker | null) {
+    const baseTags = repoDefaults?.required_tags ?? [];
+    const stripped = baseTags.filter((tag) => !tag.startsWith('os:') && !tag.startsWith('arch:'));
+    if (!worker) {
+      onChangeDraft((prev) => ({ ...prev, tags: undefined }));
+    } else {
+      const merged = [...new Set([...stripped, ...workerRoutingTags(worker)])];
+      onChangeDraft((prev) => ({ ...prev, tags: merged.join(', ') }));
+    }
+    clearFeedback();
+    setOpenMenu(null);
+  }
+
+  function applyCommandItem(item: ComposerCommandItem) {
+    if (!activeTrigger) return;
+    const before = draft.task.slice(0, activeTrigger.start);
+    const after = draft.task.slice(activeTrigger.end);
+    const strippedTask = `${before}${after}`.replace(/^\s+/, '');
+
+    const { action } = item;
+    if (action.type === 'blueprint') {
+      onChangeDraft((prev) => ({ ...prev, task: strippedTask, blueprint: action.blueprint }));
+    } else if (action.type === 'builder') {
+      onChangeDraft((prev) => ({ ...prev, task: strippedTask, builder: action.builder, model: undefined }));
+    } else if (action.type === 'delivery') {
+      onChangeDraft((prev) => ({ ...prev, task: strippedTask, draftPr: action.draftPr }));
+    } else if (action.type === 'risk') {
+      onChangeDraft((prev) => ({ ...prev, task: strippedTask, riskTier: action.riskTier }));
+    } else if (action.type === 'clear') {
+      onChangeDraft((prev) => ({ ...prev, task: '' }));
+    } else if (action.type === 'stash') {
+      const cleaned = strippedTask.trim();
+      if (cleaned || draft.issue.trim()) {
+        const res = addPromptStashEntry(stashEntries, cleaned, draft.issue);
+        setStashEntries(res.entries);
+      }
+      onChangeDraft((prev) => ({ ...prev, task: '', issue: '' }));
+    } else if (action.type === 'plan') {
+      onChangeDraft((prev) => ({ ...prev, task: strippedTask }));
+      window.requestAnimationFrame(() => void submit('plan', strippedTask));
+    } else if (action.type === 'mention-repo') {
+      if (onSelectRepo) {
+        onSelectRepo(action.repo);
+      } else {
+        onChangeDraft((prev) => ({
+          ...prev,
+          repo: action.repo,
+          riskTier: undefined,
+          baseBranch: undefined,
+          tags: undefined,
+        }));
+      }
+      onChangeDraft((prev) => ({ ...prev, task: strippedTask }));
+    } else if (action.type === 'mention-worker') {
+      selectWorkerTarget(action.worker);
+      onChangeDraft((prev) => ({ ...prev, task: strippedTask }));
+    } else if (action.type === 'mention-run') {
+      const insertion = action.run.issue
+        ? `#${action.run.issue}`
+        : `run ${action.run.run_id}`;
+      const nextText = `${before}${insertion} ${after.trimStart()}`;
+      const nextCaret = before.length + insertion.length + 1;
+      onChangeDraft((prev) => ({
+        ...prev,
+        task: nextText,
+        ...(action.run.issue && !prev.issue ? { issue: String(action.run.issue) } : {}),
+      }));
+      window.requestAnimationFrame(() => {
+        promptRef.current?.setSelectionRange(nextCaret, nextCaret);
+        setCaretIndex(nextCaret);
+      });
+    }
+
+    setCommandMenuIndex(0);
+    setCommandMenuDismissedAt(null);
+    clearFeedback();
+    promptRef.current?.focus();
+  }
+
+  async function submit(action: 'plan' | 'enqueue', taskOverride?: string) {
+    if (busy || transitioningOut) return;
+    setError('');
+    setPreview(null);
+    const task = (taskOverride ?? draft.task).trim();
+    const issue = draft.issue.trim().replace(/^#/, '');
+    if (!repo) {
+      setError('Choose a repository for this run.');
+      setOpenMenu('repo');
+      return;
+    }
+    if (!task && !issue) {
+      setError('Describe the task or attach an issue/MR number.');
+      promptRef.current?.focus();
+      return;
+    }
+    if (
+      parsedTagList.length > 32 ||
+      parsedTagList.some((tag) => !/^[a-zA-Z0-9:._+-]{1,64}$/.test(tag))
+    ) {
+      setError('Use up to 32 comma-separated tags, each with 1–64 letters, digits, or : . _ + - characters.');
+      return;
+    }
+
+    const execution = buildExecutionOptions(draft, repoDefaults?.default_branch);
     const payload: EnqueuePayload = {
       repo,
-      blueprint,
+      blueprint: draft.blueprint,
       risk_tier: riskTier,
-      draft_pr: fields.has('draftPr'),
-      required_tags: requiredTags,
+      draft_pr: draft.draftPr,
+      required_tags: parsedTagList,
       ...(task && { task }),
-      ...(builder && { builder }),
-      ...(issue && { issue: /^\d+$/.test(issue) && Number.isSafeInteger(Number(issue)) ? Number(issue) : issue }),
+      ...(draft.builder && { builder: draft.builder }),
+      ...(issue && {
+        issue: /^\d+$/.test(issue) && Number.isSafeInteger(Number(issue)) ? Number(issue) : issue,
+      }),
+      ...(execution && { execution }),
     };
+
     setBusy(action);
+    setOpenMenu(null);
+    setStashMenuOpen(false);
     try {
       if (action === 'plan') {
         setPreview(await plan(payload));
       } else {
         const run = await enqueue(payload);
-        // The context selects the new run. A dismissed dialog must not close its replacement.
-        if (dialog.current?.open) {
-          onEnqueued?.(run.run_id);
-          onClose();
+        if (task) {
+          setPromptHistory((prev) => pushPromptHistory(task, prev));
+        }
+        historyCursorRef.current = null;
+        const reducedMotion =
+          typeof window !== 'undefined' &&
+          window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+        if (reducedMotion) {
+          onEnqueued(run.run_id);
+        } else {
+          setTransitioningOut(true);
+          transitionTimerRef.current = setTimeout(() => {
+            onEnqueued(run.run_id);
+          }, 180);
         }
       }
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'The coordinator could not complete this request.');
+      setError(
+        reason instanceof Error ? reason.message : 'The coordinator could not complete this request.',
+      );
     } finally {
       setBusy(null);
     }
   }
 
-  return (
-    <dialog
-      ref={dialog}
-      aria-labelledby="new-run-title"
-      className="surface-glass animate-pop-in fixed inset-0 m-auto max-h-[90dvh] w-[min(42rem,calc(100%-2rem))] max-w-none overflow-y-auto rounded-2xl border border-line p-0 text-fg shadow-[var(--shadow-pop)] backdrop:bg-[var(--bg-overlay)] backdrop:backdrop-blur-[3px]"
-      onCancel={(event) => {
+  function handlePromptKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.nativeEvent.isComposing) return;
+
+    // ⌥S / Alt+S stashes the current prompt into the stash queue.
+    if (event.altKey && !event.metaKey && !event.ctrlKey && event.key.toLowerCase() === 's') {
+      if (hasSendableContent) {
         event.preventDefault();
-        onClose();
-      }}
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-      onKeyDown={(event) => {
-        if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) {
+        stashCurrentPrompt();
+      }
+      return;
+    }
+
+    // Active `/` or `@` menu keyboard navigation.
+    if (activeTrigger && commandItems.length > 0) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        setCommandMenuIndex((prev) => (prev + 1) % commandItems.length);
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        setCommandMenuIndex((prev) => (prev - 1 + commandItems.length) % commandItems.length);
+        return;
+      }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        event.preventDefault();
+        const chosen = commandItems[safeCommandIndex];
+        if (chosen) applyCommandItem(chosen);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setCommandMenuDismissedAt(
+          `${activeTrigger.kind}:${activeTrigger.start}:${activeTrigger.query}`,
+        );
+        return;
+      }
+    }
+
+    // ↑ / ↓ prompt history recall when cursor sits on the first/last line.
+    const el = event.currentTarget;
+    if (
+      (event.key === 'ArrowUp' || event.key === 'ArrowDown') &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      promptHistory.length > 0 &&
+      el.selectionStart === el.selectionEnd
+    ) {
+      const pos = el.selectionStart ?? 0;
+      const beforeCursor = draft.task.slice(0, pos);
+      const afterCursor = draft.task.slice(pos);
+      const onFirstLine = !beforeCursor.includes('\n');
+      const onLastLine = !afterCursor.includes('\n');
+
+      if (event.key === 'ArrowUp' && onFirstLine) {
+        const current = historyCursorRef.current;
+        const nextIndex = current ? current.index + 1 : 0;
+        if (nextIndex < promptHistory.length) {
           event.preventDefault();
-          form.current?.requestSubmit();
+          const savedDraft = current ? current.savedDraft : draft.task;
+          historyCursorRef.current = { index: nextIndex, savedDraft };
+          const recalled = promptHistory[nextIndex];
+          onChangeDraft((prev) => ({ ...prev, task: recalled }));
+          window.requestAnimationFrame(() => {
+            promptRef.current?.setSelectionRange(recalled.length, recalled.length);
+            setCaretIndex(recalled.length);
+          });
+          return;
         }
-      }}
+      } else if (event.key === 'ArrowDown' && onLastLine && historyCursorRef.current) {
+        event.preventDefault();
+        const current = historyCursorRef.current;
+        const nextIndex = current.index - 1;
+        if (nextIndex >= 0) {
+          historyCursorRef.current = { index: nextIndex, savedDraft: current.savedDraft };
+          const recalled = promptHistory[nextIndex];
+          onChangeDraft((prev) => ({ ...prev, task: recalled }));
+          window.requestAnimationFrame(() => {
+            promptRef.current?.setSelectionRange(recalled.length, recalled.length);
+            setCaretIndex(recalled.length);
+          });
+        } else {
+          const restored = current.savedDraft;
+          historyCursorRef.current = null;
+          onChangeDraft((prev) => ({ ...prev, task: restored }));
+          window.requestAnimationFrame(() => {
+            promptRef.current?.setSelectionRange(restored.length, restored.length);
+            setCaretIndex(restored.length);
+          });
+        }
+        return;
+      }
+    }
+
+    // Submit on Enter (without Shift) or Cmd/Ctrl+Enter, matching T3 Code's composer.
+    if (event.key === 'Enter' && (!event.shiftKey || event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      if (hasSendableContent && !busy && !transitioningOut) {
+        void submit('enqueue');
+      }
+    }
+  }
+
+  const issueDisplay = draft.issue.trim()
+    ? `#${draft.issue.trim().replace(/^#/, '')}`
+    : null;
+  const customTagsChanged =
+    draft.tags !== undefined &&
+    draft.tags.trim() !== (repoDefaults?.required_tags.join(', ') ?? '').trim();
+
+  return (
+    <div
+      data-new-run-canvas="true"
+      data-submitting-transition={transitioningOut ? 'true' : undefined}
+      className="relative flex h-full w-full flex-col overflow-y-auto px-4 sm:px-6"
     >
-      <form
-        ref={form}
-        onChange={clearFeedback}
-        onSubmit={(event) => {
-          event.preventDefault();
-          void submit('enqueue');
-        }}
+      {/* Centered hero + composer stack (T3 Code ChatView isDraftHeroState geometry) */}
+      <div
+        ref={stackRef}
+        className={`mx-auto my-auto flex w-full max-w-[var(--chat-content-max-width)] flex-col pb-16 pt-8 transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none ${
+          transitioningOut ? 'translate-y-8 opacity-0' : 'translate-y-0 opacity-100'
+        }`}
       >
-        <header className="flex h-12 items-center justify-between border-b border-line-subtle pl-5 pr-3">
-          <div className="flex items-center gap-2.5">
-            <h2 id="new-run-title" className="text-[14px] font-semibold tracking-tight text-fg">
-              New run
-            </h2>
-            <label className="inline-flex items-center gap-1.5 text-xs text-fg-muted">
-              <GitBranch size={12} aria-hidden="true" />
-              <span className="sr-only">Repository</span>
-              <select
-                className={pillSelect}
-                value={repo}
-                onChange={(event) => {
-                  setSelectedRepo(event.target.value);
-                  setRiskOverride(undefined);
-                  setTags(undefined);
+        {/* Responsive Draft Hero Headline: "What should we build in <repo>?" / stacked when narrow */}
+        <div
+          className={`mb-5 flex w-full flex-col items-center transition-[opacity,transform] duration-150 ease-out motion-reduce:transition-none ${
+            transitioningOut ? '-translate-y-2 opacity-0' : 'translate-y-0 opacity-100'
+          }`}
+        >
+          <DraftHeroProjectHeading projectName={repo || 'Choose a repository'}>
+            <span className="relative inline-flex items-baseline" data-composer-popover>
+              <button
+                type="button"
+                data-draft-project-trigger=""
+                aria-label={repo || 'Choose a repository'}
+                aria-haspopup="menu"
+                aria-expanded={openMenu === 'repo'}
+                onClick={() => {
+                  setRepoSearch('');
+                  setOpenMenu((prev) => (prev === 'repo' ? null : 'repo'));
                 }}
+                className="inline-flex max-w-[18rem] cursor-pointer items-baseline truncate border-b border-dotted border-fg-muted/45 font-medium text-fg transition-colors hover:border-fg-muted/85 focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
               >
-                {!repo && <option value="">Choose repository</option>}
-                {repoNames.map((name) => (
-                  <option key={name}>{name}</option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <button
-            type="button"
-            aria-label="Close composer"
-            onClick={onClose}
-            className="grid size-7 place-items-center rounded-md text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+                <span className="truncate">{repo || 'Choose a repository'}</span>
+              </button>
+
+              {openMenu === 'repo' && (
+                <div
+                  role="menu"
+                  aria-label="Choose repository"
+                  className="animate-pop-in dropdown-glass absolute left-1/2 top-full z-50 mt-2.5 flex w-72 -translate-x-1/2 flex-col overflow-hidden rounded-xl text-left shadow-xl shadow-black/25"
+                >
+                  <div className="flex items-center gap-2 border-b border-sidebar-border px-2.5 py-2">
+                    <Search className="size-3.5 shrink-0 text-sidebar-muted" aria-hidden="true" />
+                    <input
+                      ref={repoSearchRef}
+                      type="search"
+                      value={repoSearch}
+                      onChange={(event) => setRepoSearch(event.target.value)}
+                      placeholder="Search repositories..."
+                      aria-label="Search repositories"
+                      spellCheck={false}
+                      autoComplete="off"
+                      className="min-w-0 flex-1 bg-transparent text-xs text-fg outline-none placeholder:text-sidebar-muted [&::-webkit-search-cancel-button]:hidden"
+                    />
+                  </div>
+                  <div className="max-h-60 overflow-y-auto p-1">
+                    {filteredRepoNames.length === 0 ? (
+                      <p className="px-2 py-4 text-center text-xs text-sidebar-muted">
+                        No matching repositories.
+                      </p>
+                    ) : (
+                      filteredRepoNames.map((name) => {
+                        const selected = name === repo;
+                        const entry = status?.repos.find((item) => item.name === name);
+                        return (
+                          <button
+                            key={name}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={selected}
+                            onClick={() => {
+                              if (onSelectRepo) {
+                                onSelectRepo(name);
+                              } else {
+                                onChangeDraft((prev) => ({
+                                  ...prev,
+                                  repo: name,
+                                  riskTier: undefined,
+                                  baseBranch: undefined,
+                                  tags: undefined,
+                                }));
+                              }
+                              clearFeedback();
+                              setOpenMenu(null);
+                              promptRef.current?.focus();
+                            }}
+                            className={`flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-md px-2 text-left text-sm transition-colors ${
+                              selected
+                                ? 'bg-sidebar-row-active text-fg'
+                                : 'text-fg hover:bg-sidebar-row-hover'
+                            }`}
+                          >
+                            <ProjectMonogram name={name} className="size-4 shrink-0" />
+                            <span className="min-w-0 flex-1 truncate">{name}</span>
+                            {entry?.default_branch && (
+                              <span className="truncate font-mono text-[11px] text-sidebar-muted">
+                                {entry.default_branch}
+                              </span>
+                            )}
+                            {selected && <Check className="size-3.5 shrink-0 text-fg" />}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+            </span>
+          </DraftHeroProjectHeading>
+        </div>
+
+        {/* Attached error / plan preview banners (T3 Code ComposerBanner) */}
+        {error && (
+          <div
+            role="alert"
+            className="mb-2.5 flex items-center justify-between gap-2 rounded-xl border border-[var(--status-block-border)] bg-[var(--status-block-bg)] px-3.5 py-2 text-xs text-block"
           >
-            <X size={15} />
-          </button>
-        </header>
-
-        <fieldset disabled={Boolean(busy)} className="min-w-0 space-y-4 p-5">
-          {/* Prompt-first textarea (T3 Code composer style) */}
-          <label className="block">
-            <span className="sr-only">Task</span>
-            <textarea
-              name="task"
-              ref={prompt}
-              defaultValue={initialDraft?.task}
-              rows={4}
-              maxLength={32768}
-              placeholder="Describe the change and how to verify it…"
-              className="w-full resize-y rounded-xl border border-line-subtle bg-canvas/80 p-3.5 text-[14px] leading-relaxed text-fg placeholder:text-fg-faint transition-colors hover:border-line focus:border-line-strong"
-            />
-          </label>
-
-          {/* Blueprint pill selector + step rail */}
-          <fieldset className="space-y-2">
-            <legend className="sr-only">Blueprint</legend>
-            <div className="flex flex-wrap items-center gap-1">
-              {(Object.keys(steps) as BlueprintKind[]).map((kind) => {
-                const active = blueprint === kind;
-                return (
-                  <button
-                    key={kind}
-                    type="button"
-                    aria-pressed={active}
-                    className={`h-7 rounded-md px-2.5 text-xs font-medium capitalize transition-colors ${
-                      active
-                        ? 'bg-active text-fg shadow-[inset_0_0_0_1px_var(--border-default)]'
-                        : 'text-fg-muted hover:bg-hover hover:text-fg-secondary'
-                    }`}
-                    onClick={() => {
-                      setBlueprint(kind);
-                      clearFeedback();
-                    }}
-                  >
-                    {kind}
-                  </button>
-                );
-              })}
-            </div>
-            <div
-              aria-label="Blueprint steps"
-              className="flex flex-wrap items-center gap-1 text-[11px] text-fg-faint"
-            >
-              {steps[blueprint].map((step, index) => (
-                <Fragment key={step}>
-                  {index > 0 && <ChevronRight size={10} aria-hidden="true" />}
-                  <span>{step}</span>
-                </Fragment>
-              ))}
-            </div>
-          </fieldset>
-
-          {/* Compact pill controls bar */}
-          <div className="flex flex-wrap items-center gap-2">
-            <label className="inline-flex items-center gap-1.5 text-xs text-fg-muted">
-              <span>Risk</span>
-              <select
-                className={pillSelect}
-                value={riskTier}
-                onChange={(event) => setRiskOverride(event.target.value as RiskTier)}
-              >
-                {(['t0', 't1', 't2'] as const).map((tier) => (
-                  <option key={tier} value={tier} disabled={Boolean(repoDefaults && tier < repoDefaults.risk_tier)}>
-                    {tier.toUpperCase()}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="inline-flex items-center gap-1.5 text-xs text-fg-muted">
-              <span>Builder</span>
-              <select name="builder" className={pillSelect}>
-                <option value="">Auto route</option>
-                <option value="codex">Codex</option>
-                <option value="claude">Claude</option>
-                <option value="antigravity">Antigravity</option>
-              </select>
-            </label>
-            <label className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-line-subtle bg-input px-2.5 text-xs text-fg-secondary transition-colors hover:border-line hover:text-fg">
-              <input type="checkbox" name="draftPr" className="accent-fg" />
-              <GitPullRequest size={12} aria-hidden="true" />
-              Draft PR
-            </label>
+            <span className="min-w-0 flex-1">{error}</span>
             <button
               type="button"
-              onClick={() => setAdvancedOpen((v) => !v)}
-              aria-expanded={advancedOpen}
-              className="ml-auto inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-fg-muted transition-colors hover:bg-hover hover:text-fg-secondary"
+              aria-label="Dismiss error"
+              onClick={() => setError('')}
+              className="grid size-5 shrink-0 cursor-pointer place-items-center rounded hover:bg-hover"
             >
-              <SlidersHorizontal size={12} aria-hidden="true" />
-              Options
-              <ChevronDown
-                size={12}
-                className={`transition-transform ${advancedOpen ? 'rotate-180' : ''}`}
-                aria-hidden="true"
-              />
+              <X className="size-3" />
             </button>
           </div>
-
-          {advancedOpen && (
-            <div className="grid gap-3 rounded-lg border border-line-subtle bg-canvas/60 p-3 sm:grid-cols-2">
-              <label className="grid gap-1 text-xs text-fg-muted">
-                <span>Issue / MR #</span>
-                <input
-                  name="issue"
-                  defaultValue={initialDraft?.issue ? String(initialDraft.issue) : undefined}
-                  className={fieldInput}
-                  placeholder="#123"
-                  maxLength={256}
-                />
-              </label>
-              <label className="grid gap-1 text-xs text-fg-muted">
-                <span>Required worker tags</span>
-                <input
-                  name="tags"
-                  className={fieldInput}
-                  value={tags ?? repoDefaults?.required_tags.join(', ') ?? ''}
-                  onChange={(event) => setTags(event.target.value)}
-                  placeholder="rust, os:macos"
-                />
-              </label>
-              <label className="flex items-center gap-2 text-xs text-fg-faint sm:col-span-2">
-                <input type="checkbox" disabled />
-                Allow config edit · local CLI only
-              </label>
-            </div>
-          )}
-        </fieldset>
-
-        {error && (
-          <p role="alert" className="mx-5 mb-4 rounded-md border border-[var(--status-block-border)] bg-[var(--status-block-bg)] px-3 py-2 text-xs text-block">
-            {error}
-          </p>
         )}
+
         {preview && (
-          <section role="status" className="mx-5 mb-4 space-y-1 rounded-lg border border-line-subtle bg-elevated p-3 text-xs text-fg-secondary">
-            <h3 className="font-semibold text-fg">Plan preview</h3>
+          <section
+            role="status"
+            className="animate-pop-in mb-2.5 space-y-1.5 rounded-xl border border-sidebar-border bg-elevated px-3.5 py-3 text-xs text-fg-secondary"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-medium text-fg">
+                <ListTree className="size-3.5 text-fg-muted" aria-hidden="true" />
+                <span>Execution plan</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss plan preview"
+                onClick={() => setPreview(null)}
+                className="grid size-5 cursor-pointer place-items-center rounded text-fg-muted hover:bg-hover hover:text-fg"
+              >
+                <X className="size-3" />
+              </button>
+            </div>
             <p className="break-words text-fg-secondary">{preview.task}</p>
             <p className="metric text-fg-muted">
-              {preview.repo} · {preview.blueprint} · {preview.risk_tier.toUpperCase()} · {preview.builder} ·{' '}
+              {preview.repo} · {preview.blueprint} · {preview.risk_tier.toUpperCase()} · {preview.builder}
+              {preview.options.execution.model && ` (${preview.options.execution.model})`}
+              {preview.options.execution.effort && ` · ${preview.options.execution.effort} effort`}
+              {preview.options.execution.base && ` · base ${preview.options.execution.base}`}
+              {' · '}
               {preview.max_attempts} attempts
               {preview.options.draft_pr && ' · Draft PR'}
             </p>
             {preview.required_tags.length > 0 && (
-              <p className="break-words text-fg-muted">Required tags · {preview.required_tags.join(', ')}</p>
+              <p className="break-words text-fg-muted">
+                Required tags · {preview.required_tags.join(', ')}
+              </p>
             )}
           </section>
         )}
 
-        <footer className="flex flex-wrap items-center justify-end gap-2 border-t border-line-subtle px-5 py-3">
-          <button
-            type="button"
-            disabled={Boolean(busy)}
-            onClick={() => void submit('plan')}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line-subtle px-3 text-xs font-medium text-fg-secondary transition-colors hover:border-line hover:bg-hover hover:text-fg disabled:opacity-50"
+        {/* Prompt Stash shoulder badge & dropdown menu (T3 Code ComposerStashBadge / ComposerStashMenu) */}
+        <ComposerStashBadge
+          count={stashEntries.length}
+          menuOpen={stashMenuOpen}
+          onToggleMenu={() => setStashMenuOpen((prev) => !prev)}
+        />
+        {stashMenuOpen && (
+          <ComposerStashMenu
+            entries={stashEntries}
+            onRestore={restoreStashEntry}
+            onDelete={deleteStashEntry}
+            onClose={() => setStashMenuOpen(false)}
+          />
+        )}
+
+        {/* ComposerSurface.Shell + Host (exact T3 Code rounded-2xl floating card) */}
+        <form
+          data-slot="composer-shell"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submit('enqueue');
+          }}
+          className="relative isolate w-full"
+        >
+          {/* Floating / slash commands and @ mentions menu */}
+          {activeTrigger && commandItems.length > 0 && (
+            <ComposerCommandMenu
+              triggerKind={activeTrigger.kind}
+              items={commandItems}
+              selectedIndex={safeCommandIndex}
+              onHoverIndex={setCommandMenuIndex}
+              onSelect={applyCommandItem}
+            />
+          )}
+
+          <div
+            data-slot="composer-host"
+            className="relative z-10 w-full rounded-2xl border border-[var(--composer-outline)] bg-[var(--composer-surface)] shadow-[var(--shadow-composer)] inset-shadow-[0_1px_0_var(--composer-highlight)] transition-colors focus-within:border-line-strong"
           >
-            <ListTree size={13} />
-            {busy === 'plan' ? 'Previewing…' : 'Preview Plan'}
-          </button>
-          <button
-            type="submit"
-            disabled={Boolean(busy)}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-accent px-3.5 text-xs font-semibold text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-40"
+            {/* Attached context chips (Issue #, custom tags) */}
+            {(issueDisplay || customTagsChanged) && (
+              <div className="flex flex-wrap items-center gap-1.5 px-3.5 pt-3">
+                {issueDisplay && (
+                  <span className="inline-flex h-6 items-center gap-1.5 rounded-md border border-sidebar-border bg-input px-2 text-xs text-fg-secondary">
+                    <CircleDot className="size-3 shrink-0 text-fg-muted" aria-hidden="true" />
+                    <span className="tnum font-medium text-fg">Issue {issueDisplay}</span>
+                    <button
+                      type="button"
+                      aria-label="Remove attached issue"
+                      onClick={() => {
+                        onChangeDraft((prev) => ({ ...prev, issue: '' }));
+                        clearFeedback();
+                      }}
+                      className="grid size-3.5 cursor-pointer place-items-center rounded text-fg-muted hover:text-fg"
+                    >
+                      <X className="size-2.5" />
+                    </button>
+                  </span>
+                )}
+                {customTagsChanged && parsedTagList.length > 0 && (
+                  <span className="inline-flex h-6 items-center gap-1.5 rounded-md border border-sidebar-border bg-input px-2 text-xs text-fg-secondary">
+                    <Tag className="size-3 shrink-0 text-fg-muted" aria-hidden="true" />
+                    <span className="truncate">{parsedTagList.join(', ')}</span>
+                    <button
+                      type="button"
+                      aria-label="Reset worker tags"
+                      onClick={() => {
+                        onChangeDraft((prev) => ({ ...prev, tags: undefined }));
+                        clearFeedback();
+                      }}
+                      className="grid size-3.5 cursor-pointer place-items-center rounded text-fg-muted hover:text-fg"
+                    >
+                      <X className="size-2.5" />
+                    </button>
+                  </span>
+                )}
+              </div>
+            )}
+
+            {/* Prompt textarea body (T3 Code ChatComposer px-4 pt-3.5 sm:pt-4 pb-2) */}
+            <div className="relative px-4 pb-2 pt-3.5 sm:pt-4">
+              <label className="block">
+                <span className="sr-only">Task</span>
+                <textarea
+                  ref={promptRef}
+                  name="task"
+                  value={draft.task}
+                  disabled={Boolean(busy) || transitioningOut}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    const nextCaret = event.target.selectionStart ?? value.length;
+                    historyCursorRef.current = null;
+                    setCaretIndex(nextCaret);
+                    setCommandMenuIndex(0);
+                    setCommandMenuDismissedAt(null);
+                    onChangeDraft((prev) => ({ ...prev, task: value }));
+                    clearFeedback();
+                  }}
+                  onClick={(event) => setCaretIndex(event.currentTarget.selectionStart ?? 0)}
+                  onKeyUp={(event) => setCaretIndex(event.currentTarget.selectionStart ?? 0)}
+                  onKeyDown={handlePromptKeyDown}
+                  rows={2}
+                  maxLength={32768}
+                  placeholder="Ask anything… Type / for commands, @ to mention"
+                  className="min-h-[3.25rem] w-full resize-none bg-transparent text-[15px] leading-relaxed text-fg outline-none placeholder:text-fg-muted focus-visible:outline-none disabled:opacity-60"
+                />
+              </label>
+            </div>
+
+            {/* Composer footer controls bar (T3 Code ChatComposer lines 4888-4972) */}
+            <div
+              data-chat-composer-footer="true"
+              className="flex min-w-0 flex-nowrap items-center justify-between gap-2 px-2 pb-2"
+            >
+              {/* Left: + attach / options menu */}
+              <div className="relative flex shrink-0 items-center gap-0.5" data-composer-popover>
+                <button
+                  type="button"
+                  aria-label="Attach issue or worker tags"
+                  aria-haspopup="menu"
+                  aria-expanded={openMenu === 'attach'}
+                  disabled={Boolean(busy)}
+                  onClick={() => setOpenMenu((prev) => (prev === 'attach' ? null : 'attach'))}
+                  className={`grid size-8 cursor-pointer place-items-center rounded-lg transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] ${
+                    openMenu === 'attach'
+                      ? 'bg-active text-fg'
+                      : 'text-fg-muted hover:bg-hover hover:text-fg'
+                  }`}
+                >
+                  <Plus className="size-4" />
+                </button>
+
+                {hasSendableContent && (
+                  <button
+                    type="button"
+                    aria-label="Stash prompt (⌥S)"
+                    title="Stash prompt for later (⌥S)"
+                    disabled={Boolean(busy)}
+                    onClick={stashCurrentPrompt}
+                    className="grid size-8 cursor-pointer place-items-center rounded-lg text-fg-muted transition-colors hover:bg-hover hover:text-fg outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)]"
+                  >
+                    <Bookmark className="size-3.5" />
+                  </button>
+                )}
+
+                {openMenu === 'attach' && (
+                  <div
+                    role="dialog"
+                    aria-label="Run context options"
+                    className="animate-pop-in dropdown-glass absolute bottom-full left-0 z-50 mb-2 w-72 space-y-3 rounded-xl p-3 shadow-xl shadow-black/25"
+                  >
+                    <label className="grid gap-1 text-xs">
+                      <span className="font-medium text-fg-muted">Issue / MR #</span>
+                      <input
+                        type="text"
+                        value={draft.issue}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          onChangeDraft((prev) => ({ ...prev, issue: value }));
+                          clearFeedback();
+                        }}
+                        placeholder="#123"
+                        maxLength={256}
+                        className="h-8 w-full rounded-md border border-sidebar-border bg-input px-2.5 text-xs text-fg placeholder:text-fg-faint focus:border-line-strong"
+                      />
+                    </label>
+                    <label className="grid gap-1 text-xs">
+                      <span className="font-medium text-fg-muted">Required worker tags</span>
+                      <input
+                        type="text"
+                        value={effectiveTags}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          onChangeDraft((prev) => ({ ...prev, tags: value }));
+                          clearFeedback();
+                        }}
+                        placeholder="rust, os:macos"
+                        className="h-8 w-full rounded-md border border-sidebar-border bg-input px-2.5 text-xs text-fg placeholder:text-fg-faint focus:border-line-strong"
+                      />
+                    </label>
+                    <div className="flex items-center justify-between border-t border-sidebar-border pt-2">
+                      <span className="text-[11px] text-fg-faint">Allow config edit: CLI only</span>
+                      <button
+                        type="button"
+                        onClick={() => setOpenMenu(null)}
+                        className="cursor-pointer rounded-md px-2 py-1 text-xs font-medium text-fg-secondary hover:bg-hover hover:text-fg"
+                      >
+                        Done
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Right: Two-column Provider/Model/Effort picker + Blueprint picker + Circular Send button */}
+              <div className="flex min-w-0 flex-1 flex-nowrap items-center justify-end gap-1.5">
+                <ModelEffortPicker
+                  open={openMenu === 'builder'}
+                  disabled={Boolean(busy)}
+                  builder={draft.builder}
+                  model={draft.model}
+                  effort={draft.effort}
+                  catalogToml={config?.toml}
+                  onToggleOpen={() => setOpenMenu((prev) => (prev === 'builder' ? null : 'builder'))}
+                  onClose={() => {
+                    setOpenMenu(null);
+                    promptRef.current?.focus();
+                  }}
+                  onChangeSelection={({ builder, model, effort }) => {
+                    onChangeDraft((prev) => ({ ...prev, builder, model, effort }));
+                    clearFeedback();
+                  }}
+                />
+
+                {/* Blueprint selector (T3 Code ComposerPermissionsSection segmented popover) */}
+                <div className="relative flex shrink-0 items-center" data-composer-popover>
+                  <button
+                    type="button"
+                    aria-label={`Blueprint: ${activeBlueprintMeta.label}`}
+                    aria-haspopup="menu"
+                    aria-expanded={openMenu === 'blueprint'}
+                    disabled={Boolean(busy)}
+                    onClick={() => {
+                      setPreviewBlueprint(null);
+                      setOpenMenu((prev) => (prev === 'blueprint' ? null : 'blueprint'));
+                    }}
+                    className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] ${
+                      openMenu === 'blueprint'
+                        ? 'bg-active text-fg'
+                        : 'text-fg-muted hover:bg-hover hover:text-fg'
+                    }`}
+                  >
+                    <ActiveBlueprintIcon className="size-3.5 shrink-0" />
+                    <span>{activeBlueprintMeta.label}</span>
+                    <ChevronDown className="size-3 shrink-0 opacity-65" aria-hidden="true" />
+                  </button>
+
+                  {openMenu === 'blueprint' && (
+                    <div
+                      role="menu"
+                      aria-label="Blueprint"
+                      className="animate-pop-in dropdown-glass absolute bottom-full right-0 z-50 mb-2 grid w-76 gap-2 rounded-xl p-2.5 shadow-xl shadow-black/25"
+                    >
+                      <div className="text-xs font-medium text-fg-muted">Blueprint</div>
+                      <div
+                        role="radiogroup"
+                        aria-label="Blueprint workflow"
+                        className="flex rounded-lg bg-input p-0.5"
+                      >
+                        {BLUEPRINTS.map((bp) => {
+                          const Icon = bp.icon;
+                          const selected = draft.blueprint === bp.kind;
+                          return (
+                            <button
+                              key={bp.kind}
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={selected}
+                              aria-label={bp.label}
+                              title={bp.label}
+                              onMouseEnter={() => setPreviewBlueprint(bp.kind)}
+                              onMouseLeave={() => setPreviewBlueprint(null)}
+                              onFocus={() => setPreviewBlueprint(bp.kind)}
+                              onBlur={() => setPreviewBlueprint(null)}
+                              onClick={() => {
+                                onChangeDraft((prev) => ({ ...prev, blueprint: bp.kind }));
+                                clearFeedback();
+                                setOpenMenu(null);
+                                promptRef.current?.focus();
+                              }}
+                              className={`flex h-7 flex-1 cursor-pointer items-center justify-center rounded-md transition-colors outline-none ${
+                                selected
+                                  ? 'bg-active text-fg shadow-xs'
+                                  : 'text-fg-muted hover:bg-hover hover:text-fg'
+                              }`}
+                            >
+                              <Icon className="size-3.5" />
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="grid gap-1">
+                        <span
+                          className={`text-sm font-medium ${
+                            shownBlueprintMeta.kind === draft.blueprint ? 'text-fg' : 'text-fg-muted'
+                          }`}
+                        >
+                          {shownBlueprintMeta.label}
+                        </span>
+                        <span className="min-h-8 text-xs leading-4 text-fg-muted">
+                          {shownBlueprintMeta.description}
+                        </span>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1 border-t border-sidebar-border pt-2 text-[10.5px] text-fg-faint">
+                          {shownBlueprintMeta.steps.map((step, index) => (
+                            <Fragment key={step}>
+                              {index > 0 && <ChevronRight className="size-2.5 shrink-0" aria-hidden="true" />}
+                              <span>{step}</span>
+                            </Fragment>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Circular primary Send button (exact T3 Code ComposerPrimaryActions) */}
+                <button
+                  type="submit"
+                  disabled={Boolean(busy) || transitioningOut || !hasSendableContent}
+                  aria-label={busy === 'enqueue' ? 'Enqueuing run' : 'Enqueue run'}
+                  title="Enqueue run (Enter)"
+                  className="relative isolate flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-accent text-accent-fg shadow-xs transition-all duration-150 enabled:cursor-pointer hover:scale-105 disabled:pointer-events-none disabled:bg-fg/12 disabled:text-fg-muted disabled:shadow-none disabled:hover:scale-100"
+                >
+                  {busy === 'enqueue' ? (
+                    <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                      <path
+                        d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5"
+                        stroke="currentColor"
+                        strokeWidth="1.75"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* ComposerSurface.ContextStrip (exact T3 Code BranchToolbar strip below card) */}
+          <div
+            data-slot="composer-context-strip"
+            className="flex flex-wrap items-center gap-1 px-2 pt-2 text-xs font-normal text-fg-muted"
           >
-            <ArrowUp size={13} />
-            {busy === 'enqueue' ? 'Enqueuing…' : 'Enqueue Run'}
-            <span aria-hidden="true" className="ml-0.5 text-[11px] opacity-60">
-              ⌘↵
-            </span>
-          </button>
-        </footer>
-      </form>
-    </dialog>
+            {/* Delivery mode: Local commit vs Draft PR (mirrors T3 Code Local / Worktree pill) */}
+            <div className="relative flex items-center" data-composer-popover>
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={openMenu === 'delivery'}
+                disabled={Boolean(busy)}
+                onClick={() => setOpenMenu((prev) => (prev === 'delivery' ? null : 'delivery'))}
+                className="inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+              >
+                {draft.draftPr ? (
+                  <GitPullRequest className="size-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <GitCommitHorizontal className="size-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>{draft.draftPr ? 'Draft PR' : 'Local commit'}</span>
+                <ChevronDown className="size-3 shrink-0 opacity-60" aria-hidden="true" />
+              </button>
+
+              {openMenu === 'delivery' && (
+                <div
+                  role="menu"
+                  aria-label="Delivery mode"
+                  className="animate-pop-in dropdown-glass absolute left-0 top-full z-50 mt-1.5 w-60 overflow-hidden rounded-xl p-1 shadow-xl shadow-black/25"
+                >
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={!draft.draftPr}
+                    onClick={() => {
+                      onChangeDraft((prev) => ({ ...prev, draftPr: false }));
+                      clearFeedback();
+                      setOpenMenu(null);
+                    }}
+                    className={`flex w-full cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                      !draft.draftPr ? 'bg-sidebar-row-active text-fg' : 'text-fg hover:bg-sidebar-row-hover'
+                    }`}
+                  >
+                    <GitCommitHorizontal className="mt-0.5 size-3.5 shrink-0 text-fg-muted" />
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="text-xs font-medium">Local commit</span>
+                      <span className="text-[11px] text-fg-muted">Commit locally without pushing</span>
+                    </span>
+                    {!draft.draftPr && <Check className="mt-0.5 size-3.5 shrink-0" />}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={draft.draftPr}
+                    onClick={() => {
+                      onChangeDraft((prev) => ({ ...prev, draftPr: true }));
+                      clearFeedback();
+                      setOpenMenu(null);
+                    }}
+                    className={`flex w-full cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                      draft.draftPr ? 'bg-sidebar-row-active text-fg' : 'text-fg hover:bg-sidebar-row-hover'
+                    }`}
+                  >
+                    <GitPullRequest className="mt-0.5 size-3.5 shrink-0 text-fg-muted" />
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="text-xs font-medium">Draft PR</span>
+                      <span className="text-[11px] text-fg-muted">Push branch and open a draft PR/MR</span>
+                    </span>
+                    {draft.draftPr && <Check className="mt-0.5 size-3.5 shrink-0" />}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Editable Base Branch picker (mirrors T3 Code BranchToolbarBranchSelector) */}
+            <div className="relative flex items-center" data-composer-popover>
+              <button
+                type="button"
+                data-testid="composer-base-branch-trigger"
+                aria-label={`Base branch: ${activeBranchDisplay}`}
+                aria-haspopup="dialog"
+                aria-expanded={openMenu === 'branch'}
+                disabled={Boolean(busy)}
+                onClick={() => setOpenMenu((prev) => (prev === 'branch' ? null : 'branch'))}
+                className={`inline-flex h-6 max-w-44 cursor-pointer items-center gap-1 rounded-md px-1.5 font-mono text-[11.5px] transition-colors hover:bg-hover hover:text-fg ${
+                  isCustomBranch ? 'text-fg' : 'text-fg-muted'
+                }`}
+              >
+                <GitBranch className="size-3 shrink-0 opacity-75" aria-hidden="true" />
+                <span className="truncate">{activeBranchDisplay}</span>
+                <ChevronDown className="size-3 shrink-0 opacity-60" aria-hidden="true" />
+              </button>
+
+              {openMenu === 'branch' && (
+                <div
+                  role="dialog"
+                  aria-label="Choose base branch"
+                  data-testid="composer-base-branch-menu"
+                  className="animate-pop-in dropdown-glass absolute left-0 top-full z-50 mt-1.5 flex w-64 flex-col overflow-hidden rounded-xl shadow-xl shadow-black/25"
+                >
+                  <div className="flex items-center gap-2 border-b border-sidebar-border px-2.5 py-2">
+                    <GitBranch className="size-3.5 shrink-0 text-sidebar-muted" aria-hidden="true" />
+                    <input
+                      ref={branchInputRef}
+                      type="text"
+                      value={branchInput}
+                      onChange={(event) => setBranchInput(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') {
+                          event.preventDefault();
+                          const trimmed = branchInput.trim();
+                          onChangeDraft((prev) => ({
+                            ...prev,
+                            baseBranch: trimmed && trimmed !== repoDefaults?.default_branch ? trimmed : undefined,
+                          }));
+                          clearFeedback();
+                          setOpenMenu(null);
+                          promptRef.current?.focus();
+                        }
+                      }}
+                      placeholder="Base branch or ref..."
+                      aria-label="Base branch or git ref"
+                      spellCheck={false}
+                      autoComplete="off"
+                      className="min-w-0 flex-1 bg-transparent font-mono text-xs text-fg outline-none placeholder:font-sans placeholder:text-sidebar-muted"
+                    />
+                  </div>
+                  <div className="max-h-48 overflow-y-auto p-1">
+                    {filteredBranches.map((branch) => {
+                      const isDefault = branch === repoDefaults?.default_branch;
+                      const selected = activeBranchDisplay === branch;
+                      return (
+                        <button
+                          key={branch}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          onClick={() => {
+                            onChangeDraft((prev) => ({
+                              ...prev,
+                              baseBranch: isDefault ? undefined : branch,
+                            }));
+                            clearFeedback();
+                            setOpenMenu(null);
+                            promptRef.current?.focus();
+                          }}
+                          className={`flex h-7 w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-left text-xs transition-colors ${
+                            selected ? 'bg-sidebar-row-active text-fg' : 'text-fg hover:bg-sidebar-row-hover'
+                          }`}
+                        >
+                          <span className="min-w-0 flex-1 truncate font-mono">{branch}</span>
+                          {isDefault && (
+                            <span className="shrink-0 text-[10px] text-fg-faint">default</span>
+                          )}
+                          {selected && <Check className="size-3.5 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                    {branchInput.trim() &&
+                      !branchSuggestions.includes(branchInput.trim()) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const trimmed = branchInput.trim();
+                            onChangeDraft((prev) => ({
+                              ...prev,
+                              baseBranch: trimmed === repoDefaults?.default_branch ? undefined : trimmed,
+                            }));
+                            clearFeedback();
+                            setOpenMenu(null);
+                            promptRef.current?.focus();
+                          }}
+                          className="mt-1 flex h-7 w-full cursor-pointer items-center gap-2 rounded-lg border border-dashed border-sidebar-border px-2 text-left text-xs text-fg hover:bg-sidebar-row-hover"
+                        >
+                          <span className="min-w-0 flex-1 truncate">
+                            Use ref <span className="font-mono font-medium">{branchInput.trim()}</span>
+                          </span>
+                        </button>
+                      )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Worker / Machine selector (mirrors T3 Code BranchToolbarEnvironmentSelector) */}
+            {workers.length > 0 && (
+              <div className="relative flex items-center" data-composer-popover>
+                <button
+                  type="button"
+                  data-testid="composer-worker-trigger"
+                  aria-label={`Worker target: ${matchedWorker ? matchedWorker.label || matchedWorker.worker_id : 'Any worker'}`}
+                  aria-haspopup="menu"
+                  aria-expanded={openMenu === 'worker'}
+                  disabled={Boolean(busy)}
+                  onClick={() => setOpenMenu((prev) => (prev === 'worker' ? null : 'worker'))}
+                  className={`inline-flex h-6 max-w-44 cursor-pointer items-center gap-1 rounded-md px-1.5 text-xs transition-colors hover:bg-hover hover:text-fg ${
+                    matchedWorker ? 'text-fg' : 'text-fg-muted'
+                  }`}
+                >
+                  <WorkerGlyph os={matchedWorker?.os} className="size-3 shrink-0 opacity-75" />
+                  <span className="truncate">
+                    {matchedWorker ? matchedWorker.label || matchedWorker.worker_id : 'Any worker'}
+                  </span>
+                  <ChevronDown className="size-3 shrink-0 opacity-60" aria-hidden="true" />
+                </button>
+
+                {openMenu === 'worker' && (
+                  <div
+                    role="menu"
+                    aria-label="Target worker machine"
+                    className="animate-pop-in dropdown-glass absolute left-0 top-full z-50 mt-1.5 w-64 overflow-hidden rounded-xl p-1 shadow-xl shadow-black/25"
+                  >
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={!matchedWorker}
+                      onClick={() => selectWorkerTarget(null)}
+                      className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                        !matchedWorker ? 'bg-sidebar-row-active text-fg' : 'text-fg hover:bg-sidebar-row-hover'
+                      }`}
+                    >
+                      <Server className="size-3.5 shrink-0 text-fg-muted" />
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="text-xs font-medium">Any matching worker</span>
+                        <span className="text-[11px] text-fg-muted">Schedule via coordinator capacity</span>
+                      </span>
+                      {!matchedWorker && <Check className="size-3.5 shrink-0" />}
+                    </button>
+                    <div className="my-1 h-px bg-sidebar-border" />
+                    {workers.map((worker) => {
+                      const selected = matchedWorker?.worker_id === worker.worker_id;
+                      const dotCls =
+                        worker.status === 'online'
+                          ? 'dot-pass'
+                          : worker.status === 'stale'
+                            ? 'dot-queued'
+                            : 'dot-muted';
+                      return (
+                        <button
+                          key={worker.worker_id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          onClick={() => selectWorkerTarget(worker)}
+                          className={`flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                            selected ? 'bg-sidebar-row-active text-fg' : 'text-fg hover:bg-sidebar-row-hover'
+                          }`}
+                        >
+                          <WorkerGlyph os={worker.os} className="size-3.5 shrink-0 text-fg-muted" />
+                          <span className="flex min-w-0 flex-1 flex-col">
+                            <span className="flex items-center gap-1.5 text-xs font-medium">
+                              <span className="truncate">{worker.label || worker.worker_id}</span>
+                              <span className={`dot size-1.5 shrink-0 ${dotCls}`} aria-hidden="true" />
+                            </span>
+                            <span className="truncate text-[11px] text-fg-muted">
+                              {worker.os}/{worker.arch} · {worker.status}
+                            </span>
+                          </span>
+                          {selected && <Check className="size-3.5 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Risk tier selector */}
+            <div className="relative flex items-center" data-composer-popover>
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={openMenu === 'risk'}
+                disabled={Boolean(busy)}
+                onClick={() => setOpenMenu((prev) => (prev === 'risk' ? null : 'risk'))}
+                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 text-xs text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+              >
+                <Shield className="size-3 shrink-0" aria-hidden="true" />
+                <span>{riskTier.toUpperCase()}</span>
+                <ChevronDown className="size-3 shrink-0 opacity-60" aria-hidden="true" />
+              </button>
+
+              {openMenu === 'risk' && (
+                <div
+                  role="menu"
+                  aria-label="Risk tier"
+                  className="animate-pop-in dropdown-glass absolute left-0 top-full z-50 mt-1.5 w-56 overflow-hidden rounded-xl p-1 shadow-xl shadow-black/25"
+                >
+                  {RISK_OPTIONS.map((option) => {
+                    const disabled = Boolean(minimumRisk && option.tier < minimumRisk);
+                    const selected = riskTier === option.tier;
+                    return (
+                      <button
+                        key={option.tier}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={selected}
+                        disabled={disabled}
+                        onClick={() => {
+                          onChangeDraft((prev) => ({ ...prev, riskTier: option.tier }));
+                          clearFeedback();
+                          setOpenMenu(null);
+                        }}
+                        className={`flex w-full cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors disabled:opacity-40 ${
+                          selected ? 'bg-sidebar-row-active text-fg' : 'text-fg hover:bg-sidebar-row-hover'
+                        }`}
+                      >
+                        <span className="flex min-w-0 flex-1 flex-col">
+                          <span className="text-xs font-medium">{option.label}</span>
+                          <span className="text-[11px] text-fg-muted">{option.hint}</span>
+                        </span>
+                        {selected && <Check className="mt-0.5 size-3.5 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Required tags summary (opens attach popover) */}
+            {parsedTagList.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setOpenMenu((prev) => (prev === 'attach' ? null : 'attach'))}
+                className="inline-flex h-6 max-w-44 cursor-pointer items-center gap-1 rounded-md px-1.5 text-xs text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+              >
+                <Tag className="size-3 shrink-0 opacity-75" aria-hidden="true" />
+                <span className="truncate">{parsedTagList.join(', ')}</span>
+              </button>
+            )}
+
+            {/* Right-aligned Preview Plan button */}
+            <button
+              type="button"
+              disabled={Boolean(busy) || !hasSendableContent}
+              onClick={() => void submit('plan')}
+              className="ml-auto inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 text-xs text-fg-muted transition-colors hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <ListTree className="size-3 shrink-0" aria-hidden="true" />
+              <span>{busy === 'plan' ? 'Planning…' : 'Preview plan'}</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
   );
 }

@@ -1,4 +1,4 @@
-import { Check, ChevronDown, Gauge, PanelLeftOpen, RefreshCw, TrendingDown, TrendingUp, X } from 'lucide-react';
+import { Check, ChevronDown, Gauge, RefreshCw, TrendingDown, TrendingUp, X } from 'lucide-react';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { formatTokens, formatUsd } from '../lib/format';
@@ -1519,14 +1519,10 @@ export function UsageView({
   tab,
   onTab,
   sidebarCollapsed = false,
-  onToggleSidebar,
-  isDesktop = false,
 }: {
   tab: UsageTab;
   onTab: (tab: UsageTab) => void;
   sidebarCollapsed?: boolean;
-  onToggleSidebar?: () => void;
-  isDesktop?: boolean;
 }) {
   const { loadUsage, loadLimits, refreshLimits, refresh, usageRevision, limitsRevision, workers } = useFactory();
   const [window, setWindow] = useState<UsageWindow>('7d');
@@ -1590,28 +1586,17 @@ export function UsageView({
         : filterUsageByProviders(current.usage, hiddenProviders))
     : undefined;
 
-  const insetLeft = isDesktop && sidebarCollapsed;
-
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <header
         data-tauri-drag-region
         className={`flex h-[var(--topbar-height)] shrink-0 items-center justify-between gap-3 border-b border-line-subtle bg-canvas pr-3 ${
-          insetLeft ? 'pl-[var(--traffic-light-inset)]' : 'pl-3'
+          sidebarCollapsed
+            ? 'pl-[var(--workspace-titlebar-content-left)]'
+            : 'pl-[var(--workspace-titlebar-content-left)] md:pl-3'
         }`}
       >
-        <div className="flex min-w-0 items-center gap-1.5">
-          {sidebarCollapsed && onToggleSidebar && (
-            <button
-              type="button"
-              aria-label="Expand sidebar"
-              title="Expand sidebar"
-              onClick={onToggleSidebar}
-              className="grid size-7 shrink-0 place-items-center rounded-md text-fg-muted transition-colors hover:bg-hover hover:text-fg"
-            >
-              <PanelLeftOpen size={15} />
-            </button>
-          )}
+        <div className="flex min-w-0 items-center gap-2">
           <nav aria-label="Usage breadcrumb" className="flex min-w-0 flex-wrap items-center gap-1 text-sm">
             <h1 className="pr-0.5 font-semibold tracking-tight text-fg">Usage</h1>
             <span aria-hidden="true" className="select-none text-fg-faint">/</span>

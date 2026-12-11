@@ -16,7 +16,6 @@ import {
   ListFilter,
   Loader2,
   MessageSquare,
-  PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   Play,
@@ -656,8 +655,6 @@ export interface IssuesViewProps {
   onRunIssue: (draft: { repo: string; issue: number; blueprint: BlueprintKind; task: string }) => void;
   onSelectRun: (runId: string) => void;
   sidebarCollapsed?: boolean;
-  onToggleSidebar?: () => void;
-  isDesktop?: boolean;
 }
 
 type FilterSubmenu = 'state' | 'projects' | 'labels' | 'assignee' | 'author';
@@ -666,8 +663,6 @@ export function IssuesView({
   onRunIssue,
   onSelectRun,
   sidebarCollapsed = false,
-  onToggleSidebar,
-  isDesktop = false,
 }: IssuesViewProps) {
   const { loadIssues, loadIssueDetail, runs, status, usageRevision } = useFactory();
   const [state, setState] = useState<IssueListState>('open');
@@ -1035,7 +1030,6 @@ export function IssuesView({
 
   const activeIssue = panelOpen ? (detail ?? selected) : null;
   const activeLinkedRuns = activeIssue ? (runsByIssue.get(issueKey(activeIssue)) ?? []) : [];
-  const insetLeft = isDesktop && sidebarCollapsed;
   const everyRepoHidden = allRepos.length > 0 && allRepos.every((r) => hiddenRepos.has(r));
 
   const openSubmenu = (sub: FilterSubmenu) => {
@@ -1052,21 +1046,12 @@ export function IssuesView({
         <header
           data-tauri-drag-region
           className={`flex h-[var(--topbar-height)] shrink-0 items-center justify-between gap-2 border-b border-line-subtle bg-canvas pr-2 ${
-            insetLeft ? 'pl-[var(--traffic-light-inset)]' : 'pl-4'
+            sidebarCollapsed
+              ? 'pl-[var(--workspace-titlebar-content-left)]'
+              : 'pl-[var(--workspace-titlebar-content-left)] md:pl-4'
           }`}
         >
-          <div className="flex min-w-0 items-center gap-1.5">
-            {sidebarCollapsed && onToggleSidebar && (
-              <button
-                type="button"
-                aria-label="Expand sidebar"
-                title="Expand sidebar"
-                onClick={onToggleSidebar}
-                className="grid size-7 shrink-0 place-items-center rounded-md text-fg-muted transition-colors hover:bg-hover hover:text-fg"
-              >
-                <PanelLeftOpen size={15} />
-              </button>
-            )}
+          <div className="flex min-w-0 items-center gap-2">
             <nav aria-label="Issues breadcrumb" className="flex min-w-0 items-center text-sm">
               <h1 className="truncate font-semibold tracking-tight text-fg">Issues</h1>
             </nav>
