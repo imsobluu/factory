@@ -389,15 +389,25 @@ mod tests {
             assert_eq!(parsed, serde_json::json!({ "token": token }));
         }
 
+        async fn assert_closed_without_bytes(stream: &mut UnixStream, label: &str) {
+            let mut buf = Vec::new();
+            match stream.read_to_end(&mut buf).await {
+                Ok(_) => {}
+                // Linux reports ECONNRESET when the peer closes a Unix socket with unread bytes
+                // still queued in its receive buffer (e.g. after rejecting an oversized frame).
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+                Err(err) => panic!("unexpected read error on {label}: {err}"),
+            }
+            assert!(buf.is_empty(), "expected empty response on {label}");
+        }
+
         // 2. Wrong nonce closes connection without writing any bytes.
         {
             let mut stream = UnixStream::connect(&socket_path).await.unwrap();
             let req = format!("{}\n", serde_json::json!({ "nonce": "wrong-nonce-value" }));
             stream.write_all(req.as_bytes()).await.unwrap();
             stream.flush().await.unwrap();
-            let mut buf = Vec::new();
-            stream.read_to_end(&mut buf).await.unwrap();
-            assert!(buf.is_empty(), "expected empty response on wrong nonce");
+            assert_closed_without_bytes(&mut stream, "wrong nonce").await;
         }
 
         // 3. Malformed JSON closes connection without writing any bytes.
@@ -405,9 +415,7 @@ mod tests {
             let mut stream = UnixStream::connect(&socket_path).await.unwrap();
             stream.write_all(b"{not-json\n").await.unwrap();
             stream.flush().await.unwrap();
-            let mut buf = Vec::new();
-            stream.read_to_end(&mut buf).await.unwrap();
-            assert!(buf.is_empty(), "expected empty response on malformed JSON");
+            assert_closed_without_bytes(&mut stream, "malformed JSON").await;
         }
 
         // 4. Oversized line closes connection without writing any bytes.
@@ -415,9 +423,7 @@ mod tests {
             let mut stream = UnixStream::connect(&socket_path).await.unwrap();
             let huge = format!("{}\n", "a".repeat(MAX_REQUEST_LINE_BYTES + 64));
             let _ = stream.write_all(huge.as_bytes()).await;
-            let mut buf = Vec::new();
-            stream.read_to_end(&mut buf).await.unwrap();
-            assert!(buf.is_empty(), "expected empty response on oversized line");
+            assert_closed_without_bytes(&mut stream, "oversized line").await;
         }
 
         // 5. Drop cleans up socket and directory.
