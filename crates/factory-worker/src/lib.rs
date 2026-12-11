@@ -8,6 +8,7 @@ mod health;
 mod holdouts;
 mod issues;
 mod plan_limits;
+pub mod providers;
 pub mod remote;
 pub mod repro;
 mod resources;
