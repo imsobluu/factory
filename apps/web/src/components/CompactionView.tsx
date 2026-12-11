@@ -3,9 +3,11 @@ import { ArrowUpRight, FileCode2, GitBranch, ListFilter } from 'lucide-react';
 import { formatPercent, formatUsd } from '../lib/format';
 import { useFactory } from '../store/FactoryContext';
 import type { RecurringFindingView, RiskTier } from '../types/factory';
+import { WorkspacePageHeader } from './WorkspacePageHeader';
 
 export interface CompactionViewProps {
   initialRepo?: string;
+  sidebarCollapsed?: boolean;
   onEnqueueCompact: (draft: { repo?: string; blueprint: 'compact'; task: string; riskTier?: RiskTier }) => void;
 }
 
@@ -41,7 +43,7 @@ function groupFindings(rows: (RecurringFindingView & { category?: string })[], r
 const selectClass =
   'h-8 rounded-md border border-line-subtle bg-input px-2.5 text-xs text-fg transition-colors hover:border-line focus:border-line-strong';
 
-export function CompactionView({ initialRepo, onEnqueueCompact }: CompactionViewProps) {
+export function CompactionView({ initialRepo, sidebarCollapsed = false, onEnqueueCompact }: CompactionViewProps) {
   const { compactStats, compactFilters, setCompactFilters, status, runs, findings } = useFactory();
   const lastInitialRepo = useRef<string | undefined>(undefined);
   useEffect(() => {
@@ -75,13 +77,16 @@ export function CompactionView({ initialRepo, onEnqueueCompact }: CompactionView
   const rates = Object.entries(stats?.reviewer_block_rates ?? {});
 
   return (
-    <div className="mx-auto w-full max-w-5xl space-y-6 px-6 py-7 text-fg">
-      <header className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-fg">Compaction</h1>
-          <p className="mt-0.5 text-xs text-fg-muted">Turn recurring review findings into deterministic repository checks.</p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
+    <div className="flex h-full min-h-0 flex-col bg-canvas text-fg">
+      <WorkspacePageHeader
+        title="Compaction"
+        subtitle="Turn recurring review findings into deterministic repository checks."
+        sidebarCollapsed={sidebarCollapsed}
+      />
+
+      <div className="sidebar-scroll-fade min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto w-full max-w-5xl space-y-6 px-6 py-5">
+          <div className="flex flex-wrap items-center justify-end gap-2">
           <label className="inline-flex items-center gap-1.5 text-xs text-fg-muted">
             <span className="sr-only">Repository</span>
             <select
@@ -118,7 +123,6 @@ export function CompactionView({ initialRepo, onEnqueueCompact }: CompactionView
             })}
           </div>
         </div>
-      </header>
 
       <dl className="grid grid-cols-2 divide-y divide-line-subtle overflow-hidden rounded-xl border border-line-subtle bg-surface sm:grid-cols-4 sm:divide-x sm:divide-y-0">
         {metrics.map(([label, value]) => (
@@ -212,6 +216,8 @@ export function CompactionView({ initialRepo, onEnqueueCompact }: CompactionView
           </dl>
         </section>
       )}
+        </div>
+      </div>
     </div>
   );
 }

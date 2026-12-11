@@ -29,9 +29,9 @@ type InspectorDetail = RunDetail &
   };
 
 const tabs = ['Diff & Files', 'Evidence', 'Metadata'] as const;
-const sectionCard = 'rounded-lg border border-line-subtle bg-surface p-3';
+const sectionCard = 'rounded-lg border border-sidebar-border/80 bg-canvas/55 p-3';
 const iconButton =
-  'grid size-7 place-items-center rounded-md text-fg-muted transition-colors hover:bg-hover hover:text-fg';
+  'grid size-7 cursor-pointer place-items-center rounded-md text-fg-muted transition-colors hover:bg-hover hover:text-fg';
 const parityTone = { pass: 'text-pass', fail: 'text-block', pending: 'text-fg-muted' };
 
 export function treeParity(
@@ -453,64 +453,69 @@ export function RunInspector({ open, onClose }: RunInspectorProps) {
     <ResizablePane
       pane="inspector"
       label="Run inspector"
-      className="flex min-h-0 max-w-full shrink-0 flex-col bg-sidebar text-fg"
+      className="flex min-h-0 max-w-full shrink-0 flex-col bg-canvas py-2 pr-2.5 pl-1 text-fg"
     >
-      <div className="flex h-11 shrink-0 items-center justify-between gap-2 px-3">
-        <h2 className="flex items-center gap-2 text-[13px] font-medium text-fg">
-          <GitCompare size={14} className="text-fg-muted" aria-hidden />
-          Inspector
-        </h2>
-        <button type="button" onClick={onClose} aria-label="Close inspector" title="Close inspector" className={iconButton}>
-          <X size={15} aria-hidden />
-        </button>
-      </div>
-      <div className="shrink-0 border-b border-line-subtle px-3 pb-2.5">
-        <div
-          role="group"
-          aria-label="Inspector sections"
-          className="grid grid-cols-3 gap-0.5 rounded-lg border border-line-subtle bg-canvas p-0.5"
-        >
-          {tabs.map((value) => {
-            const active = tab === value;
-            return (
-              <button
-                type="button"
-                key={value}
-                aria-pressed={active}
-                onClick={() => setTab(value)}
-                className={`rounded-md px-2 py-1 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
-                  active ? 'bg-active text-fg' : 'text-fg-muted hover:text-fg-secondary'
-                }`}
-              >
-                {value}
-              </button>
-            );
-          })}
+      <div
+        data-thread-details-card=""
+        className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-sidebar-border bg-elevated/65 shadow-xs"
+      >
+        <div className="flex h-10 shrink-0 items-center justify-between gap-2 px-3">
+          <h2 className="flex items-center gap-2 text-xs font-semibold tracking-tight text-fg">
+            <GitCompare size={13} className="text-fg-muted" aria-hidden />
+            Run Details
+          </h2>
+          <button type="button" onClick={onClose} aria-label="Close inspector" title="Close inspector" className={iconButton}>
+            <X size={14} aria-hidden />
+          </button>
         </div>
-      </div>
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
-        {!selectedRun ? (
-          <p className="text-sm text-fg-muted">Select a run to inspect its proof.</p>
-        ) : (
-          <>
-            {tab === 'Diff & Files' && <DiffFiles run={selectedRun} detail={detail} proof={proof} />}
-            {tab === 'Evidence' &&
-              (evidenceItems.size ? (
-                <ul className="space-y-2.5">
-                  {[...evidenceItems.values()].map((item) => (
-                    <Artifact
-                      key={JSON.stringify([selectedRun.run_id, item.filename, item.sha256, item.media_type, item.mime_type])}
-                      runId={selectedRun.run_id}
-                      item={item}
-                    />
-                  ))}
-                </ul>
-              ) : (
-                <p className="text-sm text-fg-muted">No evidence attached.</p>
-              ))}
-            {tab === 'Metadata' && <Metadata run={selectedRun} detail={detail} proof={proof} />}
-          </>
-        )}
+        <div className="shrink-0 px-3 pb-2.5">
+          <div
+            role="group"
+            aria-label="Inspector sections"
+            className="grid grid-cols-3 gap-0.5 rounded-lg border border-sidebar-border/80 bg-canvas/70 p-0.5"
+          >
+            {tabs.map((value) => {
+              const active = tab === value;
+              return (
+                <button
+                  type="button"
+                  key={value}
+                  aria-pressed={active}
+                  onClick={() => setTab(value)}
+                  className={`cursor-pointer rounded-md px-2 py-1 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
+                    active ? 'bg-active text-fg shadow-xs' : 'text-fg-muted hover:text-fg-secondary'
+                  }`}
+                >
+                  {value}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <div className="sidebar-scroll-fade min-h-0 flex-1 space-y-3 overflow-y-auto px-3 pb-3">
+          {!selectedRun ? (
+            <p className="py-4 text-center text-xs text-fg-muted">Select a run to inspect its proof.</p>
+          ) : (
+            <>
+              {tab === 'Diff & Files' && <DiffFiles run={selectedRun} detail={detail} proof={proof} />}
+              {tab === 'Evidence' &&
+                (evidenceItems.size ? (
+                  <ul className="space-y-2.5">
+                    {[...evidenceItems.values()].map((item) => (
+                      <Artifact
+                        key={JSON.stringify([selectedRun.run_id, item.filename, item.sha256, item.media_type, item.mime_type])}
+                        runId={selectedRun.run_id}
+                        item={item}
+                      />
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="py-4 text-center text-xs text-fg-muted">No evidence attached.</p>
+                ))}
+              {tab === 'Metadata' && <Metadata run={selectedRun} detail={detail} proof={proof} />}
+            </>
+          )}
+        </div>
       </div>
     </ResizablePane>
   );

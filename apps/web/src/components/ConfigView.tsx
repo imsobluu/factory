@@ -3,6 +3,7 @@ import { ApiError } from '../api/client';
 import { configDiff, setConfigField, structuredConfig } from '../lib/configEditor';
 import { useFactory } from '../store/FactoryContext';
 import type { ConfigDiagnostic, ConfigValidation, EditableConfig } from '../types/factory';
+import { WorkspacePageHeader } from './WorkspacePageHeader';
 
 const secondaryBtn =
   'h-8 rounded-md border border-line-subtle px-3 text-xs font-medium text-fg-secondary transition-colors hover:border-line hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-45';
@@ -169,7 +170,7 @@ function Diagnostics({ errors }: { errors: ConfigDiagnostic[] }) {
   );
 }
 
-export function ConfigView({ active }: { active: boolean }) {
+export function ConfigView({ active, sidebarCollapsed = false }: { active: boolean; sidebarCollapsed?: boolean }) {
   const { configEditorClient: client, refresh } = useFactory();
   const [saved, setSaved] = useState<EditableConfig>();
   const [draft, setDraft] = useState('');
@@ -257,14 +258,13 @@ export function ConfigView({ active }: { active: boolean }) {
   }
 
   return (
-    <div hidden={!active}>
-      <section className="mx-auto max-w-5xl space-y-5 px-6 py-7">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h1 className="text-xl font-semibold tracking-tight text-fg">Coordinator Config</h1>
-            <p className="mt-0.5 font-mono text-xs text-fg-muted">factory.toml</p>
-          </div>
-          {client && (
+    <div hidden={!active} className={active ? 'flex h-full min-h-0 flex-col bg-canvas text-fg' : 'hidden'}>
+      <WorkspacePageHeader
+        title="Coordinator Config"
+        subtitle="factory.toml"
+        sidebarCollapsed={sidebarCollapsed}
+        actions={
+          client ? (
             <button
               type="button"
               className={secondaryBtn}
@@ -275,8 +275,11 @@ export function ConfigView({ active }: { active: boolean }) {
             >
               {operation === 'reload' ? 'Loading…' : 'Reload from disk'}
             </button>
-          )}
-        </div>
+          ) : undefined
+        }
+      />
+      <div className="sidebar-scroll-fade min-h-0 flex-1 overflow-y-auto">
+      <section className="mx-auto max-w-5xl space-y-5 px-6 py-5">
         {!client && (
           <p className="rounded-lg border border-line-subtle bg-surface px-4 py-3 text-sm text-fg-secondary">
             Exit demo mode to open the Coordinator configuration.
@@ -386,6 +389,7 @@ export function ConfigView({ active }: { active: boolean }) {
           </>
         )}
       </section>
+      </div>
     </div>
   );
 }

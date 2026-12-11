@@ -32,17 +32,17 @@ export interface RunThreadViewProps {
   onJumpToCompaction: (repo?: string) => void;
 }
 
-const surfaceRow = 'rounded-lg border border-line-subtle bg-surface';
+const surfaceRow = 'rounded-xl border border-sidebar-border bg-elevated/60';
 const pill =
-  'inline-flex items-center gap-1.5 rounded-md border border-line-subtle bg-input px-2 py-0.5 text-xs font-medium text-fg-secondary';
+  'inline-flex items-center gap-1.5 rounded-md border border-sidebar-border bg-input px-2 py-0.5 text-xs font-medium text-fg-secondary';
 const passTone = 'text-pass';
 const failTone = 'text-block';
 const muted = 'text-fg-muted';
 const filters = ['All', 'BLOCK', 'NIT'] as const;
 const tabTone = (active: boolean) =>
   active
-    ? 'border-fg text-fg'
-    : 'border-transparent text-fg-muted hover:text-fg';
+    ? 'bg-active text-fg shadow-xs'
+    : 'text-fg-muted hover:text-fg';
 
 const prefixes = {
   bugfix: [['hydrate', 'Hydrate'], ['repro', 'Repro'], ['build', 'Implement']],
@@ -132,7 +132,10 @@ function BlueprintStrip({ run, events, proof }: { run: RunSummary; events: Event
             : undefined;
 
   return (
-    <section aria-label="Blueprint stages" className="overflow-x-auto border-y border-line-subtle py-2.5">
+    <section
+      aria-label="Blueprint stages"
+      className="overflow-x-auto rounded-xl border border-sidebar-border bg-elevated/45 px-3 py-2.5"
+    >
       <ol className="flex w-max min-w-full items-center gap-2">
         {stages.map(([stage, label], index) => {
           const result = recorded[stage];
@@ -640,14 +643,18 @@ function SelectedThread({ run, onJumpToCompaction }: { run: RunSummary } & Pick<
       </header>
       <BlueprintStrip run={run} events={events} proof={proof} />
       <Verification run={run} detail={detail} proof={proof} />
-      <div role="group" aria-label="Run thread sections" className="flex gap-5 border-b border-line-subtle">
+      <div
+        role="group"
+        aria-label="Run thread sections"
+        className="inline-flex w-fit items-center gap-0.5 rounded-lg border border-sidebar-border bg-elevated/50 p-0.5"
+      >
         {(['Timeline', 'Review Findings'] as const).map((value) => (
           <button
             key={value}
             type="button"
             aria-pressed={tab === value}
             onClick={() => setTab(value)}
-            className={`border-b-2 px-0.5 pb-2.5 text-[13px] font-medium transition-colors ${tabTone(tab === value)}`}
+            className={`cursor-pointer rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${tabTone(tab === value)}`}
           >
             {value}
           </button>
@@ -675,7 +682,11 @@ function SelectedThread({ run, onJumpToCompaction }: { run: RunSummary } & Pick<
 export function RunThreadView({ onOpenNewRun, onJumpToCompaction }: RunThreadViewProps) {
   const { selectedRun, selectedRunError, selectedRunLoading } = useFactory();
   return (
-    <section aria-label="Run thread" className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-canvas text-fg">
+    <section
+      aria-label="Run thread"
+      data-slot="run-thread-view"
+      className="sidebar-scroll-fade min-h-0 min-w-0 flex-1 overflow-y-auto bg-canvas text-fg"
+    >
       {selectedRun ? (
         <SelectedThread key={selectedRun.run_id} run={selectedRun} onJumpToCompaction={onJumpToCompaction} />
       ) : (

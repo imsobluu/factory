@@ -2,14 +2,16 @@ import { Activity, CircleDollarSign, Gauge, Layers3, Monitor, Server, SquarePen,
 import { formatPercent, formatRelativeTime, formatUsd, workerRollout } from '../lib/format';
 import { useFactory } from '../store/FactoryContext';
 import type { Worker } from '../types/factory';
+import { WorkspacePageHeader } from './WorkspacePageHeader';
 
 export interface FleetViewProps {
   onOpenNewRun: () => void;
+  sidebarCollapsed?: boolean;
 }
 
 const dotClasses = { online: 'dot-pass', stale: 'dot-queued', offline: 'dot-muted' } as const;
 
-export function FleetView({ onOpenNewRun }: FleetViewProps) {
+export function FleetView({ onOpenNewRun, sidebarCollapsed = false }: FleetViewProps) {
   const { health, status, workers, globalStats, sseStatus } = useFactory();
   const targetVersion = status?.target_version;
   const metrics = [
@@ -42,21 +44,25 @@ export function FleetView({ onOpenNewRun }: FleetViewProps) {
   ];
 
   return (
-    <div className="mx-auto w-full max-w-5xl space-y-6 px-6 py-7 text-fg">
-      <header className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-fg">Fleet</h1>
-          <p className="mt-0.5 text-xs text-fg-muted">Coordinator health, worker capacity, and live rollout status.</p>
-        </div>
-        <button
-          type="button"
-          onClick={onOpenNewRun}
-          className="inline-flex h-8 items-center gap-1.5 rounded-md bg-accent px-3 text-xs font-semibold text-accent-fg transition-opacity hover:opacity-90"
-        >
-          <SquarePen size={13} />
-          New run
-        </button>
-      </header>
+    <div className="flex h-full min-h-0 flex-col bg-canvas text-fg">
+      <WorkspacePageHeader
+        title="Fleet"
+        subtitle="Coordinator health, worker capacity, and live rollout status."
+        sidebarCollapsed={sidebarCollapsed}
+        actions={
+          <button
+            type="button"
+            onClick={onOpenNewRun}
+            className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg bg-accent px-2.5 text-xs font-medium text-accent-fg transition-opacity hover:opacity-90"
+          >
+            <SquarePen size={12} />
+            New run
+          </button>
+        }
+      />
+
+      <div className="sidebar-scroll-fade min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto w-full max-w-5xl space-y-6 px-6 py-5">
 
       {/* Flat hairline 5-column KPI strip (T3 Code Totals style) */}
       <dl className="grid grid-cols-2 divide-y divide-line-subtle overflow-hidden rounded-xl border border-line-subtle bg-surface sm:grid-cols-3 lg:grid-cols-5 lg:divide-x lg:divide-y-0">
@@ -173,6 +179,8 @@ export function FleetView({ onOpenNewRun }: FleetViewProps) {
           ))}
         </div>
       </section>
+        </div>
+      </div>
     </div>
   );
 }
