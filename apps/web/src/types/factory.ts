@@ -548,3 +548,45 @@ export interface FindingsQuery extends StatsQuery {
   run_id?: string;
   limit?: number;
 }
+
+export type ProviderInstanceStatus = 'connected' | 'cooldown' | 'expired' | 'error' | 'disabled';
+
+export interface ProviderInstanceSummary {
+  id: string;
+  provider: AgentCli;
+  label: string;
+  auth_kind: 'oauth' | 'api_key';
+  account_fingerprint?: string | null;
+  display_identity?: string | null;
+  priority: number;
+  enabled: boolean;
+  status: ProviderInstanceStatus;
+  expires_at?: number | null;
+  cooldown_until?: number | null;
+  cooldown_remaining_sec?: number | null;
+  last_error?: string | null;
+  last_refreshed_at?: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ConnectApiKeyPayload {
+  provider: AgentCli;
+  label: string;
+  api_key: string;
+  base_url?: string;
+  priority?: number;
+  validate?: boolean;
+}
+
+export interface UpdateProviderPayload {
+  label?: string;
+  priority?: number;
+  enabled?: boolean;
+}
+
+export interface ProviderTestResponse {
+  ok: boolean;
+  message: string;
+  provider: ProviderInstanceSummary;
+}

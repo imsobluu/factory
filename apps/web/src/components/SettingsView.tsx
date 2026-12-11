@@ -9,6 +9,7 @@ import {
   KeyRound,
   Monitor,
   Moon,
+  Plug,
   RotateCw,
   Server,
   SlidersHorizontal,
@@ -20,9 +21,10 @@ import { DEFAULT_COORDINATOR_URL, getDesktopEnv, isMacPlatform, normalizeCoordin
 import type { DesktopEnv } from '../lib/desktop';
 import type { ThemePreference } from '../lib/theme';
 import { useFactory } from '../store/FactoryContext';
+import { ProvidersSettingsSection } from './settings/ProvidersSettingsSection';
 import { WorkspacePageHeader } from './WorkspacePageHeader';
 
-export type SettingsSectionId = 'general' | 'connection' | 'authentication' | 'about';
+export type SettingsSectionId = 'general' | 'providers' | 'connection' | 'authentication' | 'about';
 
 export interface SettingsViewProps {
   readonly isDesktop: boolean;
@@ -54,6 +56,7 @@ const SETTINGS_NAV: readonly {
   readonly icon: ComponentType<{ className?: string }>;
 }[] = [
   { id: 'general', label: 'General', description: 'Appearance & keyboard shortcuts', icon: SlidersHorizontal },
+  { id: 'providers', label: 'Providers', description: 'Connect provider accounts for all fleet workers', icon: Plug },
   { id: 'connection', label: 'Connection', description: 'Coordinator endpoint & build updates', icon: Server },
   { id: 'authentication', label: 'Authentication', description: 'Bearer token & Keychain storage', icon: KeyRound },
   { id: 'about', label: 'About', description: 'Runtime info & coordinator config', icon: Info },
@@ -333,6 +336,8 @@ export function SettingsView({
                 </SettingsCard>
               </>
             )}
+
+            {section === 'providers' && <ProvidersSettingsSection />}
 
             {section === 'connection' && (
               <>

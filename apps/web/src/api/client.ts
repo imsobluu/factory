@@ -1,8 +1,9 @@
 import type {
-  CancelResponse, ConfigCatalog, ConfigDiagnostic, ConfigValidation, EditableConfig, EnqueuePayload,
-  FindingsQuery, FindingsResponse, Health, IssueDetail, IssueListSort, IssueListState, IssuesResponse,
-  PlanResponse, ProofPacket, RunDetail, RunsQuery, RunSummary, Stats, StatsQuery, Status, Worker,
-  LimitsReport, UsageProvider, UsageReport, UsageWindow,
+  CancelResponse, ConfigCatalog, ConfigDiagnostic, ConfigValidation, ConnectApiKeyPayload,
+  EditableConfig, EnqueuePayload, FindingsQuery, FindingsResponse, Health, IssueDetail,
+  IssueListSort, IssueListState, IssuesResponse, LimitsReport, PlanResponse, ProofPacket,
+  ProviderInstanceSummary, ProviderTestResponse, RunDetail, RunsQuery, RunSummary, Stats,
+  StatsQuery, Status, UpdateProviderPayload, UsageProvider, UsageReport, UsageWindow, Worker,
 } from '../types/factory';
 
 const tokenKey = 'factory_server_token';
@@ -47,6 +48,11 @@ function query(path: string, values: object) {
 function runPath(id: string) {
   if (!id || id === '.' || id === '..') throw new TypeError('Invalid run ID');
   return `/runs/${encodeURIComponent(id)}`;
+}
+
+function providerPath(id: string) {
+  if (!id || id === '.' || id === '..') throw new TypeError('Invalid provider ID');
+  return `/providers/${encodeURIComponent(id)}`;
 }
 
 export function createFactoryClient({ baseUrl = '', token }: FactoryClientOptions = {}) {
@@ -146,6 +152,24 @@ export function createFactoryClient({ baseUrl = '', token }: FactoryClientOption
       json<IssueDetail>(`/issues/${encodeURIComponent(repo)}/${number}`, { signal }),
     findings: (filters: FindingsQuery = {}, signal?: AbortSignal) =>
       json<FindingsResponse>(query('/findings', filters), { signal }),
+    providers: (signal?: AbortSignal) =>
+      json<{ providers: ProviderInstanceSummary[] }>('/providers', { signal }),
+    connectProviderApiKey: (payload: ConnectApiKeyPayload, signal?: AbortSignal) =>
+      json<{ provider: ProviderInstanceSummary }>('/providers', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        signal,
+      }),
+    updateProvider: (id: string, payload: UpdateProviderPayload, signal?: AbortSignal) =>
+      json<{ provider: ProviderInstanceSummary }>(providerPath(id), {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+        signal,
+      }),
+    testProvider: (id: string, signal?: AbortSignal) =>
+      json<ProviderTestResponse>(`${providerPath(id)}/test`, { method: 'POST', signal }),
+    deleteProvider: (id: string, signal?: AbortSignal) =>
+      json<{ deleted: boolean }>(providerPath(id), { method: 'DELETE', signal }),
     events: (signal: AbortSignal) => request('/events/stream', { signal }, 'text/event-stream'),
   };
 }

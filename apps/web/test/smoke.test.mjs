@@ -1432,3 +1432,154 @@ test('Audit parity fixes keep shared repo pins, single Settings sidebar, flush d
   ));
   assert.match(usageHtml, /data-slot="workspace-page-header"/);
 });
+
+test('Settings Providers client API and SSR view render Codex, Claude, and Antigravity cards and account statuses', async (t) => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { ApiError, createFactoryClient } = await vite.ssrLoadModule('/src/api/client.ts');
+  const { FactoryProvider } = await vite.ssrLoadModule('/src/store/FactoryContext.tsx');
+  const { SettingsView } = await vite.ssrLoadModule('/src/components/SettingsView.tsx');
+  const {
+    ProvidersSettingsSection,
+    formatProviderStatus,
+  } = await vite.ssrLoadModule('/src/components/settings/ProvidersSettingsSection.tsx');
+
+  const sampleProvider = {
+    id: 'codex/prod-1',
+    provider: 'codex',
+    label: 'OpenAI Production',
+    auth_kind: 'api_key',
+    account_fingerprint: 'acct_0123456789abcdef',
+    display_identity: 'org-factory',
+    priority: 100,
+    enabled: true,
+    status: 'connected',
+    created_at: 1_796_700_000,
+    updated_at: 1_796_700_000,
+  };
+  const disabledProvider = { ...sampleProvider, enabled: false, status: 'disabled' };
+  const testResult = { ok: true, message: 'Valid OpenAI API key', provider: sampleProvider };
+
+  const responses = [
+    Response.json({ providers: [sampleProvider] }),
+    Response.json({ provider: sampleProvider }, { status: 201 }),
+    Response.json({ provider: disabledProvider }),
+    Response.json(testResult),
+    Response.json({ deleted: true }),
+    Response.json({ error: 'Invalid API key' }, { status: 400 }),
+  ];
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => responses.shift());
+  const controller = new AbortController();
+  const client = createFactoryClient({ baseUrl: 'http://127.0.0.1:8787', token: 'fixture-token' });
+
+  assert.deepEqual(await client.providers(controller.signal), { providers: [sampleProvider] });
+  const connectPayload = {
+    provider: 'codex',
+    label: 'OpenAI Production',
+    api_key: 'fixture-provider-secret',
+    base_url: 'https://api.openai.com/v1',
+    priority: 10,
+    validate: true,
+  };
+  assert.deepEqual(await client.connectProviderApiKey(connectPayload), { provider: sampleProvider });
+  assert.deepEqual(await client.updateProvider(sampleProvider.id, { enabled: false }), { provider: disabledProvider });
+  assert.deepEqual(await client.testProvider(sampleProvider.id), testResult);
+  assert.deepEqual(await client.deleteProvider(sampleProvider.id), { deleted: true });
+  await assert.rejects(client.connectProviderApiKey(connectPayload), (err) => (
+    err instanceof ApiError && err.status === 400 && err.message === 'Invalid API key'
+  ));
+  assert.throws(() => client.deleteProvider('..'), TypeError);
+
+  const calls = fetchMock.mock.calls.map((call) => call.arguments);
+  assert.deepEqual(
+    calls.slice(0, 5).map(([url, init]) => [new URL(url).pathname, init.method ?? 'GET']),
+    [
+      ['/api/v1/providers', 'GET'],
+      ['/api/v1/providers', 'POST'],
+      ['/api/v1/providers/codex%2Fprod-1', 'PATCH'],
+      ['/api/v1/providers/codex%2Fprod-1/test', 'POST'],
+      ['/api/v1/providers/codex%2Fprod-1', 'DELETE'],
+    ],
+  );
+  assert.deepEqual(JSON.parse(calls[1][1].body), connectPayload);
+  assert.deepEqual(JSON.parse(calls[2][1].body), { enabled: false });
+  assert.equal(calls[0][1].signal, controller.signal);
+  for (const [, init] of calls.slice(0, 5)) {
+    assert.equal(init.headers.get('authorization'), 'Bearer fixture-token');
+  }
+
+  assert.equal(formatProviderStatus('cooldown', 245).label, 'Cooldown 5m');
+  assert.equal(formatProviderStatus('connected').label, 'Connected');
+  assert.equal(formatProviderStatus('expired').label, 'Expired');
+  assert.equal(formatProviderStatus('error').label, 'Error');
+  assert.equal(formatProviderStatus('disabled').label, 'Disabled');
+
+  const noop = () => {};
+  const settingsProvidersHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(SettingsView, {
+      isDesktop: false,
+      coordinatorUrl: '',
+      onSaveCoordinatorUrl: async () => {},
+      theme: 'dark',
+      onChangeTheme: noop,
+      initialSection: 'providers',
+    }),
+  ));
+  assert.match(settingsProvidersHtml, /data-testid="settings-view"/);
+  assert.match(settingsProvidersHtml, /data-testid="settings-providers-section"/);
+  assert.match(settingsProvidersHtml, />General<[\s\S]*?>Providers<[\s\S]*?>Connection</);
+  assert.match(settingsProvidersHtml, /data-testid="provider-card-codex"[\s\S]*?Codex[\s\S]*?OpenAI/);
+  assert.match(settingsProvidersHtml, /data-testid="provider-card-claude"[\s\S]*?Claude[\s\S]*?Anthropic/);
+  assert.match(settingsProvidersHtml, /data-testid="provider-card-antigravity"[\s\S]*?Antigravity[\s\S]*?Google Gemini/);
+  assert.equal(settingsProvidersHtml.match(/Connect API Key/g)?.length, 3);
+  assert.match(settingsProvidersHtml, /ChatGPT \/ Claude \/ Google OAuth sign-in coming in Milestone 1B/);
+
+  const populatedHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    null,
+    createElement(ProvidersSettingsSection, {
+      initialProviders: [
+        sampleProvider,
+        {
+          id: 'claude-cooldown',
+          provider: 'claude',
+          label: 'Anthropic Backup',
+          auth_kind: 'oauth',
+          account_fingerprint: 'acct_claude_fp',
+          display_identity: null,
+          priority: 20,
+          enabled: true,
+          status: 'cooldown',
+          cooldown_remaining_sec: 180,
+          last_error: '429 rate limited',
+          created_at: 1_796_700_000,
+          updated_at: 1_796_700_000,
+        },
+        {
+          id: 'agy-disabled',
+          provider: 'antigravity',
+          label: 'Gemini Key',
+          auth_kind: 'api_key',
+          priority: 30,
+          enabled: false,
+          status: 'disabled',
+          created_at: 1_796_700_000,
+          updated_at: 1_796_700_000,
+        },
+      ],
+    }),
+  ));
+  assert.match(populatedHtml, /OpenAI Production/);
+  assert.match(populatedHtml, /org-factory/);
+  assert.match(populatedHtml, />API Key</);
+  assert.match(populatedHtml, />OAuth</);
+  assert.match(populatedHtml, /acct_claude_fp/);
+  assert.match(populatedHtml, /Cooldown 3m/);
+  assert.match(populatedHtml, /429 rate limited/);
+  assert.match(populatedHtml, />Test</);
+  assert.match(populatedHtml, />Disable</);
+  assert.match(populatedHtml, />Enable</);
+  assert.match(populatedHtml, />Remove</);
+});
