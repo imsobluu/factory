@@ -85,7 +85,8 @@ impl SqliteStore {
                 last_heartbeat_at=excluded.last_heartbeat_at, build_id=excluded.build_id,
                 claim_tags_json=NULL, accepts_pull=excluded.accepts_pull,
                 accounts_json=NULL, accounts_sampled_at=NULL,
-                plan_limits_json=NULL, plan_limits_sampled_at=NULL",
+                plan_limits_json=NULL, plan_limits_sampled_at=NULL,
+                model_catalog_json=NULL, model_catalog_sampled_at=NULL",
             params![
                 w.worker_id,
                 w.label,
@@ -146,9 +147,13 @@ impl StateStore for SqliteStore {
     }
     fn cancel_run(&self, id: Uuid) -> Result<bool> {
         self.write(|db| {
-            let changed = db.execute("UPDATE runs
-                SET status='interrupted', phase='failed', assigned_worker_id=NULL, updated_at=unixepoch()
-                WHERE run_id=? AND status IN ('queued','running')", [id.to_string()])?;
+            let changed = db.execute(
+                "UPDATE runs
+                SET status='interrupted', phase='failed', assigned_worker_id=NULL,
+                    retry_after=NULL, updated_at=unixepoch()
+                WHERE run_id=? AND status IN ('queued','running')",
+                [id.to_string()],
+            )?;
             if changed > 0 {
                 forget_lease(db, id)?;
                 event(db, id, RunPhase::Failed, "cancelled")?;
@@ -410,7 +415,7 @@ impl StateStore for SqliteStore {
                 }
                 db.execute(
                     "UPDATE runs SET status='queued', phase='queued', verified_tree_sha=NULL,
-                    proof_packet_json=NULL WHERE run_id=?",
+                    proof_packet_json=NULL, retry_after=NULL WHERE run_id=?",
                     [id.to_string()],
                 )?;
             } else {
@@ -740,7 +745,8 @@ fn complete(
     };
     db.execute(
         "UPDATE runs
-            SET status=?, phase=?, verified_tree_sha=?, proof_packet_json=?, updated_at=unixepoch()
+            SET status=?, phase=?, verified_tree_sha=?, proof_packet_json=?,
+                retry_after=NULL, updated_at=unixepoch()
             WHERE run_id=?",
         params![
             name(status)?,

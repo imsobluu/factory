@@ -4,7 +4,8 @@ CREATE TABLE IF NOT EXISTS workers (
     max_concurrency INTEGER NOT NULL CHECK(max_concurrency > 0),
     active_run_id TEXT REFERENCES runs(run_id), last_heartbeat_at INTEGER NOT NULL,
     build_id TEXT, resources_json TEXT, accounts_json TEXT, accounts_sampled_at INTEGER,
-    plan_limits_json TEXT, plan_limits_sampled_at INTEGER, claim_tags_json TEXT,
+    plan_limits_json TEXT, plan_limits_sampled_at INTEGER,
+    model_catalog_json TEXT, model_catalog_sampled_at INTEGER, claim_tags_json TEXT,
     accepts_pull INTEGER NOT NULL DEFAULT 1 CHECK(accepts_pull IN (0, 1))
 ) STRICT;
 CREATE TABLE IF NOT EXISTS runs (
@@ -18,7 +19,7 @@ CREATE TABLE IF NOT EXISTS runs (
     created_at INTEGER NOT NULL DEFAULT(unixepoch()), updated_at INTEGER NOT NULL DEFAULT(unixepoch()),
     verified_tree_sha TEXT, proof_packet_json TEXT,
     total_cost_usd REAL NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
-    cached_input_tokens INTEGER NOT NULL DEFAULT 0
+    cached_input_tokens INTEGER NOT NULL DEFAULT 0, retry_after INTEGER
 ) STRICT;
 CREATE INDEX IF NOT EXISTS runs_queue ON runs(status, created_at);
 CREATE INDEX IF NOT EXISTS runs_repo ON runs(repo, created_at DESC);

@@ -49,6 +49,8 @@ impl SqliteStore {
                     ("workers", "accounts_sampled_at", "INTEGER"),
                     ("workers", "plan_limits_json", "TEXT"),
                     ("workers", "plan_limits_sampled_at", "INTEGER"),
+                    ("workers", "model_catalog_json", "TEXT"),
+                    ("workers", "model_catalog_sampled_at", "INTEGER"),
                     ("workers", "claim_tags_json", "TEXT"),
                     (
                         "workers",
@@ -56,6 +58,7 @@ impl SqliteStore {
                         "INTEGER NOT NULL DEFAULT 1 CHECK(accepts_pull IN (0, 1))",
                     ),
                     ("runs", "cached_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                    ("runs", "retry_after", "INTEGER"),
                     (
                         "turns",
                         "cached_input_tokens",
@@ -285,7 +288,7 @@ pub(crate) const RUN_COLUMNS: &str =
     "run_id, repo, task, blueprint, risk_tier, builder, required_tags_json, worktree_key,
     max_attempts, options_json, issue_json, status, phase, attempts, repairs,
     assigned_worker_id, created_at, updated_at, verified_tree_sha, proof_packet_json,
-    total_cost_usd, input_tokens, output_tokens, cached_input_tokens";
+    total_cost_usd, input_tokens, output_tokens, cached_input_tokens, retry_after";
 pub(crate) fn read_run(r: &Row) -> rusqlite::Result<RunRecord> {
     Ok(RunRecord {
         request: NewRun {
@@ -311,6 +314,7 @@ pub(crate) fn read_run(r: &Row) -> rusqlite::Result<RunRecord> {
         verified_tree_sha: r.get(18)?,
         proof_packet: optional_json(r, 19)?,
         usage: usage(r, 20)?,
+        retry_after: r.get(24)?,
     })
 }
 pub(crate) fn usage(r: &Row, i: usize) -> rusqlite::Result<UsageMetrics> {

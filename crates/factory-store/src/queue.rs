@@ -26,6 +26,88 @@ impl crate::SqliteStore {
             )
         })
     }
+
+    pub fn defer_run_for_quota(
+        &self,
+        run_id: Uuid,
+        lease: &Lease,
+        retry_after: i64,
+        reason: &str,
+    ) -> Result<i64> {
+        if lease.run_id != run_id {
+            return Err(StoreError::Invalid("lease does not match run"));
+        }
+        let sanitized_reason = sanitize_quota_reason(reason);
+        self.write(|db| {
+            require_lease(db, lease)?;
+            let now: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+            let clamped = retry_after.clamp(now.saturating_add(1), now.saturating_add(86_400));
+            forget_lease(db, run_id)?;
+            db.execute(
+                "UPDATE runs
+                SET status='queued', phase='queued', assigned_worker_id=NULL,
+                    attempts=MAX(0, attempts - 1), retry_after=?1, updated_at=unixepoch()
+                WHERE run_id=?2",
+                params![clamped, run_id.to_string()],
+            )?;
+            let message = format!(
+                "[quota] waiting for provider quota reset (retry_after={clamped}): {sanitized_reason}"
+            );
+            event(db, run_id, RunPhase::Queued, &message)?;
+            Ok(clamped)
+        })
+    }
+
+    pub fn wake_quota_deferred_runs(&self) -> Result<u64> {
+        self.write(|db| {
+            let ready: Vec<Uuid> = list(
+                db,
+                "SELECT run_id
+                FROM runs
+                WHERE status='queued' AND retry_after IS NOT NULL AND retry_after <= unixepoch()
+                ORDER BY retry_after ASC, created_at ASC, rowid ASC",
+                [],
+                |r| named(r, 0),
+            )?;
+            for run_id in &ready {
+                db.execute(
+                    "UPDATE runs SET retry_after=NULL, updated_at=unixepoch() WHERE run_id=?",
+                    [run_id.to_string()],
+                )?;
+                event(
+                    db,
+                    *run_id,
+                    RunPhase::Queued,
+                    "[quota] quota reset reached; re-queued for execution",
+                )?;
+            }
+            Ok(ready.len() as u64)
+        })
+    }
+}
+
+fn sanitize_quota_reason(reason: &str) -> String {
+    let cleaned = reason
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return "provider quota exhausted".to_owned();
+    }
+    const MAX_LEN: usize = 240;
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        if out.len() + ch.len_utf8() > MAX_LEN {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 pub(crate) fn refresh_worker(db: &Connection, worker_id: &str) -> Result<()> {
@@ -88,7 +170,7 @@ pub(crate) fn abandon(db: &Connection, id: Uuid, message: &str) -> Result<()> {
     };
     db.execute(
         "UPDATE runs
-            SET status=?, phase=?, assigned_worker_id=NULL, updated_at=unixepoch()
+            SET status=?, phase=?, assigned_worker_id=NULL, retry_after=NULL, updated_at=unixepoch()
             WHERE run_id=?",
         params![name(status)?, name(phase)?, id.to_string()],
     )?;
@@ -333,7 +415,7 @@ pub(crate) fn claim(
     )?;
     db.execute(
         "UPDATE runs
-        SET status='running', attempts=attempts+1, assigned_worker_id=?, updated_at=unixepoch()
+        SET status='running', attempts=attempts+1, assigned_worker_id=?, retry_after=NULL, updated_at=unixepoch()
         WHERE run_id=?",
         params![worker_id, id.to_string()],
     )?;
@@ -368,6 +450,7 @@ fn select_run(
         "SELECT run_id, worktree_key, required_tags_json, updated_at>unixepoch()-?3
         FROM runs
         WHERE status='queued' AND (?1 IS NULL OR run_id=?1)
+        AND (retry_after IS NULL OR retry_after <= unixepoch())
         AND NOT EXISTS (SELECT 1 FROM leases WHERE leases.worktree_key=runs.worktree_key)
         AND NOT EXISTS (SELECT value FROM json_each(required_tags_json)
             EXCEPT SELECT value FROM json_each(?2))

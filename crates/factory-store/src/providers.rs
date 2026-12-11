@@ -1,7 +1,11 @@
 //! Metadata storage for Coordinator-managed provider instances (zero secrets in SQLite).
 use crate::{Result, SqliteStore, StoreError, db::*};
-use factory_core::{AccountKind, AgentCli, ProviderInstanceRecord, valid_provider_instance_id};
+use factory_core::{
+    AccountKind, AgentCli, ProviderInstanceRecord, ProviderModelCatalog, ProviderModelInfo,
+    valid_provider_instance_id,
+};
 use rusqlite::{OptionalExtension, Row, params};
+use std::collections::{BTreeMap, HashMap};
 
 const PROVIDER_INSTANCE_COLUMNS: &str = "id, provider, label, auth_kind, account_fingerprint,
     display_identity, priority, enabled, expires_at, cooldown_until, last_error,
@@ -222,5 +226,152 @@ impl SqliteStore {
             params![run_id, worker_id],
             |r| r.get(0),
         )?)
+    }
+
+    pub fn record_worker_model_catalog(
+        &self,
+        worker_id: &str,
+        catalogs: &[ProviderModelCatalog],
+    ) -> Result<()> {
+        if catalogs.is_empty()
+            || catalogs.len() > 8
+            || !catalogs.iter().all(ProviderModelCatalog::is_valid)
+        {
+            return Ok(());
+        }
+        let encoded = serde_json::to_string(catalogs)?;
+        if self.connection()?.execute(
+            "UPDATE workers
+            SET model_catalog_json=?1, model_catalog_sampled_at=unixepoch()
+            WHERE worker_id=?2",
+            params![encoded, worker_id],
+        )? == 0
+        {
+            return Err(StoreError::UnknownWorker);
+        }
+        Ok(())
+    }
+
+    pub fn aggregated_provider_models(
+        &self,
+        stale_after_sec: i64,
+    ) -> Result<Vec<ProviderModelCatalog>> {
+        if stale_after_sec <= 0 {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<Vec<ProviderModelCatalog>> = list(
+            &*self.connection()?,
+            "SELECT model_catalog_json
+            FROM workers
+            WHERE model_catalog_json IS NOT NULL
+              AND model_catalog_sampled_at IS NOT NULL
+              AND unixepoch() - model_catalog_sampled_at < ?1
+            ORDER BY model_catalog_sampled_at DESC, worker_id ASC",
+            [stale_after_sec],
+            |r| json(r, 0),
+        )?;
+        let mut by_provider: BTreeMap<AgentCli, ProviderAggregate> = BTreeMap::new();
+        for catalogs in rows {
+            for catalog in catalogs {
+                if !catalog.is_valid() {
+                    continue;
+                }
+                let agg =
+                    by_provider
+                        .entry(catalog.provider)
+                        .or_insert_with(|| ProviderAggregate {
+                            updated_at: catalog.updated_at,
+                            models: Vec::new(),
+                            index_by_id: HashMap::new(),
+                        });
+                agg.updated_at = agg.updated_at.max(catalog.updated_at);
+                for model in catalog.models {
+                    agg.merge_model(model, catalog.updated_at);
+                }
+            }
+        }
+        Ok(by_provider
+            .into_iter()
+            .map(|(provider, agg)| ProviderModelCatalog {
+                provider,
+                models: agg.models.into_iter().map(|m| m.info).collect(),
+                updated_at: agg.updated_at,
+            })
+            .collect())
+    }
+}
+
+struct ProviderAggregate {
+    updated_at: i64,
+    models: Vec<MergedModel>,
+    index_by_id: HashMap<String, usize>,
+}
+
+struct MergedModel {
+    info: ProviderModelInfo,
+    display_name_updated_at: Option<i64>,
+    default_effort_updated_at: Option<i64>,
+}
+
+impl ProviderAggregate {
+    fn merge_model(&mut self, incoming: ProviderModelInfo, sample_updated_at: i64) {
+        if let Some(&idx) = self.index_by_id.get(&incoming.id) {
+            if let Some(entry) = self.models.get_mut(idx) {
+                if has_non_empty(&incoming.display_name)
+                    && entry
+                        .display_name_updated_at
+                        .is_none_or(|prev| sample_updated_at > prev)
+                {
+                    entry.info.display_name = incoming.display_name;
+                    entry.display_name_updated_at = Some(sample_updated_at);
+                }
+                merge_efforts(
+                    &mut entry.info.supported_efforts,
+                    incoming.supported_efforts,
+                );
+                entry.info.is_default |= incoming.is_default;
+                if has_non_empty(&incoming.default_effort)
+                    && entry
+                        .default_effort_updated_at
+                        .is_none_or(|prev| sample_updated_at > prev)
+                {
+                    entry.info.default_effort = incoming.default_effort;
+                    entry.default_effort_updated_at = Some(sample_updated_at);
+                }
+            }
+        } else {
+            let mut supported_efforts = Vec::new();
+            merge_efforts(&mut supported_efforts, incoming.supported_efforts);
+            let display_name_updated_at =
+                has_non_empty(&incoming.display_name).then_some(sample_updated_at);
+            let default_effort_updated_at =
+                has_non_empty(&incoming.default_effort).then_some(sample_updated_at);
+            let id = incoming.id.clone();
+            let idx = self.models.len();
+            self.models.push(MergedModel {
+                info: ProviderModelInfo {
+                    id: incoming.id,
+                    display_name: incoming.display_name,
+                    is_default: incoming.is_default,
+                    supported_efforts,
+                    default_effort: incoming.default_effort,
+                },
+                display_name_updated_at,
+                default_effort_updated_at,
+            });
+            self.index_by_id.insert(id, idx);
+        }
+    }
+}
+
+fn has_non_empty(value: &Option<String>) -> bool {
+    value.as_deref().is_some_and(|s| !s.trim().is_empty())
+}
+
+fn merge_efforts(target: &mut Vec<String>, incoming: Vec<String>) {
+    for effort in incoming {
+        if !target.iter().any(|existing| existing == &effort) {
+            target.push(effort);
+        }
     }
 }

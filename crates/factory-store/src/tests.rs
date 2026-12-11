@@ -1682,3 +1682,394 @@ fn has_active_lease_for_run_checks_worker_and_expiration() {
     f.expire(&lease);
     assert!(!f.store.has_active_lease_for_run(&run_id, "w").unwrap());
 }
+
+#[test]
+fn worker_model_catalog_merges_dedupes_sorts_and_ignores_stale() {
+    let f = Fixture::new();
+    f.store.register_worker(&worker("w1", 2)).unwrap();
+    f.store.register_worker(&worker("w2", 2)).unwrap();
+    f.store.register_worker(&worker("w-stale", 2)).unwrap();
+
+    // Empty and invalid catalogs are ignored cleanly.
+    f.store.record_worker_model_catalog("w1", &[]).unwrap();
+    let invalid = ProviderModelCatalog {
+        provider: AgentCli::Codex,
+        models: vec![ProviderModelInfo {
+            id: "bad\nid".into(),
+            display_name: None,
+            is_default: false,
+            supported_efforts: vec![],
+            default_effort: None,
+        }],
+        updated_at: 100,
+    };
+    f.store
+        .record_worker_model_catalog("w1", &[invalid])
+        .unwrap();
+    assert!(f.store.aggregated_provider_models(300).unwrap().is_empty());
+
+    // Unknown worker returns UnknownWorker for valid non-empty catalogs.
+    let single = ProviderModelCatalog {
+        provider: AgentCli::Claude,
+        models: vec![ProviderModelInfo {
+            id: "claude-opus-4-6".into(),
+            display_name: Some("Claude Opus 4.6".into()),
+            is_default: true,
+            supported_efforts: vec!["low".into(), "high".into()],
+            default_effort: Some("high".into()),
+        }],
+        updated_at: 100,
+    };
+    assert!(matches!(
+        f.store.record_worker_model_catalog("ghost", &[single]),
+        Err(StoreError::UnknownWorker)
+    ));
+
+    // Worker 1 reports Antigravity + older Codex sample.
+    f.store
+        .record_worker_model_catalog(
+            "w1",
+            &[
+                ProviderModelCatalog {
+                    provider: AgentCli::Antigravity,
+                    models: vec![ProviderModelInfo {
+                        id: "gemini-3-pro".into(),
+                        display_name: Some("Gemini 3 Pro".into()),
+                        is_default: true,
+                        supported_efforts: vec!["low".into(), "high".into()],
+                        default_effort: Some("high".into()),
+                    }],
+                    updated_at: 120,
+                },
+                ProviderModelCatalog {
+                    provider: AgentCli::Codex,
+                    models: vec![
+                        ProviderModelInfo {
+                            id: "gpt-5.4".into(),
+                            display_name: Some("GPT-5.4".into()),
+                            is_default: false,
+                            supported_efforts: vec!["low".into(), "medium".into(), "low".into()],
+                            default_effort: Some("medium".into()),
+                        },
+                        ProviderModelInfo {
+                            id: "gpt-5.3-codex".into(),
+                            display_name: Some("GPT-5.3 Codex".into()),
+                            is_default: false,
+                            supported_efforts: vec!["medium".into()],
+                            default_effort: Some("medium".into()),
+                        },
+                    ],
+                    updated_at: 100,
+                },
+            ],
+        )
+        .unwrap();
+
+    // Worker 2 reports newer Codex sample (missing display_name, sets is_default + newer default_effort) + Claude.
+    f.store
+        .record_worker_model_catalog(
+            "w2",
+            &[
+                ProviderModelCatalog {
+                    provider: AgentCli::Claude,
+                    models: vec![ProviderModelInfo {
+                        id: "claude-sonnet-4-6".into(),
+                        display_name: Some("Claude Sonnet 4.6".into()),
+                        is_default: true,
+                        supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                        default_effort: Some("medium".into()),
+                    }],
+                    updated_at: 250,
+                },
+                ProviderModelCatalog {
+                    provider: AgentCli::Codex,
+                    models: vec![
+                        ProviderModelInfo {
+                            id: "gpt-5.4".into(),
+                            display_name: None,
+                            is_default: true,
+                            supported_efforts: vec!["medium".into(), "high".into(), "xhigh".into()],
+                            default_effort: Some("high".into()),
+                        },
+                        ProviderModelInfo {
+                            id: "GPT-5.4".into(),
+                            display_name: Some("Case Distinct".into()),
+                            is_default: false,
+                            supported_efforts: vec![],
+                            default_effort: None,
+                        },
+                    ],
+                    updated_at: 200,
+                },
+            ],
+        )
+        .unwrap();
+
+    // Stale worker catalog must be ignored.
+    f.store
+        .record_worker_model_catalog(
+            "w-stale",
+            &[ProviderModelCatalog {
+                provider: AgentCli::Codex,
+                models: vec![ProviderModelInfo {
+                    id: "stale-only-model".into(),
+                    display_name: None,
+                    is_default: false,
+                    supported_efforts: vec![],
+                    default_effort: None,
+                }],
+                updated_at: 999,
+            }],
+        )
+        .unwrap();
+    f.store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE workers SET model_catalog_sampled_at = unixepoch() - 600 WHERE worker_id = 'w-stale'",
+            [],
+        )
+        .unwrap();
+
+    // >8 catalogs rejected cleanly without overwriting w1's existing catalog.
+    let too_many: Vec<ProviderModelCatalog> = (0..9)
+        .map(|i| ProviderModelCatalog {
+            provider: AgentCli::Codex,
+            models: vec![ProviderModelInfo {
+                id: format!("m-{i}"),
+                display_name: None,
+                is_default: false,
+                supported_efforts: vec![],
+                default_effort: None,
+            }],
+            updated_at: 500,
+        })
+        .collect();
+    f.store
+        .record_worker_model_catalog("w1", &too_many)
+        .unwrap();
+
+    let catalogs = f.store.aggregated_provider_models(300).unwrap();
+    let providers: Vec<AgentCli> = catalogs.iter().map(|c| c.provider).collect();
+    assert_eq!(
+        providers,
+        vec![AgentCli::Codex, AgentCli::Claude, AgentCli::Antigravity]
+    );
+
+    let codex = &catalogs[0];
+    assert_eq!(codex.updated_at, 200);
+    assert!(codex.models.iter().all(|m| m.id != "stale-only-model"));
+    let gpt54 = codex.models.iter().find(|m| m.id == "gpt-5.4").unwrap();
+    assert_eq!(gpt54.display_name.as_deref(), Some("GPT-5.4"));
+    assert!(gpt54.is_default);
+    assert_eq!(gpt54.default_effort.as_deref(), Some("high"));
+    assert_eq!(gpt54.supported_efforts.len(), 4);
+    for effort in ["low", "medium", "high", "xhigh"] {
+        assert!(gpt54.supported_efforts.iter().any(|e| e == effort));
+    }
+    // Case-sensitive exact ID check.
+    assert!(codex.models.iter().any(|m| m.id == "GPT-5.4"));
+    assert!(codex.models.iter().any(|m| m.id == "gpt-5.3-codex"));
+
+    // Re-registering clears cached model catalog telemetry.
+    f.store.register_worker(&worker("w1", 2)).unwrap();
+    let after_reregister = f.store.aggregated_provider_models(300).unwrap();
+    let providers_after: Vec<AgentCli> = after_reregister.iter().map(|c| c.provider).collect();
+    assert_eq!(providers_after, vec![AgentCli::Codex, AgentCli::Claude]);
+}
+
+#[test]
+fn quota_defer_blocks_claim_and_auto_wakes_without_burning_attempt() {
+    let f = Fixture::new();
+    let mut run = new_run("factory");
+    run.required_tags = vec!["rust".into()];
+    f.store.enqueue(&run).unwrap();
+    f.store.register_worker(&worker("w", 2)).unwrap();
+
+    let claimed = f
+        .store
+        .claim_next_run("w", &["rust".into()], 90)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.run.attempts, 1);
+    assert_eq!(claimed.run.retry_after, None);
+
+    // Mismatched run_id returns Invalid.
+    assert!(matches!(
+        f.store
+            .defer_run_for_quota(Uuid::new_v4(), &claimed.lease, i64::MAX, "429"),
+        Err(StoreError::Invalid(_))
+    ));
+
+    // Wrong lease token fails closed with LostLease.
+    let mut bad_lease = claimed.lease.clone();
+    bad_lease.token = Uuid::new_v4();
+    assert!(matches!(
+        f.store
+            .defer_run_for_quota(run.run_id, &bad_lease, i64::MAX, "429"),
+        Err(StoreError::LostLease)
+    ));
+
+    // Valid lease defers run, clamps retry_after to <= now + 86_400, releases lease, decrements attempts.
+    let now: i64 = f
+        .store
+        .connection()
+        .unwrap()
+        .query_row("SELECT unixepoch()", [], |r| r.get(0))
+        .unwrap();
+    let clamped = f
+        .store
+        .defer_run_for_quota(
+            run.run_id,
+            &claimed.lease,
+            now + 999_999,
+            "rate limit\nhit\tfor codex",
+        )
+        .unwrap();
+    assert!(clamped >= now + 86_400 && clamped <= now + 86_405);
+
+    // Lease is gone, worker active_run_id is cleared, and run is queued with attempts=0 + retry_after.
+    assert!(!f.store.has_active_leases(Some("w")).unwrap());
+    let workers = f.store.workers(60, 120).unwrap();
+    assert_eq!(workers[0].active_run_id, None);
+    let deferred = f.store.get_run(run.run_id).unwrap().unwrap();
+    assert_eq!(deferred.status, RunStatus::Queued);
+    assert_eq!(deferred.phase, RunPhase::Queued);
+    assert_eq!(deferred.attempts, 0);
+    assert_eq!(deferred.assigned_worker_id, None);
+    assert_eq!(deferred.retry_after, Some(clamped));
+
+    // Deferring again with the already-released lease fails closed with LostLease.
+    assert!(matches!(
+        f.store
+            .defer_run_for_quota(run.run_id, &claimed.lease, now + 60, "again"),
+        Err(StoreError::LostLease)
+    ));
+
+    // Reap does not disturb deferred queued runs; wake returns 0 while retry_after is in the future.
+    assert_eq!(f.store.reap_expired_leases().unwrap(), 0);
+    assert_eq!(f.store.wake_quota_deferred_runs().unwrap(), 0);
+
+    // claim_next_run returns None while retry_after > now.
+    assert!(
+        f.store
+            .claim_next_run("w", &["rust".into()], 90)
+            .unwrap()
+            .is_none()
+    );
+
+    // Move retry_after into the past and wake.
+    f.store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE runs SET retry_after = unixepoch() - 1 WHERE run_id = ?",
+            [run.run_id.to_string()],
+        )
+        .unwrap();
+    assert_eq!(f.store.wake_quota_deferred_runs().unwrap(), 1);
+    assert_eq!(f.store.wake_quota_deferred_runs().unwrap(), 0);
+
+    let woken = f.store.get_run(run.run_id).unwrap().unwrap();
+    assert_eq!(woken.retry_after, None);
+    assert_eq!(woken.status, RunStatus::Queued);
+
+    let events = f.store.events(run.run_id).unwrap();
+    assert!(events.iter().any(|e| {
+        e.phase == RunPhase::Queued
+            && e.message
+                .starts_with(&format!("[quota] waiting for provider quota reset (retry_after={clamped}): rate limit hit for codex"))
+    }));
+    assert!(events.iter().any(|e| {
+        e.phase == RunPhase::Queued
+            && e.message == "[quota] quota reset reached; re-queued for execution"
+    }));
+
+    // Immediately claimable after wake, with attempts incremented back to 1.
+    let reclaimed = f
+        .store
+        .claim_next_run("w", &["rust".into()], 90)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reclaimed.run.request.run_id, run.run_id);
+    assert_eq!(reclaimed.run.attempts, 1);
+    assert_eq!(reclaimed.run.retry_after, None);
+
+    // Also verify lower-bound clamping (retry_after in the past clamps to now + 1),
+    // fallback message for blank reasons, start_local_attempt resume clearing retry_after,
+    // and expired lease failing closed with LostLease.
+    let past_clamped = f
+        .store
+        .defer_run_for_quota(run.run_id, &reclaimed.lease, 0, "   ")
+        .unwrap();
+    assert!(past_clamped > now);
+    let events_after = f.store.events(run.run_id).unwrap();
+    assert!(
+        events_after
+            .last()
+            .unwrap()
+            .message
+            .ends_with(": provider quota exhausted")
+    );
+
+    let resumed_lease = f.store.start_local_attempt(&run, "w", 90, true).unwrap();
+    assert_eq!(
+        f.store.get_run(run.run_id).unwrap().unwrap().retry_after,
+        None
+    );
+
+    f.expire(&resumed_lease);
+    assert!(matches!(
+        f.store
+            .defer_run_for_quota(run.run_id, &resumed_lease, now + 60, "expired"),
+        Err(StoreError::LostLease)
+    ));
+}
+
+#[test]
+fn rollback_safe_migration_adds_m2b_columns_without_bumping_user_version() {
+    let f = Fixture::new();
+    f.store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE workers DROP COLUMN model_catalog_json;
+             ALTER TABLE workers DROP COLUMN model_catalog_sampled_at;
+             ALTER TABLE runs DROP COLUMN retry_after;",
+        )
+        .unwrap();
+
+    let migrated = SqliteStore::open(&f.path).unwrap();
+    let version: u32 = migrated
+        .connection()
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+
+    migrated.register_worker(&worker("w", 1)).unwrap();
+    migrated
+        .record_worker_model_catalog(
+            "w",
+            &[ProviderModelCatalog {
+                provider: AgentCli::Codex,
+                models: vec![ProviderModelInfo {
+                    id: "gpt-5.4".into(),
+                    display_name: None,
+                    is_default: true,
+                    supported_efforts: vec!["high".into()],
+                    default_effort: Some("high".into()),
+                }],
+                updated_at: 42,
+            }],
+        )
+        .unwrap();
+    assert_eq!(migrated.aggregated_provider_models(300).unwrap().len(), 1);
+
+    let run = new_run("factory");
+    migrated.enqueue(&run).unwrap();
+    assert_eq!(
+        migrated.get_run(run.run_id).unwrap().unwrap().retry_after,
+        None
+    );
+}
