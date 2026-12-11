@@ -369,6 +369,7 @@ export interface RunSummary extends PlanResponse, Usage {
   worker_id: string | null;
   draft_pr: boolean;
   branch: string | null;
+  retry_after?: number | null;
 }
 
 export interface RunDetail extends RunSummary {
@@ -627,4 +628,22 @@ export interface ProviderAuthFlowSnapshot {
   expires_at: number;
   instance?: ProviderInstanceSummary | null;
   error?: string | null;
+}
+
+export interface ProviderModelInfo {
+  id: string;
+  display_name?: string | null;
+  is_default?: boolean;
+  supported_efforts?: string[];
+  default_effort?: string | null;
+}
+
+export interface ProviderModelCatalog {
+  provider: AgentCli;
+  models: ProviderModelInfo[];
+  updated_at: number;
+}
+
+export interface ProviderModelsResponse {
+  providers: ProviderModelCatalog[];
 }

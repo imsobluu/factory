@@ -187,3 +187,40 @@ export function formatBytes(bytes: unknown) {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
 }
+
+export function formatCompactQuotaWait(
+  retryAfter: number | null | undefined,
+  nowSec = Math.floor(Date.now() / 1000),
+): string | null {
+  if (typeof retryAfter !== 'number' || !Number.isFinite(retryAfter)) return null;
+  const remainingSec = Math.ceil(retryAfter - nowSec);
+  if (remainingSec <= 0) return null;
+  if (remainingSec < 60) return `${remainingSec}s`;
+  if (remainingSec < 3600) return `${Math.ceil(remainingSec / 60)}m`;
+  if (remainingSec < 86_400) {
+    const hours = Math.floor(remainingSec / 3600);
+    const mins = Math.ceil((remainingSec % 3600) / 60);
+    if (mins === 60) return `${hours + 1}h`;
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+  const days = Math.floor(remainingSec / 86_400);
+  const hours = Math.floor((remainingSec % 86_400) / 3600);
+  return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+}
+
+export function formatQuotaWait(
+  retryAfter: number | null | undefined,
+  nowSec = Math.floor(Date.now() / 1000),
+): string | null {
+  const compact = formatCompactQuotaWait(retryAfter, nowSec);
+  if (!compact) return null;
+  return `Quota reset in ${compact}`;
+}
+
+export function runQuotaWaitLabel(
+  run: { readonly status?: unknown; readonly retry_after?: number | null } | null | undefined,
+  nowSec = Math.floor(Date.now() / 1000),
+): string | null {
+  if (!run || normalizeKey(run.status) !== 'queued') return null;
+  return formatQuotaWait(run.retry_after, nowSec);
+}

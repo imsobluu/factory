@@ -475,6 +475,17 @@ export function Sidebar({
     () => scopedRuns.some((run) => statusMeta(run.status).key === 'running'),
     [scopedRuns],
   );
+  const hasQuotaWaitVisible = useMemo(
+    () =>
+      scopedRuns.some(
+        (run) =>
+          statusMeta(run.status).key === 'queued' &&
+          typeof run.retry_after === 'number' &&
+          Number.isFinite(run.retry_after) &&
+          run.retry_after * 1000 > nowMs,
+      ),
+    [nowMs, scopedRuns],
+  );
   const nextWakeDeadlineMs = useMemo(() => {
     let earliest: number | null = null;
     for (const wakeAt of Object.values(snoozedUntilById)) {
@@ -486,10 +497,11 @@ export function Sidebar({
   }, [nowMs, snoozedUntilById]);
 
   useEffect(() => {
-    if (!hasRunningVisible) return;
-    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    if (!hasRunningVisible && !hasQuotaWaitVisible) return;
+    const intervalMs = hasRunningVisible ? 1000 : 15_000;
+    const timer = setInterval(() => setNowMs(Date.now()), intervalMs);
     return () => clearInterval(timer);
-  }, [hasRunningVisible]);
+  }, [hasQuotaWaitVisible, hasRunningVisible]);
 
   // Advance clock right when a snoozed run wakes up (exact T3 Code useSnoozeWakeClock behavior).
   useEffect(() => {

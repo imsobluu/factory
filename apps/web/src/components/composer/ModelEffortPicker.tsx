@@ -3,7 +3,7 @@
 import { Check, Search, Sparkles } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
-import type { AgentCli } from '../../types/factory';
+import type { AgentCli, ProviderModelCatalog } from '../../types/factory';
 import { ProviderIcon } from '../ProviderIcon';
 
 export interface EffortOption {
@@ -12,11 +12,18 @@ export interface EffortOption {
   readonly description: string;
 }
 
+export interface ResolvedEffortOption extends EffortOption {
+  readonly isModelDefault?: boolean;
+}
+
 export interface ModelOption {
   readonly provider: AgentCli;
   readonly model: string;
   readonly label: string;
   readonly subtitle?: string;
+  readonly badge?: 'Live' | 'Default';
+  readonly supportedEfforts?: readonly string[];
+  readonly defaultEffort?: string | null;
 }
 
 export const PROVIDER_META: Record<AgentCli, { label: string; subtitle: string }> = {
@@ -54,11 +61,141 @@ export const EFFORT_OPTIONS: readonly EffortOption[] = [
   { value: 'xhigh', label: 'Extra high', description: 'Maximum reasoning budget' },
 ];
 
+const EXTRA_EFFORT_DESCRIPTIONS: Record<string, string> = {
+  none: 'No extra reasoning tokens',
+  minimal: 'Minimal reasoning overhead',
+  max: 'Maximum reasoning depth',
+};
+
 export function effortLabel(value: string | undefined): string {
   const normalized = (value ?? '').trim().toLowerCase();
   if (!normalized) return '';
   const match = EFFORT_OPTIONS.find((item) => item.value === normalized);
   return match ? match.label : normalized.charAt(0).toUpperCase() + normalized.slice(1);
+}
+
+export function buildModelsByProvider({
+  providerModels,
+  catalogToml,
+  builder,
+  model,
+}: {
+  readonly providerModels?: readonly ProviderModelCatalog[];
+  readonly catalogToml?: string | null;
+  readonly builder?: AgentCli | '';
+  readonly model?: string;
+}): Record<AgentCli, ModelOption[]> {
+  const catalogModels = extractCatalogModels(catalogToml);
+  const out: Record<AgentCli, ModelOption[]> = { codex: [], claude: [], antigravity: [] };
+
+  for (const cli of ['codex', 'claude', 'antigravity'] as const) {
+    const seen = new Set<string>();
+    const list: ModelOption[] = [];
+    const fallbacks = DEFAULT_MODELS_BY_PROVIDER[cli];
+    const fallbackById = new Map(fallbacks.map((entry) => [entry.model, entry]));
+    const fallbackDefault = fallbacks[0];
+
+    const liveCatalog = providerModels?.find((entry) => entry.provider === cli);
+    const liveModels = liveCatalog?.models ?? [];
+    const liveDefault = liveModels.find((entry) => entry.is_default) ?? null;
+
+    // 1. Provider default entry (always first; shows live default model ID when advertised).
+    seen.add('');
+    list.push({
+      provider: cli,
+      model: '',
+      label: 'Provider default',
+      subtitle: liveDefault ? `Live default: ${liveDefault.id}` : fallbackDefault.subtitle,
+      supportedEfforts: liveDefault?.supported_efforts?.length ? liveDefault.supported_efforts : undefined,
+      defaultEffort: liveDefault?.default_effort ?? null,
+    });
+
+    // 2. Live fleet catalog models.
+    for (const entry of liveModels) {
+      const id = entry.id?.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const displayName = entry.display_name?.trim() || id;
+      const fallback = fallbackById.get(id);
+      const subtitle = fallback?.subtitle ?? (displayName !== id ? id : 'Live fleet model');
+      list.push({
+        provider: cli,
+        model: id,
+        label: displayName,
+        subtitle,
+        badge: entry.is_default ? 'Default' : 'Live',
+        supportedEfforts: entry.supported_efforts?.length ? entry.supported_efforts : undefined,
+        defaultEffort: entry.default_effort ?? null,
+      });
+    }
+
+    // 3. Extra models discovered from factory.toml not already in the live catalog.
+    for (const extra of catalogModels[cli]) {
+      if (!seen.has(extra)) {
+        seen.add(extra);
+        list.push({ provider: cli, model: extra, label: extra, subtitle: 'Configured in factory.toml' });
+      }
+    }
+
+    // 4. Built-in fallbacks only for models not already present.
+    for (const base of fallbacks) {
+      if (!seen.has(base.model)) {
+        seen.add(base.model);
+        list.push(base);
+      }
+    }
+
+    // 5. Preserve a custom model ID if currently selected.
+    if (builder === cli && model && !seen.has(model)) {
+      list.push({ provider: cli, model, label: model, subtitle: 'Custom model ID' });
+    }
+
+    out[cli] = list;
+  }
+
+  return out;
+}
+
+export function resolveEffortOptions(
+  selectedOption: ModelOption | null | undefined,
+): readonly ResolvedEffortOption[] {
+  const rawSupported = selectedOption?.supportedEfforts;
+  const defaultEffort = selectedOption?.defaultEffort?.trim().toLowerCase() || null;
+
+  if (!rawSupported || rawSupported.length === 0) {
+    if (!defaultEffort) return EFFORT_OPTIONS;
+    return EFFORT_OPTIONS.map((opt) =>
+      opt.value === ''
+        ? { ...opt, description: `Model default (${effortLabel(defaultEffort)})` }
+        : { ...opt, isModelDefault: opt.value === defaultEffort },
+    );
+  }
+
+  const seen = new Set<string>();
+  const dynamic: ResolvedEffortOption[] = [
+    {
+      value: '',
+      label: 'Default',
+      description: defaultEffort
+        ? `Model default (${effortLabel(defaultEffort)})`
+        : 'Follow coordinator / route policy',
+    },
+  ];
+
+  for (const raw of rawSupported) {
+    const val = raw.trim().toLowerCase();
+    if (!val || seen.has(val)) continue;
+    seen.add(val);
+    const known = EFFORT_OPTIONS.find((opt) => opt.value === val);
+    dynamic.push({
+      value: val,
+      label: known ? known.label : effortLabel(val),
+      description: known ? known.description : (EXTRA_EFFORT_DESCRIPTIONS[val] ?? 'Model-supported effort level'),
+      isModelDefault: defaultEffort === val,
+    });
+  }
+
+  return dynamic.length > 1 ? dynamic : EFFORT_OPTIONS;
 }
 
 /** Extract provider-scoped model IDs from factory.toml (`[builder.<cli>]` and `[[builder.routes]]`). */
@@ -126,6 +263,7 @@ export function formatModelTriggerLabel(
   builder: AgentCli | '',
   model: string | undefined,
   effort: string | undefined,
+  providerModels?: readonly ProviderModelCatalog[],
 ): { readonly primary: string; readonly suffix: string | null } {
   const eLabel = effortLabel(effort);
   if (!builder) {
@@ -139,6 +277,15 @@ export function formatModelTriggerLabel(
   if (!cleanModel) {
     return {
       primary: providerLabel,
+      suffix: eLabel || null,
+    };
+  }
+  const liveMatch = providerModels
+    ?.find((entry) => entry.provider === builder)
+    ?.models.find((m) => m.id === cleanModel);
+  if (liveMatch?.display_name?.trim()) {
+    return {
+      primary: liveMatch.display_name.trim(),
       suffix: eLabel || null,
     };
   }
@@ -164,6 +311,7 @@ export function ModelEffortPicker({
   model,
   effort,
   catalogToml,
+  providerModels,
   onToggleOpen,
   onClose,
   onChangeSelection,
@@ -174,6 +322,7 @@ export function ModelEffortPicker({
   readonly model?: string;
   readonly effort?: string;
   readonly catalogToml?: string | null;
+  readonly providerModels?: readonly ProviderModelCatalog[];
   readonly onToggleOpen: () => void;
   readonly onClose: () => void;
   readonly onChangeSelection: (next: { builder: AgentCli | ''; model?: string; effort?: string }) => void;
@@ -201,30 +350,21 @@ export function ModelEffortPicker({
     return undefined;
   }, [open, builder]);
 
-  const catalogModels = useMemo(() => extractCatalogModels(catalogToml), [catalogToml]);
+  const modelsByProvider = useMemo(
+    () => buildModelsByProvider({ providerModels, catalogToml, builder, model }),
+    [builder, catalogToml, model, providerModels],
+  );
 
-  const modelsByProvider = useMemo(() => {
-    const out: Record<AgentCli, ModelOption[]> = { codex: [], claude: [], antigravity: [] };
-    for (const cli of ['codex', 'claude', 'antigravity'] as const) {
-      const seen = new Set<string>();
-      const list: ModelOption[] = [];
-      for (const base of DEFAULT_MODELS_BY_PROVIDER[cli]) {
-        seen.add(base.model);
-        list.push(base);
-      }
-      for (const extra of catalogModels[cli]) {
-        if (!seen.has(extra)) {
-          seen.add(extra);
-          list.push({ provider: cli, model: extra, label: extra, subtitle: 'Configured in factory.toml' });
-        }
-      }
-      if (builder === cli && model && !seen.has(model)) {
-        list.push({ provider: cli, model, label: model, subtitle: 'Custom model ID' });
-      }
-      out[cli] = list;
-    }
-    return out;
-  }, [builder, catalogModels, model]);
+  const selectedModelOption = useMemo(() => {
+    if (!builder) return null;
+    const cleanModel = model?.trim() ?? '';
+    return modelsByProvider[builder].find((opt) => opt.model === cleanModel) ?? null;
+  }, [builder, model, modelsByProvider]);
+
+  const effortOptions = useMemo(
+    () => resolveEffortOptions(selectedModelOption),
+    [selectedModelOption],
+  );
 
   const query = search.trim().toLowerCase();
 
@@ -304,7 +444,7 @@ export function ModelEffortPicker({
     activeRow?.scrollIntoView({ block: 'nearest' });
   }, [open, safeHighlightedIndex]);
 
-  const { primary, suffix } = formatModelTriggerLabel(builder, model, effort);
+  const { primary, suffix } = formatModelTriggerLabel(builder, model, effort, providerModels);
 
   function focusEffortColumn() {
     const col = effortColRef.current;
@@ -317,10 +457,20 @@ export function ModelEffortPicker({
   }
 
   function handleSelectModel(nextBuilder: AgentCli | '', nextModel: string) {
+    let nextEffort = effort;
+    if (nextBuilder && nextEffort) {
+      const nextOpt = modelsByProvider[nextBuilder].find((opt) => opt.model === nextModel);
+      const supported = nextOpt?.supportedEfforts
+        ?.map((entry) => entry.trim().toLowerCase())
+        .filter(Boolean);
+      if (supported && supported.length > 0 && !supported.includes(nextEffort.trim().toLowerCase())) {
+        nextEffort = undefined;
+      }
+    }
     onChangeSelection({
       builder: nextBuilder,
       model: nextModel || undefined,
-      effort,
+      effort: nextEffort,
     });
     // Docked T3 Code behavior: keep popup open and move focus to Effort levels.
     window.requestAnimationFrame(() => focusEffortColumn());
@@ -587,7 +737,21 @@ export function ModelEffortPicker({
                           }`}
                         >
                           <span className="flex min-w-0 flex-1 flex-col">
-                            <span className="truncate text-xs font-medium">{opt.label}</span>
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <span className="truncate text-xs font-medium">{opt.label}</span>
+                              {opt.badge && (
+                                <span
+                                  data-model-badge={opt.badge.toLowerCase()}
+                                  className={`shrink-0 rounded px-1 py-0.5 text-[9.5px] font-medium leading-none ${
+                                    opt.badge === 'Default'
+                                      ? 'bg-input text-fg-muted ring-1 ring-inset ring-sidebar-border'
+                                      : 'bg-input text-fg-faint'
+                                  }`}
+                                >
+                                  {opt.badge}
+                                </span>
+                              )}
+                            </span>
                             {opt.subtitle && (
                               <span className="truncate text-[10.5px] text-fg-muted">
                                 {opt.subtitle}
@@ -646,11 +810,11 @@ export function ModelEffortPicker({
                 Reasoning Effort
               </div>
               <div role="radiogroup" aria-label="Reasoning effort" className="flex flex-col gap-0.5">
-                {EFFORT_OPTIONS.map((opt) => {
+                {effortOptions.map((opt) => {
                   const selected = (effort ?? '') === opt.value;
                   return (
                     <button
-                      key={opt.label}
+                      key={opt.value || 'default'}
                       type="button"
                       role="radio"
                       data-effort-level=""
@@ -664,7 +828,17 @@ export function ModelEffortPicker({
                       }`}
                     >
                       <span className="flex min-w-0 flex-1 flex-col">
-                        <span className="text-xs font-medium">{opt.label}</span>
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span className="text-xs font-medium">{opt.label}</span>
+                          {opt.isModelDefault && (
+                            <span
+                              data-default-effort="true"
+                              className="shrink-0 rounded bg-input px-1 py-0.5 text-[9.5px] font-medium leading-none text-fg-muted ring-1 ring-inset ring-sidebar-border"
+                            >
+                              Default
+                            </span>
+                          )}
+                        </span>
                         <span className="text-[10.5px] leading-snug text-fg-muted">
                           {opt.description}
                         </span>

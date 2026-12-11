@@ -4,7 +4,7 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
-  formatDurationMs, formatUsd, parseTimestampMs, shortId, statusMeta,
+  formatClockTime, formatDurationMs, formatUsd, parseTimestampMs, runQuotaWaitLabel, shortId, statusMeta,
 } from '../lib/format';
 import { useFactory } from '../store/FactoryContext';
 import type { ActiveView } from '../types/factory';
@@ -80,6 +80,7 @@ export function TopBar({
   const started = run ? parseTimestampMs(run.created_at) : null;
   const ended = run ? (isActive ? now : parseTimestampMs(run.updated_at)) : null;
   const duration = started && ended && ended >= started ? formatDurationMs(ended - started) : null;
+  const quotaWait = run ? runQuotaWaitLabel(run, Math.floor(now / 1000)) : null;
   const cost = run ? (Number.isFinite(Number(run.cost_usd)) ? run.cost_usd : run.usage?.cost_usd) : null;
   const budget = run?.options?.budget?.max_budget_usd ?? null;
 
@@ -120,6 +121,13 @@ export function TopBar({
               <span data-tauri-drag-region className="hidden min-w-0 items-center gap-2 text-[11.5px] text-fg-muted md:flex">
                 {run.phase && run.phase !== 'done' && run.phase !== 'failed' && (
                   <Meta>{String(run.phase).replace(/_/g, ' ')}</Meta>
+                )}
+                {quotaWait && (
+                  <Meta title={`Waiting for quota — auto-resumes at ${formatClockTime(run.retry_after)}`}>
+                    <span data-testid="topbar-quota-wait" className="tnum font-medium text-queued">
+                      {quotaWait}
+                    </span>
+                  </Meta>
                 )}
                 {cost !== null && cost !== undefined && (
                   <Meta title={budget ? `Budget ${formatUsd(budget)}` : 'Cost'}>

@@ -3,6 +3,7 @@ import {
   Check,
   ChevronRight,
   Circle,
+  Clock,
   ExternalLink,
   GitBranch,
   ListTree,
@@ -12,14 +13,16 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   formatClockTime,
+  formatCompactQuotaWait,
   formatDurationMs,
   formatTokens,
   formatUsd,
   normalizeKey,
   riskMeta,
+  runQuotaWaitLabel,
   statusMeta,
 } from '../lib/format';
 import { safeUrl } from '../lib/safeUrl';
@@ -529,6 +532,17 @@ function SelectedThread({ run, onJumpToCompaction }: { run: RunSummary } & Pick<
     status.key === 'pass' && /^[a-z0-9][a-z0-9_-]*$/i.test(run.run_id) ? `factory land ${run.run_id}` : null;
   const events = [...(detail?.events ?? [])].sort((a, b) => a.sequence - b.sequence);
   const [tab, setTab] = useState<'Timeline' | 'Review Findings'>('Timeline');
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const retryAfter = run.retry_after;
+  const isWaitingForQuota =
+    status.key === 'queued' && typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter > nowSec;
+  useEffect(() => {
+    if (!isWaitingForQuota) return;
+    const timer = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 15_000);
+    return () => clearInterval(timer);
+  }, [isWaitingForQuota]);
+  const quotaWait = runQuotaWaitLabel(run, nowSec);
+  const quotaCompact = quotaWait ? formatCompactQuotaWait(run.retry_after, nowSec) : null;
 
   return (
     <div className="mx-auto max-w-[var(--chat-content-max-width)] space-y-6 px-5 py-7 sm:px-6">
@@ -538,6 +552,17 @@ function SelectedThread({ run, onJumpToCompaction }: { run: RunSummary } & Pick<
           <span className={pill} title={risk.title}>
             {risk.label}
           </span>
+          {quotaWait && (
+            <span
+              data-testid="run-quota-wait-pill"
+              aria-label={`Waiting for quota — ${quotaWait}`}
+              title={`${quotaWait} (auto-resumes at ${formatClockTime(run.retry_after)})`}
+              className="badge badge-queued tnum"
+            >
+              <Clock size={11} className="shrink-0" aria-hidden />
+              <span>Waiting for quota{quotaCompact ? ` · ${quotaCompact}` : ''}</span>
+            </span>
+          )}
           {proof && <CopyButton value={JSON.stringify(proof, null, 2)} label="Copy Proof Packet JSON" />}
         </div>
         <h1 className="text-[18px] font-medium leading-relaxed tracking-tight whitespace-pre-wrap break-words text-fg">

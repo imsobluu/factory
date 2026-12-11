@@ -1837,3 +1837,306 @@ test('Milestone 1B OAuth client API, safe URL validation, interactive flow panel
   }
   assert.ok(webRoot.length > 0);
 });
+
+test('Milestone 2B live provider models API, ModelEffortPicker priority + dynamic efforts, and quota auto-resume wait indicators', async (t) => {
+  const { readFileSync } = await import('node:fs');
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { ApiError, createFactoryClient } = await vite.ssrLoadModule('/src/api/client.ts');
+  const { FactoryProvider } = await vite.ssrLoadModule('/src/store/FactoryContext.tsx');
+  const {
+    ModelEffortPicker,
+    buildModelsByProvider,
+    formatModelTriggerLabel,
+    resolveEffortOptions,
+  } = await vite.ssrLoadModule('/src/components/composer/ModelEffortPicker.tsx');
+  const { NewRunComposer, EMPTY_NEW_RUN_DRAFT } = await vite.ssrLoadModule('/src/components/NewRunComposer.tsx');
+  const {
+    formatCompactQuotaWait,
+    formatQuotaWait,
+    runQuotaWaitLabel,
+  } = await vite.ssrLoadModule('/src/lib/format.ts');
+  const { RunThreadView } = await vite.ssrLoadModule('/src/components/RunThreadView.tsx');
+  const { TopBar } = await vite.ssrLoadModule('/src/components/TopBar.tsx');
+  const { SidebarRunRow, RunHoverCard } = await vite.ssrLoadModule('/src/components/sidebar/SidebarRunRow.tsx');
+
+  // 1. getProviderModels() client request, graceful 404 & empty-body fallback, and non-404 error propagation.
+  const liveCatalogs = [
+    {
+      provider: 'codex',
+      updated_at: 1_796_700_100,
+      models: [
+        {
+          id: 'gpt-5.5-codex',
+          display_name: 'GPT-5.5 Codex',
+          is_default: true,
+          supported_efforts: ['low', 'medium', 'high'],
+          default_effort: 'medium',
+        },
+        {
+          id: 'gpt-5.4',
+          display_name: 'GPT-5.4 Live',
+          is_default: false,
+          supported_efforts: ['low', 'high'],
+          default_effort: 'high',
+        },
+      ],
+    },
+  ];
+  const responses = [
+    Response.json({ providers: liveCatalogs }),
+    new Response(JSON.stringify({ error: 'Not Found' }), { status: 404 }),
+    new Response('', { status: 200 }),
+    new Response(JSON.stringify({ error: 'Server failed' }), { status: 500 }),
+  ];
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => responses.shift());
+  const controller = new AbortController();
+  const client = createFactoryClient({ baseUrl: 'http://127.0.0.1:8787', token: 'fixture-token' });
+
+  assert.deepEqual(await client.getProviderModels(controller.signal), liveCatalogs);
+  assert.deepEqual(await client.getProviderModels(controller.signal), []);
+  assert.deepEqual(await client.getProviderModels(controller.signal), []);
+  await assert.rejects(client.getProviderModels(controller.signal), (err) => (
+    err instanceof ApiError && err.status === 500
+  ));
+  const [url0, init0] = fetchMock.mock.calls[0].arguments;
+  assert.equal(new URL(url0).pathname, '/api/v1/providers/models');
+  assert.equal(init0.headers.get('authorization'), 'Bearer fixture-token');
+  assert.equal(init0.signal, controller.signal);
+
+  // 2. buildModelsByProvider merges Provider default -> Live fleet -> factory.toml -> fallbacks without duplicates.
+  const merged = buildModelsByProvider({
+    providerModels: liveCatalogs,
+    catalogToml: '[builder.codex]\nmodel = "gpt-5.4-toml"\n[[builder.routes]]\ncli = "codex"\nmodel = "gpt-5.4"',
+    builder: 'codex',
+    model: 'gpt-5.4',
+  });
+  assert.deepEqual(
+    merged.codex.map((entry) => entry.model),
+    ['', 'gpt-5.5-codex', 'gpt-5.4', 'gpt-5.4-toml', 'gpt-5.3-codex', 'gpt-5.4-mini'],
+  );
+  assert.equal(merged.codex[0].subtitle, 'Live default: gpt-5.5-codex');
+  assert.equal(merged.codex[1].badge, 'Default');
+  assert.equal(merged.codex[2].badge, 'Live');
+  assert.equal(merged.codex[2].label, 'GPT-5.4 Live');
+  // Provider without live catalog seamlessly retains built-in defaults.
+  assert.equal(merged.claude[0].subtitle, 'Use configured Claude default');
+  assert.equal(merged.claude[1].model, 'claude-opus-4-6');
+
+  // Dynamic effort resolution for selected live model, provider default, and fallback model.
+  const selectedEfforts = resolveEffortOptions(merged.codex[2]);
+  assert.deepEqual(selectedEfforts.map((e) => e.value), ['', 'low', 'high']);
+  assert.equal(selectedEfforts[2].isModelDefault, true);
+  const defaultEfforts = resolveEffortOptions(merged.codex[0]);
+  assert.deepEqual(defaultEfforts.map((e) => e.value), ['', 'low', 'medium', 'high']);
+  assert.equal(defaultEfforts[2].isModelDefault, true);
+  assert.equal(resolveEffortOptions(merged.claude[1]).length, 5);
+
+  assert.deepEqual(formatModelTriggerLabel('codex', 'gpt-5.5-codex', 'high', liveCatalogs), {
+    primary: 'GPT-5.5 Codex',
+    suffix: 'High',
+  });
+
+  // 3. ModelEffortPicker SSR renders live models ahead of fallbacks, live default subtitle, and dynamic efforts.
+  const noop = () => {};
+  const pickerHtml = renderToStaticMarkup(createElement(ModelEffortPicker, {
+    open: true,
+    builder: 'codex',
+    model: 'gpt-5.4',
+    effort: 'high',
+    catalogToml: '[builder.codex]\nmodel = "gpt-5.4-toml"',
+    providerModels: liveCatalogs,
+    onToggleOpen: noop,
+    onClose: noop,
+    onChangeSelection: noop,
+  }));
+  assert.match(pickerHtml, /Live default: gpt-5\.5-codex/);
+  assert.match(pickerHtml, /GPT-5\.5 Codex/);
+  assert.match(pickerHtml, /data-model-badge="default"[^>]*>Default</);
+  assert.match(pickerHtml, /data-model-badge="live"[^>]*>Live</);
+  assert.ok(pickerHtml.indexOf('GPT-5.5 Codex') < pickerHtml.indexOf('gpt-5.4-toml'));
+  assert.ok(pickerHtml.indexOf('gpt-5.4-toml') < pickerHtml.indexOf('GPT-5.3 Codex'));
+  assert.match(pickerHtml, /data-effort-value="low"/);
+  assert.match(pickerHtml, /data-effort-value="high"/);
+  assert.match(pickerHtml, /data-default-effort="true"[^>]*>Default</);
+  assert.doesNotMatch(pickerHtml, /data-effort-value="medium"/);
+  assert.doesNotMatch(pickerHtml, /data-effort-value="xhigh"/);
+
+  // NewRunComposer wires providerModels from FactoryContext into ModelEffortPicker.
+  const composerLiveHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    { initialProviderModels: liveCatalogs },
+    createElement(NewRunComposer, {
+      draft: {
+        ...EMPTY_NEW_RUN_DRAFT,
+        repo: 'factory',
+        builder: 'codex',
+        model: 'gpt-5.5-codex',
+      },
+      onChangeDraft: noop,
+      onEnqueued: noop,
+    }),
+  ));
+  assert.match(composerLiveHtml, /GPT-5\.5 Codex/);
+
+  // 4. Quota auto-resume wait helper & RunDetail / TopBar / Sidebar rendering.
+  const baseNowSec = 1_800_000_000;
+  assert.equal(formatQuotaWait(baseNowSec + 240, baseNowSec), 'Quota reset in 4m');
+  assert.equal(formatQuotaWait(baseNowSec + 45, baseNowSec), 'Quota reset in 45s');
+  assert.equal(formatQuotaWait(baseNowSec + 5400, baseNowSec), 'Quota reset in 1h 30m');
+  assert.equal(formatCompactQuotaWait(baseNowSec + 240, baseNowSec), '4m');
+  assert.equal(formatQuotaWait(baseNowSec, baseNowSec), null);
+  assert.equal(formatQuotaWait(baseNowSec - 10, baseNowSec), null);
+  assert.equal(formatQuotaWait(null, baseNowSec), null);
+  assert.equal(formatQuotaWait(undefined, baseNowSec), null);
+  assert.equal(runQuotaWaitLabel({ status: 'queued', retry_after: baseNowSec + 240 }, baseNowSec), 'Quota reset in 4m');
+  assert.equal(runQuotaWaitLabel({ status: 'running', retry_after: baseNowSec + 240 }, baseNowSec), null);
+  assert.equal(runQuotaWaitLabel({ status: 'queued', retry_after: baseNowSec - 5 }, baseNowSec), null);
+  assert.equal(runQuotaWaitLabel({ status: 'queued', retry_after: null }, baseNowSec), null);
+
+  const realNowSec = Math.floor(Date.now() / 1000);
+  const queuedBaseRun = {
+    run_id: 'run_quota_1',
+    repo: 'factory',
+    task: 'Auto-resume after quota reset',
+    issue: null,
+    blueprint: 'feature',
+    risk_tier: 't1',
+    builder: 'codex',
+    required_tags: [],
+    worktree_key: 'wt_1',
+    max_attempts: 3,
+    options: {
+      draft_pr: false,
+      allow_config_edit: false,
+      unsafe_no_sandbox: false,
+      budget: { max_budget_usd: null },
+      execution: {},
+    },
+    status: 'queued',
+    phase: 'queued',
+    attempts: 1,
+    repairs: 0,
+    assigned_worker_id: null,
+    worker_id: null,
+    created_at: realNowSec - 60,
+    updated_at: realNowSec - 10,
+    verified_tree_sha: null,
+    proof_packet: null,
+    cost_usd: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    usage: { cost_usd: 0, input_tokens: 0, output_tokens: 0 },
+    draft_pr: false,
+    branch: 'feat/quota-resume',
+  };
+  const futureQuotaRun = { ...queuedBaseRun, retry_after: realNowSec + 240 };
+  const pastQuotaRun = { ...queuedBaseRun, retry_after: realNowSec - 120 };
+  const noQuotaRun = { ...queuedBaseRun, retry_after: null };
+
+  // RunThreadView (RunDetail) & TopBar show quota pill when queued with future retry_after.
+  const detailFutureHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    { initialRuns: [futureQuotaRun] },
+    createElement(RunThreadView, { onOpenNewRun: noop, onJumpToCompaction: noop }),
+  ));
+  assert.match(detailFutureHtml, /data-testid="run-quota-wait-pill"/);
+  assert.match(detailFutureHtml, /Waiting for quota/);
+  assert.match(detailFutureHtml, /Quota reset in 4m/);
+
+  const topBarFutureHtml = renderToStaticMarkup(createElement(
+    FactoryProvider,
+    { initialRuns: [futureQuotaRun] },
+    createElement(TopBar, {
+      activeView: 'runs',
+      sidebarCollapsed: false,
+      inspectorOpen: false,
+      onToggleInspector: noop,
+    }),
+  ));
+  assert.match(topBarFutureHtml, /data-testid="topbar-quota-wait"/);
+  assert.match(topBarFutureHtml, /Quota reset in 4m/);
+
+  // Absent or past retry_after must NOT show quota wait indicators.
+  for (const quietRun of [pastQuotaRun, noQuotaRun]) {
+    const quietDetailHtml = renderToStaticMarkup(createElement(
+      FactoryProvider,
+      { initialRuns: [quietRun] },
+      createElement(RunThreadView, { onOpenNewRun: noop, onJumpToCompaction: noop }),
+    ));
+    assert.doesNotMatch(quietDetailHtml, /data-testid="run-quota-wait-pill"/);
+    assert.doesNotMatch(quietDetailHtml, /Waiting for quota/);
+  }
+
+  // SidebarRunRow & RunHoverCard show compact quota indicator for future retry_after, and plain Queued otherwise.
+  const sidebarQuotaHtml = renderToStaticMarkup(createElement(SidebarRunRow, {
+    run: futureQuotaRun,
+    worker: null,
+    variant: 'card',
+    isActive: false,
+    isPinned: false,
+    isSettled: false,
+    isUnseen: false,
+    nowMs: realNowSec * 1000,
+    onSelect: noop,
+    onTogglePin: noop,
+    onSettle: noop,
+    onUnsettle: noop,
+    onHoverStart: noop,
+    onHoverEnd: noop,
+  }));
+  assert.match(sidebarQuotaHtml, /data-testid="sidebar-quota-wait"/);
+  assert.match(sidebarQuotaHtml, />Quota</);
+  assert.match(sidebarQuotaHtml, />4m</);
+
+  const sidebarPastHtml = renderToStaticMarkup(createElement(SidebarRunRow, {
+    run: pastQuotaRun,
+    worker: null,
+    variant: 'card',
+    isActive: false,
+    isPinned: false,
+    isSettled: false,
+    isUnseen: false,
+    nowMs: realNowSec * 1000,
+    onSelect: noop,
+    onTogglePin: noop,
+    onSettle: noop,
+    onUnsettle: noop,
+    onHoverStart: noop,
+    onHoverEnd: noop,
+  }));
+  assert.doesNotMatch(sidebarPastHtml, /data-testid="sidebar-quota-wait"/);
+  assert.match(sidebarPastHtml, />Queued</);
+
+  const hoverQuotaHtml = renderToStaticMarkup(createElement(RunHoverCard, {
+    run: futureQuotaRun,
+    worker: null,
+    top: 20,
+    left: 270,
+  }));
+  assert.match(hoverQuotaHtml, /data-testid="hover-card-quota-wait"/);
+  assert.match(hoverQuotaHtml, /Waiting for quota · Quota reset in 4m/);
+
+  const hoverPastHtml = renderToStaticMarkup(createElement(RunHoverCard, {
+    run: noQuotaRun,
+    worker: null,
+    top: 20,
+    left: 270,
+  }));
+  assert.doesNotMatch(hoverPastHtml, /data-testid="hover-card-quota-wait"/);
+
+  // 5. Security check: zero unsafe DOM/eval APIs in Milestone 2B files.
+  for (const relPath of [
+    'src/components/composer/ModelEffortPicker.tsx',
+    'src/components/NewRunComposer.tsx',
+    'src/components/RunThreadView.tsx',
+    'src/components/RunInspector.tsx',
+    'src/components/TopBar.tsx',
+    'src/components/sidebar/SidebarRunRow.tsx',
+    'src/lib/format.ts',
+    'src/store/FactoryContext.tsx',
+  ]) {
+    const src = readFileSync(new URL(`../${relPath}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /\b(innerHTML|outerHTML|document\.write|eval)\b/, `${relPath} must not use unsafe DOM/eval APIs`);
+  }
+});

@@ -223,7 +223,7 @@ export function NewRunComposer({
   onEnqueued,
   onDiscard,
 }: NewRunComposerProps) {
-  const { status, config, runs, workers, filters, plan, enqueue } = useFactory();
+  const { status, config, runs, workers, filters, providerModels, plan, enqueue } = useFactory();
 
   const repoNames = useMemo(() => {
     const catalogNames = Array.from(
@@ -1327,6 +1327,7 @@ export function NewRunComposer({
                   model={draft.model}
                   effort={draft.effort}
                   catalogToml={config?.toml}
+                  providerModels={providerModels}
                   onToggleOpen={() => toggleMenu('builder')}
                   onClose={() => {
                     setOpenMenu(null);

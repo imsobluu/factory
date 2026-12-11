@@ -2,7 +2,8 @@ import type {
   CancelResponse, CompleteProviderAuthRequest, ConfigCatalog, ConfigDiagnostic, ConfigValidation,
   ConnectApiKeyPayload, EditableConfig, EnqueuePayload, FindingsQuery, FindingsResponse, Health,
   IssueDetail, IssueListSort, IssueListState, IssuesResponse, LimitsReport, PlanResponse,
-  ProofPacket, ProviderAuthFlowSnapshot, ProviderInstanceSummary, ProviderTestResponse, RunDetail,
+  ProofPacket, ProviderAuthFlowSnapshot, ProviderInstanceSummary, ProviderModelCatalog,
+  ProviderModelsResponse, ProviderTestResponse, RunDetail,
   RunsQuery, RunSummary, StartProviderAuthRequest, Stats, StatsQuery, Status, UpdateProviderPayload,
   UsageProvider, UsageReport, UsageWindow, Worker,
 } from '../types/factory';
@@ -160,6 +161,20 @@ export function createFactoryClient({ baseUrl = '', token }: FactoryClientOption
       json<FindingsResponse>(query('/findings', filters), { signal }),
     providers: (signal?: AbortSignal) =>
       json<{ providers: ProviderInstanceSummary[] }>('/providers', { signal }),
+    async getProviderModels(signal?: AbortSignal): Promise<ProviderModelCatalog[]> {
+      try {
+        const response = await request('/providers/models', { signal });
+        const text = await response.text();
+        if (!text.trim()) return [];
+        const parsed = JSON.parse(text) as Partial<ProviderModelsResponse> | null;
+        return Array.isArray(parsed?.providers) ? parsed.providers : [];
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) {
+          return [];
+        }
+        throw err;
+      }
+    },
     connectProviderApiKey: (payload: ConnectApiKeyPayload, signal?: AbortSignal) =>
       json<{ provider: ProviderInstanceSummary }>('/providers', {
         method: 'POST',

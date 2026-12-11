@@ -1,6 +1,6 @@
-import { Check, Copy, Download, ExternalLink, File, GitCompare, Image, X } from 'lucide-react';
+import { Check, Clock, Copy, Download, ExternalLink, File, GitCompare, Image, X } from 'lucide-react';
 import { useEffect, useEffectEvent, useId, useRef, useState } from 'react';
-import { formatBytes, formatTokens, formatUsd, parseTimestampMs } from '../lib/format';
+import { formatBytes, formatTokens, formatUsd, parseTimestampMs, runQuotaWaitLabel } from '../lib/format';
 import { safeUrl } from '../lib/safeUrl';
 import { useFactory } from '../store/FactoryContext';
 import type { EvidenceItem, ProofPacketBody, RunDetail, RunSummary } from '../types/factory';
@@ -404,7 +404,8 @@ function Metadata({
   const cost = proof?.cost;
   const budget = cost?.budget_usd ?? run.options.budget.max_budget_usd;
   const spend = cost?.total_usd ?? run.usage.cost_usd;
-  const rows = [
+  const quotaWait = runQuotaWaitLabel(run);
+  const rows: readonly [string, string][] = [
     ['Run ID', run.run_id],
     ['Repository', run.repo],
     ['Blueprint', run.blueprint],
@@ -423,6 +424,23 @@ function Metadata({
   ];
   return (
     <dl className="divide-y divide-sidebar-border/70">
+      {quotaWait && (
+        <div
+          data-testid="inspector-quota-wait"
+          className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-3 py-2 text-xs first:pt-1"
+        >
+          <dt className="inline-flex items-center gap-1 text-queued">
+            <Clock size={11} className="shrink-0" aria-hidden />
+            <span>Quota wait</span>
+          </dt>
+          <dd
+            className="metric text-right break-all text-queued"
+            title={`Auto-resumes at ${formatTimestamp(run.retry_after)}`}
+          >
+            {quotaWait}
+          </dd>
+        </div>
+      )}
       {rows.map(([label, value]) => (
         <div key={label} className="grid grid-cols-[auto_minmax(0,1fr)] gap-3 py-2 text-xs first:pt-1">
           <dt className="text-fg-muted">{label}</dt>

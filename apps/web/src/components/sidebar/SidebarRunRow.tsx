@@ -13,6 +13,7 @@ import {
   CircleDashed,
   CircleDot,
   CircleDotDashed,
+  Clock,
   ExternalLink,
   GitBranch,
   GitPullRequest,
@@ -27,10 +28,12 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { DragEvent, KeyboardEvent, MouseEvent, ReactNode } from 'react';
 import {
+  formatCompactQuotaWait,
   formatDurationMs,
   formatRelativeTime,
   formatUsd,
   parseTimestampMs,
+  runQuotaWaitLabel,
   shortId,
   statusMeta,
 } from '../../lib/format';
@@ -123,7 +126,7 @@ function WorkerMachineIcon({
 }
 
 interface TopStatusBadge {
-  readonly kind: 'working' | 'queued' | 'failed' | 'done' | 'woke';
+  readonly kind: 'working' | 'queued' | 'quota' | 'failed' | 'done' | 'woke';
   readonly label: string;
   readonly className: string;
 }
@@ -132,12 +135,16 @@ function resolveTopStatus(
   run: RunSummary,
   isUnseen: boolean,
   isWoke: boolean,
+  isQuotaWaiting: boolean,
 ): TopStatusBadge | null {
   const meta = statusMeta(run.status);
   if (meta.key === 'running') {
     return { kind: 'working', label: 'Working', className: 'text-running' };
   }
   if (meta.key === 'queued') {
+    if (isQuotaWaiting) {
+      return { kind: 'quota', label: 'Quota', className: 'text-queued' };
+    }
     return { kind: 'queued', label: 'Queued', className: 'text-queued' };
   }
   if (meta.group === 'block' || meta.cls === 'badge-fail') {
@@ -162,6 +169,8 @@ function TopStatusGlyph({ kind, className }: { readonly kind: TopStatusBadge['ki
       return <CircleDashed className={`shrink-0 ${className}`} aria-hidden="true" />;
     case 'queued':
       return <CircleDotDashed className={`shrink-0 ${className}`} aria-hidden="true" />;
+    case 'quota':
+      return <Clock className={`shrink-0 ${className}`} aria-hidden="true" />;
     case 'failed':
       return <CircleAlert className={`shrink-0 ${className}`} aria-hidden="true" />;
     case 'done':
@@ -544,7 +553,10 @@ export function SidebarRunRow({
 }) {
   const title = runTitle(run, customTitle);
   const meta = statusMeta(run.status);
-  const topStatus = resolveTopStatus(run, isUnseen, isWoke);
+  const nowSec = Math.floor(nowMs / 1000);
+  const quotaWait = runQuotaWaitLabel(run, nowSec);
+  const quotaCompact = quotaWait ? formatCompactQuotaWait(run.retry_after, nowSec) : null;
+  const topStatus = resolveTopStatus(run, isUnseen, isWoke, Boolean(quotaWait));
   const startedMs = parseTimestampMs(run.created_at);
   const elapsedLabel =
     meta.key === 'running' && startedMs && nowMs >= startedMs
@@ -764,9 +776,16 @@ export function SidebarRunRow({
                   <span>{snoozeWakeLabel}</span>
                 </span>
               ) : inFolder && topStatus ? (
-                <span className={`inline-flex items-center gap-1 font-medium ${topStatus.className}`}>
+                <span
+                  data-testid={topStatus.kind === 'quota' ? 'sidebar-quota-wait' : undefined}
+                  title={quotaWait ? `Waiting for quota · ${quotaWait}` : undefined}
+                  className={`inline-flex items-center gap-1 font-medium ${topStatus.className}`}
+                >
                   <TopStatusGlyph kind={topStatus.kind} className="size-3.5" />
-                  {topStatus.label}
+                  <span>{topStatus.label}</span>
+                  {topStatus.kind === 'quota' && quotaCompact && (
+                    <span className="tnum font-normal opacity-80">{quotaCompact}</span>
+                  )}
                 </span>
               ) : (
                 timeText
@@ -898,10 +917,17 @@ export function SidebarRunRow({
                       <span>Woke</span>
                     </button>
                   ) : (
-                    <span className={`inline-flex items-center gap-1 font-medium ${topStatus.className}`}>
+                    <span
+                      data-testid={topStatus.kind === 'quota' ? 'sidebar-quota-wait' : undefined}
+                      title={quotaWait ? `Waiting for quota · ${quotaWait}` : undefined}
+                      className={`inline-flex items-center gap-1 font-medium ${topStatus.className}`}
+                    >
                       <TopStatusGlyph kind={topStatus.kind} className="size-4" />
                       <span>{topStatus.label}</span>
                       {elapsedLabel && <span className="tnum font-normal opacity-80">{elapsedLabel}</span>}
+                      {topStatus.kind === 'quota' && quotaCompact && (
+                        <span className="tnum font-normal opacity-80">{quotaCompact}</span>
+                      )}
                     </span>
                   )
                 ) : (
@@ -1140,6 +1166,7 @@ export function RunHoverCard({
   }, [top, left, run.run_id]);
 
   const meta = statusMeta(run.status);
+  const quotaWait = runQuotaWaitLabel(run);
   const title = runTitle(run, customTitle);
   const branch = run.branch ?? run.proof_packet?.branch ?? null;
   const cost = Number.isFinite(Number(run.cost_usd)) ? run.cost_usd : run.usage?.cost_usd;
@@ -1227,6 +1254,14 @@ export function RunHoverCard({
               {duration ?? compactRelativeTime(run.updated_at ?? run.created_at)}
             </span>
           </div>
+          {quotaWait && (
+            <div data-testid="hover-card-quota-wait" className="flex min-w-0 items-center gap-2 text-queued">
+              <Clock className="size-3 shrink-0" aria-hidden="true" />
+              <div className="tnum min-w-0 truncate font-medium">
+                Waiting for quota · {quotaWait}
+              </div>
+            </div>
+          )}
         </div>
         {(issueLabel || prNumber) && (
           <div className="flex items-center gap-3 border-t border-sidebar-border/60 pt-2 pl-0.5 text-xs text-fg-muted">
