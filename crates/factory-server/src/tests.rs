@@ -3405,7 +3405,8 @@ async fn lease_credentials_refreshes_expiring_oauth_once_under_lock_and_hides_re
         assert_eq!(grant["account_id"], "acct_refresh_01");
         assert_eq!(grant["email"], "refreshed@example.com");
         assert!(grant.get("refresh_token").is_none());
-        assert!(grant.get("id_token").is_none());
+        assert_eq!(grant["token_mode"], "chatgpt_auth_json");
+        assert!(grant["id_token"].as_str().is_some_and(|t| !t.is_empty()));
         let grant_str = grant.to_string();
         assert!(!grant_str.contains("oauth-test-refresh-0001"));
         assert!(!grant_str.contains("oauth-test-refresh-0002"));
@@ -4191,5 +4192,692 @@ EOF
         "agy-dev@example.com"
     );
 
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn worker_delegated_cli_oauth_end_to_end_and_error_cases() {
+    let mut oauth_configs = OAuthConfigMap::from_env();
+    let mut claude_cfg = oauth_configs.get(AgentCli::Claude).unwrap().clone();
+    claude_cfg.use_cli_login = true;
+    claude_cfg.cli_login_bin = Some(std::path::PathBuf::from(
+        "/nonexistent/factory-missing-claude-bin",
+    ));
+    oauth_configs.insert(AgentCli::Claude, claude_cfg);
+
+    let mut agy_cfg = oauth_configs.get(AgentCli::Antigravity).unwrap().clone();
+    agy_cfg.use_cli_login = true;
+    agy_cfg.client_id = String::new();
+    agy_cfg.cli_login_bin = Some(std::path::PathBuf::from(
+        "/nonexistent/factory-missing-agy-bin",
+    ));
+    oauth_configs.insert(AgentCli::Antigravity, agy_cfg);
+
+    let fx = Fx::start_with_oauth(Some("coord-tok"), oauth_configs).await;
+
+    // 1. With ZERO online workers connected, missing local CLI returns clear 400 error.
+    let (status, err_body) = fx
+        .post(
+            "/api/v1/providers/auth/start",
+            json!({ "provider": "claude", "method": "oauth_code_paste" }),
+        )
+        .await;
+    assert_eq!(status, Status::BAD_REQUEST, "{err_body}");
+    let err_msg = err_body["error"].as_str().unwrap_or_default();
+    assert!(
+        err_msg.contains("The 'claude' CLI is not installed on the Coordinator and no online workers are connected"),
+        "unexpected error: {err_msg}"
+    );
+
+    // 2. Worker auth-job endpoints enforce bearer authentication.
+    let unauth = fx
+        .http
+        .post(format!("{}/api/v1/worker/auth-jobs/claim", fx.base))
+        .json(&json!({ "worker_id": "worker-cli-1", "available_clis": ["claude"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), Status::UNAUTHORIZED);
+
+    // 3. Register an online worker and run full worker-delegated Claude CLI OAuth end-to-end.
+    fx.register("worker-cli-1", &["rust"]).await;
+
+    let base = fx.base.clone();
+    let http = fx.http.clone();
+    let worker_url_task = tokio::spawn(async move {
+        let claim_url = format!("{base}/api/v1/worker/auth-jobs/claim");
+        let job: Value = loop {
+            let resp = http
+                .post(&claim_url)
+                .bearer_auth("coord-tok")
+                .json(&json!({
+                    "worker_id": "worker-cli-1",
+                    "available_clis": ["claude", "antigravity"]
+                }))
+                .send()
+                .await
+                .unwrap();
+            if resp.status() == Status::OK {
+                break resp.json().await.unwrap();
+            }
+            assert_eq!(resp.status(), Status::NO_CONTENT);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(job["provider"], "claude");
+        let flow_id = job["flow_id"].as_str().unwrap().to_owned();
+
+        // A second worker cannot claim the already-assigned flow.
+        let second_claim = http
+            .post(&claim_url)
+            .bearer_auth("coord-tok")
+            .json(&json!({
+                "worker_id": "worker-cli-2",
+                "available_clis": ["claude"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second_claim.status(), Status::NO_CONTENT);
+
+        // Wrong worker cannot post URL (403).
+        let wrong_worker = http
+            .post(format!("{base}/api/v1/worker/auth-jobs/{flow_id}/url"))
+            .bearer_auth("coord-tok")
+            .json(&json!({
+                "worker_id": "worker-cli-2",
+                "auth_url": "https://claude.ai/oauth/authorize?code=true&state=wk1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_worker.status(), Status::FORBIDDEN);
+
+        // Disallowed host in auth_url is rejected (400).
+        let bad_url = http
+            .post(format!("{base}/api/v1/worker/auth-jobs/{flow_id}/url"))
+            .bearer_auth("coord-tok")
+            .json(&json!({
+                "worker_id": "worker-cli-1",
+                "auth_url": "https://evil.example.com/oauth/authorize"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_url.status(), Status::BAD_REQUEST);
+
+        // Valid Claude URL transitions flow to pending_code_paste and wakes /start immediately.
+        let ok_url = http
+            .post(format!("{base}/api/v1/worker/auth-jobs/{flow_id}/url"))
+            .bearer_auth("coord-tok")
+            .json(&json!({
+                "worker_id": "worker-cli-1",
+                "auth_url": "https://claude.ai/oauth/authorize?code=true&state=wk1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_url.status(), Status::OK);
+        flow_id
+    });
+
+    let (status, started) = fx
+        .post(
+            "/api/v1/providers/auth/start",
+            json!({ "provider": "claude", "method": "oauth_code_paste" }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED, "{started}");
+    let claimed_flow_id = worker_url_task.await.unwrap();
+    assert_eq!(started["flow"]["flow_id"], claimed_flow_id);
+    assert_eq!(started["flow"]["status"], "pending_code_paste");
+    assert_eq!(
+        started["flow"]["auth_url"],
+        "https://claude.ai/oauth/authorize?code=true&state=wk1"
+    );
+
+    // Before code submission, /code returns 204 No Content (and 403 for wrong worker).
+    let (status, _) = fx
+        .get(&format!(
+            "/api/v1/worker/auth-jobs/{claimed_flow_id}/code?worker_id=worker-cli-1"
+        ))
+        .await;
+    assert_eq!(status, Status::NO_CONTENT);
+    let (status, _) = fx
+        .get(&format!(
+            "/api/v1/worker/auth-jobs/{claimed_flow_id}/code?worker_id=worker-cli-2"
+        ))
+        .await;
+    assert_eq!(status, Status::FORBIDDEN);
+
+    // Worker polls /code and then posts /result while UI awaits /complete.
+    let base2 = fx.base.clone();
+    let http2 = fx.http.clone();
+    let fid2 = claimed_flow_id.clone();
+    let worker_complete_task = tokio::spawn(async move {
+        let code_url =
+            format!("{base2}/api/v1/worker/auth-jobs/{fid2}/code?worker_id=worker-cli-1");
+        let code_body: Value = loop {
+            let resp = http2
+                .get(&code_url)
+                .bearer_auth("coord-tok")
+                .send()
+                .await
+                .unwrap();
+            if resp.status() == Status::OK {
+                break resp.json().await.unwrap();
+            }
+            assert_eq!(resp.status(), Status::NO_CONTENT);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(code_body["code_or_url"], "claude-worker-otp-0001");
+
+        // Code was taken once; immediate second poll returns 204.
+        let again = http2
+            .get(&code_url)
+            .bearer_auth("coord-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(again.status(), Status::NO_CONTENT);
+
+        // Post successful CLI credential result.
+        let res = http2
+            .post(format!("{base2}/api/v1/worker/auth-jobs/{fid2}/result"))
+            .bearer_auth("coord-tok")
+            .json(&json!({
+                "worker_id": "worker-cli-1",
+                "ok": true,
+                "access_token": "claude-wk-access-0001",
+                "refresh_token": "claude-wk-refresh-0001",
+                "expires_at": 4102444800000_i64,
+                "account_id": "org_wk_001",
+                "email": "worker-claude@example.com",
+                "extra": { "subscription_type": "max" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), Status::OK);
+    });
+
+    let (status, completed) = fx
+        .post(
+            &format!("/api/v1/providers/auth/{claimed_flow_id}/complete"),
+            json!({ "code_or_url": "claude-worker-otp-0001" }),
+        )
+        .await;
+    worker_complete_task.await.unwrap();
+    assert_eq!(status, Status::OK, "{completed}");
+    assert_eq!(completed["flow"]["status"], "completed");
+    assert_eq!(
+        completed["flow"]["instance"]["display_identity"],
+        "worker-claude@example.com"
+    );
+
+    // Verify secret persisted in Coordinator ServerSecretStore.
+    let instance_id = completed["flow"]["instance"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let stored = fx
+        .handle
+        .as_ref()
+        .unwrap()
+        .state
+        .secrets
+        .get(AgentCli::Claude, &instance_id)
+        .unwrap()
+        .expect("persisted claude secret");
+    match stored {
+        ProviderSecretPayload::OAuth {
+            access_token,
+            refresh_token,
+            account_id,
+            expires_at,
+            extra,
+            ..
+        } => {
+            assert_eq!(access_token, "claude-wk-access-0001");
+            assert_eq!(refresh_token.as_deref(), Some("claude-wk-refresh-0001"));
+            assert_eq!(account_id.as_deref(), Some("org_wk_001"));
+            assert_eq!(expires_at, Some(4_102_444_800));
+            assert_eq!(
+                extra.get("subscription_type").map(String::as_str),
+                Some("max")
+            );
+        }
+        other => panic!("expected OAuth secret payload, got {other:?}"),
+    }
+
+    // Polling /code after completion returns 410 Gone.
+    let (status, _) = fx
+        .get(&format!(
+            "/api/v1/worker/auth-jobs/{claimed_flow_id}/code?worker_id=worker-cli-1"
+        ))
+        .await;
+    assert_eq!(status, Status::GONE);
+
+    // 4. Worker error result propagates cleanly as 422 on /complete.
+    let base3 = fx.base.clone();
+    let http3 = fx.http.clone();
+    let worker_fail_task = tokio::spawn(async move {
+        let claim_url = format!("{base3}/api/v1/worker/auth-jobs/claim");
+        let job: Value = loop {
+            let resp = http3
+                .post(&claim_url)
+                .bearer_auth("coord-tok")
+                .json(&json!({
+                    "worker_id": "worker-cli-1",
+                    "available_clis": ["antigravity"]
+                }))
+                .send()
+                .await
+                .unwrap();
+            if resp.status() == Status::OK {
+                break resp.json().await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        let fid = job["flow_id"].as_str().unwrap().to_owned();
+        let url_resp = http3
+            .post(format!("{base3}/api/v1/worker/auth-jobs/{fid}/url"))
+            .bearer_auth("coord-tok")
+            .json(&json!({
+                "worker_id": "worker-cli-1",
+                "auth_url": "https://accounts.google.com/o/oauth2/auth?client_id=agy-cid-1",
+                "captured_client_id": "agy-cid-1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(url_resp.status(), Status::OK);
+
+        let code_url = format!("{base3}/api/v1/worker/auth-jobs/{fid}/code?worker_id=worker-cli-1");
+        loop {
+            let resp = http3
+                .get(&code_url)
+                .bearer_auth("coord-tok")
+                .send()
+                .await
+                .unwrap();
+            if resp.status() == Status::OK {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let res = http3
+            .post(format!("{base3}/api/v1/worker/auth-jobs/{fid}/result"))
+            .bearer_auth("coord-tok")
+            .json(&json!({
+                "worker_id": "worker-cli-1",
+                "ok": false,
+                "error": "invalid_grant from worker CLI"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), Status::OK);
+    });
+
+    let (status, agy_started) = fx
+        .post(
+            "/api/v1/providers/auth/start",
+            json!({ "provider": "antigravity", "method": "oauth_pkce" }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED, "{agy_started}");
+    assert_eq!(agy_started["flow"]["status"], "pending_code_paste");
+    let agy_fid = agy_started["flow"]["flow_id"].as_str().unwrap().to_owned();
+
+    let (status, agy_err) = fx
+        .post(
+            &format!("/api/v1/providers/auth/{agy_fid}/complete"),
+            json!({ "code_or_url": "bad-agy-code" }),
+        )
+        .await;
+    worker_fail_task.await.unwrap();
+    assert_eq!(status, Status::UNPROCESSABLE_ENTITY, "{agy_err}");
+    assert_eq!(agy_err["error"], "invalid_grant from worker CLI");
+
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn codex_lease_credentials_distinguishes_chatgpt_auth_json_and_openai_token_sharing() {
+    let mock_state = Arc::new(std::sync::Mutex::new(MockOAuthState {
+        next_access_token: "oauth-refreshed-access-01".to_owned(),
+        next_refresh_token: "oauth-refreshed-refresh-01".to_owned(),
+        next_email: "codex@example.com".to_owned(),
+        next_account_id: "acct_codex_mode".to_owned(),
+        ..Default::default()
+    }));
+    let (mock_url, mock_task) = spawn_mock_oauth_server(mock_state.clone()).await;
+
+    let fx = Fx::start_with_oauth(Some("coord-tok"), mock_oauth_configs(&mock_url)).await;
+    fx.register("worker-a", &["rust"]).await;
+    let run = fx
+        .enqueue(json!({ "repo": "factory", "task": "Codex token_mode lease test" }))
+        .await;
+    let run_id = run["run_id"].as_str().unwrap().to_owned();
+    let (status, _) = fx.post("/api/v1/workers/worker-a/claim", json!({})).await;
+    assert_eq!(status, Status::OK);
+
+    let now = providers::now_epoch();
+    let state = &fx.handle.as_ref().unwrap().state;
+
+    // 1. Codex Device Code instance (app_EMoamEEZ73f0CkXaXp7hrann) -> chatgpt_auth_json + id_token.
+    let device_id = "codex_device_0001".to_owned();
+    let mut device_extra = std::collections::BTreeMap::new();
+    device_extra.insert(
+        "client_id".to_owned(),
+        "app_EMoamEEZ73f0CkXaXp7hrann".to_owned(),
+    );
+    state
+        .secrets
+        .put(
+            AgentCli::Codex,
+            &device_id,
+            &ProviderSecretPayload::OAuth {
+                access_token: "device-access-tok-0001".to_owned(),
+                refresh_token: Some("device-refresh-tok-0001".to_owned()),
+                id_token: Some("device-id-tok-0001".to_owned()),
+                account_id: Some("acct_dev_01".to_owned()),
+                expires_at: Some(now + 3600),
+                extra: device_extra,
+            },
+        )
+        .unwrap();
+    state
+        .store
+        .upsert_provider_instance(&ProviderInstanceRecord {
+            id: device_id.clone(),
+            provider: AgentCli::Codex,
+            label: "Codex Device".to_owned(),
+            auth_kind: AccountKind::OAuth,
+            account_fingerprint: Some("acct_fp_dev01".to_owned()),
+            display_identity: Some("device@example.com".to_owned()),
+            priority: 10,
+            enabled: true,
+            expires_at: Some(now + 3600),
+            cooldown_until: None,
+            last_error: None,
+            last_refreshed_at: Some(now),
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+    // 2. Codex Dynamic Agent Client instance (oaiapp_*) -> openai_token_sharing + id_token = None.
+    let dyn_id = "codex_dyn_0001".to_owned();
+    let mut dyn_extra = std::collections::BTreeMap::new();
+    dyn_extra.insert("client_id".to_owned(), "oaiapp_browser_0001".to_owned());
+    state
+        .secrets
+        .put(
+            AgentCli::Codex,
+            &dyn_id,
+            &ProviderSecretPayload::OAuth {
+                access_token: "dyn-access-tok-0001".to_owned(),
+                refresh_token: Some("dyn-refresh-tok-0001".to_owned()),
+                id_token: Some("dyn-id-tok-0001".to_owned()),
+                account_id: Some("acct_dyn_01".to_owned()),
+                expires_at: Some(now + 3600),
+                extra: dyn_extra.clone(),
+            },
+        )
+        .unwrap();
+    state
+        .store
+        .upsert_provider_instance(&ProviderInstanceRecord {
+            id: dyn_id.clone(),
+            provider: AgentCli::Codex,
+            label: "Codex Dynamic".to_owned(),
+            auth_kind: AccountKind::OAuth,
+            account_fingerprint: Some("acct_fp_dyn01".to_owned()),
+            display_identity: Some("dynamic@example.com".to_owned()),
+            priority: 20,
+            enabled: true,
+            expires_at: Some(now + 3600),
+            cooldown_until: None,
+            last_error: None,
+            last_refreshed_at: Some(now),
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+    // 3. Claude OAuth instance -> token_mode = None, id_token = None.
+    let claude_id = "claude_oauth_0001".to_owned();
+    state
+        .secrets
+        .put(
+            AgentCli::Claude,
+            &claude_id,
+            &ProviderSecretPayload::OAuth {
+                access_token: "claude-access-tok-0001".to_owned(),
+                refresh_token: Some("claude-refresh-tok-0001".to_owned()),
+                id_token: Some("claude-id-tok-0001".to_owned()),
+                account_id: Some("org_claude_01".to_owned()),
+                expires_at: Some(now + 3600),
+                extra: std::collections::BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    state
+        .store
+        .upsert_provider_instance(&ProviderInstanceRecord {
+            id: claude_id.clone(),
+            provider: AgentCli::Claude,
+            label: "Claude OAuth".to_owned(),
+            auth_kind: AccountKind::OAuth,
+            account_fingerprint: Some("acct_fp_claude01".to_owned()),
+            display_identity: Some("claude@example.com".to_owned()),
+            priority: 10,
+            enabled: true,
+            expires_at: Some(now + 3600),
+            cooldown_until: None,
+            last_error: None,
+            last_refreshed_at: Some(now),
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+    let cred_path = format!("/api/v1/worker/leases/{run_id}/credentials");
+
+    // Device Code Codex grant returns chatgpt_auth_json + id_token (and ZERO refresh_token).
+    let (status, grant) = fx
+        .post(
+            &cred_path,
+            json!({ "worker_id": "worker-a", "provider": "codex" }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{grant}");
+    assert_eq!(grant["instance_id"], device_id);
+    assert_eq!(grant["token_mode"], "chatgpt_auth_json");
+    assert_eq!(grant["id_token"], "device-id-tok-0001");
+    assert_eq!(grant["access_token"], "device-access-tok-0001");
+    assert!(grant.get("refresh_token").is_none());
+    assert!(!grant.to_string().contains("device-refresh-tok-0001"));
+
+    // Dynamic oaiapp_* Codex grant returns openai_token_sharing + id_token = None.
+    let (status, grant) = fx
+        .post(
+            &cred_path,
+            json!({
+                "worker_id": "worker-a",
+                "provider": "codex",
+                "tried_instance_ids": [device_id]
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{grant}");
+    assert_eq!(grant["instance_id"], dyn_id);
+    assert_eq!(grant["token_mode"], "openai_token_sharing");
+    assert!(grant.get("id_token").is_none());
+    assert!(grant.get("refresh_token").is_none());
+    assert!(!grant.to_string().contains("dyn-id-tok-0001"));
+    assert!(!grant.to_string().contains("dyn-refresh-tok-0001"));
+
+    // Claude grant returns token_mode = None and id_token = None.
+    let (status, grant) = fx
+        .post(
+            &cred_path,
+            json!({ "worker_id": "worker-a", "provider": "claude" }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{grant}");
+    assert_eq!(grant["instance_id"], claude_id);
+    assert!(grant.get("token_mode").is_none());
+    assert!(grant.get("id_token").is_none());
+    assert!(grant.get("refresh_token").is_none());
+
+    // Force oaiapp_* instance near expiry and verify refresh preserves openai_token_sharing + id_token = None.
+    state
+        .secrets
+        .put(
+            AgentCli::Codex,
+            &dyn_id,
+            &ProviderSecretPayload::OAuth {
+                access_token: "dyn-access-tok-0001".to_owned(),
+                refresh_token: Some("dyn-refresh-tok-0001".to_owned()),
+                id_token: Some("dyn-id-tok-0001".to_owned()),
+                account_id: Some("acct_dyn_01".to_owned()),
+                expires_at: Some(now + 30),
+                extra: dyn_extra,
+            },
+        )
+        .unwrap();
+    let (status, grant) = fx
+        .post(
+            &cred_path,
+            json!({
+                "worker_id": "worker-a",
+                "provider": "codex",
+                "tried_instance_ids": [device_id]
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{grant}");
+    assert_eq!(grant["access_token"], "oauth-refreshed-access-01");
+    assert_eq!(grant["token_mode"], "openai_token_sharing");
+    assert!(grant.get("id_token").is_none());
+    assert!(grant.get("refresh_token").is_none());
+
+    mock_task.abort();
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn codex_dynamic_agent_client_local_loopback_auto_detects_and_completes() {
+    let mock_state = Arc::new(std::sync::Mutex::new(MockOAuthState {
+        next_access_token: "oauth-loopback-access-01".to_owned(),
+        next_refresh_token: "oauth-loopback-refresh-01".to_owned(),
+        next_email: "local-chatgpt@example.com".to_owned(),
+        next_account_id: "acct_loopback_01".to_owned(),
+        ..Default::default()
+    }));
+    let (mock_url, mock_task) = spawn_mock_oauth_server(mock_state.clone()).await;
+
+    let mut oauth_configs = mock_oauth_configs(&mock_url);
+    oauth_configs.insert(
+        AgentCli::Codex,
+        OAuthProviderConfig {
+            authorize_url: format!("{mock_url}/oauth/authorize"),
+            token_url: format!("{mock_url}/oauth/token"),
+            device_auth_url: Some(format!("{mock_url}/api/accounts/deviceauth/usercode")),
+            device_token_url: Some(format!("{mock_url}/api/accounts/deviceauth/token")),
+            device_client_id: Some("app_EMoamEEZ73f0CkXaXp7hrann".to_owned()),
+            client_id: "dynamic_agent_client".to_owned(),
+            client_secret: None,
+            scopes: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+                .to_owned(),
+            resource: Some("https://api.openai.com/v1".to_owned()),
+            default_method: ProviderAuthMethod::OAuthCodePaste,
+            supports_device_code: true,
+            default_redirect_uri: None,
+            json_token_requests: false,
+            use_cli_login: false,
+            cli_login_bin: None,
+        },
+    );
+
+    let fx = Fx::start_with_oauth(Some("coord-tok"), oauth_configs).await;
+    let (status, started) = fx
+        .post(
+            "/api/v1/providers/auth/start",
+            json!({
+                "provider": "codex",
+                "method": "oauth_pkce",
+                "callback_base_url": "http://127.0.0.1:4242"
+            }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED, "{started}");
+    let flow = &started["flow"];
+    assert_eq!(flow["status"], "pending_browser");
+    assert_eq!(flow["method"], "oauth_pkce");
+    let flow_id = flow["flow_id"].as_str().unwrap().to_owned();
+    let auth_url = reqwest::Url::parse(flow["auth_url"].as_str().unwrap()).unwrap();
+    let qp: std::collections::BTreeMap<String, String> = auth_url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let redirect_uri = &qp["redirect_uri"];
+    assert!(redirect_uri.starts_with("http://127.0.0.1:"));
+    assert!(redirect_uri.ends_with("/auth/callback"));
+
+    // Hit the spawned ephemeral 127.0.0.1:<port>/auth/callback directly (as a local browser would).
+    let cb_url = format!(
+        "{redirect_uri}?code=loopback_code_01&state={}&client_id=oaiapp_local999",
+        qp["state"]
+    );
+    let cb_resp = fx.http.get(&cb_url).send().await.unwrap();
+    assert_eq!(cb_resp.status(), Status::OK);
+    assert!(cb_resp.headers().contains_key("content-security-policy"));
+    assert!(cb_resp.headers().contains_key("x-content-type-options"));
+    let html = cb_resp.text().await.unwrap();
+    assert!(html.contains("Connected to Factory"), "{html}");
+    assert!(html.contains("local-chatgpt@example.com"), "{html}");
+
+    // Polling GET /api/v1/providers/auth/{flow_id} observes automatic completion.
+    let (status, polled) = fx.get(&format!("/api/v1/providers/auth/{flow_id}")).await;
+    assert_eq!(status, Status::OK, "{polled}");
+    assert_eq!(polled["flow"]["status"], "completed");
+    assert_eq!(
+        polled["flow"]["instance"]["display_identity"],
+        "local-chatgpt@example.com"
+    );
+
+    // Token exchange used dynamic oaiapp_local999 client_id + resource.
+    {
+        let st = mock_state.lock().unwrap();
+        let req = st.token_requests.last().unwrap();
+        assert_eq!(req["client_id"], "oaiapp_local999");
+        assert_eq!(req["resource"], "https://api.openai.com/v1");
+    }
+
+    // Lease grant for this dynamic instance returns openai_token_sharing with id_token = None.
+    fx.register("worker-loopback", &["rust"]).await;
+    let run = fx
+        .enqueue(json!({ "repo": "factory", "task": "Loopback dynamic grant check" }))
+        .await;
+    let run_id = run["run_id"].as_str().unwrap().to_owned();
+    let (status, _) = fx
+        .post("/api/v1/workers/worker-loopback/claim", json!({}))
+        .await;
+    assert_eq!(status, Status::OK);
+    let (status, grant) = fx
+        .post(
+            &format!("/api/v1/worker/leases/{run_id}/credentials"),
+            json!({ "worker_id": "worker-loopback", "provider": "codex" }),
+        )
+        .await;
+    assert_eq!(status, Status::OK, "{grant}");
+    assert_eq!(grant["token_mode"], "openai_token_sharing");
+    assert!(grant.get("id_token").is_none());
+    assert!(grant.get("refresh_token").is_none());
+
+    mock_task.abort();
     fx.stop().await;
 }

@@ -101,7 +101,7 @@ pub(crate) fn find_repo<'a>(
         .find(|(n, _)| n.eq_ignore_ascii_case(name.trim()))
 }
 
-fn worker_thresholds(ttl: u32) -> (u32, u32) {
+pub(crate) fn worker_thresholds(ttl: u32) -> (u32, u32) {
     (ttl, ttl.saturating_mul(3).max(ttl + 1))
 }
 

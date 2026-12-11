@@ -369,6 +369,22 @@ pub fn build_router(state: AppState) -> Router {
             post(providers::lease_defer_quota),
         )
         .route(
+            "/api/v1/worker/auth-jobs/claim",
+            post(oauth::worker_claim_auth_job),
+        )
+        .route(
+            "/api/v1/worker/auth-jobs/{flow_id}/url",
+            post(oauth::worker_report_auth_url),
+        )
+        .route(
+            "/api/v1/worker/auth-jobs/{flow_id}/code",
+            get(oauth::worker_poll_auth_code),
+        )
+        .route(
+            "/api/v1/worker/auth-jobs/{flow_id}/result",
+            post(oauth::worker_report_auth_result),
+        )
+        .route(
             "/api/v1/worker/proxy/{provider}/{*path}",
             any(providers::proxy_relay)
                 .layer(DefaultBodyLimit::max(providers::MAX_RELAY_REQUEST_BYTES)),

@@ -2,7 +2,9 @@
 //! and upstream inference relay endpoints.
 use crate::{
     ApiError, AppState,
-    oauth::{OAUTH_REFRESH_WINDOW_SEC, ensure_fresh_oauth_token},
+    oauth::{
+        OAUTH_REFRESH_WINDOW_SEC, ensure_fresh_oauth_token, managed_oauth_token_mode_and_id_token,
+    },
 };
 use axum::{
     Json,
@@ -647,9 +649,10 @@ pub(crate) async fn lease_credentials(
             Some(ProviderSecretPayload::OAuth {
                 access_token,
                 refresh_token,
+                id_token,
                 account_id,
                 expires_at,
-                ..
+                extra,
             }) => {
                 let needs_refresh = expires_at
                     .is_none_or(|exp| exp <= now.saturating_add(OAUTH_REFRESH_WINDOW_SEC));
@@ -664,8 +667,10 @@ pub(crate) async fn lease_credentials(
                                     instance_id: rec.id,
                                     provider: req.provider,
                                     access_token: fresh.access_token,
+                                    id_token: fresh.id_token,
                                     account_id: fresh.account_id,
                                     email: fresh.email.or(rec.display_identity),
+                                    token_mode: fresh.token_mode,
                                     expires_at: fresh
                                         .expires_at
                                         .unwrap_or_else(|| now.saturating_add(LEASE_TOKEN_TTL_SEC)),
@@ -702,12 +707,16 @@ pub(crate) async fn lease_credentials(
                         continue;
                     }
                 }
+                let (token_mode, grant_id_token) =
+                    managed_oauth_token_mode_and_id_token(req.provider, &extra, id_token);
                 let grant = LeaseCredentialGrant::ManagedAccessToken {
                     instance_id: rec.id,
                     provider: req.provider,
                     access_token,
+                    id_token: grant_id_token,
                     account_id,
                     email: rec.display_identity,
+                    token_mode,
                     expires_at: expires_at
                         .unwrap_or_else(|| now.saturating_add(LEASE_TOKEN_TTL_SEC)),
                 };

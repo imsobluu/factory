@@ -10,6 +10,7 @@ use crate::{
         DEFAULT_PROVIDER_PRIORITY, fingerprint_secret, now_epoch, provider_slug, sanitize_reason,
         validate_instance_id, validate_label,
     },
+    routes::worker_thresholds,
 };
 use axum::{
     Json,
@@ -20,8 +21,10 @@ use axum::{
 use factory_core::{
     AccountKind, AgentCli, CompleteProviderAuthRequest, ProviderAuthFlowSnapshot,
     ProviderAuthFlowStatus, ProviderAuthMethod, ProviderInstanceRecord, ProviderInstanceSummary,
-    ProviderSecretPayload, StartProviderAuthRequest, Uuid, base64url_encode,
-    decode_jwt_claims_unverified, parse_oauth_callback_input, pkce_code_challenge_s256,
+    ProviderSecretPayload, StartProviderAuthRequest, StateStore, Uuid, WorkerAuthJobClaimRequest,
+    WorkerAuthJobClaimResponse, WorkerAuthJobCodeResponse, WorkerAuthJobResultRequest,
+    WorkerAuthJobUrlRequest, WorkerStatus, base64url_encode, decode_jwt_claims_unverified,
+    parse_oauth_callback_input, pkce_code_challenge_s256, valid_worker_id,
 };
 use factory_proxy::{constant_time_eq, validate_upstream_url};
 use serde::Deserialize;
@@ -31,11 +34,17 @@ use std::{
     fmt,
     path::{Path as StdPath, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    sync::{Notify, watch},
+};
 
 pub(crate) const OAUTH_REFRESH_WINDOW_SEC: i64 = 180;
 const FLOW_TTL_SEC: i64 = 15 * 60;
@@ -75,7 +84,9 @@ const DEFAULT_ANTIGRAVITY_SCOPES: &str =
     "openid email profile https://www.googleapis.com/auth/cloud-platform";
 const CLI_LOGIN_URL_TIMEOUT: Duration = Duration::from_secs(15);
 const CLI_LOGIN_COMPLETE_TIMEOUT: Duration = Duration::from_secs(30);
+const WORKER_AUTH_URL_WAIT: Duration = Duration::from_secs(8);
 const MAX_CLI_CREDENTIAL_BYTES: u64 = 256 * 1024;
+const MAX_WORKER_EXTRA_ENTRIES: usize = 32;
 
 /// OAuth 2.0 endpoint and client configuration for a single provider.
 #[derive(Clone)]
@@ -330,6 +341,7 @@ type SharedCliLogin = Arc<tokio::sync::Mutex<Option<CliLoginSession>>>;
 #[derive(Clone)]
 struct PendingAuthFlow {
     flow_id: String,
+    created_seq: u64,
     state: Option<String>,
     code_verifier: Option<String>,
     redirect_uri: Option<String>,
@@ -338,6 +350,14 @@ struct PendingAuthFlow {
     dynamic_agent_client: bool,
     resource: Option<String>,
     cli_session: Option<SharedCliLogin>,
+    worker_delegated: bool,
+    assigned_worker_id: Option<String>,
+    submitted_code: Option<String>,
+    captured_client_id: Option<String>,
+    worker_result_in_flight: bool,
+    url_ready: Option<Arc<Notify>>,
+    result_ready: Option<Arc<Notify>>,
+    loopback_shutdown: Option<Arc<watch::Sender<bool>>>,
     last_poll_at: Option<Instant>,
     exchanging: bool,
     label: Option<String>,
@@ -356,11 +376,28 @@ impl PendingAuthFlow {
                 | ProviderAuthFlowStatus::Expired
         )
     }
+
+    fn cleanup_and_notify_terminal(&mut self) {
+        self.exchanging = false;
+        self.worker_result_in_flight = false;
+        self.cli_session = None;
+        self.submitted_code = None;
+        if let Some(tx) = self.loopback_shutdown.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(notify) = &self.url_ready {
+            notify.notify_waiters();
+        }
+        if let Some(notify) = &self.result_ready {
+            notify.notify_waiters();
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct AuthFlowStore {
     flows: Mutex<BTreeMap<String, PendingAuthFlow>>,
+    next_seq: AtomicU64,
 }
 
 impl AuthFlowStore {
@@ -376,8 +413,7 @@ impl AuthFlowStore {
             if !flow.is_terminal() && flow.snapshot.expires_at <= now {
                 flow.snapshot.status = ProviderAuthFlowStatus::Expired;
                 flow.snapshot.error = Some("OAuth authorization session expired".to_owned());
-                flow.exchanging = false;
-                flow.cli_session = None;
+                flow.cleanup_and_notify_terminal();
                 flow.terminal_at.get_or_insert(now);
             }
         }
@@ -387,7 +423,7 @@ impl AuthFlowStore {
         });
     }
 
-    fn insert(&self, flow: PendingAuthFlow, now: i64) -> Result<(), ApiError> {
+    fn insert(&self, mut flow: PendingAuthFlow, now: i64) -> Result<(), ApiError> {
         let mut flows = self.lock();
         Self::prune_locked(&mut flows, now);
         if flows.len() >= MAX_CONCURRENT_FLOWS {
@@ -407,6 +443,7 @@ impl AuthFlowStore {
                 "too many concurrent OAuth flows in progress",
             ));
         }
+        flow.created_seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         flows.insert(flow.flow_id.clone(), flow);
         Ok(())
     }
@@ -415,6 +452,209 @@ impl AuthFlowStore {
         let mut flows = self.lock();
         Self::prune_locked(&mut flows, now);
         flows.get(flow_id).map(|f| f.snapshot.clone())
+    }
+
+    fn try_begin_worker_code_submission(
+        &self,
+        flow_id: &str,
+        raw_input: &str,
+        now: i64,
+    ) -> Result<Option<Arc<Notify>>, ApiError> {
+        let mut flows = self.lock();
+        Self::prune_locked(&mut flows, now);
+        let Some(flow) = flows.get_mut(flow_id) else {
+            return Err(ApiError::not_found("OAuth flow not found"));
+        };
+        if !flow.worker_delegated {
+            return Ok(None);
+        }
+        match flow.snapshot.status {
+            ProviderAuthFlowStatus::Expired => {
+                return Err(ApiError::bad_request("OAuth flow has expired"));
+            }
+            ProviderAuthFlowStatus::Completed => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "OAuth flow has already completed",
+                ));
+            }
+            ProviderAuthFlowStatus::Failed => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "OAuth flow has already failed; start a new sign-in",
+                ));
+            }
+            ProviderAuthFlowStatus::PendingDeviceCode => {
+                return Err(ApiError::bad_request(
+                    "device-code OAuth flows cannot be completed with a pasted code",
+                ));
+            }
+            ProviderAuthFlowStatus::PendingBrowser | ProviderAuthFlowStatus::PendingCodePaste => {}
+        }
+        if flow.exchanging {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "OAuth flow completion is already in progress",
+            ));
+        }
+        let trimmed = raw_input.trim();
+        if trimmed.is_empty() || trimmed.len() > 8_192 || trimmed.chars().any(char::is_control) {
+            return Err(ApiError::bad_request(
+                "invalid authorization code or callback URL",
+            ));
+        }
+        flow.exchanging = true;
+        flow.submitted_code = Some(trimmed.to_owned());
+        Ok(Some(
+            flow.result_ready
+                .clone()
+                .unwrap_or_else(|| Arc::new(Notify::new())),
+        ))
+    }
+
+    fn claim_worker_auth_job(
+        &self,
+        worker_id: &str,
+        available_clis: &[AgentCli],
+        now: i64,
+    ) -> Option<WorkerAuthJobClaimResponse> {
+        let mut flows = self.lock();
+        Self::prune_locked(&mut flows, now);
+        let candidate_id = flows
+            .iter()
+            .filter(|(_, f)| {
+                f.worker_delegated
+                    && !f.is_terminal()
+                    && f.assigned_worker_id.is_none()
+                    && available_clis.contains(&f.snapshot.provider)
+            })
+            .min_by_key(|(_, f)| f.created_seq)
+            .map(|(id, _)| id.clone())?;
+        let flow = flows.get_mut(&candidate_id)?;
+        flow.assigned_worker_id = Some(worker_id.to_owned());
+        Some(WorkerAuthJobClaimResponse {
+            flow_id: flow.flow_id.clone(),
+            provider: flow.snapshot.provider,
+        })
+    }
+
+    fn report_worker_auth_url(
+        &self,
+        flow_id: &str,
+        worker_id: &str,
+        raw_auth_url: &str,
+        captured_client_id: Option<&str>,
+        oauth_configs: &OAuthConfigMap,
+        now: i64,
+    ) -> Result<(), ApiError> {
+        let mut flows = self.lock();
+        Self::prune_locked(&mut flows, now);
+        let Some(flow) = flows.get_mut(flow_id) else {
+            return Err(ApiError::not_found("OAuth flow not found"));
+        };
+        if !flow.worker_delegated || flow.assigned_worker_id.as_deref() != Some(worker_id) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "worker is not assigned to this OAuth flow",
+            ));
+        }
+        if flow.is_terminal() {
+            return Err(ApiError::new(
+                StatusCode::GONE,
+                "OAuth flow is no longer active",
+            ));
+        }
+        let provider = flow.snapshot.provider;
+        let allow_loopback = oauth_configs
+            .get(provider)
+            .is_some_and(|c| c.cli_login_bin.is_some());
+        let Some(validated_url) = validate_cli_sign_in_url(provider, raw_auth_url, allow_loopback)
+        else {
+            return Err(ApiError::bad_request(
+                "invalid CLI OAuth authorization URL for provider",
+            ));
+        };
+        let cleaned_cid = captured_client_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+            .map(str::to_owned)
+            .or_else(|| extract_callback_client_id(&validated_url));
+        flow.snapshot.auth_url = Some(validated_url);
+        flow.captured_client_id = cleaned_cid;
+        flow.snapshot.status = ProviderAuthFlowStatus::PendingCodePaste;
+        flow.snapshot.instructions = Some(cli_login_paste_instructions(provider).to_owned());
+        if let Some(notify) = &flow.url_ready {
+            notify.notify_waiters();
+        }
+        Ok(())
+    }
+
+    fn take_worker_auth_code(
+        &self,
+        flow_id: &str,
+        worker_id: &str,
+        now: i64,
+    ) -> Result<Option<String>, ApiError> {
+        let mut flows = self.lock();
+        Self::prune_locked(&mut flows, now);
+        let Some(flow) = flows.get_mut(flow_id) else {
+            return Err(ApiError::new(
+                StatusCode::GONE,
+                "OAuth flow expired or not found",
+            ));
+        };
+        if !flow.worker_delegated || flow.assigned_worker_id.as_deref() != Some(worker_id) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "worker is not assigned to this OAuth flow",
+            ));
+        }
+        if flow.is_terminal() {
+            return Err(ApiError::new(
+                StatusCode::GONE,
+                "OAuth flow is no longer active",
+            ));
+        }
+        Ok(flow.submitted_code.take())
+    }
+
+    fn begin_worker_auth_result(
+        &self,
+        flow_id: &str,
+        worker_id: &str,
+        now: i64,
+    ) -> Result<PendingAuthFlow, ApiError> {
+        let mut flows = self.lock();
+        Self::prune_locked(&mut flows, now);
+        let Some(flow) = flows.get_mut(flow_id) else {
+            return Err(ApiError::not_found("OAuth flow not found"));
+        };
+        if !flow.worker_delegated || flow.assigned_worker_id.as_deref() != Some(worker_id) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "worker is not assigned to this OAuth flow",
+            ));
+        }
+        if flow.snapshot.status == ProviderAuthFlowStatus::Expired {
+            return Err(ApiError::new(StatusCode::GONE, "OAuth flow has expired"));
+        }
+        if flow.is_terminal() || flow.worker_result_in_flight {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "OAuth flow result has already been submitted",
+            ));
+        }
+        flow.worker_result_in_flight = true;
+        Ok(flow.clone())
+    }
+
+    fn cancel_worker_auth_result(&self, flow_id: &str) {
+        let mut flows = self.lock();
+        if let Some(flow) = flows.get_mut(flow_id)
+            && !flow.is_terminal()
+        {
+            flow.worker_result_in_flight = false;
+        }
     }
 
     fn begin_code_exchange_by_flow_id(
@@ -483,6 +723,7 @@ impl AuthFlowStore {
     fn begin_callback_by_state(
         &self,
         candidate_state: &str,
+        expected_flow_id: Option<&str>,
         now: i64,
     ) -> Result<PendingAuthFlow, CallbackLookupError> {
         let mut flows = self.lock();
@@ -490,6 +731,9 @@ impl AuthFlowStore {
         // Constant-time scan across all stored states to avoid leaking existence via timing.
         let mut matched_id: Option<String> = None;
         for (id, flow) in flows.iter() {
+            if expected_flow_id.is_some_and(|expected| expected != id) {
+                continue;
+            }
             if let Some(stored) = flow.state.as_deref()
                 && constant_time_eq(stored.as_bytes(), candidate_state.as_bytes())
                 && matched_id.is_none()
@@ -578,12 +822,11 @@ impl AuthFlowStore {
     ) -> Option<ProviderAuthFlowSnapshot> {
         let mut flows = self.lock();
         let flow = flows.get_mut(flow_id)?;
-        flow.exchanging = false;
-        flow.cli_session = None;
         flow.terminal_at = Some(now);
         flow.snapshot.status = ProviderAuthFlowStatus::Completed;
         flow.snapshot.instance = Some(instance);
         flow.snapshot.error = None;
+        flow.cleanup_and_notify_terminal();
         Some(flow.snapshot.clone())
     }
 
@@ -596,8 +839,6 @@ impl AuthFlowStore {
     ) -> Option<ProviderAuthFlowSnapshot> {
         let mut flows = self.lock();
         let flow = flows.get_mut(flow_id)?;
-        flow.exchanging = false;
-        flow.cli_session = None;
         flow.terminal_at = Some(now);
         flow.snapshot.status = if expired {
             ProviderAuthFlowStatus::Expired
@@ -605,6 +846,7 @@ impl AuthFlowStore {
             ProviderAuthFlowStatus::Failed
         };
         flow.snapshot.error = Some(error);
+        flow.cleanup_and_notify_terminal();
         Some(flow.snapshot.clone())
     }
 }
@@ -835,6 +1077,57 @@ fn resolve_callback_url(
         Ok(base)
     } else {
         Ok(format!("{base}{CALLBACK_PATH}"))
+    }
+}
+
+fn is_loopback_host(host: Option<&str>) -> bool {
+    let Some(h) = host else {
+        return false;
+    };
+    let lower = h.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+fn is_loopback_request(explicit_base: Option<&str>, headers: &HeaderMap) -> bool {
+    if let Some(raw) = explicit_base.map(str::trim).filter(|s| !s.is_empty()) {
+        return reqwest::Url::parse(raw)
+            .ok()
+            .is_some_and(|u| is_loopback_host(u.host_str()));
+    }
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+    {
+        return reqwest::Url::parse(origin)
+            .ok()
+            .is_some_and(|u| is_loopback_host(u.host_str()));
+    }
+    if let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return reqwest::Url::parse(&format!("http://{host}"))
+            .ok()
+            .is_some_and(|u| is_loopback_host(u.host_str()));
+    }
+    false
+}
+
+fn cli_login_paste_instructions(provider: AgentCli) -> &'static str {
+    match provider {
+        AgentCli::Claude => {
+            "Sign in with Claude in the opened browser tab, copy the one-time code shown by claude.ai, and paste it below."
+        }
+        AgentCli::Antigravity => {
+            "Sign in with Google in the opened browser tab, then copy the authorization code (or full landing URL) and paste it below."
+        }
+        AgentCli::Codex => {
+            "Sign in in the opened browser tab, then paste the authorization code or callback URL below."
+        }
     }
 }
 
@@ -1155,15 +1448,20 @@ fn read_antigravity_cli_credentials(
     })
 }
 
+enum CliLoginStartError {
+    BinaryNotFound,
+    Other(ApiError),
+}
+
 async fn start_cli_login(
     provider: AgentCli,
     cfg: &OAuthProviderConfig,
-) -> Result<(String, CliLoginSession), ApiError> {
+) -> Result<(String, CliLoginSession), CliLoginStartError> {
     let temp_dir = tempfile::Builder::new()
         .prefix("factory-oauth-cli-")
         .tempdir()
-        .map_err(|_| ApiError::internal())?;
-    set_dir_mode_0700(temp_dir.path())?;
+        .map_err(|_| CliLoginStartError::Other(ApiError::internal()))?;
+    set_dir_mode_0700(temp_dir.path()).map_err(CliLoginStartError::Other)?;
 
     let allow_loopback = cfg.cli_login_bin.is_some();
     let binary = cfg
@@ -1202,34 +1500,28 @@ async fn start_cli_login(
             .env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22");
         }
         AgentCli::Codex => {
-            return Err(ApiError::bad_request(
+            return Err(CliLoginStartError::Other(ApiError::bad_request(
                 "CLI login is not used for Codex; use ChatGPT OAuth or device code",
-            ));
+            )));
         }
     }
 
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            let hint = match provider {
-                AgentCli::Claude => {
-                    "The 'claude' CLI is not installed on the Coordinator host. Install Claude Code on the Coordinator or connect an Anthropic API key."
-                }
-                AgentCli::Antigravity => {
-                    "The 'agy' CLI is not installed on the Coordinator host. Install Antigravity CLI ('agy') on the Coordinator or configure FACTORY_OAUTH_ANTIGRAVITY_CLIENT_ID."
-                }
-                AgentCli::Codex => "Codex CLI not found.",
-            };
-            ApiError::bad_request(hint)
+            CliLoginStartError::BinaryNotFound
         } else {
-            ApiError::new(
+            CliLoginStartError::Other(ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 format!("failed to start {} CLI sign-in: {e}", provider.binary()),
-            )
+            ))
         }
     })?;
 
     let stdin = child.stdin.take();
-    let stdout = child.stdout.take().ok_or_else(ApiError::internal)?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| CliLoginStartError::Other(ApiError::internal()))?;
     let stderr = child.stderr.take();
     // Drain stderr in background so the CLI never blocks on a full stderr pipe.
     if let Some(mut err_pipe) = stderr {
@@ -1258,13 +1550,13 @@ async fn start_cli_login(
 
     let Some(auth_url) = found_url else {
         let _ = child.kill().await;
-        return Err(ApiError::new(
+        return Err(CliLoginStartError::Other(ApiError::new(
             StatusCode::BAD_GATEWAY,
             format!(
                 "{} CLI stopped before printing an OAuth sign-in URL",
                 provider_display_name(provider)
             ),
-        ));
+        )));
     };
 
     // Keep draining stdout in background so the child never stalls on output after printing the URL.
@@ -2099,10 +2391,32 @@ async fn persist_completed_oauth(
 
 // ---------------------------------------------------------------- managed refresh broker
 
+pub(crate) fn managed_oauth_token_mode_and_id_token(
+    provider: AgentCli,
+    extra: &BTreeMap<String, String>,
+    id_token: Option<String>,
+) -> (Option<String>, Option<String>) {
+    match provider {
+        AgentCli::Codex => {
+            if extra
+                .get("client_id")
+                .is_some_and(|cid| cid.starts_with("oaiapp_"))
+            {
+                (Some("openai_token_sharing".to_owned()), None)
+            } else {
+                (Some("chatgpt_auth_json".to_owned()), id_token)
+            }
+        }
+        AgentCli::Claude | AgentCli::Antigravity => (None, None),
+    }
+}
+
 pub(crate) struct RefreshedOAuthToken {
     pub(crate) access_token: String,
+    pub(crate) id_token: Option<String>,
     pub(crate) account_id: Option<String>,
     pub(crate) email: Option<String>,
+    pub(crate) token_mode: Option<String>,
     pub(crate) expires_at: Option<i64>,
 }
 
@@ -2141,10 +2455,14 @@ pub(crate) async fn ensure_fresh_oauth_token(
     let needs_refresh =
         expires_at.is_none_or(|exp| exp <= now.saturating_add(OAUTH_REFRESH_WINDOW_SEC));
     if !needs_refresh {
+        let (token_mode, grant_id_token) =
+            managed_oauth_token_mode_and_id_token(provider, &extra, id_token);
         return Ok(RefreshedOAuthToken {
             access_token,
+            id_token: grant_id_token,
             account_id,
             email: rec.display_identity.clone(),
+            token_mode,
             expires_at,
         });
     }
@@ -2156,10 +2474,14 @@ pub(crate) async fn ensure_fresh_oauth_token(
             record_refresh_error(s, &rec.id, &msg, now).await;
             return Err(msg);
         }
+        let (token_mode, grant_id_token) =
+            managed_oauth_token_mode_and_id_token(provider, &extra, id_token);
         return Ok(RefreshedOAuthToken {
             access_token,
+            id_token: grant_id_token,
             account_id,
             email: rec.display_identity.clone(),
+            token_mode,
             expires_at,
         });
     };
@@ -2178,10 +2500,14 @@ pub(crate) async fn ensure_fresh_oauth_token(
         || effective_client_id == DEFAULT_CODEX_DYNAMIC_CLIENT_ID
     {
         if expires_at.is_some_and(|exp| exp > now) {
+            let (token_mode, grant_id_token) =
+                managed_oauth_token_mode_and_id_token(provider, &extra, id_token);
             return Ok(RefreshedOAuthToken {
                 access_token,
+                id_token: grant_id_token,
                 account_id,
                 email: rec.display_identity.clone(),
+                token_mode,
                 expires_at,
             });
         }
@@ -2250,6 +2576,8 @@ pub(crate) async fn ensure_fresh_oauth_token(
     let new_refresh_token = token_resp.refresh_token.or(refresh_token);
     let new_id_token = token_resp.id_token.or(id_token);
     let new_account_id = identity.account_id.or(account_id);
+    let (token_mode, grant_id_token) =
+        managed_oauth_token_mode_and_id_token(provider, &merged_extra, new_id_token.clone());
 
     let updated_payload = ProviderSecretPayload::OAuth {
         access_token: new_access_token.clone(),
@@ -2320,8 +2648,10 @@ pub(crate) async fn ensure_fresh_oauth_token(
 
     Ok(RefreshedOAuthToken {
         access_token: new_access_token,
+        id_token: grant_id_token,
         account_id: new_account_id,
         email: email_out,
+        token_mode,
         expires_at: new_expires_at,
     })
 }
@@ -2395,6 +2725,8 @@ pub(crate) async fn start(
 
     let now = now_epoch();
     let flow_id = format!("flow_{}", Uuid::new_v4().simple());
+    let mut pending_loopback: Option<(tokio::net::TcpListener, watch::Receiver<bool>, String)> =
+        None;
 
     let flow = match method {
         ProviderAuthMethod::OAuthDeviceCode => {
@@ -2426,6 +2758,7 @@ pub(crate) async fn start(
             };
             PendingAuthFlow {
                 flow_id,
+                created_seq: 0,
                 state: None,
                 code_verifier: None,
                 redirect_uri: None,
@@ -2434,6 +2767,14 @@ pub(crate) async fn start(
                 dynamic_agent_client: false,
                 resource: None,
                 cli_session: None,
+                worker_delegated: false,
+                assigned_worker_id: None,
+                submitted_code: None,
+                captured_client_id: None,
+                worker_result_in_flight: false,
+                url_ready: None,
+                result_ready: None,
+                loopback_shutdown: None,
                 last_poll_at: None,
                 exchanging: false,
                 label,
@@ -2444,58 +2785,167 @@ pub(crate) async fn start(
             }
         }
         ProviderAuthMethod::OAuthPkce | ProviderAuthMethod::OAuthCodePaste if cfg.use_cli_login => {
-            let (auth_url, cli_session) = start_cli_login(req.provider, cfg).await?;
-            let expires_at = now.saturating_add(FLOW_TTL_SEC);
-            let instructions = match req.provider {
-                AgentCli::Claude => {
-                    "Sign in with Claude in the opened browser tab, copy the one-time code shown by claude.ai, and paste it below."
+            match start_cli_login(req.provider, cfg).await {
+                Ok((auth_url, cli_session)) => {
+                    let expires_at = now.saturating_add(FLOW_TTL_SEC);
+                    let snapshot = ProviderAuthFlowSnapshot {
+                        flow_id: flow_id.clone(),
+                        provider: req.provider,
+                        method: ProviderAuthMethod::OAuthCodePaste,
+                        status: ProviderAuthFlowStatus::PendingCodePaste,
+                        auth_url: Some(auth_url),
+                        verification_uri: None,
+                        user_code: None,
+                        poll_interval_sec: None,
+                        instructions: Some(cli_login_paste_instructions(req.provider).to_owned()),
+                        expires_at,
+                        instance: None,
+                        error: None,
+                    };
+                    PendingAuthFlow {
+                        flow_id,
+                        created_seq: 0,
+                        state: None,
+                        code_verifier: None,
+                        redirect_uri: None,
+                        device_code: None,
+                        device_user_code: None,
+                        dynamic_agent_client: false,
+                        resource: None,
+                        cli_session: Some(Arc::new(tokio::sync::Mutex::new(Some(cli_session)))),
+                        worker_delegated: false,
+                        assigned_worker_id: None,
+                        submitted_code: None,
+                        captured_client_id: None,
+                        worker_result_in_flight: false,
+                        url_ready: None,
+                        result_ready: None,
+                        loopback_shutdown: None,
+                        last_poll_at: None,
+                        exchanging: false,
+                        label,
+                        priority: req.priority,
+                        reconnect_instance_id: req.reconnect_instance_id,
+                        terminal_at: None,
+                        snapshot,
+                    }
                 }
-                AgentCli::Antigravity => {
-                    "Sign in with Google in the opened browser tab, then copy the authorization code (or full landing URL) and paste it below."
+                Err(CliLoginStartError::Other(err)) => return Err(err),
+                Err(CliLoginStartError::BinaryNotFound) => {
+                    let (stale, offline) = worker_thresholds(s.lease_ttl_sec());
+                    let workers = s.db(move |st| st.workers(stale, offline)).await?;
+                    let has_online_worker = workers
+                        .iter()
+                        .any(|worker| worker.status == WorkerStatus::Online);
+                    if !has_online_worker {
+                        let bin = req.provider.binary();
+                        return Err(ApiError::bad_request(format!(
+                            "The '{bin}' CLI is not installed on the Coordinator and no online workers are connected. Start a Factory worker with '{bin}' installed, or connect via API key."
+                        )));
+                    }
+
+                    let url_ready = Arc::new(Notify::new());
+                    let result_ready = Arc::new(Notify::new());
+                    let expires_at = now.saturating_add(FLOW_TTL_SEC);
+                    let initial_snapshot = ProviderAuthFlowSnapshot {
+                        flow_id: flow_id.clone(),
+                        provider: req.provider,
+                        method: ProviderAuthMethod::OAuthCodePaste,
+                        status: ProviderAuthFlowStatus::PendingBrowser,
+                        auth_url: None,
+                        verification_uri: None,
+                        user_code: None,
+                        poll_interval_sec: None,
+                        instructions: Some("Starting sign-in via a connected worker…".to_owned()),
+                        expires_at,
+                        instance: None,
+                        error: None,
+                    };
+                    let flow = PendingAuthFlow {
+                        flow_id: flow_id.clone(),
+                        created_seq: 0,
+                        state: None,
+                        code_verifier: None,
+                        redirect_uri: None,
+                        device_code: None,
+                        device_user_code: None,
+                        dynamic_agent_client: false,
+                        resource: None,
+                        cli_session: None,
+                        worker_delegated: true,
+                        assigned_worker_id: None,
+                        submitted_code: None,
+                        captured_client_id: None,
+                        worker_result_in_flight: false,
+                        url_ready: Some(url_ready.clone()),
+                        result_ready: Some(result_ready),
+                        loopback_shutdown: None,
+                        last_poll_at: None,
+                        exchanging: false,
+                        label,
+                        priority: req.priority,
+                        reconnect_instance_id: req.reconnect_instance_id,
+                        terminal_at: None,
+                        snapshot: initial_snapshot.clone(),
+                    };
+
+                    s.auth_flows.insert(flow, now)?;
+
+                    let deadline = tokio::time::Instant::now() + WORKER_AUTH_URL_WAIT;
+                    let snapshot = loop {
+                        let notified = url_ready.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+
+                        if let Some(snap) = s.auth_flows.get_snapshot(&flow_id, now_epoch())
+                            && (snap.auth_url.is_some()
+                                || matches!(
+                                    snap.status,
+                                    ProviderAuthFlowStatus::Completed
+                                        | ProviderAuthFlowStatus::Failed
+                                        | ProviderAuthFlowStatus::Expired
+                                ))
+                        {
+                            break snap;
+                        }
+
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero()
+                            || tokio::time::timeout(remaining, notified).await.is_err()
+                        {
+                            break s
+                                .auth_flows
+                                .get_snapshot(&flow_id, now_epoch())
+                                .unwrap_or(initial_snapshot);
+                        }
+                    };
+                    return Ok((StatusCode::CREATED, Json(json!({ "flow": snapshot }))));
                 }
-                AgentCli::Codex => {
-                    "Sign in in the opened browser tab, then paste the authorization code or callback URL below."
-                }
-            };
-            let snapshot = ProviderAuthFlowSnapshot {
-                flow_id: flow_id.clone(),
-                provider: req.provider,
-                method: ProviderAuthMethod::OAuthCodePaste,
-                status: ProviderAuthFlowStatus::PendingCodePaste,
-                auth_url: Some(auth_url),
-                verification_uri: None,
-                user_code: None,
-                poll_interval_sec: None,
-                instructions: Some(instructions.to_owned()),
-                expires_at,
-                instance: None,
-                error: None,
-            };
-            PendingAuthFlow {
-                flow_id,
-                state: None,
-                code_verifier: None,
-                redirect_uri: None,
-                device_code: None,
-                device_user_code: None,
-                dynamic_agent_client: false,
-                resource: None,
-                cli_session: Some(Arc::new(tokio::sync::Mutex::new(Some(cli_session)))),
-                last_poll_at: None,
-                exchanging: false,
-                label,
-                priority: req.priority,
-                reconnect_instance_id: req.reconnect_instance_id,
-                terminal_at: None,
-                snapshot,
             }
         }
         ProviderAuthMethod::OAuthPkce | ProviderAuthMethod::OAuthCodePaste => {
             let dynamic_codex = is_codex_dynamic_agent_client(req.provider, cfg);
+            let mut loopback_shutdown: Option<Arc<watch::Sender<bool>>> = None;
             let redirect_uri = if dynamic_codex {
-                cfg.default_redirect_uri
-                    .clone()
-                    .unwrap_or_else(ephemeral_loopback_callback_uri)
+                if let Some(explicit) = cfg.default_redirect_uri.clone() {
+                    explicit
+                } else if is_loopback_request(req.callback_base_url.as_deref(), &headers) {
+                    match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+                        Ok(listener) => match listener.local_addr() {
+                            Ok(addr) => {
+                                let (tx, rx) = watch::channel(false);
+                                loopback_shutdown = Some(Arc::new(tx));
+                                pending_loopback = Some((listener, rx, flow_id.clone()));
+                                format!("http://127.0.0.1:{}/auth/callback", addr.port())
+                            }
+                            Err(_) => ephemeral_loopback_callback_uri(),
+                        },
+                        Err(_) => ephemeral_loopback_callback_uri(),
+                    }
+                } else {
+                    ephemeral_loopback_callback_uri()
+                }
             } else {
                 match (method, cfg.default_redirect_uri.as_deref()) {
                     (ProviderAuthMethod::OAuthCodePaste, Some(default_uri)) => {
@@ -2518,11 +2968,19 @@ pub(crate) async fn start(
             )?;
             let expires_at = now.saturating_add(FLOW_TTL_SEC);
             let (effective_method, status, instructions) = if dynamic_codex {
-                (
-                    ProviderAuthMethod::OAuthCodePaste,
-                    ProviderAuthFlowStatus::PendingCodePaste,
-                    "Sign in with ChatGPT in the opened tab. After authorizing, your browser will redirect to http://127.0.0.1:.../auth/callback?... (it may show 'Unable to connect'). Copy that full URL from your browser's address bar and paste it below.".to_owned(),
-                )
+                if pending_loopback.is_some() {
+                    (
+                        ProviderAuthMethod::OAuthPkce,
+                        ProviderAuthFlowStatus::PendingBrowser,
+                        "Sign in with ChatGPT in the opened tab. Factory will detect the sign-in automatically once you approve, or you can paste the callback URL below.".to_owned(),
+                    )
+                } else {
+                    (
+                        ProviderAuthMethod::OAuthCodePaste,
+                        ProviderAuthFlowStatus::PendingCodePaste,
+                        "Sign in with ChatGPT in the opened tab. After authorizing, your browser will redirect to http://127.0.0.1:.../auth/callback?... (it may show 'Unable to connect'). Copy that full URL from your browser's address bar and paste it below.".to_owned(),
+                    )
+                }
             } else {
                 match method {
                     ProviderAuthMethod::OAuthPkce => (
@@ -2564,6 +3022,7 @@ pub(crate) async fn start(
             };
             PendingAuthFlow {
                 flow_id,
+                created_seq: 0,
                 state: Some(state_nonce),
                 code_verifier: Some(code_verifier),
                 redirect_uri: Some(redirect_uri),
@@ -2572,6 +3031,14 @@ pub(crate) async fn start(
                 dynamic_agent_client: dynamic_codex,
                 resource: cfg.resource.clone(),
                 cli_session: None,
+                worker_delegated: false,
+                assigned_worker_id: None,
+                submitted_code: None,
+                captured_client_id: None,
+                worker_result_in_flight: false,
+                url_ready: None,
+                result_ready: None,
+                loopback_shutdown,
                 last_poll_at: None,
                 exchanging: false,
                 label,
@@ -2585,6 +3052,29 @@ pub(crate) async fn start(
 
     let snapshot = flow.snapshot.clone();
     s.auth_flows.insert(flow, now)?;
+    if let Some((listener, mut flow_stop, target_flow_id)) = pending_loopback {
+        let state = s.clone();
+        let mut server_stop = s.shutdown.subscribe();
+        tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/auth/callback",
+                axum::routing::get(move |Query(query): Query<OAuthCallbackQuery>| {
+                    let st = state.clone();
+                    let fid = target_flow_id.clone();
+                    async move { handle_oauth_callback(st, query, Some(&fid)).await }
+                }),
+            );
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    tokio::select! {
+                        _ = flow_stop.wait_for(|v| *v) => {}
+                        _ = server_stop.wait_for(|v| *v) => {}
+                        _ = tokio::time::sleep(Duration::from_secs(FLOW_TTL_SEC as u64 + 5)) => {}
+                    }
+                })
+                .await;
+        });
+    }
     Ok((StatusCode::CREATED, Json(json!({ "flow": snapshot }))))
 }
 
@@ -2685,6 +3175,62 @@ pub(crate) async fn complete(
         return Err(ApiError::bad_request("invalid OAuth flow_id"));
     }
     let now = now_epoch();
+
+    if let Some(result_ready) =
+        s.auth_flows
+            .try_begin_worker_code_submission(&flow_id, &req.code_or_url, now)?
+    {
+        let deadline = tokio::time::Instant::now() + CLI_LOGIN_COMPLETE_TIMEOUT;
+        loop {
+            let notified = result_ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let Some(snap) = s.auth_flows.get_snapshot(&flow_id, now_epoch()) else {
+                return Err(ApiError::not_found("OAuth flow not found"));
+            };
+            match snap.status {
+                ProviderAuthFlowStatus::Completed => {
+                    return Ok(Json(json!({ "flow": snap })));
+                }
+                ProviderAuthFlowStatus::Failed => {
+                    let msg = snap
+                        .error
+                        .unwrap_or_else(|| "worker CLI sign-in failed".to_owned());
+                    return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, msg));
+                }
+                ProviderAuthFlowStatus::Expired => {
+                    return Err(ApiError::bad_request("OAuth flow has expired"));
+                }
+                _ => {}
+            }
+
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
+                if let Some(snap) = s.auth_flows.get_snapshot(&flow_id, now_epoch()) {
+                    match snap.status {
+                        ProviderAuthFlowStatus::Completed => {
+                            return Ok(Json(json!({ "flow": snap })));
+                        }
+                        ProviderAuthFlowStatus::Failed => {
+                            let msg = snap
+                                .error
+                                .unwrap_or_else(|| "worker CLI sign-in failed".to_owned());
+                            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, msg));
+                        }
+                        ProviderAuthFlowStatus::Expired => {
+                            return Err(ApiError::bad_request("OAuth flow has expired"));
+                        }
+                        _ => {}
+                    }
+                }
+                let msg = "timed out waiting for connected worker to finish sign-in".to_owned();
+                s.auth_flows
+                    .mark_failed(&flow_id, msg.clone(), false, now_epoch());
+                return Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, msg));
+            }
+        }
+    }
 
     let parsed_http_input = parse_oauth_callback_input(&req.code_or_url);
     let pasted_state = parsed_http_input
@@ -2804,6 +3350,8 @@ pub(crate) struct OAuthCallbackQuery {
     #[serde(default)]
     state: Option<String>,
     #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
     error: Option<String>,
     #[serde(default)]
     error_description: Option<String>,
@@ -2865,12 +3413,29 @@ h1{{margin:0 0 10px;font-size:20px;line-height:1.3;}}\
         HeaderValue::from_static(CALLBACK_CSP),
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     resp
 }
 
 pub(crate) async fn callback(
     State(s): State<AppState>,
     Query(query): Query<OAuthCallbackQuery>,
+) -> Response {
+    handle_oauth_callback(s, query, None).await
+}
+
+async fn handle_oauth_callback(
+    s: AppState,
+    query: OAuthCallbackQuery,
+    expected_flow_id: Option<&str>,
 ) -> Response {
     let Some(state_param) = query
         .state
@@ -2889,7 +3454,10 @@ pub(crate) async fn callback(
     };
 
     let now = now_epoch();
-    let flow = match s.auth_flows.begin_callback_by_state(state_param, now) {
+    let flow = match s
+        .auth_flows
+        .begin_callback_by_state(state_param, expected_flow_id, now)
+    {
         Ok(flow) => flow,
         Err(CallbackLookupError::NotFound) => {
             return callback_html_response(
@@ -3000,6 +3568,32 @@ pub(crate) async fn callback(
         );
     };
 
+    let dynamic_client_id = if flow.dynamic_agent_client {
+        match query
+            .client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|cid| cid.starts_with("oaiapp_") && !cid.chars().any(char::is_control))
+        {
+            Some(cid) => Some(cid.to_owned()),
+            None => {
+                let msg = "Missing dynamic client_id in ChatGPT OAuth callback".to_owned();
+                s.auth_flows
+                    .mark_failed(&flow.flow_id, msg.clone(), false, now_epoch());
+                return callback_html_response(
+                    StatusCode::BAD_REQUEST,
+                    false,
+                    "Factory Sign-In Failed",
+                    "Missing Client ID",
+                    "Return to Factory and try signing in again.",
+                    Some(&msg),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     let client = match s.relay_client() {
         Ok(c) => c,
         Err(api_err) => {
@@ -3019,7 +3613,7 @@ pub(crate) async fn callback(
     let token_resp = match exchange_authorization_code(
         client,
         cfg,
-        None,
+        dynamic_client_id.as_deref(),
         flow.resource.as_deref(),
         code,
         redirect_uri,
@@ -3073,6 +3667,178 @@ pub(crate) async fn callback(
                 "Return to Factory and try signing in again.",
                 Some(&api_err.1),
             )
+        }
+    }
+}
+
+// ---------------------------------------------------------------- worker-delegated CLI OAuth jobs
+
+pub(crate) async fn worker_claim_auth_job(
+    State(s): State<AppState>,
+    Json(req): Json<WorkerAuthJobClaimRequest>,
+) -> Result<Response, ApiError> {
+    if !valid_worker_id(&req.worker_id) {
+        return Err(ApiError::bad_request(
+            "worker_id must be 1-128 chars of [A-Za-z0-9._:-]",
+        ));
+    }
+    let now = now_epoch();
+    match s
+        .auth_flows
+        .claim_worker_auth_job(&req.worker_id, &req.available_clis, now)
+    {
+        Some(job) => Ok(Json(job).into_response()),
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
+}
+
+pub(crate) async fn worker_report_auth_url(
+    State(s): State<AppState>,
+    Path(flow_id): Path<String>,
+    Json(req): Json<WorkerAuthJobUrlRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if !valid_flow_id(&flow_id) {
+        return Err(ApiError::bad_request("invalid OAuth flow_id"));
+    }
+    if !valid_worker_id(&req.worker_id) {
+        return Err(ApiError::bad_request(
+            "worker_id must be 1-128 chars of [A-Za-z0-9._:-]",
+        ));
+    }
+    s.auth_flows.report_worker_auth_url(
+        &flow_id,
+        &req.worker_id,
+        &req.auth_url,
+        req.captured_client_id.as_deref(),
+        &s.oauth_configs,
+        now_epoch(),
+    )?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct WorkerAuthCodeQuery {
+    worker_id: String,
+}
+
+pub(crate) async fn worker_poll_auth_code(
+    State(s): State<AppState>,
+    Path(flow_id): Path<String>,
+    Query(query): Query<WorkerAuthCodeQuery>,
+) -> Result<Response, ApiError> {
+    if !valid_flow_id(&flow_id) {
+        return Err(ApiError::bad_request("invalid OAuth flow_id"));
+    }
+    if !valid_worker_id(&query.worker_id) {
+        return Err(ApiError::bad_request(
+            "worker_id must be 1-128 chars of [A-Za-z0-9._:-]",
+        ));
+    }
+    match s
+        .auth_flows
+        .take_worker_auth_code(&flow_id, &query.worker_id, now_epoch())?
+    {
+        Some(code_or_url) => Ok(Json(WorkerAuthJobCodeResponse { code_or_url }).into_response()),
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
+}
+
+fn clean_worker_token_field(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 16_384 && !s.chars().any(char::is_control))
+        .map(str::to_owned)
+}
+
+pub(crate) async fn worker_report_auth_result(
+    State(s): State<AppState>,
+    Path(flow_id): Path<String>,
+    Json(req): Json<WorkerAuthJobResultRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if !valid_flow_id(&flow_id) {
+        return Err(ApiError::bad_request("invalid OAuth flow_id"));
+    }
+    if !valid_worker_id(&req.worker_id) {
+        return Err(ApiError::bad_request(
+            "worker_id must be 1-128 chars of [A-Za-z0-9._:-]",
+        ));
+    }
+
+    let now = now_epoch();
+    let flow = s
+        .auth_flows
+        .begin_worker_auth_result(&flow_id, &req.worker_id, now)?;
+
+    if !req.ok {
+        let raw_err = req
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .unwrap_or("worker CLI sign-in failed");
+        let sanitized = sanitize_oauth_error(raw_err, &[]);
+        s.auth_flows
+            .mark_failed(&flow_id, sanitized, false, now_epoch());
+        return Ok(Json(json!({ "ok": true })));
+    }
+
+    let Some(access_token) = clean_worker_token_field(req.access_token.as_deref()) else {
+        s.auth_flows.cancel_worker_auth_result(&flow_id);
+        return Err(ApiError::bad_request(
+            "worker auth result requires a valid non-empty access_token",
+        ));
+    };
+    let refresh_token = clean_worker_token_field(req.refresh_token.as_deref());
+    let id_token = clean_worker_token_field(req.id_token.as_deref());
+    let expires_at = req
+        .expires_at
+        .filter(|&v| v > 0)
+        .map(|v| if v > 10_000_000_000 { v / 1000 } else { v });
+
+    let mut extra = BTreeMap::new();
+    for (k, v) in req.extra.into_iter().take(MAX_WORKER_EXTRA_ENTRIES) {
+        let key = k.trim();
+        let val = v.trim();
+        if !key.is_empty()
+            && key.len() <= 64
+            && !key.chars().any(char::is_control)
+            && !val.is_empty()
+            && val.len() <= 1024
+            && !val.chars().any(char::is_control)
+        {
+            extra.insert(key.to_owned(), val.to_owned());
+        }
+    }
+    if let Some(cid) = flow
+        .captured_client_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        extra
+            .entry("client_id".to_owned())
+            .or_insert_with(|| cid.trim().to_owned());
+    }
+
+    let token_resp = TokenEndpointResponse {
+        access_token,
+        refresh_token,
+        id_token,
+        expires_in: None,
+        expires_at,
+        account_id: clean_identity_field(req.account_id.as_deref()),
+        email: clean_identity_field(req.email.as_deref()),
+        extra,
+    };
+
+    let done_now = now_epoch();
+    match persist_completed_oauth(&s, &flow, token_resp, done_now).await {
+        Ok(summary) => {
+            s.auth_flows.mark_completed(&flow_id, summary, done_now);
+            Ok(Json(json!({ "ok": true })))
+        }
+        Err(api_err) => {
+            s.auth_flows
+                .mark_failed(&flow_id, api_err.1.clone(), false, done_now);
+            Err(api_err)
         }
     }
 }
