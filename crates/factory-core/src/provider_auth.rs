@@ -183,9 +183,13 @@ pub enum LeaseCredentialGrant {
         provider: AgentCli,
         access_token: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        id_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         account_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         email: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_mode: Option<String>,
         expires_at: i64,
     },
 }
@@ -210,8 +214,10 @@ impl std::fmt::Debug for LeaseCredentialGrant {
             Self::ManagedAccessToken {
                 instance_id,
                 provider,
+                id_token,
                 account_id,
                 email,
+                token_mode,
                 expires_at,
                 ..
             } => f
@@ -219,8 +225,10 @@ impl std::fmt::Debug for LeaseCredentialGrant {
                 .field("instance_id", instance_id)
                 .field("provider", provider)
                 .field("access_token", &"[REDACTED]")
+                .field("id_token", &id_token.as_ref().map(|_| "[REDACTED]"))
                 .field("account_id", account_id)
                 .field("email", email)
+                .field("token_mode", token_mode)
                 .field("expires_at", expires_at)
                 .finish(),
         }
@@ -315,6 +323,91 @@ impl ProviderModelCatalog {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderModelsResponse {
     pub providers: Vec<ProviderModelCatalog>,
+}
+
+/// Worker request to claim a pending CLI-backed OAuth login job (e.g. `claude auth login` or
+/// `agy acp --login`) when the Coordinator runs in a minimal container without provider CLIs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerAuthJobClaimRequest {
+    pub worker_id: String,
+    #[serde(default)]
+    pub available_clis: Vec<AgentCli>,
+}
+
+/// Coordinator assignment of a CLI-backed OAuth login job to a connected worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerAuthJobClaimResponse {
+    pub flow_id: String,
+    pub provider: AgentCli,
+}
+
+/// Worker report of the live OAuth authorization URL printed by the provider CLI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerAuthJobUrlRequest {
+    pub worker_id: String,
+    pub auth_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_client_id: Option<String>,
+}
+
+/// Coordinator delivery of the user-pasted code/URL to the assigned worker's running CLI login.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WorkerAuthJobCodeResponse {
+    pub code_or_url: String,
+}
+
+impl std::fmt::Debug for WorkerAuthJobCodeResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerAuthJobCodeResponse")
+            .field("code_or_url", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Worker completion report for a delegated CLI OAuth login job (redacted Debug; worker deletes
+/// its ephemeral tempdir immediately after posting).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WorkerAuthJobResultRequest {
+    pub worker_id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl std::fmt::Debug for WorkerAuthJobResultRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerAuthJobResultRequest")
+            .field("worker_id", &self.worker_id)
+            .field("ok", &self.ok)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
+            .field("expires_at", &self.expires_at)
+            .field("account_id", &self.account_id)
+            .field("email", &self.email)
+            .field("error", &self.error)
+            .finish()
+    }
 }
 
 /// Supported interactive subscription OAuth flows initiated from the Factory UI
