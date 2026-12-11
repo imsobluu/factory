@@ -1334,6 +1334,7 @@ fn read_regular_json_file(path: &StdPath) -> Result<Value, ApiError> {
 
 const MAX_CLI_STDERR_BYTES: usize = 4_096;
 
+#[cfg(target_os = "macos")]
 fn claude_keychain_service_names(dir: &StdPath) -> Vec<String> {
     let mut paths = Vec::new();
     let raw = dir.to_string_lossy().into_owned();

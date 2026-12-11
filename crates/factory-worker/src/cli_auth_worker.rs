@@ -922,6 +922,7 @@ fn summarize_cli_stderr(stderr_tail: &Arc<StdMutex<String>>, secret_code: &str) 
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn claude_keychain_service_names(dir: &Path) -> Vec<String> {
     let mut paths = Vec::new();
     let raw = dir.to_string_lossy().into_owned();
