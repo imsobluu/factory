@@ -1,7 +1,6 @@
 use crate::{
     accounts::{
-        AccountAccess, AccountPolicy, AccountState, resolve_coordinator_proxy_auth,
-        sanitize_quota_reason,
+        AccountAccess, AccountPolicy, AccountState, resolve_coordinator_auth, sanitize_quota_reason,
     },
     builder::run_builder_turn_with_auth,
     coordinator_auth::{COORDINATOR_QUOTA_COOLDOWN_SEC, LeaseCredentialProvider},
@@ -827,23 +826,21 @@ impl Task<'_> {
             } else {
                 self.event(phase, "builder turn")?;
             }
+            let capped = run.options.budget.max_budget_usd.is_some();
             let mut coordinator_instance_id = None;
             let mut auth = None;
             if !coordinator_exhausted
-                && cli != AgentCli::Antigravity
-                && let (Some(cred_provider), Some(proxy)) = (
-                    self.opts.lease_credentials.as_deref(),
-                    self.proxy.as_deref(),
-                )
+                && let Some(cred_provider) = self.opts.lease_credentials.as_deref()
             {
-                if let Some((instance_id, turn_auth)) = resolve_coordinator_proxy_auth(
+                if let Some((instance_id, turn_auth)) = resolve_coordinator_auth(
                     cred_provider,
                     &run_id_str,
                     &self.opts.account_state,
                     cli,
                     &mut tried_coordinator_ids,
                     &self.spec,
-                    proxy,
+                    self.proxy.as_deref(),
+                    capped,
                     true,
                 )
                 .await
@@ -1779,19 +1776,17 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                 let rc = attempt_cfg.roles.get(&role);
                 let next_cli = candidates.get(idx + 1).copied();
                 let mut tried_coordinator_ids: Vec<String> = Vec::new();
-                if cli != AgentCli::Antigravity
-                    && let (Some(cred_provider), Some(proxy)) =
-                        (lease_credentials.as_deref(), proxy_server.as_deref())
-                {
+                if let Some(cred_provider) = lease_credentials.as_deref() {
                     loop {
-                        let Some((instance_id, auth)) = resolve_coordinator_proxy_auth(
+                        let Some((instance_id, auth)) = resolve_coordinator_auth(
                             cred_provider,
                             &run_id_str,
                             account_state.as_ref(),
                             cli,
                             &mut tried_coordinator_ids,
                             &spec,
-                            proxy,
+                            proxy_server.as_deref(),
+                            capped,
                             false,
                         )
                         .await
@@ -1802,7 +1797,20 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                             "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for reviewer {role:?}",
                             auth.id
                         ));
-                        let (result, mut telemetry, quota_limited) =
+                        let (mut result, mut telemetry, quota_limited) = if auth.managed_oauth {
+                            let backend = default_backend(auth.spec.policy.mode)?;
+                            factory_verify::run_sandboxed_review_role_with_options(
+                                &review_opts,
+                                &item,
+                                cli,
+                                backend.as_ref(),
+                                &auth.spec,
+                                auth.env.clone(),
+                                auth.extra_cli_args.clone(),
+                                auth.managed_oauth,
+                            )
+                            .await?
+                        } else {
                             factory_verify::run_review_role_with_optional_sandbox(
                                 &review_opts,
                                 &item,
@@ -1810,7 +1818,9 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                                 Some(&auth.spec),
                                 auth.env.clone(),
                             )
-                            .await?;
+                            .await?
+                        };
+                        auth.redact_review(&mut result, &mut telemetry);
                         let session = auth.session.as_ref();
                         let (model, effort) = session
                             .map(factory_proxy::ProxySession::last_settings)
@@ -2095,74 +2105,71 @@ impl PooledReview<'_> {
                 }
                 let mut coordinator_instance_id = None;
                 let mut auth = None;
-                if cli == AgentCli::Antigravity {
-                    if capped {
-                        return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
-                    }
-                } else {
-                    if !coordinator_exhausted
-                        && let (Some(task), Some(proxy), Some(run_id)) =
-                            (self.task, self.proxy, run_id_str.as_deref())
-                        && let Some(cred_provider) = task.opts.lease_credentials.as_deref()
+                if cli == AgentCli::Antigravity && capped {
+                    return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
+                }
+                if !coordinator_exhausted
+                    && let (Some(task), Some(run_id)) = (self.task, run_id_str.as_deref())
+                    && let Some(cred_provider) = task.opts.lease_credentials.as_deref()
+                {
+                    if let Some((instance_id, turn_auth)) = resolve_coordinator_auth(
+                        cred_provider,
+                        run_id,
+                        self.state,
+                        cli,
+                        &mut tried_coordinator_ids,
+                        self.spec,
+                        self.proxy,
+                        capped,
+                        false,
+                    )
+                    .await
                     {
-                        if let Some((instance_id, turn_auth)) = resolve_coordinator_proxy_auth(
-                            cred_provider,
-                            run_id,
-                            self.state,
-                            cli,
-                            &mut tried_coordinator_ids,
-                            self.spec,
-                            proxy,
-                            false,
-                        )
-                        .await
-                        {
-                            self.event(&format!(
-                                "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for reviewer {role:?}",
-                                turn_auth.id
-                            ))?;
-                            coordinator_instance_id = Some(instance_id);
-                            auth = Some(turn_auth);
-                        } else {
-                            coordinator_exhausted = true;
-                        }
-                    }
-                    if auth.is_none() {
-                        let Some(turn_auth) = self.accounts.prepare(
-                            self.state,
-                            cli,
-                            &mut tried,
-                            self.spec,
-                            self.proxy,
-                            AccountAccess {
-                                capped,
-                                allow_mcp: false,
-                            },
-                        )?
-                        else {
-                            let message =
-                                format!("{ACCOUNT_EVENT_PREFIX}{context} has no eligible account");
-                            self.event(&message)?;
-                            results.push(ReviewerSummary {
-                                role,
-                                cli,
-                                review: None,
-                                error: Some(message),
-                            });
-                            break;
-                        };
                         self.event(&format!(
                             "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for reviewer {role:?}",
                             turn_auth.id
                         ))?;
+                        coordinator_instance_id = Some(instance_id);
                         auth = Some(turn_auth);
+                    } else {
+                        coordinator_exhausted = true;
                     }
+                }
+                if auth.is_none() && cli != AgentCli::Antigravity {
+                    let Some(turn_auth) = self.accounts.prepare(
+                        self.state,
+                        cli,
+                        &mut tried,
+                        self.spec,
+                        self.proxy,
+                        AccountAccess {
+                            capped,
+                            allow_mcp: false,
+                        },
+                    )?
+                    else {
+                        let message =
+                            format!("{ACCOUNT_EVENT_PREFIX}{context} has no eligible account");
+                        self.event(&message)?;
+                        results.push(ReviewerSummary {
+                            role,
+                            cli,
+                            review: None,
+                            error: Some(message),
+                        });
+                        break;
+                    };
+                    self.event(&format!(
+                        "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for reviewer {role:?}",
+                        turn_auth.id
+                    ))?;
+                    auth = Some(turn_auth);
                 }
                 let _default_account = auth
                     .is_none()
                     .then(|| self.state.activate_default(cli, false));
                 let session = auth.as_ref().and_then(|auth| auth.session.as_ref());
-                let (result, mut telemetry, quota) = run_sandboxed_review_role(
+                let (mut result, mut telemetry, quota) = run_sandboxed_review_role_with_options(
                     opts,
                     &item,
                     cli,
@@ -2171,8 +2178,15 @@ impl PooledReview<'_> {
                     auth.as_ref()
                         .map(|auth| auth.env.clone())
                         .unwrap_or_default(),
+                    auth.as_ref()
+                        .map(|auth| auth.extra_cli_args.clone())
+                        .unwrap_or_default(),
+                    auth.as_ref().is_some_and(|auth| auth.managed_oauth),
                 )
                 .await?;
+                if let Some(auth) = auth.as_ref() {
+                    auth.redact_review(&mut result, &mut telemetry);
+                }
                 let (model, effort) = session.map(|p| p.last_settings()).unwrap_or_default();
                 telemetry.fill_settings(model.as_deref(), effort.as_deref());
                 telemetry.fill_settings(
@@ -2925,6 +2939,286 @@ async fn coordinator_proxy_builder_and_reviewer_rotate_on_quota_and_fallback_whe
         proxy.shutdown().await;
     }
     relay_server.abort();
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn managed_oauth_builder_rotates_on_quota_hit_without_local_proxy() {
+    use std::{
+        os::unix::process::ExitStatusExt,
+        pin::Pin,
+        process::{ExitStatus, Output},
+        sync::Mutex,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixStream,
+    };
+
+    struct MockManagedCreds {
+        requests: Mutex<Vec<(AgentCli, Vec<String>)>>,
+        quota_hits: Mutex<Vec<(String, Option<u64>)>>,
+    }
+
+    impl LeaseCredentialProvider for MockManagedCreds {
+        fn request_lease_credentials<'a>(
+            &'a self,
+            _run_id: &'a str,
+            provider: AgentCli,
+            tried_instance_ids: &'a [String],
+        ) -> Pin<Box<dyn Future<Output = Result<Option<LeaseCredentialGrant>>> + Send + 'a>>
+        {
+            let tried = tried_instance_ids.to_vec();
+            Box::pin(async move {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((provider, tried.clone()));
+                let candidates: &[(&str, &str)] = match provider {
+                    AgentCli::Codex => &[
+                        ("managed-codex-1", "oauth-test-access-1001"),
+                        ("managed-codex-2", "oauth-test-access-1002"),
+                    ],
+                    AgentCli::Antigravity => &[
+                        ("managed-agy-1", "oauth-test-access-2001"),
+                        ("managed-agy-2", "oauth-test-access-2002"),
+                    ],
+                    AgentCli::Claude => &[],
+                };
+                for &(id, tok) in candidates {
+                    if !tried.iter().any(|t| t == id) {
+                        return Ok(Some(LeaseCredentialGrant::ManagedAccessToken {
+                            instance_id: id.into(),
+                            provider,
+                            access_token: tok.into(),
+                            account_id: None,
+                            email: Some("dev@example.com".into()),
+                            expires_at: 1_800_000_000,
+                        }));
+                    }
+                }
+                Ok(None)
+            })
+        }
+
+        fn report_quota_hit<'a>(
+            &'a self,
+            _run_id: &'a str,
+            instance_id: &'a str,
+            cooldown_sec: Option<u64>,
+            _reason: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+            let id = instance_id.to_owned();
+            Box::pin(async move {
+                self.quota_hits.lock().unwrap().push((id, cooldown_sec));
+                Ok(())
+            })
+        }
+
+        fn coordinator_base_url(&self) -> &str {
+            "http://127.0.0.1:4100"
+        }
+    }
+
+    struct ManagedBackend {
+        seen_tokens: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SandboxBackend for ManagedBackend {
+        fn platform(&self) -> SandboxPlatform {
+            SandboxPlatform::MacOsSeatbelt
+        }
+
+        fn run<'a>(
+            &'a self,
+            spec: &'a SandboxSpec,
+            cmd: SandboxedCommand,
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<Output, SandboxError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                assert_eq!(spec.policy.mode, SandboxMode::Strict);
+                assert!(matches!(spec.policy.network, SandboxNetwork::AllowOutbound));
+                if cmd.program == Path::new("codex") {
+                    let provider_arg = cmd
+                        .args
+                        .iter()
+                        .find(|a| a.starts_with("model_providers.openai_token_sharing="))
+                        .unwrap();
+                    let parsed: toml::Value = toml::from_str(provider_arg).unwrap();
+                    let auth_args =
+                        parsed["model_providers"]["openai_token_sharing"]["auth"]["args"]
+                            .as_array()
+                            .unwrap();
+                    let socket_path = auth_args[1].as_str().unwrap();
+                    let nonce = auth_args[2].as_str().unwrap();
+                    let mut stream = UnixStream::connect(socket_path).await.unwrap();
+                    let req = format!("{}\n", serde_json::json!({ "nonce": nonce }));
+                    stream.write_all(req.as_bytes()).await.unwrap();
+                    stream.flush().await.unwrap();
+                    let mut resp = String::new();
+                    stream.read_to_string(&mut resp).await.unwrap();
+                    let json: serde_json::Value = serde_json::from_str(resp.trim_end()).unwrap();
+                    let tok = json["token"].as_str().unwrap().to_owned();
+                    self.seen_tokens.lock().unwrap().push(tok.clone());
+                    if tok == "oauth-test-access-1001" {
+                        return Ok(Output {
+                            status: ExitStatus::from_raw(1 << 8),
+                            stdout:
+                                br#"{"type":"turn.failed","error":{"code":"usage_limit_reached"}}"#
+                                    .to_vec(),
+                            stderr: Vec::new(),
+                        });
+                    }
+                    Ok(Output {
+                        status: ExitStatus::from_raw(0),
+                        stdout: b"codex-managed-ok".to_vec(),
+                        stderr: Vec::new(),
+                    })
+                } else {
+                    assert_eq!(cmd.program, Path::new("agy"));
+                    let gemini_home = PathBuf::from(cmd.env.get("GEMINI_HOME").unwrap());
+                    let token_file = gemini_home
+                        .join("antigravity-acp")
+                        .join("antigravity-oauth-token");
+                    let raw = fs::read_to_string(&token_file).unwrap();
+                    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                    let tok = json["access_token"].as_str().unwrap().to_owned();
+                    self.seen_tokens.lock().unwrap().push(tok.clone());
+                    if tok == "oauth-test-access-2001" {
+                        return Ok(Output {
+                            status: ExitStatus::from_raw(1 << 8),
+                            stdout: r#"{"status":"ERROR","response":"","error":"quota exceeded"}"#
+                                .as_bytes()
+                                .to_vec(),
+                            stderr: b"quota exceeded".to_vec(),
+                        });
+                    }
+                    Ok(Output {
+                        status: ExitStatus::from_raw(0),
+                        stdout: br#"{"status":"SUCCESS","response":"agy-managed-ok","usage":{"input_tokens":8,"output_tokens":4,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":12}}"#
+                            .to_vec(),
+                        stderr: Vec::new(),
+                    })
+                }
+            })
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let repo_dir = root.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    git(&repo_dir, &["init", "-qb", "main"]).unwrap();
+    git(&repo_dir, &["config", "user.name", "fixture"]).unwrap();
+    git(&repo_dir, &["config", "user.email", "fixture@example.com"]).unwrap();
+    fs::write(repo_dir.join("file.txt"), "base\n").unwrap();
+    git(&repo_dir, &["add", "-A"]).unwrap();
+    git(&repo_dir, &["commit", "-qm", "init"]).unwrap();
+
+    let mut cfg = FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap();
+    let rc = cfg.repos.get_mut("factory").unwrap();
+    rc.path = repo_dir.clone();
+    rc.remote_pattern = None;
+    cfg.proxy.enabled = false;
+    let cfg = Arc::new(cfg);
+
+    let store = factory_store::SqliteStore::open(root.path().join("state.db")).unwrap();
+    let worktree = repo_dir.canonicalize().unwrap();
+    let spec = SandboxSpec {
+        policy: build_default_policy(
+            &worktree,
+            &[],
+            Some(root.path()),
+            None,
+            &[],
+            SandboxMode::Strict,
+            SandboxNetwork::Denied,
+        ),
+        worktree: worktree.clone(),
+    };
+    let creds = Arc::new(MockManagedCreds {
+        requests: Mutex::default(),
+        quota_hits: Mutex::default(),
+    });
+    let seen_tokens = Arc::new(Mutex::new(Vec::new()));
+
+    for (cli, expected_msg) in [
+        (AgentCli::Codex, "codex-managed-ok"),
+        (AgentCli::Antigravity, "agy-managed-ok"),
+    ] {
+        let run = NewRun::new(
+            "factory",
+            "test managed oauth rotation",
+            BlueprintKind::Feature,
+            RiskTier::T0,
+            cli,
+        );
+        let mut opts = RunTaskOptions::new(root.path().to_owned(), cfg.clone(), run.clone());
+        opts.lease_credentials = Some(creds.clone());
+        store
+            .register_local_worker(&crate::remote::registration(&opts.worker_id, &opts.config))
+            .unwrap();
+        let lease = store
+            .start_local_attempt(&run, &opts.worker_id, 60, false)
+            .unwrap();
+        let meta = WorktreeMeta {
+            run_id: run.run_id,
+            repo_name: run.repo.clone(),
+            repo_dir: worktree.clone(),
+            worktree_dir: worktree.clone(),
+            branch: git(&worktree, &["branch", "--show-current"]).unwrap(),
+            base_sha: git(&worktree, &["rev-parse", "HEAD"]).unwrap(),
+            meta_path: root.path().join("fixture-meta"),
+        };
+        let repo_cfg = lookup(&opts).unwrap();
+        let task = Task {
+            opts: &opts,
+            store: &store,
+            lease: &lease,
+            dir: root.path(),
+            repo: repo_cfg,
+            meta,
+            remote: None,
+            backend: BuildBackend {
+                inner: Box::new(ManagedBackend {
+                    seen_tokens: seen_tokens.clone(),
+                }),
+                env: BTreeMap::new(),
+            },
+            spec: spec.clone(),
+            accounts: None,
+            proxy: None,
+            routing: opts.builder_routing(|_| true),
+        };
+        assert_eq!(
+            task.turn(RunPhase::Building, "apply change".into())
+                .await
+                .unwrap(),
+            expected_msg
+        );
+    }
+
+    assert_eq!(
+        *seen_tokens.lock().unwrap(),
+        vec![
+            "oauth-test-access-1001",
+            "oauth-test-access-1002",
+            "oauth-test-access-2001",
+            "oauth-test-access-2002",
+        ]
+    );
+    assert_eq!(
+        *creds.quota_hits.lock().unwrap(),
+        vec![
+            (
+                "managed-codex-1".to_owned(),
+                Some(COORDINATOR_QUOTA_COOLDOWN_SEC),
+            ),
+            (
+                "managed-agy-1".to_owned(),
+                Some(COORDINATOR_QUOTA_COOLDOWN_SEC),
+            ),
+        ]
+    );
 }
 
 fn commit_message(title: &str, turns: &[Turn], review: &ReviewSummary) -> String {

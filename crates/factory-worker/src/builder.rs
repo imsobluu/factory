@@ -107,10 +107,14 @@ pub(crate) async fn run_builder_turn_with_auth(
     backend: &dyn SandboxBackend,
     auth: Option<&TurnAuth<'_>>,
 ) -> Result<BuilderTurnResult> {
-    let direct = opts.cli == AgentCli::Antigravity;
-    let auth = auth.filter(|_| !direct);
-    let proxy = opts.proxy_server.filter(|_| !direct);
-    if (direct && opts.budget.max_budget_usd.is_some())
+    let is_antigravity = opts.cli == AgentCli::Antigravity;
+    let ambient_antigravity = is_antigravity && auth.is_none();
+    let managed_oauth = auth.is_some_and(|a| a.managed_oauth);
+    let unmetered_direct = ambient_antigravity || managed_oauth;
+    let proxy = opts
+        .proxy_server
+        .filter(|_| !is_antigravity && !managed_oauth);
+    if (unmetered_direct && opts.budget.max_budget_usd.is_some())
         || !opts.budget.allows_turn(opts.spent_usd)
         || proxy.is_some_and(|p| !opts.budget.allows_turn(p.usage().cost_usd))
     {
@@ -125,7 +129,7 @@ pub(crate) async fn run_builder_turn_with_auth(
             transcript: None,
         });
     }
-    if (direct || opts.spec.policy.mode == SandboxMode::Strict)
+    if (is_antigravity || managed_oauth || opts.spec.policy.mode == SandboxMode::Strict)
         && backend.platform() == SandboxPlatform::Disabled
     {
         return Err(
@@ -133,7 +137,14 @@ pub(crate) async fn run_builder_turn_with_auth(
         );
     }
     let mut last = match auth {
-        Some(auth) => tempfile::NamedTempFile::new_in(auth.scratch.path())?,
+        Some(auth) => {
+            let scratch_dir = auth
+                .scratch
+                .path()
+                .canonicalize()
+                .unwrap_or_else(|_| auth.scratch.path().to_path_buf());
+            tempfile::NamedTempFile::new_in(scratch_dir)?
+        }
         None => tempfile::NamedTempFile::new()?,
     };
     let scratch = tempfile::tempdir()?;
@@ -165,7 +176,7 @@ pub(crate) async fn run_builder_turn_with_auth(
             .map(ProxyServer::sandbox_network)
             .unwrap_or(SandboxNetwork::AllowOutbound);
     }
-    if direct {
+    if ambient_antigravity {
         factory_sandbox::configure_antigravity(&mut spec, &mut env)?;
     }
     let wt = &spec.worktree;
@@ -215,8 +226,11 @@ pub(crate) async fn run_builder_turn_with_auth(
             ],
         ),
     };
-    if auth.is_some() && opts.cli == AgentCli::Codex {
+    if auth.is_some_and(|a| !a.managed_oauth) && opts.cli == AgentCli::Codex {
         args.extend(["-c", "cli_auth_credentials_store=\"file\""]);
+    }
+    if let Some(auth) = auth {
+        args.extend(auth.extra_cli_args.iter().map(String::as_str));
     }
     if let Some(model) = model {
         args.extend([
@@ -250,7 +264,7 @@ pub(crate) async fn run_builder_turn_with_auth(
         remaining = cap.to_string();
         args.extend(["--max-budget-usd", &remaining]);
     }
-    let mut log = if direct {
+    let mut log = if is_antigravity {
         format!("{program} headless builder\n")
     } else {
         format!("{program} {args:?}\n")
@@ -264,7 +278,7 @@ pub(crate) async fn run_builder_turn_with_auth(
                 args: args.into_iter().map(str::to_owned).collect(),
                 cwd: wt.clone(),
                 env: env.clone(),
-                stdin: (!direct).then(|| opts.prompt.as_bytes().to_vec()),
+                stdin: (!is_antigravity).then(|| opts.prompt.as_bytes().to_vec()),
                 timeout: opts.timeout,
             },
         )
@@ -386,13 +400,13 @@ pub(crate) async fn run_builder_turn_with_auth(
                 }
             };
             quota_limited = (!out.status.success() || !valid)
-                && (direct || auth.is_some())
+                && (is_antigravity || auth.is_some())
                 && if auth.is_some_and(|auth| auth.session.is_some()) {
                     proxy_quota()
                 } else {
                     cli_quota_error(opts.cli, &stdout, &stderr)
                 };
-            if auth.is_some() || direct {
+            if auth.is_some() || is_antigravity {
                 log.push_str(&format!(
                     "exit={:?} quota_limited={quota_limited}\n",
                     out.status.code()
@@ -428,17 +442,21 @@ pub(crate) async fn run_builder_turn_with_auth(
     let mut model = settings.model.unwrap_or_else(|| "unknown".into());
     let mut effort = settings.effort;
     let mut transcript = settings.transcript;
-    for k in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "FACTORY_PROXY_NONCE"] {
-        if let Some(secret) = env.get(k).filter(|s| !s.is_empty()) {
-            log = log.replace(secret, "[redacted]");
-            message = message.replace(secret, "[redacted]");
-            model = model.replace(secret, "[redacted]");
-            if let Some(effort) = &mut effort {
-                *effort = effort.replace(secret, "[redacted]");
-            }
-            if let Some((_, raw)) = &mut transcript {
-                *raw = raw.replace(secret, "[redacted]");
-            }
+    let env_secrets = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "FACTORY_PROXY_NONCE"]
+        .into_iter()
+        .filter_map(|k| env.get(k).map(String::as_str));
+    let auth_secrets = auth
+        .into_iter()
+        .flat_map(|a| a.redactions.iter().map(String::as_str));
+    for secret in env_secrets.chain(auth_secrets).filter(|s| !s.is_empty()) {
+        log = log.replace(secret, "[redacted]");
+        message = message.replace(secret, "[redacted]");
+        model = model.replace(secret, "[redacted]");
+        if let Some(effort) = &mut effort {
+            *effort = effort.replace(secret, "[redacted]");
+        }
+        if let Some((_, raw)) = &mut transcript {
+            *raw = raw.replace(secret, "[redacted]");
         }
     }
     atomic_write(opts.log_path, log.as_bytes())?;
@@ -677,5 +695,198 @@ mod tests {
         assert!(valid);
         assert_eq!(message, "plain text fixture");
         assert!(telemetry.usage.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_codex_and_antigravity_builder_turns_wire_args_env_and_redact_secrets() {
+        use crate::accounts::{
+            AccountState, ManagedAccessTokenGrant, prepare_managed_oauth_turn_auth,
+        };
+        use std::{os::unix::process::ExitStatusExt, process::Output};
+
+        struct InspectBackend {
+            expected_program: &'static str,
+            expected_gemini_home: Option<String>,
+            stdout: String,
+        }
+
+        impl SandboxBackend for InspectBackend {
+            fn platform(&self) -> SandboxPlatform {
+                SandboxPlatform::MacOsSeatbelt
+            }
+
+            fn run<'a>(
+                &'a self,
+                spec: &'a SandboxSpec,
+                cmd: SandboxedCommand,
+            ) -> std::pin::Pin<
+                Box<dyn Future<Output = std::result::Result<Output, SandboxError>> + Send + 'a>,
+            > {
+                Box::pin(async move {
+                    assert_eq!(spec.policy.mode, SandboxMode::Strict);
+                    assert!(matches!(spec.policy.network, SandboxNetwork::AllowOutbound));
+                    assert_eq!(cmd.program, Path::new(self.expected_program));
+                    if self.expected_program == "codex" {
+                        assert!(
+                            cmd.args.iter().any(|a| a.contains("openai_token_sharing")),
+                            "expected openai_token_sharing in codex args: {:?}",
+                            cmd.args
+                        );
+                        assert!(
+                            cmd.args.iter().any(|a| a.contains("__broker-token")),
+                            "expected __broker-token in codex args: {:?}",
+                            cmd.args
+                        );
+                        assert!(
+                            !cmd.args
+                                .iter()
+                                .any(|a| a.contains("cli_auth_credentials_store")),
+                            "managed codex must skip cli_auth_credentials_store=file"
+                        );
+                        assert!(cmd.stdin.is_some());
+                    } else {
+                        assert_eq!(
+                            cmd.env.get("GEMINI_HOME"),
+                            self.expected_gemini_home.as_ref()
+                        );
+                        assert_eq!(
+                            cmd.env
+                                .get("AGY_ACP_FORCE_FILE_STORAGE")
+                                .map(String::as_str),
+                            Some("1")
+                        );
+                        assert_eq!(
+                            cmd.env.get("SSH_CONNECTION").map(String::as_str),
+                            Some(factory_sandbox::ANTIGRAVITY_SYNTHETIC_SSH_CONNECTION)
+                        );
+                        assert!(cmd.stdin.is_none());
+                    }
+                    Ok(Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout: self.stdout.as_bytes().to_vec(),
+                        stderr: Vec::new(),
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let spec = SandboxSpec {
+            worktree: dir.path().to_owned(),
+            policy: factory_sandbox::build_default_policy(
+                dir.path(),
+                &[],
+                None,
+                None,
+                &[],
+                SandboxMode::Strict,
+                SandboxNetwork::Denied,
+            ),
+        };
+        let state = AccountState::default();
+        let pricing = PricingTable::default();
+
+        // 1. Managed Codex turn
+        let codex_token = "oauth-test-access-0010";
+        let codex_auth = prepare_managed_oauth_turn_auth(
+            &state,
+            AgentCli::Codex,
+            ManagedAccessTokenGrant {
+                instance_id: "inst-c1".into(),
+                access_token: codex_token.into(),
+                account_id: None,
+                email: None,
+                expires_at: 1_800_000_000,
+            },
+            &spec,
+        )
+        .unwrap();
+        let codex_nonce = codex_auth._broker.as_ref().unwrap().nonce().to_owned();
+        let codex_log = dir.path().join("codex-managed.log");
+        let codex_opts = BuilderTurnOptions {
+            cli: AgentCli::Codex,
+            prompt: "apply patch",
+            model: Some("gpt-5"),
+            effort: Some("medium"),
+            budget: BudgetPolicy::default(),
+            spent_usd: 0.,
+            spec: &spec,
+            proxy_server: None,
+            pricing: &pricing,
+            tool_env: &BTreeMap::new(),
+            log_path: &codex_log,
+            timeout: Duration::from_secs(5),
+        };
+        let codex_backend = InspectBackend {
+            expected_program: "codex",
+            expected_gemini_home: None,
+            stdout: format!("ok leaked={codex_token} nonce={codex_nonce}"),
+        };
+        let res = run_builder_turn_with_auth(&codex_opts, &codex_backend, Some(&codex_auth))
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Pass);
+        assert!(!res.last_message.contains(codex_token));
+        assert!(!res.last_message.contains(&codex_nonce));
+        let log_text = std::fs::read_to_string(&codex_log).unwrap();
+        assert!(!log_text.contains(codex_token));
+        assert!(!log_text.contains(&codex_nonce));
+
+        // 2. Managed Antigravity turn
+        let agy_token = "oauth-test-access-0011";
+        let agy_auth = prepare_managed_oauth_turn_auth(
+            &state,
+            AgentCli::Antigravity,
+            ManagedAccessTokenGrant {
+                instance_id: "inst-a1".into(),
+                access_token: agy_token.into(),
+                account_id: None,
+                email: Some("dev@example.com".into()),
+                expires_at: 1_800_000_000,
+            },
+            &spec,
+        )
+        .unwrap();
+        let agy_log = dir.path().join("agy-managed.log");
+        let mut agy_opts = BuilderTurnOptions {
+            cli: AgentCli::Antigravity,
+            prompt: "design tweak",
+            model: Some("gemini-fixture"),
+            effort: Some("low"),
+            budget: BudgetPolicy::default(),
+            spent_usd: 0.,
+            spec: &spec,
+            proxy_server: None,
+            pricing: &pricing,
+            tool_env: &BTreeMap::new(),
+            log_path: &agy_log,
+            timeout: Duration::from_secs(5),
+        };
+        let agy_backend = InspectBackend {
+            expected_program: "agy",
+            expected_gemini_home: agy_auth.env.get("GEMINI_HOME").cloned(),
+            stdout: format!(
+                r#"{{"status":"SUCCESS","response":"done {agy_token}","usage":{{"input_tokens":5,"output_tokens":2,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":7}}}}"#
+            ),
+        };
+        let res = run_builder_turn_with_auth(&agy_opts, &agy_backend, Some(&agy_auth))
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Pass);
+        assert!(!res.last_message.contains(agy_token));
+        assert!(
+            res.transcript
+                .as_ref()
+                .is_some_and(|(_, raw)| !raw.contains(agy_token))
+        );
+
+        // 3. Budget cap rejects unmetered managed OAuth fail-closed.
+        agy_opts.budget.max_budget_usd = Some(1.0);
+        let capped = run_builder_turn_with_auth(&agy_opts, &agy_backend, Some(&agy_auth))
+            .await
+            .unwrap();
+        assert_eq!(capped.status, RunStatus::BudgetExceeded);
+        assert!(!capped.launched);
     }
 }

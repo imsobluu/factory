@@ -12,6 +12,7 @@ pub mod remote;
 pub mod repro;
 mod resources;
 pub mod runner;
+pub mod token_broker;
 mod upgrade;
 
 pub use accounts::mask_provider_profiles;
@@ -23,6 +24,7 @@ pub use coordinator_auth::{
 pub use remote::*;
 pub use repro::*;
 pub use runner::*;
+pub use token_broker::{ManagedTokenBrokerGuard, codex_managed_cli_args};
 pub use upgrade::upgrade;
 
 pub type WorkerStore = dyn factory_core::StateStore<Error = factory_store::StoreError>;

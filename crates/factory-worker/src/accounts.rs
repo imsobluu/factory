@@ -2,6 +2,7 @@ use crate::{
     Result, WorkerError,
     builder::base_env,
     coordinator_auth::{LeaseCredentialProvider, join_coordinator_relay},
+    token_broker::{ManagedTokenBrokerGuard, codex_managed_cli_args},
 };
 use factory_core::*;
 use factory_proxy::{Provider, ProxyServer, ProxySession};
@@ -241,6 +242,33 @@ pub(crate) struct TurnAuth<'a> {
     pub(crate) spec: SandboxSpec,
     pub(crate) session: Option<ProxySession>,
     pub(crate) scratch: tempfile::TempDir,
+    pub(crate) extra_cli_args: Vec<String>,
+    pub(crate) _broker: Option<ManagedTokenBrokerGuard>,
+    pub(crate) managed_oauth: bool,
+    pub(crate) redactions: Vec<String>,
+}
+
+impl TurnAuth<'_> {
+    pub(crate) fn redact_review(
+        &self,
+        summary: &mut ReviewerSummary,
+        telemetry: &mut CliTelemetry,
+    ) {
+        for secret in self.redactions.iter().filter(|s| !s.is_empty()) {
+            if let Some(err) = &mut summary.error {
+                *err = err.replace(secret, "[redacted]");
+            }
+            if let Some(model) = &mut telemetry.model {
+                *model = model.replace(secret, "[redacted]");
+            }
+            if let Some(effort) = &mut telemetry.effort {
+                *effort = effort.replace(secret, "[redacted]");
+            }
+            if let Some((_, raw)) = &mut telemetry.transcript {
+                *raw = raw.replace(secret, "[redacted]");
+            }
+        }
+    }
 }
 
 fn normalized(path: &Path) -> Result<PathBuf> {
@@ -471,6 +499,10 @@ impl AccountPolicy {
                 spec,
                 session,
                 scratch,
+                extra_cli_args: Vec::new(),
+                _broker: None,
+                managed_oauth: false,
+                redactions: Vec::new(),
             }));
         }
     }
@@ -570,6 +602,162 @@ pub(crate) fn prepare_coordinator_proxy_turn_auth<'a>(
         spec,
         session: Some(session),
         scratch,
+        extra_cli_args: Vec::new(),
+        _broker: None,
+        managed_oauth: false,
+        redactions: Vec::new(),
+    })
+}
+
+pub(crate) struct ManagedAccessTokenGrant {
+    pub(crate) instance_id: String,
+    pub(crate) access_token: String,
+    pub(crate) account_id: Option<String>,
+    pub(crate) email: Option<String>,
+    pub(crate) expires_at: i64,
+}
+
+fn expires_at_ms(expires_at: i64) -> i64 {
+    if expires_at > 1_000_000_000_000 {
+        expires_at
+    } else {
+        expires_at.saturating_mul(1000)
+    }
+}
+
+fn set_private_dir_perms(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn create_private_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(path)?;
+    }
+    set_private_dir_perms(path)
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn prepare_managed_oauth_turn_auth<'a>(
+    state: &'a AccountState,
+    cli: AgentCli,
+    grant: ManagedAccessTokenGrant,
+    base: &SandboxSpec,
+) -> Result<TurnAuth<'a>> {
+    if base.policy.mode != SandboxMode::Strict {
+        return Err(WorkerError::Invalid(
+            "managed OAuth turns require strict sandboxing".into(),
+        ));
+    }
+    if grant.access_token.trim().is_empty() || grant.access_token.chars().any(|c| c.is_control()) {
+        return Err(WorkerError::Invalid(
+            "managed OAuth access token must be non-empty and free of control characters".into(),
+        ));
+    }
+
+    let scratch = tempfile::tempdir()?;
+    set_private_dir_perms(scratch.path())?;
+    let scratch_path = scratch.path().canonicalize()?;
+    let mut spec = base.clone();
+    let mut env = base_env();
+    let mut extra_cli_args = Vec::new();
+    let mut broker = None;
+    let mut redactions = vec![grant.access_token.clone()];
+    let _ = &grant.account_id;
+
+    match cli {
+        AgentCli::Codex => {
+            let guard = ManagedTokenBrokerGuard::start(grant.access_token)?;
+            factory_sandbox::configure_managed_codex(
+                &mut spec,
+                &mut env,
+                &scratch_path,
+                Some(guard.socket_dir().to_path_buf()),
+            )?;
+            let exe = std::env::current_exe()?;
+            extra_cli_args = codex_managed_cli_args(&exe, guard.socket_path(), guard.nonce())?;
+            redactions.push(guard.nonce().to_owned());
+            broker = Some(guard);
+        }
+        AgentCli::Claude => {
+            let payload = serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": grant.access_token,
+                    "expiresAt": expires_at_ms(grant.expires_at),
+                }
+            });
+            let bytes = serde_json::to_vec(&payload)?;
+            write_private_file(&scratch_path.join(".credentials.json"), &bytes)?;
+            factory_sandbox::configure_managed_claude(&mut spec, &mut env, &scratch_path, false)?;
+        }
+        AgentCli::Antigravity => {
+            let acp_dir = scratch_path.join("antigravity-acp");
+            create_private_dir(&acp_dir)?;
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "access_token".into(),
+                serde_json::Value::String(grant.access_token),
+            );
+            obj.insert(
+                "token_type".into(),
+                serde_json::Value::String("Bearer".into()),
+            );
+            obj.insert(
+                "expiry_date".into(),
+                serde_json::Value::from(expires_at_ms(grant.expires_at)),
+            );
+            if let Some(email) = grant.email.filter(|e| !e.trim().is_empty()) {
+                obj.insert("id_token_email".into(), serde_json::Value::String(email));
+            }
+            let bytes = serde_json::to_vec(&serde_json::Value::Object(obj))?;
+            write_private_file(&acp_dir.join("antigravity-oauth-token"), &bytes)?;
+            factory_sandbox::configure_managed_antigravity(&mut spec, &mut env, &scratch_path)?;
+        }
+    }
+
+    let id = format!("coord:{}", grant.instance_id);
+    Ok(TurnAuth {
+        active: state.activate(cli, AccountKind::OAuth, &id),
+        id,
+        env,
+        spec,
+        session: None,
+        scratch,
+        extra_cli_args,
+        _broker: broker,
+        managed_oauth: true,
+        redactions,
     })
 }
 
@@ -583,19 +771,17 @@ fn sanitized_worker_error(err: WorkerError) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn resolve_coordinator_proxy_auth<'a>(
+pub(crate) async fn resolve_coordinator_auth<'a>(
     provider: &dyn LeaseCredentialProvider,
     run_id: &str,
     state: &'a AccountState,
     cli: AgentCli,
     tried_ids: &mut Vec<String>,
     base_spec: &SandboxSpec,
-    proxy: &ProxyServer,
+    proxy: Option<&ProxyServer>,
+    capped: bool,
     allow_mcp: bool,
 ) -> Option<(String, TurnAuth<'a>)> {
-    if cli == AgentCli::Antigravity {
-        return None;
-    }
     for _ in 0..MAX_COORDINATOR_GRANT_ATTEMPTS {
         let grant = match provider
             .request_lease_credentials(run_id, cli, tried_ids)
@@ -641,6 +827,25 @@ pub(crate) async fn resolve_coordinator_proxy_auth<'a>(
                     tried_ids.push(instance_id);
                     continue;
                 }
+                if cli == AgentCli::Antigravity {
+                    tracing::warn!(
+                        run_id,
+                        instance_id = %instance_id,
+                        "coordinator proxy grant is unsupported for Antigravity; skipping instance"
+                    );
+                    tried_ids.push(instance_id);
+                    continue;
+                }
+                let Some(proxy) = proxy else {
+                    tracing::warn!(
+                        run_id,
+                        instance_id = %instance_id,
+                        provider = ?cli,
+                        "coordinator proxy grant requires local proxy; skipping instance"
+                    );
+                    tried_ids.push(instance_id);
+                    continue;
+                };
                 if lease_token.trim().is_empty() {
                     tracing::warn!(
                         run_id,
@@ -691,17 +896,88 @@ pub(crate) async fn resolve_coordinator_proxy_auth<'a>(
                     }
                 }
             }
-            LeaseCredentialGrant::ManagedAccessToken { instance_id, .. } => {
+            LeaseCredentialGrant::ManagedAccessToken {
+                instance_id,
+                provider: grant_provider,
+                access_token,
+                account_id,
+                email,
+                expires_at,
+            } => {
                 if instance_id.is_empty() || tried_ids.contains(&instance_id) {
+                    tracing::warn!(
+                        run_id,
+                        instance_id = %instance_id,
+                        "coordinator returned duplicate or empty managed instance id; falling back to local credentials"
+                    );
                     return None;
                 }
-                tracing::warn!(
-                    run_id,
-                    instance_id = %instance_id,
-                    provider = ?cli,
-                    "managed OAuth access token grant not yet supported; skipping instance"
-                );
-                tried_ids.push(instance_id);
+                if grant_provider != cli {
+                    tracing::warn!(
+                        run_id,
+                        expected = ?cli,
+                        actual = ?grant_provider,
+                        instance_id = %instance_id,
+                        "coordinator returned mismatched managed OAuth provider grant; skipping instance"
+                    );
+                    tried_ids.push(instance_id);
+                    continue;
+                }
+                if access_token.trim().is_empty() || access_token.chars().any(|c| c.is_control()) {
+                    tracing::warn!(
+                        run_id,
+                        instance_id = %instance_id,
+                        provider = ?cli,
+                        "coordinator returned invalid managed access token; skipping instance"
+                    );
+                    tried_ids.push(instance_id);
+                    continue;
+                }
+                if base_spec.policy.mode != SandboxMode::Strict {
+                    tracing::warn!(
+                        run_id,
+                        instance_id = %instance_id,
+                        provider = ?cli,
+                        "managed OAuth access token requires strict sandboxing; skipping instance"
+                    );
+                    tried_ids.push(instance_id);
+                    continue;
+                }
+                if capped {
+                    tracing::warn!(
+                        run_id,
+                        instance_id = %instance_id,
+                        provider = ?cli,
+                        "managed OAuth access token bypasses proxy USD budget cap; skipping instance"
+                    );
+                    tried_ids.push(instance_id);
+                    continue;
+                }
+                match prepare_managed_oauth_turn_auth(
+                    state,
+                    cli,
+                    ManagedAccessTokenGrant {
+                        instance_id: instance_id.clone(),
+                        access_token,
+                        account_id,
+                        email,
+                        expires_at,
+                    },
+                    base_spec,
+                ) {
+                    Ok(auth) => return Some((instance_id, auth)),
+                    Err(err) => {
+                        let detail = sanitized_worker_error(err);
+                        tracing::warn!(
+                            run_id,
+                            instance_id = %instance_id,
+                            provider = ?cli,
+                            error = %detail,
+                            "failed to prepare managed OAuth turn; skipping instance"
+                        );
+                        tried_ids.push(instance_id);
+                    }
+                }
             }
         }
     }
@@ -786,6 +1062,10 @@ fn heartbeat_snapshot_tracks_concurrent_turns_quota_and_cooldown() {
         },
         session: None,
         scratch: tempfile::tempdir().unwrap(),
+        extra_cli_args: Vec::new(),
+        _broker: None,
+        managed_oauth: false,
+        redactions: Vec::new(),
     };
     drop(first);
     assert_eq!(read()[0].status, AccountStatus::Active);
@@ -812,4 +1092,359 @@ fn heartbeat_snapshot_tracks_concurrent_turns_quota_and_cooldown() {
     assert_eq!(rows.last().unwrap().provider, AgentCli::Antigravity);
     let json = serde_json::to_string(&rows).unwrap();
     assert!(!json.contains("fixture-profile") && !json.contains("OPENAI_API_KEY_FIXTURE"));
+}
+
+#[cfg(all(test, unix))]
+mod managed_oauth_tests {
+    use super::*;
+    use std::{future::Future, os::unix::fs::PermissionsExt, pin::Pin};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixStream,
+    };
+
+    struct StaticGrantsProvider {
+        grants: Vec<LeaseCredentialGrant>,
+    }
+
+    impl LeaseCredentialProvider for StaticGrantsProvider {
+        fn request_lease_credentials<'a>(
+            &'a self,
+            _run_id: &'a str,
+            _provider: AgentCli,
+            tried_instance_ids: &'a [String],
+        ) -> Pin<Box<dyn Future<Output = Result<Option<LeaseCredentialGrant>>> + Send + 'a>>
+        {
+            let next = self
+                .grants
+                .iter()
+                .find(|g| {
+                    let id = match g {
+                        LeaseCredentialGrant::CoordinatorProxy { instance_id, .. }
+                        | LeaseCredentialGrant::ManagedAccessToken { instance_id, .. } => {
+                            instance_id
+                        }
+                    };
+                    !tried_instance_ids.contains(id)
+                })
+                .cloned();
+            Box::pin(async move { Ok(next) })
+        }
+
+        fn report_quota_hit<'a>(
+            &'a self,
+            _run_id: &'a str,
+            _instance_id: &'a str,
+            _cooldown_sec: Option<u64>,
+            _reason: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn coordinator_base_url(&self) -> &str {
+            "http://127.0.0.1:4100"
+        }
+    }
+
+    fn strict_spec(worktree: &Path) -> SandboxSpec {
+        SandboxSpec {
+            worktree: worktree.to_path_buf(),
+            policy: factory_sandbox::build_default_policy(
+                worktree,
+                &[],
+                None,
+                None,
+                &[],
+                SandboxMode::Strict,
+                SandboxNetwork::Denied,
+            ),
+        }
+    }
+
+    fn host_home_denies_path(spec: &SandboxSpec, rel: &str) -> bool {
+        let Some(home) = std::env::home_dir() else {
+            return true;
+        };
+        let raw = home.join(rel);
+        let real = home.canonicalize().ok().map(|h| h.join(rel));
+        spec.policy.deny_read.contains(&raw)
+            || real
+                .as_ref()
+                .is_some_and(|p| spec.policy.deny_read.contains(p))
+    }
+
+    #[tokio::test]
+    async fn resolve_coordinator_auth_managed_codex_uses_live_broker_and_no_disk_token() {
+        let wt = tempfile::tempdir().unwrap();
+        let spec = strict_spec(wt.path());
+        let state = AccountState::default();
+        let token = "oauth-test-access-0001";
+        let provider = StaticGrantsProvider {
+            grants: vec![LeaseCredentialGrant::ManagedAccessToken {
+                instance_id: "inst-codex-1".into(),
+                provider: AgentCli::Codex,
+                access_token: token.into(),
+                account_id: Some("acct-1".into()),
+                email: Some("dev@example.com".into()),
+                expires_at: 1_800_000_000,
+            }],
+        };
+
+        let mut tried = Vec::new();
+        let (instance_id, auth) = resolve_coordinator_auth(
+            &provider,
+            "run-1",
+            &state,
+            AgentCli::Codex,
+            &mut tried,
+            &spec,
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(instance_id, "inst-codex-1");
+        assert_eq!(auth.id, "coord:inst-codex-1");
+        assert!(auth.managed_oauth);
+        assert!(auth.session.is_none());
+        assert!(matches!(
+            auth.spec.policy.network,
+            SandboxNetwork::AllowOutbound
+        ));
+        assert!(host_home_denies_path(&auth.spec, ".codex"));
+
+        let scratch_real = auth.scratch.path().canonicalize().unwrap();
+        assert_eq!(
+            auth.env.get("CODEX_HOME").map(Path::new),
+            Some(scratch_real.as_path())
+        );
+        // Zero token file written to disk inside CODEX_HOME scratch.
+        assert!(
+            std::fs::read_dir(&scratch_real).unwrap().next().is_none(),
+            "managed Codex must not write credential files to disk"
+        );
+
+        // Verify extra_cli_args contain openai_token_sharing + __broker-token and valid TOML.
+        assert!(
+            auth.extra_cli_args
+                .iter()
+                .any(|a| a.contains("openai_token_sharing"))
+        );
+        let provider_arg = auth
+            .extra_cli_args
+            .iter()
+            .find(|a| a.starts_with("model_providers.openai_token_sharing="))
+            .unwrap();
+        assert!(provider_arg.contains("__broker-token"));
+        let parsed: toml::Value = toml::from_str(provider_arg).unwrap();
+        let auth_args = parsed["model_providers"]["openai_token_sharing"]["auth"]["args"]
+            .as_array()
+            .unwrap();
+        assert_eq!(auth_args[0].as_str(), Some("__broker-token"));
+        let socket_path = PathBuf::from(auth_args[1].as_str().unwrap());
+        let nonce = auth_args[2].as_str().unwrap();
+
+        // Live broker responds with the access token for the nonce from extra_cli_args.
+        let mut stream = UnixStream::connect(&socket_path).await.unwrap();
+        let req = format!("{}\n", serde_json::json!({ "nonce": nonce }));
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        let json: serde_json::Value = serde_json::from_str(response.trim_end()).unwrap();
+        assert_eq!(json["token"].as_str(), Some(token));
+
+        drop(auth);
+        assert!(!socket_path.exists());
+    }
+
+    #[tokio::test]
+    async fn resolve_coordinator_auth_managed_claude_writes_private_credentials_without_refresh() {
+        let wt = tempfile::tempdir().unwrap();
+        let spec = strict_spec(wt.path());
+        let state = AccountState::default();
+        let token = "oauth-test-access-0002";
+        let provider = StaticGrantsProvider {
+            grants: vec![LeaseCredentialGrant::ManagedAccessToken {
+                instance_id: "inst-claude-1".into(),
+                provider: AgentCli::Claude,
+                access_token: token.into(),
+                account_id: Some("acct-2".into()),
+                email: Some("dev@example.com".into()),
+                expires_at: 1_800_000_000,
+            }],
+        };
+
+        let mut tried = Vec::new();
+        let (instance_id, auth) = resolve_coordinator_auth(
+            &provider,
+            "run-2",
+            &state,
+            AgentCli::Claude,
+            &mut tried,
+            &spec,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(instance_id, "inst-claude-1");
+        assert!(auth.managed_oauth);
+        assert!(auth.extra_cli_args.is_empty());
+        assert!(host_home_denies_path(&auth.spec, ".claude"));
+
+        let scratch_real = auth.scratch.path().canonicalize().unwrap();
+        assert_eq!(
+            auth.env.get("CLAUDE_CONFIG_DIR").map(Path::new),
+            Some(scratch_real.as_path())
+        );
+        let cred_path = scratch_real.join(".credentials.json");
+        assert_eq!(
+            std::fs::metadata(&cred_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let raw = std::fs::read_to_string(&cred_path).unwrap();
+        assert!(!raw.contains("refreshToken") && !raw.contains("refresh_token"));
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(json["claudeAiOauth"]["accessToken"].as_str(), Some(token));
+        assert_eq!(
+            json["claudeAiOauth"]["expiresAt"].as_i64(),
+            Some(1_800_000_000_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_coordinator_auth_managed_antigravity_writes_private_token_and_env() {
+        let wt = tempfile::tempdir().unwrap();
+        let spec = strict_spec(wt.path());
+        let state = AccountState::default();
+        let token = "oauth-test-access-0003";
+        let provider = StaticGrantsProvider {
+            grants: vec![LeaseCredentialGrant::ManagedAccessToken {
+                instance_id: "inst-agy-1".into(),
+                provider: AgentCli::Antigravity,
+                access_token: token.into(),
+                account_id: None,
+                email: Some("dev@example.com".into()),
+                expires_at: 1_800_000_000,
+            }],
+        };
+
+        let mut tried = Vec::new();
+        let (instance_id, auth) = resolve_coordinator_auth(
+            &provider,
+            "run-3",
+            &state,
+            AgentCli::Antigravity,
+            &mut tried,
+            &spec,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(instance_id, "inst-agy-1");
+        assert!(auth.managed_oauth);
+        assert!(host_home_denies_path(&auth.spec, ".gemini"));
+
+        let scratch_real = auth.scratch.path().canonicalize().unwrap();
+        assert_eq!(
+            auth.env.get("GEMINI_HOME").map(Path::new),
+            Some(scratch_real.as_path())
+        );
+        assert_eq!(
+            auth.env
+                .get("AGY_ACP_FORCE_FILE_STORAGE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            auth.env.get("SSH_CONNECTION").map(String::as_str),
+            Some(factory_sandbox::ANTIGRAVITY_SYNTHETIC_SSH_CONNECTION)
+        );
+
+        let acp_dir = scratch_real.join("antigravity-acp");
+        assert_eq!(
+            std::fs::metadata(&acp_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let token_path = acp_dir.join("antigravity-oauth-token");
+        assert_eq!(
+            std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let raw = std::fs::read_to_string(&token_path).unwrap();
+        assert!(!raw.contains("refresh_token") && !raw.contains("refreshToken"));
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(json["access_token"].as_str(), Some(token));
+        assert_eq!(json["token_type"].as_str(), Some("Bearer"));
+        assert_eq!(json["expiry_date"].as_i64(), Some(1_800_000_000_000));
+        assert_eq!(json["id_token_email"].as_str(), Some("dev@example.com"));
+    }
+
+    #[tokio::test]
+    async fn resolve_coordinator_auth_managed_skips_non_strict_and_budget_capped() {
+        let wt = tempfile::tempdir().unwrap();
+        let strict = strict_spec(wt.path());
+        let non_strict = SandboxSpec {
+            policy: SandboxPolicy {
+                mode: SandboxMode::Disabled,
+                ..strict.policy.clone()
+            },
+            worktree: strict.worktree.clone(),
+        };
+        let state = AccountState::default();
+        let provider = StaticGrantsProvider {
+            grants: vec![LeaseCredentialGrant::ManagedAccessToken {
+                instance_id: "inst-codex-non-strict".into(),
+                provider: AgentCli::Codex,
+                access_token: "oauth-test-access-0004".into(),
+                account_id: None,
+                email: None,
+                expires_at: 1_800_000_000,
+            }],
+        };
+
+        let mut tried = Vec::new();
+        assert!(
+            resolve_coordinator_auth(
+                &provider,
+                "run-4",
+                &state,
+                AgentCli::Codex,
+                &mut tried,
+                &non_strict,
+                None,
+                false,
+                true,
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(tried, vec!["inst-codex-non-strict"]);
+
+        let mut tried_capped = Vec::new();
+        assert!(
+            resolve_coordinator_auth(
+                &provider,
+                "run-5",
+                &state,
+                AgentCli::Codex,
+                &mut tried_capped,
+                &strict,
+                None,
+                true,
+                true,
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(tried_capped, vec!["inst-codex-non-strict"]);
+    }
 }

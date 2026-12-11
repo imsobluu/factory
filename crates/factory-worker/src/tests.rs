@@ -905,6 +905,13 @@ async fn remote_fixture(
                     events += 1;
                     json!({})
                 }
+                "credentials" => {
+                    io.get_mut()
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                    continue;
+                }
                 "complete" => {
                     assert_eq!(coordinator.turns(run.run_id).unwrap().len(), expected_turns);
                     if retry_completion {
