@@ -309,6 +309,9 @@ pub enum Command {
         #[arg(long)]
         delete_branch: bool,
     },
+    /// Internal managed OAuth token broker client (invoked by sandboxed Codex).
+    #[command(name = "__broker-token", hide = true)]
+    BrokerToken { socket_path: PathBuf, nonce: String },
 }
 fn parse_status(s: &str) -> Result<RunStatus, serde_json::Error> {
     serde_json::from_value(serde_json::Value::String(s.replace('-', "_")))

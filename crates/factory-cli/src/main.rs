@@ -1,4 +1,5 @@
 mod args;
+mod broker_token;
 mod client;
 mod format;
 mod local;
@@ -18,6 +19,16 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 const STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if let Command::BrokerToken { socket_path, nonce } = cli.command {
+        return match broker_token::run(&socket_path, &nonce) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("factory: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
@@ -25,7 +36,7 @@ fn main() -> ExitCode {
     let handle = std::thread::Builder::new()
         .name("factory-main".into())
         .stack_size(STACK_SIZE_BYTES)
-        .spawn(|| {
+        .spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(STACK_SIZE_BYTES)
@@ -37,7 +48,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match rt.block_on(Box::pin(execute(Cli::parse()))) {
+            match rt.block_on(Box::pin(execute(cli))) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("factory: {e}");
@@ -55,6 +66,13 @@ fn main() -> ExitCode {
 }
 async fn execute(cli: Cli) -> Result<()> {
     use Command::*;
+    if let BrokerToken {
+        ref socket_path,
+        ref nonce,
+    } = cli.command
+    {
+        return broker_token::run(socket_path, nonce);
+    }
     let remote = cli.server.is_some();
     let shared = matches!(
         cli.command,
@@ -434,6 +452,7 @@ async fn execute(cli: Cli) -> Result<()> {
             force,
             delete_branch,
         } => tasks::clean(local_ref()?, repo.as_deref(), all, force, delete_branch)?,
+        BrokerToken { socket_path, nonce } => broker_token::run(&socket_path, &nonce)?,
     }
     Ok(())
 }
