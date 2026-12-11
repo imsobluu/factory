@@ -23,9 +23,10 @@ import {
   SquarePen,
   Sun,
 } from 'lucide-react';
-import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
 import { formatRelativeTime, shortId, statusMeta } from '../lib/format';
+import { togglePinnedRepo, usePinnedRepos } from '../lib/pinnedReposStore';
 import type { ThemePreference } from '../lib/theme';
 import { useFactory } from '../store/FactoryContext';
 import type { ActiveView, RunSummary } from '../types/factory';
@@ -38,6 +39,7 @@ export interface CommandPaletteProps {
   open: boolean;
   mode?: CommandPaletteMode;
   currentRepo?: string | null;
+  currentRunId?: string | null;
   onClose: () => void;
   onSelectRun: (id: string) => void;
   onChangeView: (v: ActiveView) => void;
@@ -59,6 +61,7 @@ interface PaletteItem {
   id: string;
   group: 'Actions' | 'Repositories' | 'Runs' | 'Appearance';
   label: string;
+  labelNode?: ReactNode;
   hint?: string;
   excerpt?: SearchMatchExcerpt | null;
   keywords: string;
@@ -74,27 +77,68 @@ interface PaletteItem {
   run: () => void;
 }
 
-const PINNED_REPOS_STORAGE_KEY = 'factory:palette:pinned-repos';
 const MAX_RUN_RESULTS = 50;
 const MAX_ROOT_REPOS_EMPTY_QUERY = 5;
 
-function readPinnedRepos(): string[] {
-  try {
-    const raw = window.localStorage.getItem(PINNED_REPOS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
-  } catch {
-    return [];
-  }
+function isImeComposing(event: KeyboardEvent): boolean {
+  return event.nativeEvent.isComposing || event.keyCode === 229;
 }
 
-function writePinnedRepos(repos: readonly string[]): void {
-  try {
-    window.localStorage.setItem(PINNED_REPOS_STORAGE_KEY, JSON.stringify(repos));
-  } catch {
-    // Ignore storage errors in restricted contexts.
+function hasAnyModifier(event: KeyboardEvent): boolean {
+  return event.metaKey || event.ctrlKey || event.altKey || event.shiftKey;
+}
+
+function hasWordPrefix(text: string, needle: string): boolean {
+  if (!needle) return false;
+  let idx = text.indexOf(needle);
+  while (idx !== -1) {
+    if (idx === 0 || /[\s/._:-]/.test(text[idx - 1] ?? '')) return true;
+    idx = text.indexOf(needle, idx + 1);
   }
+  return false;
+}
+
+function scoreItem(item: PaletteItem, fullQueryLower: string, tokens: readonly string[]): number {
+  const label = item.label.toLowerCase();
+  const hint = (item.hint ?? '').toLowerCase();
+  const keywords = item.keywords.toLowerCase();
+
+  let score = 0;
+  if (label === fullQueryLower) {
+    score += 1000;
+  } else if (label.startsWith(fullQueryLower)) {
+    score += 600;
+  } else if (hasWordPrefix(label, fullQueryLower)) {
+    score += 450;
+  } else if (label.includes(fullQueryLower)) {
+    score += 300;
+  } else if (hint === fullQueryLower || hint.startsWith(fullQueryLower)) {
+    score += 160;
+  } else if (hint.includes(fullQueryLower)) {
+    score += 100;
+  } else if (keywords.includes(fullQueryLower)) {
+    score += 40;
+  }
+
+  for (const token of tokens) {
+    if (label === token) {
+      score += 120;
+    } else if (label.startsWith(token)) {
+      score += 90;
+    } else if (hasWordPrefix(label, token)) {
+      score += 65;
+    } else if (label.includes(token)) {
+      score += 45;
+    } else if (hint.startsWith(token)) {
+      score += 25;
+    } else if (hint.includes(token)) {
+      score += 15;
+    } else if (keywords.includes(token)) {
+      score += 5;
+    }
+  }
+
+  return score;
 }
 
 function runDotClass(status: unknown) {
@@ -195,10 +239,66 @@ export function extractSearchMatchExcerpt(
   return null;
 }
 
-function HighlightedExcerpt({ excerpt }: { readonly excerpt: SearchMatchExcerpt }) {
-  const before = excerpt.text.slice(0, excerpt.matchStart);
-  const hit = excerpt.text.slice(excerpt.matchStart, excerpt.matchStart + excerpt.matchLength);
-  const after = excerpt.text.slice(excerpt.matchStart + excerpt.matchLength);
+function collectMatchRanges(text: string, tokens: readonly string[]): Array<[number, number]> {
+  const lower = text.toLowerCase();
+  const raw: Array<[number, number]> = [];
+  for (const token of tokens) {
+    const needle = token.trim().toLowerCase();
+    if (!needle) continue;
+    let from = 0;
+    while (from < lower.length) {
+      const idx = lower.indexOf(needle, from);
+      if (idx === -1) break;
+      raw.push([idx, idx + needle.length]);
+      from = idx + needle.length;
+    }
+  }
+  if (raw.length === 0) return [];
+  raw.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: Array<[number, number]> = [raw[0]];
+  for (let i = 1; i < raw.length; i += 1) {
+    const [start, end] = raw[i];
+    const prev = merged[merged.length - 1];
+    if (start <= prev[1]) {
+      prev[1] = Math.max(prev[1], end);
+    } else {
+      merged.push([start, end]);
+    }
+  }
+  return merged;
+}
+
+function HighlightedExcerpt({
+  excerpt,
+  tokens,
+}: {
+  readonly excerpt: SearchMatchExcerpt;
+  readonly tokens: readonly string[];
+}) {
+  const ranges = collectMatchRanges(excerpt.text, tokens);
+  const effectiveRanges: Array<[number, number]> =
+    ranges.length > 0
+      ? ranges
+      : excerpt.matchLength > 0
+        ? [[excerpt.matchStart, excerpt.matchStart + excerpt.matchLength]]
+        : [];
+
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  effectiveRanges.forEach(([start, end], index) => {
+    if (start > cursor) {
+      parts.push(<Fragment key={`t-${index}`}>{excerpt.text.slice(cursor, start)}</Fragment>);
+    }
+    parts.push(
+      <mark key={`m-${index}`} className="rounded-[3px] bg-fg/12 px-0.5 font-medium text-fg">
+        {excerpt.text.slice(start, end)}
+      </mark>,
+    );
+    cursor = end;
+  });
+  if (cursor < excerpt.text.length) {
+    parts.push(<Fragment key="tail">{excerpt.text.slice(cursor)}</Fragment>);
+  }
 
   return (
     <span
@@ -208,11 +308,7 @@ function HighlightedExcerpt({ excerpt }: { readonly excerpt: SearchMatchExcerpt 
       {excerpt.label && (
         <span className="shrink-0 font-medium text-fg-faint">{excerpt.label}:</span>
       )}
-      <span className="min-w-0 truncate">
-        {before}
-        <mark className="rounded-[3px] bg-fg/12 px-0.5 font-medium text-fg">{hit}</mark>
-        {after}
-      </span>
+      <span className="min-w-0 truncate">{parts}</span>
     </span>
   );
 }
@@ -231,13 +327,14 @@ function ThemeIcon({ theme }: { readonly theme: ThemePreference }) {
 
 export function CommandPalette(props: CommandPaletteProps) {
   if (!props.open) return null;
-  // Mounted fresh on every open, so query/selection reset naturally.
-  return <PaletteDialog key={props.mode ?? 'search'} {...props} />;
+  // Keep one outer dialog mount while open; inner view/query reset when `mode` changes.
+  return <PaletteDialog {...props} />;
 }
 
 function PaletteDialog({
   mode: initialMode = 'search',
   currentRepo,
+  currentRunId,
   onClose,
   onSelectRun,
   onChangeView,
@@ -247,20 +344,28 @@ function PaletteDialog({
   theme,
   onChangeTheme,
 }: CommandPaletteProps) {
-  const { runs, status, config, refresh } = useFactory();
+  const { runs, status, config, refresh, selectedRunId } = useFactory();
+  const [prevPropMode, setPrevPropMode] = useState<CommandPaletteMode>(initialMode);
   const [viewMode, setViewMode] = useState<InternalPaletteView>(initialMode);
   const [cameFromRoot, setCameFromRoot] = useState(false);
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
-  const [pinnedRepos, setPinnedRepos] = useState<string[]>(() => readPinnedRepos());
+  const [scrollFade, setScrollFade] = useState<'none' | 'top' | 'bottom' | 'both'>('none');
+  const pinnedRepos = usePinnedRepos();
+  // Snapshot pinned-repo ordering on open so toggling pin never jumps rows or shifts 1-9 numbers while open.
+  const [pinnedOrderOnOpen] = useState<readonly string[]>(() => pinnedRepos);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const baseId = useId();
   const listId = `${baseId}-list`;
 
-  useEffect(() => {
-    writePinnedRepos(pinnedRepos);
-  }, [pinnedRepos]);
+  if (initialMode !== prevPropMode) {
+    setPrevPropMode(initialMode);
+    setViewMode(initialMode);
+    setCameFromRoot(false);
+    setQuery('');
+    setActiveIndex(0);
+  }
 
   // Focus the input on open or view switch; restore previous focus on close.
   useEffect(() => {
@@ -293,15 +398,17 @@ function PaletteDialog({
     ];
     if (allNames.length === 0) allNames.push('factory');
 
-    const pinnedRank = new Map(pinnedRepos.map((repo, index) => [repo, index] as const));
+    const livePinnedSet = new Set(pinnedRepos);
+    const openPinnedRank = new Map(pinnedOrderOnOpen.map((repo, index) => [repo, index] as const));
     return allNames
       .map((name) => {
         const repoStatus = statusByRepo.get(name);
         return {
           name,
           isCurrent: name === currentRepo,
-          pinned: pinnedRank.has(name),
-          pinIndex: pinnedRank.get(name) ?? Number.POSITIVE_INFINITY,
+          pinned: livePinnedSet.has(name),
+          orderPinned: openPinnedRank.has(name),
+          pinIndex: openPinnedRank.get(name) ?? Number.POSITIVE_INFINITY,
           latest: latestRunByRepo.get(name) ?? 0,
           defaultBranch: repoStatus?.default_branch ?? null,
           host: repoStatus?.host ?? null,
@@ -309,30 +416,28 @@ function PaletteDialog({
         };
       })
       .sort((a, b) => {
-        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-        if (a.pinned && b.pinned) return a.pinIndex - b.pinIndex;
+        if (a.orderPinned !== b.orderPinned) return a.orderPinned ? -1 : 1;
+        if (a.orderPinned && b.orderPinned) return a.pinIndex - b.pinIndex;
         if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
         return b.latest - a.latest || a.name.localeCompare(b.name);
       });
-  }, [config?.toml, currentRepo, pinnedRepos, runs, status?.repos]);
+  }, [config?.toml, currentRepo, pinnedOrderOnOpen, pinnedRepos, runs, status?.repos]);
 
+  // Defer filtering work while keeping input & keyboard handlers immediate.
+  const deferredQuery = useDeferredValue(query);
   // Leading `>` enters T3 Code's actions-only filter mode in root search.
-  const isActionsOnly = viewMode === 'search' && query.trimStart().startsWith('>');
-  const normalizedQuery = isActionsOnly ? query.trimStart().slice(1).trim() : query.trim();
+  const isActionsOnly = viewMode === 'search' && deferredQuery.trimStart().startsWith('>');
+  const normalizedQuery = isActionsOnly ? deferredQuery.trimStart().slice(1).trim() : deferredQuery.trim();
   const queryTokens = useMemo(
     () => normalizedQuery.toLowerCase().split(/\s+/).filter(Boolean),
     [normalizedQuery],
   );
+  const activeRunId = currentRunId !== undefined ? currentRunId : selectedRunId;
 
   const items = useMemo<PaletteItem[]>(() => {
     const act = (fn: () => void) => () => {
       onClose();
       fn();
-    };
-    const togglePinRepo = (repoName: string) => {
-      setPinnedRepos((prev) =>
-        prev.includes(repoName) ? prev.filter((item) => item !== repoName) : [repoName, ...prev],
-      );
     };
     const openSubmenu = (nextMode: InternalPaletteView) => () => {
       setCameFromRoot(true);
@@ -378,9 +483,9 @@ function PaletteDialog({
           pin: {
             repo: entry.name,
             pinned: entry.pinned,
-            onToggle: () => togglePinRepo(entry.name),
+            onToggle: () => togglePinnedRepo(entry.name),
           },
-          trailing: index < 9 ? <span className="kbd">{index + 1}</span> : undefined,
+          trailing: query === '' && index < 9 ? <span className="kbd">{index + 1}</span> : undefined,
           run: act(() => onOpenNewRunForRepo(entry.name)),
         };
       });
@@ -388,31 +493,38 @@ function PaletteDialog({
 
     const actions: PaletteItem[] = [
       {
+        id: 'new-run-current',
+        group: 'Actions',
+        label: currentRepo ? `New run in ${currentRepo}` : 'New run',
+        labelNode: currentRepo ? (
+          <>
+            New run in <span className="font-semibold">{currentRepo}</span>
+          </>
+        ) : (
+          'New run'
+        ),
+        hint: 'Open composer directly',
+        keywords: `new run create start enqueue task current repo ${currentRepo ?? ''}`.trim(),
+        icon: <SquarePen size={14} />,
+        trailing: <span className="kbd">⌘N</span>,
+        run: act(() => (currentRepo ? onOpenNewRunForRepo(currentRepo) : onOpenNewRun())),
+      },
+      {
         id: 'new-run-in',
         group: 'Actions',
         label: 'New run in…',
         hint: 'Choose repository',
         keywords: 'new run thread create start enqueue project repo pick choose',
         icon: <SquarePen size={14} />,
-        trailing: <span className="kbd">⌘N</span>,
         isSubmenu: true,
         run: openSubmenu('new-run-in'),
-      },
-      {
-        id: 'new-run-current',
-        group: 'Actions',
-        label: currentRepo ? `New run in ${currentRepo}` : 'New run',
-        hint: 'Open composer directly',
-        keywords: 'new run create start enqueue task current repo',
-        icon: <SquarePen size={14} />,
-        run: act(() => (currentRepo ? onOpenNewRunForRepo(currentRepo) : onOpenNewRun())),
       },
       {
         id: 'change-theme',
         group: 'Actions',
         label: 'Change theme',
         hint: themeLabel(theme),
-        keywords: 'theme appearance light dark system mode color',
+        keywords: 'theme appearance light dark system mode color bright night auto os',
         icon: <Palette size={14} />,
         isSubmenu: true,
         run: openSubmenu('theme'),
@@ -509,20 +621,29 @@ function PaletteDialog({
         pin: {
           repo: entry.name,
           pinned: entry.pinned,
-          onToggle: () => togglePinRepo(entry.name),
+          onToggle: () => togglePinnedRepo(entry.name),
         },
         run: act(() => onOpenNewRunForRepo(entry.name)),
       };
     });
 
-    const runItems: PaletteItem[] = runs.map((run) => {
+    const visibleRuns =
+      queryTokens.length === 0 && activeRunId
+        ? runs.filter((run) => run.run_id !== activeRunId)
+        : runs;
+
+    const runItems: PaletteItem[] = visibleRuns.map((run) => {
       const meta = statusMeta(run.status);
       const excerpt = extractSearchMatchExcerpt(run, queryTokens);
+      const hint =
+        excerpt?.label === 'Branch'
+          ? run.repo
+          : [run.repo, run.branch].filter(Boolean).join(' · ');
       return {
         id: `run:${run.run_id}`,
         group: 'Runs',
         label: runLabel(run),
-        hint: [run.repo, run.branch].filter(Boolean).join(' · '),
+        hint,
         excerpt,
         keywords: [run.run_id, run.repo, run.branch, run.task, run.blueprint, run.issue, meta.label, run.phase]
           .filter((part) => part !== null && part !== undefined)
@@ -540,6 +661,7 @@ function PaletteDialog({
 
     return [...actions, ...rootRepoItems, ...runItems];
   }, [
+    activeRunId,
     currentRepo,
     isActionsOnly,
     onChangeTheme,
@@ -549,6 +671,7 @@ function PaletteDialog({
     onOpenNewRunForRepo,
     onOpenSettings,
     onSelectRun,
+    query,
     queryTokens,
     refresh,
     repoEntries,
@@ -558,34 +681,80 @@ function PaletteDialog({
   ]);
 
   const filtered = useMemo(() => {
-    const result: PaletteItem[] = [];
-    let runCount = 0;
-    let rootRepoCount = 0;
+    if (queryTokens.length === 0) {
+      const result: PaletteItem[] = [];
+      let runCount = 0;
+      let rootRepoCount = 0;
+      for (const item of items) {
+        if (item.group === 'Runs') {
+          if (runCount >= MAX_RUN_RESULTS) continue;
+          runCount += 1;
+        }
+        if (viewMode === 'search' && item.group === 'Repositories') {
+          if (rootRepoCount >= MAX_ROOT_REPOS_EMPTY_QUERY) continue;
+          rootRepoCount += 1;
+        }
+        result.push(item);
+      }
+      return result;
+    }
+
+    const fullQueryLower = normalizedQuery.toLowerCase();
+    const grouped = new Map<PaletteItem['group'], Array<{ item: PaletteItem; score: number }>>();
     for (const item of items) {
       const haystack = `${item.label} ${item.hint ?? ''} ${item.keywords}`.toLowerCase();
-      if (queryTokens.length && !matches(haystack, queryTokens)) continue;
-      if (item.group === 'Runs') {
-        if (runCount >= MAX_RUN_RESULTS) continue;
-        runCount += 1;
+      if (!matches(haystack, queryTokens)) continue;
+      const bucket = grouped.get(item.group) ?? [];
+      bucket.push({ item, score: scoreItem(item, fullQueryLower, queryTokens) });
+      grouped.set(item.group, bucket);
+    }
+
+    const result: PaletteItem[] = [];
+    for (const [group, entries] of grouped) {
+      entries.sort((a, b) => b.score - a.score);
+      const limited = group === 'Runs' ? entries.slice(0, MAX_RUN_RESULTS) : entries;
+      for (const entry of limited) {
+        result.push(entry.item);
       }
-      if (viewMode === 'search' && queryTokens.length === 0 && item.group === 'Repositories') {
-        if (rootRepoCount >= MAX_ROOT_REPOS_EMPTY_QUERY) continue;
-        rootRepoCount += 1;
-      }
-      result.push(item);
     }
     return result;
-  }, [items, queryTokens, viewMode]);
+  }, [items, normalizedQuery, queryTokens, viewMode]);
 
   const safeIndex = filtered.length ? Math.min(activeIndex, filtered.length - 1) : -1;
   const activeItem = safeIndex >= 0 ? filtered[safeIndex] : undefined;
   const optionId = (item: PaletteItem) => `${baseId}-opt-${item.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
 
+  const updateScrollFade = useCallback(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const threshold = 2;
+    const hasTop = el.scrollTop > threshold;
+    const hasBottom = el.scrollTop + el.clientHeight < el.scrollHeight - threshold;
+    const next = hasTop && hasBottom ? 'both' : hasTop ? 'top' : hasBottom ? 'bottom' : 'none';
+    setScrollFade((prev) => (prev === next ? prev : next));
+  }, []);
+
   useEffect(() => {
-    if (!activeItem) return;
-    const node = listRef.current?.querySelector<HTMLElement>(`[data-palette-id="${CSS.escape(activeItem.id)}"]`);
+    const list = listRef.current;
+    if (!list || !activeItem) return;
+    if (safeIndex === 0) {
+      list.scrollTop = 0;
+      updateScrollFade();
+      return;
+    }
+    const node = list.querySelector<HTMLElement>(`[data-palette-row="${CSS.escape(activeItem.id)}"]`);
     node?.scrollIntoView({ block: 'nearest' });
-  }, [activeItem]);
+    updateScrollFade();
+  }, [activeItem, safeIndex, updateScrollFade]);
+
+  useEffect(() => {
+    updateScrollFade();
+    const list = listRef.current;
+    if (!list || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(updateScrollFade);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [filtered.length, viewMode, updateScrollFade]);
 
   const isSubmenuView = viewMode !== 'search';
   const canGoBackToRoot = isSubmenuView && cameFromRoot;
@@ -598,12 +767,31 @@ function PaletteDialog({
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    // Number jump shortcuts (1-9) when query is empty in "New run in..." mode (T3 Code CommandPalette).
+    // Guard all navigation/activation shortcuts against active IME composition.
+    if (isImeComposing(event)) {
+      return;
+    }
+
+    // Keyboard pin toggle (Alt+P or Mod+Shift+P) for highlighted repository rows.
+    const isPinKey = event.code === 'KeyP' || event.key.toLowerCase() === 'p';
+    const isPinShortcut =
+      !event.repeat &&
+      isPinKey &&
+      ((event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey) ||
+        ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey));
+    if (isPinShortcut && activeItem?.pin) {
+      event.preventDefault();
+      event.stopPropagation();
+      activeItem.pin.onToggle();
+      return;
+    }
+
+    // Number jump shortcuts (1-9) only when query is empty in "New run in..." mode with no modifiers.
     if (
       viewMode === 'new-run-in' &&
-      !query &&
-      !event.altKey &&
-      !event.shiftKey &&
+      query === '' &&
+      !hasAnyModifier(event) &&
+      !event.repeat &&
       /^[1-9]$/.test(event.key)
     ) {
       const target = filtered[Number(event.key) - 1];
@@ -615,6 +803,7 @@ function PaletteDialog({
     }
 
     if (event.key === 'Backspace' && !query && canGoBackToRoot) {
+      if (event.repeat || hasAnyModifier(event)) return;
       event.preventDefault();
       returnToRoot();
       return;
@@ -622,30 +811,36 @@ function PaletteDialog({
 
     switch (event.key) {
       case 'ArrowDown':
+        if (hasAnyModifier(event)) break;
         event.preventDefault();
         if (filtered.length) setActiveIndex((safeIndex + 1) % filtered.length);
         break;
       case 'ArrowUp':
+        if (hasAnyModifier(event)) break;
         event.preventDefault();
         if (filtered.length) setActiveIndex((safeIndex - 1 + filtered.length) % filtered.length);
         break;
       case 'Home':
+        if (hasAnyModifier(event)) break;
         if (event.target === inputRef.current && query) break;
         event.preventDefault();
         setActiveIndex(0);
         break;
       case 'End':
+        if (hasAnyModifier(event)) break;
         if (event.target === inputRef.current && query) break;
         event.preventDefault();
         setActiveIndex(Math.max(0, filtered.length - 1));
         break;
       case 'Enter':
+        if (hasAnyModifier(event)) break;
         event.preventDefault();
         activeItem?.run();
         break;
       case 'Escape':
         event.preventDefault();
         event.stopPropagation();
+        if (event.repeat) break;
         if (canGoBackToRoot) {
           returnToRoot();
         } else {
@@ -693,7 +888,8 @@ function PaletteDialog({
 
   return (
     <div
-      className="animate-fade-in fixed inset-0 z-50 flex items-start justify-center bg-[var(--bg-overlay)] px-4 pt-[max(4vh,1rem)] backdrop-blur-[3px] sm:pt-[min(20vh,calc(88vh-26rem))]"
+      data-slot="command-dialog-backdrop"
+      className="animate-fade-in dialog-backdrop fixed inset-0 z-50 flex flex-col items-center px-4 [-webkit-app-region:no-drag] pt-[max(1rem,4vh,calc(var(--topbar-height)+0.5rem))] pb-[max(1rem,4vh)] sm:pt-[max(min(25vh,calc(90vh-26.25rem)),10vh,calc(var(--topbar-height)+0.5rem))] sm:pb-[10vh]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -703,8 +899,9 @@ function PaletteDialog({
         aria-modal="true"
         aria-label={dialogAriaLabel}
         data-testid={dialogTestId}
+        data-slot="command-dialog-popup"
         onKeyDown={onKeyDown}
-        className="animate-pop-in dropdown-glass flex max-h-[min(34rem,78vh)] w-full max-w-xl flex-col overflow-hidden rounded-2xl text-fg shadow-[var(--shadow-pop)]"
+        className="animate-pop-in dialog-glass flex max-h-[26.25rem] w-full max-w-xl flex-col overflow-hidden rounded-2xl text-fg"
       >
         {/* Borderless CommandInput (matches T3 Code ui/command.tsx: no hard divider, no redundant esc pill) */}
         <div
@@ -754,25 +951,32 @@ function PaletteDialog({
           />
         </div>
 
-        {/* Recessed CommandPanel (subtle inner panel recess matching T3 Code CommandPanel) */}
+        {/* Flush transparent CommandPanel (matches T3 Code ui/command.tsx, meets CommandFooter cleanly) */}
         <div
           data-slot="command-panel"
-          className="mx-1.5 mb-1.5 flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl bg-fg/[0.025] ring-1 ring-inset ring-fg/[0.06]"
+          className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-t-xl bg-transparent [touch-action:pan-y]"
         >
           <div
             ref={listRef}
             id={listId}
             role="listbox"
+            data-scroll-fade={scrollFade === 'none' ? undefined : scrollFade}
+            onScroll={updateScrollFade}
             aria-label={
               isNewRunPicker ? 'Repositories' : isThemePicker ? 'Themes' : 'Results'
             }
-            className="min-h-0 flex-1 overflow-y-auto p-1.5"
+            className="min-h-0 flex-1 scroll-py-6 overflow-x-hidden overflow-y-auto overscroll-y-contain p-2 [&::-webkit-scrollbar-track]:my-2"
           >
             {filtered.length === 0 && (
               <div className="px-3 py-10 text-center text-sm text-fg-muted">
                 {isNewRunPicker ? (
                   <>
                     No matching repositories for{' '}
+                    <span className="text-fg-secondary">“{normalizedQuery}”</span>
+                  </>
+                ) : isThemePicker ? (
+                  <>
+                    No matching themes for{' '}
                     <span className="text-fg-secondary">“{normalizedQuery}”</span>
                   </>
                 ) : isActionsOnly ? (
@@ -809,64 +1013,93 @@ function PaletteDialog({
                     </div>
                   )}
                   <div
-                    id={optionId(item)}
-                    role="option"
-                    aria-selected={selected}
-                    data-palette-id={item.id}
+                    role="presentation"
+                    data-palette-row={item.id}
+                    data-slot="command-item"
+                    data-active={selected || undefined}
                     onMouseMove={() => {
                       if (!selected) setActiveIndex(index);
                     }}
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={item.run}
-                    className={`group/palette-row flex min-h-9 cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm transition-colors ${
+                    className={`group/palette-row flex min-h-8 items-center gap-1.5 rounded-lg px-2 py-1.5 text-sm transition-colors ${
                       selected
-                        ? 'bg-sidebar-row-active text-fg'
+                        ? 'bg-sidebar-row-active! text-fg! hover:bg-transparent forced-colors:bg-[Highlight]! forced-colors:text-[HighlightText]! forced-colors:forced-color-adjust-none forced-colors:[&_*]:text-[HighlightText]!'
                         : 'text-fg-secondary hover:bg-sidebar-row-hover'
                     }`}
                   >
-                    <span
-                      className={`grid size-4 shrink-0 place-items-center ${
-                        selected ? 'text-fg' : 'text-fg-muted'
-                      }`}
+                    <div
+                      id={optionId(item)}
+                      role="option"
+                      aria-selected={selected}
+                      data-palette-id={item.id}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={item.run}
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5"
                     >
-                      {item.icon}
-                    </span>
-                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <span className="flex min-w-0 items-baseline gap-2">
-                        <span className={`truncate ${selected ? 'font-medium text-fg' : 'text-fg'}`}>
-                          {item.label}
-                        </span>
-                        {item.hint && (
-                          <span className="min-w-0 max-w-[45%] shrink-0 truncate text-xs text-fg-muted/75">
-                            {item.hint}
-                          </span>
-                        )}
+                      <span
+                        className={`grid size-4 shrink-0 place-items-center ${
+                          selected ? 'text-fg' : 'text-fg-muted'
+                        }`}
+                      >
+                        {item.icon}
                       </span>
-                      {item.excerpt && <HighlightedExcerpt excerpt={item.excerpt} />}
-                    </span>
-                    {item.checked && <Check size={14} className="shrink-0 text-fg" aria-hidden="true" />}
+                      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <span className="flex min-w-0 items-baseline gap-2">
+                          <span className="truncate text-fg">
+                            {item.labelNode ?? item.label}
+                          </span>
+                          {item.hint && (
+                            <span className="min-w-0 max-w-[45%] shrink-0 truncate text-xs text-fg-muted/75">
+                              {item.hint}
+                            </span>
+                          )}
+                        </span>
+                        {item.excerpt && <HighlightedExcerpt excerpt={item.excerpt} tokens={queryTokens} />}
+                      </span>
+                      {item.checked && <Check size={14} className="shrink-0 text-fg" aria-hidden="true" />}
+                    </div>
                     {item.pin && (
                       <button
                         type="button"
+                        tabIndex={-1}
                         aria-label={item.pin.pinned ? `Unpin ${item.pin.repo}` : `Pin ${item.pin.repo}`}
-                        title={item.pin.pinned ? 'Unpin repository' : 'Pin repository'}
+                        title={item.pin.pinned ? 'Unpin repository (⌥P)' : 'Pin repository (⌥P)'}
                         onMouseDown={(event) => event.preventDefault()}
                         onClick={handlePinClick}
-                        className={`grid size-6 shrink-0 cursor-pointer place-items-center rounded-md transition-opacity hover:bg-hover hover:text-fg ${
-                          item.pin.pinned
-                            ? 'text-fg-muted opacity-100'
-                            : 'text-fg-muted opacity-0 group-hover/palette-row:opacity-100'
+                        className={`grid size-6 shrink-0 cursor-pointer place-items-center rounded-md text-fg-muted transition-opacity hover:bg-hover hover:text-fg focus-visible:opacity-100 ${
+                          item.pin.pinned || selected
+                            ? 'opacity-100'
+                            : 'opacity-0 group-hover/palette-row:opacity-100'
                         }`}
                       >
                         {item.pin.pinned ? <PinOff size={12} /> : <Pin size={12} />}
                       </button>
                     )}
-                    {item.trailing}
+                    {item.trailing && (
+                      <span
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={item.run}
+                        className="shrink-0 cursor-pointer"
+                      >
+                        {item.trailing}
+                      </span>
+                    )}
                     {item.isSubmenu ? (
-                      <ChevronRight size={14} className="shrink-0 text-fg-muted" aria-hidden="true" />
+                      <ChevronRight
+                        size={14}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={item.run}
+                        className="shrink-0 cursor-pointer text-fg-muted"
+                        aria-hidden="true"
+                      />
                     ) : (
                       selected && !isNewRunPicker && !isThemePicker && (
-                        <CornerDownLeft size={12} className="shrink-0 text-fg-muted" aria-hidden="true" />
+                        <CornerDownLeft
+                          size={12}
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={item.run}
+                          className="shrink-0 cursor-pointer text-fg-muted"
+                          aria-hidden="true"
+                        />
                       )
                     )}
                   </div>
@@ -904,7 +1137,7 @@ function PaletteDialog({
             <span className="kbd">Esc</span>
             <span>{canGoBackToRoot ? 'Back' : 'Close'}</span>
           </span>
-          {isNewRunPicker && (
+          {isNewRunPicker && query === '' && (
             <span className="ml-auto hidden items-center gap-1 sm:inline-flex">
               <span className="kbd">1–9</span>
               <span>Quick open</span>
