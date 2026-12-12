@@ -223,6 +223,7 @@ export interface UsageAccount {
 }
 
 export interface UsageReport {
+  managed_only?: boolean;
   window: UsageWindow | 'all';
   start_at: number | null;
   end_at: number;
@@ -239,18 +240,6 @@ export interface RateLimit {
   reset_at: number | null;
 }
 
-export interface AccountTelemetry {
-  provider: AgentCli;
-  account_id: string;
-  kind: 'oauth' | 'api_key';
-  priority: number;
-  strategy: 'priority' | 'round_robin';
-  status: 'active' | 'standby' | 'cooldown';
-  cooldown_remaining_sec: number;
-  last_quota_limit_at: number | null;
-  rate_limits: { observed_at: number; requests: RateLimit | null; tokens: RateLimit | null } | null;
-}
-
 export type PlanWindowKind = 'session' | 'weekly' | 'monthly' | 'other';
 
 export interface PlanUsageWindow {
@@ -264,28 +253,22 @@ export interface PlanUsageWindow {
 
 export interface ProviderPlanLimits {
   provider: AgentCli;
-  account_id?: string | null;
-  pool_account_id?: string | null;
-  instance_id?: string | null;
+  instance_id: string;
   plan_type: string | null;
   checked_at: number;
   windows: PlanUsageWindow[];
   error: string | null;
 }
 
+export interface ManagedLimits extends ProviderInstanceSummary {
+  plan_limits?: ProviderPlanLimits | null;
+  rate_limits?: { observed_at: number; requests: RateLimit | null; tokens: RateLimit | null } | null;
+}
+
 export interface LimitsReport {
+  managed_only?: boolean;
   sampled_at: number;
-  provider_instances?: (ProviderInstanceSummary & {
-    plan_limits?: ProviderPlanLimits | null;
-    rate_limits?: AccountTelemetry['rate_limits'];
-  })[];
-  providers: Record<AgentCli, Record<AccountTelemetry['status'], number>>;
-  workers: {
-    worker_id: string;
-    label: string;
-    accounts: AccountTelemetry[];
-    plan_limits?: ProviderPlanLimits[];
-  }[];
+  provider_instances: ManagedLimits[];
   active_runs: { run_id: string; repo: string; worker_id: string; spent_usd: number; cap_usd: number | null }[];
   burn: { cost_24h_usd: number; cost_7d_usd: number };
 }

@@ -1,18 +1,25 @@
-import { Check, ChevronDown, Gauge, RefreshCw, TrendingDown, TrendingUp, X } from 'lucide-react';
+import { Check, ChevronDown, Ellipsis, Gauge, Layers, Monitor, RefreshCw, TrendingDown, TrendingUp, Users, X } from 'lucide-react';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { ReactNode } from 'react';
 import { formatTokens, formatUsd } from '../lib/format';
-import { accountLimits, coordinatorScope, type AccountSource } from '../lib/usageAccounts';
+import { accountLimits, compactName, managedUsage } from '../lib/usageAccounts';
+import { quotaPools, windowTimeLeft, type QuotaSegment } from '../lib/usagePools';
 import { useFactory } from '../store/FactoryContext';
 import type {
-  AgentCli, LimitsReport, PlanUsageWindow, UsageAccount,
+  AgentCli, LimitsReport, ManagedLimits, UsageAccount,
   UsageGroup, UsageMetric, UsageProvider, UsageProviderFilter, UsageReport, UsageTab, UsageTotals, UsageWindow,
 } from '../types/factory';
 import { ProviderIcon } from './ProviderIcon';
 import { SidebarTooltip } from './sidebar/SidebarTooltip';
 import { WorkspacePageHeader } from './WorkspacePageHeader';
 
-const windows: UsageWindow[] = ['24h', '7d', '30d', '90d'];
+const windows = [
+  { id: '24h', label: 'Past 24h' },
+  { id: '7d', label: '7 days' },
+  { id: '30d', label: '30 days' },
+  { id: '90d', label: '90 days' },
+] as const;
 export const usageTabs = [
   { id: 'cost', label: 'Cost', key: 'C' },
   { id: 'tokens', label: 'Tokens', key: 'T' },
@@ -22,7 +29,7 @@ export const usageTabs = [
 // Adapted from pingdotgg/t3code (MIT) usageProviders.ts
 const providers = [
   { id: 'codex', label: 'Codex', color: 'var(--text-primary)' },
-  { id: 'claude', label: 'Claude', color: '#d97757' },
+  { id: 'claude', label: 'Claude Code', color: '#d97757' },
   { id: 'antigravity', label: 'Antigravity', color: '#8c7bd1' },
 ] as const;
 
@@ -43,7 +50,7 @@ const speedSeries = [
 ] as const;
 
 const segmentedGroup = 'inline-flex items-center gap-0.5 rounded-lg bg-input p-0.5';
-const choice = 'inline-flex h-6 min-w-0 items-center justify-center rounded-md px-2.5 text-xs font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg aria-pressed:bg-active aria-pressed:text-fg aria-pressed:shadow-xs';
+const choice = 'inline-flex h-6 min-w-0 items-center justify-center rounded-md px-2.5 text-xs font-medium text-fg-secondary transition-colors hover:bg-hover hover:text-fg aria-pressed:bg-active aria-pressed:text-fg aria-pressed:shadow-xs';
 const fullNumber = new Intl.NumberFormat();
 const exactUsd = new Intl.NumberFormat(undefined, {
   style: 'currency', currency: 'USD', maximumFractionDigits: 14,
@@ -221,7 +228,7 @@ function ShareBar({
         {visible.map((segment) => (
           <li key={segment.label} className="flex items-center gap-1.5">
             <span aria-hidden="true" className="size-2 rounded-xs" style={{ backgroundColor: segment.color }} />
-            <span className="text-fg-muted">{segment.label}</span>{' '}
+            <span className="text-fg-secondary">{segment.label}</span>{' '}
             <span className="tnum text-fg">{format(segment.value)}</span>
           </li>
         ))}
@@ -312,14 +319,17 @@ function UsageChart({ report, metric, provider }: { report: UsageReport; metric:
             {scale.max > 0 && scale.ticks.map((tick) => (
               <span
                 key={tick}
-                className="tnum absolute right-0 -translate-y-1/2 text-[10px] text-fg-muted"
+                className="tnum absolute right-0 -translate-y-1/2 text-[10px] text-fg-secondary"
                 style={{ top: `${(valueToY(tick, scale.max) / VIEW_HEIGHT) * 100}%` }}
               >
                 {tick === 0 ? '0' : displayValue(tick, metric)}
               </span>
             ))}
           </div>
-          <div className="relative h-56 flex-1">
+          <div className="relative h-56 min-w-0 flex-1">
+            {report.totals.turn_count === 0 && (
+              <p className="absolute inset-0 grid place-items-center text-sm text-fg-secondary">No activity in this window.</p>
+            )}
             <svg
               viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
               preserveAspectRatio="none"
@@ -362,7 +372,7 @@ function UsageChart({ report, metric, provider }: { report: UsageReport; metric:
                   y2={VIEW_HEIGHT}
                   stroke="currentColor"
                   strokeWidth="1"
-                  className="text-fg-muted"
+                  className="text-fg-secondary"
                   vectorEffect="non-scaling-stroke"
                 />
               )}
@@ -389,10 +399,10 @@ function UsageChart({ report, metric, provider }: { report: UsageReport; metric:
                 className="animate-pop-in pointer-events-none absolute top-2 z-10 min-w-40 max-w-full rounded-lg border border-line bg-surface px-2.5 py-2 text-xs shadow-[var(--shadow-pop)]"
                 style={{ left: `clamp(0px, calc(${(active + 0.5) / count * 100}% - 5rem), max(0px, calc(100% - 11rem)))` }}
               >
-                <div className="mb-1 text-fg-muted">{formatAxisPeriod(buckets[active].start_at)}</div>
+                <div className="mb-1 text-fg-secondary">{formatAxisPeriod(buckets[active].start_at)}</div>
                 {activeProviders.map((item, idx) => (
                   <div key={item.id} className="tnum flex items-center justify-between gap-3 py-0.5">
-                    <span className="flex items-center gap-1.5 text-fg-muted">
+                    <span className="flex items-center gap-1.5 text-fg-secondary">
                       <ProviderIcon provider={item.id} className="size-3" />
                       {item.label}
                     </span>
@@ -400,14 +410,14 @@ function UsageChart({ report, metric, provider }: { report: UsageReport; metric:
                   </div>
                 ))}
                 <div className="tnum mt-1 flex items-center justify-between gap-3 border-t border-line-subtle pt-1">
-                  <span className="text-fg-muted">Total</span>
+                  <span className="text-fg-secondary">Total</span>
                   <span className="text-fg">{displayValue(metricValue(buckets[active], metric), metric)}</span>
                 </div>
               </div>
             )}
           </div>
         </div>
-        <div aria-hidden="true" className="flex justify-between pl-16 text-[10px] text-fg-muted uppercase">
+        <div aria-hidden="true" className="flex justify-between pl-16 text-[10px] text-fg-secondary uppercase">
           {count > 0 && <>
             <span>{formatAxisPeriod(buckets[0].start_at)}</span>
             <span>{formatAxisPeriod(buckets[Math.floor(count / 2)].start_at)}</span>
@@ -422,10 +432,12 @@ function UsageChart({ report, metric, provider }: { report: UsageReport; metric:
 type BreakdownTab = 'model' | 'account' | 'time' | 'repo' | 'worker';
 
 function accountLabel(account: UsageAccount, accounts: UsageAccount[]) {
-  const label = account.name ?? 'Unattributed';
-  const duplicate = accounts.some((other) => other.provider === account.provider &&
-    (other.name ?? 'Unattributed') === label && other.account_id !== account.account_id);
-  return duplicate ? `${label} · ${account.account_id}` : label;
+  const name = (item: UsageAccount) => compactName(item.name ?? 'Account');
+  const label = name(account);
+  const matches = accounts.filter((item) => item.provider === account.provider && name(item) === label)
+    .sort((a, b) => a.account_id.localeCompare(b.account_id));
+  const index = matches.findIndex((a) => a.account_id === account.account_id);
+  return matches.length > 1 && index >= 0 ? `${label} · ${index + 1}` : label;
 }
 
 export function UsageAccountFilter({ accounts, selected, onChange }: {
@@ -433,28 +445,35 @@ export function UsageAccountFilter({ accounts, selected, onChange }: {
   selected?: UsageAccount;
   onChange: (account?: UsageAccount) => void;
 }) {
-  // The selected account may have no turns in the newly selected window.
+  // Keep the filter clearable even if a new time window has no matching turns.
   const options = selected && !accounts.some((a) => a.account_id === selected.account_id)
     ? [selected, ...accounts] : accounts;
-  const active = options.find((a) => a.account_id === selected?.account_id);
+  if (!options.length) return null;
   return (
-    <label className="relative inline-flex h-7 min-w-0 items-center rounded-md text-sm font-medium text-fg-secondary hover:bg-hover hover:text-fg">
-      <select
-        aria-label="Filter by account"
-        title={active ? accountLabel(active, options) : 'All accounts'}
-        className="h-full max-w-44 cursor-pointer appearance-none truncate rounded-md bg-transparent pr-6 pl-1.5"
-        value={selected?.account_id ?? ''}
-        onChange={(event) => onChange(options.find((a) => a.account_id === event.target.value))}
-      >
-        <option value="">All accounts</option>
-        {options.map((account) => (
-          <option key={account.account_id} value={account.account_id}>
-            {providers.find((p) => p.id === account.provider)?.label} · {accountLabel(account, options)}
-          </option>
-        ))}
-      </select>
-      <ChevronDown size={13} className="pointer-events-none absolute right-1.5 text-fg-faint" aria-hidden="true" />
-    </label>
+    <div role="group" aria-label="Filter by account">
+      <div role="separator" className="my-1 h-px bg-line-subtle" />
+      {[undefined, ...options].map((item) => {
+        const checked = selected?.account_id === item?.account_id;
+        const name = item ? accountLabel(item, options) : 'All accounts';
+        return (
+          <button
+            key={item?.account_id ?? 'all'}
+            role="menuitemradio"
+            type="button"
+            aria-checked={checked}
+            onClick={() => onChange(item)}
+            className="flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] text-fg-secondary hover:bg-hover hover:text-fg aria-checked:text-fg"
+          >
+            <span className="grid w-3.5 shrink-0 place-items-center">{checked && <Check size={13} />}</span>
+            {item && <>
+              <ProviderIcon provider={item.provider} className="size-3.5" />
+              <span className="sr-only">{providers.find((p) => p.id === item.provider)?.label} · </span>
+            </>}
+            <span className="min-w-0 truncate" title={name}>{name}</span>
+          </button>
+        );
+      })}
+    </div>
   );
 }
 
@@ -476,7 +495,7 @@ function BreakdownTable({
   return (
     <table className="w-full text-sm">
       <thead>
-        <tr className="border-b border-line text-right text-xs text-fg-muted">
+        <tr className="border-b border-line text-right text-xs text-fg-secondary">
           <th className="py-2 pr-3 pl-2 text-left font-normal">#</th>
           <th className="w-full py-2 text-left font-normal">{label}</th>
           <th className="py-2 pl-6 font-normal">Cost</th>
@@ -487,7 +506,7 @@ function BreakdownTable({
       <tbody>
         {sorted.length === 0 ? (
           <tr>
-            <td colSpan={5} className="py-6 text-center text-fg-muted">
+            <td colSpan={5} className="py-6 text-center text-fg-secondary">
               No activity in this window.
             </td>
           </tr>
@@ -510,7 +529,7 @@ function BreakdownTable({
               <tr
                 key={row.account_id ?? JSON.stringify([row.provider, row.name, index])}
                 onClick={onSelectRow ? () => onSelectRow(row) : undefined}
-                className={`tnum border-b border-line-subtle text-right whitespace-nowrap text-fg-muted transition-colors hover:bg-hover ${
+                className={`tnum border-b border-line-subtle text-right whitespace-nowrap text-fg-secondary transition-colors hover:bg-hover ${
                   onSelectRow ? 'cursor-pointer' : ''
                 }`}
               >
@@ -580,7 +599,7 @@ function TimeBreakdownTable({
           <col className="w-2/5" />
         </colgroup>
         <thead>
-          <tr className="border-b border-line text-left text-xs text-fg-muted">
+          <tr className="border-b border-line text-left text-xs text-fg-secondary">
             <th className="py-2 pl-2 font-normal">{hourly ? 'Hour' : 'Day'}</th>
             {activeProviders.map((item) => (
               <th key={item.id} className="py-2 pl-4 text-right font-normal">{item.label}</th>
@@ -592,7 +611,7 @@ function TimeBreakdownTable({
         <tbody>
           {rows.length === 0 ? (
             <tr>
-              <td colSpan={activeProviders.length + 3} className="py-6 text-center text-fg-muted">
+              <td colSpan={activeProviders.length + 3} className="py-6 text-center text-fg-secondary">
                 No activity in this window.
               </td>
             </tr>
@@ -601,12 +620,12 @@ function TimeBreakdownTable({
               <tr key={bucket.start_at} className="tnum border-b border-line-subtle transition-colors hover:bg-hover">
                 <td className="py-2 pl-2 text-fg">{formatPeriod(bucket.start_at)}</td>
                 {activeProviders.map((item) => (
-                  <td key={item.id} className="py-2 pl-4 text-right text-fg-muted">
+                  <td key={item.id} className="py-2 pl-4 text-right text-fg-secondary">
                     {displayValue(bucketProviderValue(bucket, item.id, metric, provider, fallbackSingleProvider), metric)}
                   </td>
                 ))}
                 <td className="py-2 pl-4 text-right text-fg">{displayValue(metricValue(bucket, metric), metric)}</td>
-                <td className="py-2 pr-2 pl-4 text-right text-fg-muted">
+                <td className="py-2 pr-2 pl-4 text-right text-fg-secondary">
                   {metric === 'tokens' ? displayValue(bucket.total_usd, 'cost') : formatTokens(metricValue(bucket, 'tokens'))}
                 </td>
               </tr>
@@ -712,7 +731,7 @@ function ModelDetailDialog({
               {meta && <ProviderIcon provider={meta.id} className="size-5" />}
               <span className="truncate">{row.name ?? 'Unknown'}</span>
             </div>
-            <p className="tnum text-xs text-fg-muted">
+            <p className="tnum text-xs text-fg-secondary">
               {meta?.label ?? row.provider ?? 'Unknown provider'}
               {totalCost > 0 ? ` · ${costShare.toFixed(1)}% of cost` : ''}
               {` · ${fullNumber.format(row.turn_count)} ${row.turn_count === 1 ? 'turn' : 'turns'}`}
@@ -722,7 +741,7 @@ function ModelDetailDialog({
             type="button"
             aria-label="Close model details"
             onClick={onClose}
-            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-fg-secondary transition-colors hover:bg-hover hover:text-fg"
           >
             <X size={15} aria-hidden="true" />
           </button>
@@ -731,7 +750,7 @@ function ModelDetailDialog({
         <dl className="tnum grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4">
           {stats.map((stat) => (
             <div key={stat.label} className="flex min-w-0 flex-col gap-0.5">
-              <dt className="text-xs text-fg-muted">{stat.label}</dt>
+              <dt className="text-xs text-fg-secondary">{stat.label}</dt>
               <dd className="text-2xl font-semibold text-fg">{stat.value}</dd>
             </div>
           ))}
@@ -754,10 +773,7 @@ export function UsageDashboard({ report, metric, provider = '', onSelectAccount 
   provider?: UsageProvider;
   onSelectAccount?: (account: UsageAccount) => void;
 }) {
-  const [breakdownTab, setBreakdownTab] = useState<BreakdownTab>(() =>
-    providers.some(({ id }) => (report.breakdowns.account ?? [])
-      .filter((row) => row.provider === id && row.name !== null).length > 1) ? 'account' : 'model',
-  );
+  const [breakdownTab, setBreakdownTab] = useState<BreakdownTab>('model');
   const [selectedModel, setSelectedModel] = useState<UsageGroup | null>(null);
   const { totals, breakdowns } = report;
   const accounts = report.accounts ?? breakdowns.account ?? [];
@@ -786,7 +802,7 @@ export function UsageDashboard({ report, metric, provider = '', onSelectAccount 
             <p className="tnum text-4xl font-semibold text-fg">
               {metric === 'cost' ? displayValue(totals.total_usd, 'cost') : formatTokens(totalTokens)}
             </p>
-            <p className="tnum text-xs text-fg-muted">
+            <p className="tnum text-xs text-fg-secondary">
               {fullNumber.format(totals.run_count)} {runWord} · {fullNumber.format(totals.turn_count)} {turnWord}
               {metric === 'cost' ? ' · API estimate' : ''}
             </p>
@@ -804,14 +820,14 @@ export function UsageDashboard({ report, metric, provider = '', onSelectAccount 
                     {meta && <ProviderIcon provider={meta.id} className="size-4" />}
                     <span className="flex min-w-0 items-baseline gap-1.5">
                       <span className="truncate">{meta?.label ?? row.name ?? 'Unknown'}</span>
-                      <span className="tnum shrink-0 whitespace-nowrap text-[11px] text-fg-muted">{rowRuns}</span>
+                      <span className="tnum shrink-0 whitespace-nowrap text-[11px] text-fg-secondary">{rowRuns}</span>
                     </span>
                   </dt>
                   <dd className="tnum shrink-0 text-sm font-medium text-fg">
                     {displayValue(rowVal, metric)}
                   </dd>
                 </dl>
-                <p className="tnum text-xs text-fg-muted">
+                <p className="tnum text-xs text-fg-secondary">
                   {metric === 'cost'
                     ? `${share.toFixed(1)}% of cost · ${formatTokens(metricValue(row, 'tokens'))} tokens`
                     : `${share.toFixed(1)}% of tokens · ${displayValue(row.total_usd, 'cost')}`}
@@ -820,18 +836,12 @@ export function UsageDashboard({ report, metric, provider = '', onSelectAccount 
             );
           })}
         </div>
-        {totals.turn_count === 0 ? (
-          <div className="flex items-center justify-center rounded-lg border border-dashed border-line-subtle p-8 text-sm text-fg-muted">
-            No turns were recorded for this selection.
-          </div>
-        ) : (
-          <UsageChart
-            key={`${report.window}-${metric}-${provider}-${rankedProviders.map((r) => r.name).join(',')}`}
-            report={report}
-            metric={metric}
-            provider={provider}
-          />
-        )}
+        <UsageChart
+          key={`${report.window}-${metric}-${provider}-${rankedProviders.map((r) => r.name).join(',')}`}
+          report={report}
+          metric={metric}
+          provider={provider}
+        />
       </section>
 
       {/* Flat 5-column Totals strip */}
@@ -839,23 +849,23 @@ export function UsageDashboard({ report, metric, provider = '', onSelectAccount 
         <h2 className="text-sm font-medium text-fg">Totals</h2>
         <dl className="tnum grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-5">
           <div className="flex min-w-0 flex-col gap-0.5">
-            <dt className="text-xs text-fg-muted">Processed tokens</dt>
+            <dt className="text-xs text-fg-secondary">Processed tokens</dt>
             <dd className="text-base font-medium text-fg">{formatTokens(totalTokens)}</dd>
           </div>
           <div className="flex min-w-0 flex-col gap-0.5">
-            <dt className="text-xs text-fg-muted">Cached input</dt>
+            <dt className="text-xs text-fg-secondary">Cached input</dt>
             <dd className="text-base font-medium text-fg">{formatTokens(cached)}</dd>
           </div>
           <div className="flex min-w-0 flex-col gap-0.5">
-            <dt className="text-xs text-fg-muted">Uncached input</dt>
+            <dt className="text-xs text-fg-secondary">Uncached input</dt>
             <dd className="text-base font-medium text-fg">{formatTokens(uncachedTotal)}</dd>
           </div>
           <div className="flex min-w-0 flex-col gap-0.5">
-            <dt className="text-xs text-fg-muted">Output</dt>
+            <dt className="text-xs text-fg-secondary">Output</dt>
             <dd className="text-base font-medium text-fg">{formatTokens(output)}</dd>
           </div>
           <div className="flex min-w-0 flex-col gap-0.5">
-            <dt className="text-xs text-fg-muted">Cache savings</dt>
+            <dt className="text-xs text-fg-secondary">Cache savings</dt>
             <dd className="text-base font-medium text-fg">{formatUsd(estimateCacheSavingsUsd(totals))}</dd>
           </div>
         </dl>
@@ -880,24 +890,33 @@ export function UsageDashboard({ report, metric, provider = '', onSelectAccount 
       <section className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-sm font-medium text-fg">Breakdown</h2>
-          <div role="group" aria-label="Usage breakdown" className={`${segmentedGroup} flex-wrap`}>
-            {([
-              { id: 'model', label: 'Model' },
-              { id: 'account', label: 'Account' },
-              { id: 'time', label: hourly ? 'Hour' : 'Day' },
-              { id: 'repo', label: 'Repo' },
-              { id: 'worker', label: 'Worker' },
-            ] as const).map((option) => (
-              <button
-                key={option.id}
-                type="button"
-                className={choice}
-                aria-pressed={breakdownTab === option.id}
-                onClick={() => setBreakdownTab(option.id)}
-              >
-                {option.label}
-              </button>
-            ))}
+          <div className="flex items-center gap-1">
+            <CompactChoice<BreakdownTab>
+              label="More breakdowns"
+              value={breakdownTab}
+              options={[
+                { id: 'account', label: 'Account' },
+                { id: 'repo', label: 'Repo' },
+                { id: 'worker', label: 'Worker' },
+              ]}
+              onSelect={setBreakdownTab}
+            />
+            <div role="group" aria-label="Usage breakdown" className={segmentedGroup}>
+              {([
+                { id: 'model', label: 'Model' },
+                { id: 'time', label: hourly ? 'Hour' : 'Day' },
+              ] as const).map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  className={choice}
+                  aria-pressed={breakdownTab === option.id}
+                  onClick={() => setBreakdownTab(option.id)}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
         {breakdownTab === 'time' ? (
@@ -942,27 +961,6 @@ function countdown(seconds: number) {
 // Pace & remaining-bar helpers adapted from pingdotgg/t3code (MIT) UsageLimits.tsx & usageLimits.ts.
 type LimitPace = 'ahead' | 'on' | 'under';
 
-function remainingPercent(win: PlanUsageWindow) {
-  return Math.max(0, Math.min(100, Math.round(100 - win.used_percent)));
-}
-
-function paceRemainingPercent(win: PlanUsageWindow, nowSec: number): number | null {
-  if (!win.window_duration_mins || win.window_duration_mins <= 0 || win.resets_at == null) return null;
-  const totalSec = win.window_duration_mins * 60;
-  const leftSec = win.resets_at - nowSec;
-  if (leftSec <= 0 || leftSec >= totalSec) return null;
-  return Math.max(0, Math.min(100, Math.round((leftSec / totalSec) * 100)));
-}
-
-function paceOf(win: PlanUsageWindow, nowSec: number): LimitPace | null {
-  const timeLeft = paceRemainingPercent(win, nowSec);
-  if (timeLeft === null) return null;
-  const diff = remainingPercent(win) - timeLeft;
-  if (diff <= -8) return 'ahead';
-  if (diff >= 8) return 'under';
-  return 'on';
-}
-
 function paceMarkStyles(timeLeft: number | null) {
   if (timeLeft === null) return null;
   const at = `clamp(3px, ${timeLeft}%, calc(100% - 3px))`;
@@ -997,7 +995,7 @@ function PaceBadge({ pace }: { pace: LimitPace }) {
         role="img"
         tabIndex={0}
         aria-label={label}
-        className="inline-flex cursor-default text-fg-muted outline-none hover:text-fg focus-visible:text-fg"
+        className="inline-flex cursor-default text-fg-secondary outline-none hover:text-fg focus-visible:text-fg"
       >
         <Icon size={13} aria-hidden="true" />
       </span>
@@ -1016,198 +1014,200 @@ function PaceBadge({ pace }: { pace: LimitPace }) {
 function PopoverRow({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="grid grid-cols-[4.5rem_minmax(0,1fr)] gap-x-3">
-      <span className="text-fg-muted">{label}</span>
+      <span className="text-fg-secondary">{label}</span>
       <span className="tnum min-w-0 text-fg">{children}</span>
     </div>
   );
 }
 
+function resetTime(seconds: number) {
+  if (seconds < 60) return 'Resets momentarily';
+  if (seconds >= 86400) return countdown(seconds);
+  const hours = Math.floor(seconds / 3600);
+  return `${hours ? `${hours}h ` : ''}${Math.floor(seconds % 3600 / 60)}m`;
+}
+
+function AccountBadge({ name }: { name: string }) {
+  const parts = name.split(/[ ._-]+/).filter(Boolean);
+  const initials = (parts.length > 1 ? parts[0][0] + parts[1][0] : name.slice(0, 2)).toUpperCase();
+  let hash = 0;
+  for (const char of name) hash = (hash * 31 + char.charCodeAt(0)) | 0;
+  const hue = Math.abs(hash) % 360;
+  return (
+    <span
+      className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold"
+      style={{ backgroundColor: `oklch(0.85 0.08 ${hue})`, color: `oklch(0.35 0.1 ${hue})` }}
+    >
+      {initials}
+    </span>
+  );
+}
+
 function PlanWindowBar({
-  provider,
-  providerLabel,
-  planType,
-  workers,
-  color,
-  win,
-  nowSec,
+  provider, segment, nowSec, index, count,
 }: {
-  provider: typeof providers[number]['id'];
-  providerLabel: string;
-  planType: string | null;
-  workers: string[];
-  color: string;
-  win: PlanUsageWindow;
+  provider: typeof providers[number];
+  segment: QuotaSegment;
   nowSec: number;
+  index: number;
+  count: number;
 }) {
-  const [open, setOpen] = useState(false);
-  const [flipUp, setFlipUp] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const openPopover = () => {
-    const rect = containerRef.current?.getBoundingClientRect();
-    if (rect && typeof window !== 'undefined') {
-      const spaceBelow = window.innerHeight - rect.bottom;
-      setFlipUp(spaceBelow < 220 && rect.top > spaceBelow);
-    }
-    setOpen(true);
-  };
-  const remaining = remainingPercent(win);
-  const refillPercent = Math.max(0, 100 - remaining);
-  const timeLeft = paceRemainingPercent(win, nowSec);
+  const { account, win, refill } = segment;
+  const { color } = provider;
+  const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
+  const [pinned, setPinned] = useState(false);
+  const close = () => { setPinned(false); setAnchor(null); };
+  useEffect(() => {
+    if (!anchor) return;
+    const dismiss = (event: Event) => {
+      if (!anchor.contains(event.target as Node)) close();
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') close();
+    };
+    window.addEventListener('pointerdown', dismiss);
+    window.addEventListener('keydown', escape);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('pointerdown', dismiss);
+      window.removeEventListener('keydown', escape);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [anchor]);
+  const name = account.name;
+  const remaining = Math.round(100 - win.used_percent);
+  const timeLeft = windowTimeLeft(win, nowSec);
   const paceMark = paceMarkStyles(timeLeft);
-  const resetSec = win.resets_at == null ? null : Math.max(0, win.resets_at - nowSec);
-  const resetsIn = resetSec !== null && resetSec > 0 ? `in ${countdown(resetSec)}` : null;
-  const refillPill = resetSec !== null && resetSec > 0 ? `↻ ${countdown(resetSec)}` : null;
-  const resetAtFormatted = win.resets_at != null && resetSec !== null && resetSec > 0
-    ? new Date(win.resets_at * 1000).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
-    : null;
+  const reset = win.resets_at == null ? null : win.resets_at - nowSec;
+  const refillPill = reset == null ? null : reset < 60 ? resetTime(reset) : `↻ ${resetTime(reset)}`;
   const summary = [
-    `${providerLabel} · ${win.label}: ${remaining}% left`,
-    timeLeft !== null ? `${timeLeft}% of window left` : null,
-    resetsIn ? `resets ${resetsIn}` : null,
+    provider.label, name, `${win.label}: ${remaining}% left`,
+    reset != null && (reset < 60 ? 'Resets momentarily' : `resets in ${resetTime(reset)}`),
+    timeLeft != null && `${Math.round(timeLeft)}% of window left`,
   ].filter(Boolean).join(' · ');
+  const trigger = {
+    'aria-label': summary,
+    'aria-expanded': !!anchor,
+    onPointerEnter: (event: React.PointerEvent<HTMLButtonElement>) => {
+      if (event.pointerType === 'mouse') setAnchor(event.currentTarget);
+    },
+    onPointerLeave: () => { if (!pinned) setAnchor(null); },
+    onFocus: (event: React.FocusEvent<HTMLButtonElement>) => setAnchor(event.currentTarget),
+    onBlur: close,
+    onClick: (event: React.MouseEvent<HTMLButtonElement>) => {
+      if (pinned) close();
+      else { setPinned(true); setAnchor(event.currentTarget); }
+    },
+  };
+  const rect = anchor?.getBoundingClientRect();
+  const flipUp = rect && window.innerHeight - rect.bottom < 240 && rect.top > window.innerHeight - rect.bottom;
 
   return (
-    <div
-      ref={containerRef}
-      className="relative min-w-0"
-      onMouseEnter={openPopover}
-      onMouseLeave={() => setOpen(false)}
-      onFocus={openPopover}
-      onBlur={() => setOpen(false)}
-    >
-      <div
-        role="img"
-        tabIndex={0}
-        aria-label={summary}
-        className={`relative h-8 min-w-0 cursor-pointer overflow-hidden rounded-md bg-elevated outline-none transition-shadow focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] ${
-          open ? 'ring-1 ring-inset ring-line' : ''
-        }`}
+    <>
+      <button
+        type="button"
+        {...trigger}
+        style={{ gridColumn: index, gridRow: 1 }}
+        className="relative h-5 min-w-0 cursor-pointer rounded-md bg-elevated text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--focus-ring)] aria-expanded:ring-1 aria-expanded:ring-inset aria-expanded:ring-line @2xl/pool:h-8"
       >
-        <div aria-hidden="true" className="absolute inset-0 overflow-hidden rounded-md">
-          <div className="absolute inset-0" style={paceMark?.gap}>
-            {remaining > 0 && (
-              <div
-                className="absolute inset-y-0 left-0 rounded-md opacity-35 transition-[width] duration-300"
-                style={{ width: `${remaining}%`, backgroundColor: color }}
-              />
-            )}
-            {remaining < 100 && resetSec !== null && resetSec > 0 && refillPercent > 0 && (
-              <div
+        <span aria-hidden="true" className="absolute inset-0 overflow-hidden rounded-md">
+          <span className="absolute inset-0" style={paceMark?.gap}>
+            <span
+              className="absolute inset-y-0 left-0 rounded-md opacity-35 transition-[width] duration-300"
+              style={{ width: `${remaining}%`, backgroundColor: color }}
+            />
+            {remaining < 100 && reset != null && refill > 0 && (
+              <span
                 className="absolute inset-y-0 right-0 opacity-20"
                 style={{
-                  width: `${refillPercent}%`,
+                  width: `${Math.min(100 - remaining, refill)}%`,
                   backgroundImage: `repeating-linear-gradient(135deg, transparent 0 1px, ${color} 1px 2px, transparent 2px 50%)`,
                   backgroundSize: '7px 7px',
                 }}
               />
             )}
-          </div>
-        </div>
+          </span>
+        </span>
         {paceMark && (
+          // Leave the center clear for account names and percentages on shared bars.
           <span
             aria-hidden="true"
-            className="absolute inset-y-0.5 w-0.5 -translate-x-1/2 rounded-full bg-fg"
+            className={`absolute inset-y-0.5 w-0.5 -translate-x-1/2 rounded-full bg-fg ${
+              count > 1 ? '@2xl/pool:[mask-image:linear-gradient(black_16%,transparent_25%_75%,black_84%)]' : ''
+            }`}
             style={paceMark.tick}
           />
         )}
-        <div className="relative flex h-full min-w-0 items-center gap-1.5 overflow-hidden rounded-md px-2 text-xs">
+        <span aria-hidden="true" className="tnum absolute inset-0 flex items-center justify-center text-[10px] font-semibold text-fg/80 @2xl/pool:hidden">
+          <span className={timeLeft !== null && Math.abs(50 - timeLeft) <= 6 ? 'rounded-sm bg-canvas/85 px-1' : undefined}>{index}</span>
+        </span>
+        <span className="relative hidden h-full min-w-0 items-center gap-1.5 overflow-hidden rounded-md px-2 text-xs @2xl/pool:flex">
+          {count > 1 && (
+            <>
+              {count >= 4
+                ? <AccountBadge name={name} />
+                : <span className="min-w-0 truncate font-medium text-fg">{name}</span>}
+              <span className="tnum shrink-0 font-semibold text-fg">{remaining}%</span>
+            </>
+          )}
           {refillPill && (
-            <span className="tnum ml-auto flex min-w-0 items-center gap-1.5 overflow-hidden rounded-sm bg-canvas/85 px-1.5 py-0.5 text-[11px] leading-none whitespace-nowrap text-fg">
+            <span className="tnum ml-auto min-w-0 truncate rounded-sm bg-canvas/85 px-1.5 py-0.5 text-[11px] text-fg">
               {refillPill}
             </span>
           )}
-        </div>
-      </div>
-
-      {open && (
-        <div
-          role="tooltip"
-          className={`animate-pop-in pointer-events-none absolute left-1/2 z-40 w-72 max-w-[calc(100vw-3rem)] -translate-x-1/2 rounded-lg border border-line bg-surface p-3.5 text-xs shadow-[var(--shadow-pop)] ${
-            flipUp ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
-          }`}
-        >
-          <div className="flex flex-col gap-2.5">
-            <div className="flex min-w-0 items-center gap-2 text-sm font-medium text-fg">
-              <ProviderIcon provider={provider} className="size-4" />
-              <span className="truncate">{providerLabel}</span>
-            </div>
-            {(planType || workers.length > 0) && (
-              <div className="flex flex-col gap-1 border-t border-line-subtle pt-2.5">
-                {planType && <PopoverRow label="Plan"><span className="capitalize">{planType}</span></PopoverRow>}
-                {workers.length > 0 && <PopoverRow label="Signed in"><span className="break-words">{workers.join(', ')}</span></PopoverRow>}
-              </div>
-            )}
-            <div className="flex flex-col gap-1 border-t border-line-subtle pt-2.5">
-              <PopoverRow label="Left">{remaining}%</PopoverRow>
-              {resetAtFormatted && (
-                <PopoverRow label="Resets">
-                  {resetAtFormatted}
-                  {resetsIn ? ` · ${resetsIn}` : ''}
-                </PopoverRow>
-              )}
-              {timeLeft !== null && (
-                <PopoverRow label="Even pace">{timeLeft}% left by now</PopoverRow>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function WorkersBadge({ workers }: { workers: string[] }) {
-  const [open, setOpen] = useState(false);
-  const [flipUp, setFlipUp] = useState(false);
-  const badgeRef = useRef<HTMLSpanElement>(null);
-  const openBadge = () => {
-    const rect = badgeRef.current?.getBoundingClientRect();
-    if (rect && typeof window !== 'undefined') {
-      const spaceBelow = window.innerHeight - rect.bottom;
-      setFlipUp(spaceBelow < 180 && rect.top > spaceBelow);
-    }
-    setOpen(true);
-  };
-  const summary = workers.length > 1 ? `${workers[0]} + ${workers.length - 1} more` : workers[0];
-  return (
-    <span
-      ref={badgeRef}
-      className="relative ml-auto inline-flex"
-      onMouseEnter={openBadge}
-      onMouseLeave={() => setOpen(false)}
-      onFocus={openBadge}
-      onBlur={() => setOpen(false)}
-    >
-      <span
-        tabIndex={workers.length > 1 ? 0 : undefined}
-        className="cursor-default text-xs font-normal text-fg-muted outline-none transition-colors hover:text-fg focus-visible:text-fg"
+        </span>
+      </button>
+      <button
+        type="button"
+        {...trigger}
+        style={{ gridColumn: '1 / -1', gridRow: index + 1 }}
+        className="flex min-w-0 items-center gap-1.5 rounded-md px-1 py-1 text-xs hover:bg-hover @2xl/pool:hidden"
       >
-        {summary}
-      </span>
-      {open && workers.length > 1 && (
+        <span className="relative inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-[10px] font-semibold">
+          <span className="absolute inset-0 rounded-sm opacity-35" style={{ backgroundColor: color }} />{index}
+        </span>
+        <span className="min-w-0 truncate font-medium text-fg">{name}</span>
+        <span className="tnum shrink-0 font-semibold text-fg">{remaining}%</span>
+        <span className="tnum ml-auto shrink-0 text-[11px] text-fg-secondary">{refillPill}</span>
+      </button>
+      {rect && createPortal(
         <div
           role="tooltip"
-          className={`animate-pop-in pointer-events-none absolute right-0 z-40 w-max max-w-72 rounded-lg border border-line bg-surface p-2.5 text-xs shadow-[var(--shadow-pop)] ${
-            flipUp ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
-          }`}
+          style={{
+            left: `clamp(0.75rem, calc(${rect.left + rect.width / 2}px - 9rem), 100vw - 18.75rem)`,
+            ...(flipUp ? { bottom: window.innerHeight - rect.top + 6 } : { top: rect.bottom + 6 }),
+          }}
+          className="pointer-events-none fixed z-50 flex w-72 max-w-[calc(100vw-1.5rem)] flex-col gap-2.5 rounded-lg border border-line bg-surface p-3 text-xs shadow-[var(--shadow-pop)]"
         >
-          <p className="mb-1.5 text-[11px] font-medium text-fg-muted">Signed in on {workers.length} workers</p>
-          <ul className="space-y-1">
-            {workers.map((name) => (
-              <li key={name} className="flex items-center gap-2 text-fg">
-                <span className="dot dot-pass size-1.5!" aria-hidden="true" />
-                <span className="truncate">{name}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
+          <div className="flex min-w-0 items-center gap-2 text-sm font-medium text-fg">
+            <ProviderIcon provider={provider.id} className="size-4" />
+            <span className="truncate">{provider.label} · {name}</span>
+          </div>
+          <div className="flex flex-col gap-1 border-t border-line-subtle pt-2.5">
+            {account.plan?.plan_type && <PopoverRow label="Plan"><span className="capitalize">{account.plan.plan_type}</span></PopoverRow>}
+            <PopoverRow label="Status"><span className="capitalize">{account.instance.status}</span></PopoverRow>
+          </div>
+          <div className="flex flex-col gap-1 border-t border-line-subtle pt-2.5">
+            <PopoverRow label="Left">{remaining}%</PopoverRow>
+            {win.resets_at != null && (
+              <PopoverRow label="Resets">
+                {new Date(win.resets_at * 1000).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+              </PopoverRow>
+            )}
+            {timeLeft !== null && <PopoverRow label="Even pace">{Math.round(timeLeft)}% left by now</PopoverRow>}
+            {reset != null && refill > 0 && <PopoverRow label="Restores">+{Math.round(refill)}%</PopoverRow>}
+          </div>
+        </div>, document.body,
       )}
-    </span>
+    </>
   );
 }
 
-function AccountStatus({ source, elapsed, nowSec }: { source: AccountSource; elapsed: number; nowSec: number }) {
-  const { status, rate_limits: rates } = source;
+function AccountStatus({ source, elapsed, nowSec }: { source: ManagedLimits; elapsed: number; nowSec: number }) {
+  const status = source.enabled ? source.status : 'disabled';
+  const rates = source.auth_kind === 'api_key' ? source.rate_limits : null;
   const cooldown = (source.cooldown_remaining_sec ?? 0) - elapsed;
   const cooling = status === 'cooldown' && cooldown > 0;
   const statusLabel = status === 'cooldown'
@@ -1215,10 +1215,10 @@ function AccountStatus({ source, elapsed, nowSec }: { source: AccountSource; ela
     : status;
   const tone = cooling || status === 'expired' ? 'text-queued'
     : status === 'error' ? 'text-block'
-      : status === 'active' || status === 'connected' ? 'text-pass' : 'text-fg-muted';
+      : status === 'connected' ? 'text-pass' : 'text-fg-secondary';
   return (
     <>
-      {source.kind && <span className="badge badge-neutral">{source.kind === 'oauth' ? 'OAuth' : 'API key'}</span>}
+      <span className="badge badge-neutral">{source.auth_kind === 'oauth' ? 'OAuth' : 'API key'}</span>
       {statusLabel && <span className={`tnum first-letter:uppercase ${tone}`}>{statusLabel}</span>}
       {rates && nowSec - rates.observed_at <= 600 && (['requests', 'tokens'] as const).map((dimension) => {
         const limit = rates[dimension];
@@ -1235,107 +1235,98 @@ function AccountStatus({ source, elapsed, nowSec }: { source: AccountSource; ela
   );
 }
 
-function ConnectedPlans({ report, elapsed, hiddenProviders }: {
+function ConnectedPlans({ report, elapsed, hiddenProviders, selectedAccounts }: {
   report: LimitsReport;
   elapsed: number;
   hiddenProviders: ReadonlySet<AgentCli>;
+  selectedAccounts: ReadonlySet<string> | null;
 }) {
   const nowSec = report.sampled_at + elapsed;
-  const groups = providers.filter((p) => !hiddenProviders.has(p.id))
-    .map((provider) => ({ ...provider, entries: accountLimits(report, provider.id) }));
-  if (!groups.some(({ entries }) => entries.length > 0)) {
-    return (
-      <section aria-label="Connected plan limits" className="rounded-lg border border-line-subtle p-4 text-xs text-fg-muted">
-        No accounts match the selected providers and environments.
-      </section>
-    );
-  }
-
+  const groups = providers.filter((p) => !hiddenProviders.has(p.id)).map((provider) => {
+    const entries = accountLimits(report, provider.id)
+      .filter(({ key }) => selectedAccounts === null || selectedAccounts.has(key));
+    return { provider, entries, pools: quotaPools(provider.id, entries, nowSec) };
+  });
+  const hasWindows = groups.some(({ pools }) => pools.length > 0);
+  const hasAccounts = groups.some(({ entries }) => entries.length > 0);
   return (
-    <section aria-label="Connected plan limits" className="flex flex-col gap-7">
-      {groups.map(({ id, label, color, entries }) => entries.length > 0 && (
-        <section key={id} className="flex min-w-0 flex-col gap-3">
+    <section aria-label="Connected plan limits" className="flex flex-col gap-8">
+      {!hasWindows && (
+        <p role="status" className="text-sm text-fg-secondary">
+          {!report.provider_instances?.length ? 'Connect a provider in Settings → Providers to see limits.'
+            : !hasAccounts ? 'No accounts match these filters.'
+              : 'No active subscription limits for these accounts.'}
+        </p>
+      )}
+      {groups.map(({ provider, pools }) => pools.length > 0 && (
+        <section key={provider.id} className="flex min-w-0 flex-col gap-3">
           <h2 className="flex items-center gap-2 text-sm font-medium text-fg">
-            <ProviderIcon provider={id} className="size-4" />
-            {label}
+            <span className="grid size-5 place-items-center"><ProviderIcon provider={provider.id} className="size-4" /></span>
+            {provider.label}
           </h2>
-          <div className="divide-y divide-line-subtle">
-            {entries.map(({ key, sources, plan }) => {
-              const workers = [...new Set(sources.flatMap((s) => s.worker ? [s.worker] : []))];
-              const names = [...new Set(sources.map((s) => s.label))].join(' / ');
-              const activeWindows = plan?.windows.filter((win) => win.resets_at == null || win.resets_at > nowSec);
-              return (
-                <article key={key} aria-label={`${label} · ${names}`} className="flex flex-col gap-2.5 py-3 first:pt-0 last:pb-0">
-                  <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-muted">
-                    <h3 className="break-all text-sm font-medium text-fg">{names}</h3>
-                    {plan?.plan_type && (
-                      <span className="rounded-md bg-input px-1.5 py-0.5 text-[11px] font-medium capitalize text-fg-secondary">
-                        {plan.plan_type}
-                      </span>
-                    )}
-                    {sources.length === 1 && (
-                      <>
-                        {sources[0].identity && sources[0].identity !== names && <span className="break-all">{sources[0].identity}</span>}
-                        <AccountStatus source={sources[0]} elapsed={elapsed} nowSec={nowSec} />
-                        {!plan && sources[0].kind === 'oauth' && <span>No quota data reported</span>}
-                      </>
-                    )}
-                    {workers.length > 0 ? <WorkersBadge workers={workers} /> : <span className="ml-auto">Coordinator</span>}
-                  </div>
-                  {sources.length > 1 && sources.map((source) => source.status && (
-                    <div key={source.key} className="flex flex-wrap items-center gap-2 text-xs text-fg-muted">
-                      <span className="break-all">{source.worker ?? 'Coordinator'} · {source.label}</span>
-                      <AccountStatus source={source} elapsed={elapsed} nowSec={nowSec} />
-                    </div>
+          {pools.map(({ key, label, remaining, reset, pace, columns }) => (
+            <div
+              key={key}
+              className="grid items-center gap-x-6 gap-y-3 rounded-lg border border-line-subtle p-4 md:grid-cols-[11rem_minmax(0,1fr)]"
+            >
+              <div className="flex min-w-0 flex-col gap-1">
+                <span className="text-sm font-medium text-fg">{label}</span>
+                <span className="flex items-baseline gap-2">
+                  <span className="tnum text-3xl font-semibold text-fg">{remaining}%</span>
+                  <span className="inline-flex items-center gap-2 text-sm text-fg-secondary">
+                    <span>left</span>
+                    {pace && <PaceBadge pace={pace} />}
+                  </span>
+                </span>
+                {columns.length > 1 && reset && reset.percent > 0 && (
+                  <span className="tnum text-xs text-fg-secondary">
+                    <span className="font-medium text-fg">↻ +{reset.percent}%</span>
+                    {reset.at - nowSec < 60 ? ' momentarily' : ` in ${resetTime(reset.at - nowSec)}`}
+                  </span>
+                )}
+              </div>
+              <div className={columns.length > 4 ? 'min-w-0' : '@container/pool min-w-0'}>
+                <div className="grid gap-1" style={{ gridTemplateColumns: `repeat(${columns.length}, minmax(0, 1fr))` }}>
+                  {columns.map((segment, i) => segment && (
+                    <PlanWindowBar key={segment.account.key} provider={provider} segment={segment} nowSec={nowSec} index={i + 1} count={columns.length} />
                   ))}
-                  {plan && activeWindows?.length === 0 && (
-                    <p className="text-xs text-fg-muted">{plan.error ?? 'No active quota window reported.'}</p>
-                  )}
-                  {plan && activeWindows?.map((win) => {
-                    const remaining = remainingPercent(win);
-                    const refill = Math.max(0, 100 - remaining);
-                    const pace = paceOf(win, nowSec);
-                    const resetSec = win.resets_at == null ? null : Math.max(0, win.resets_at - nowSec);
-                    return (
-                      <div
-                        key={win.id}
-                        className="grid items-center gap-x-6 gap-y-3 rounded-lg border border-line-subtle p-4 md:grid-cols-[11rem_minmax(0,1fr)]"
-                      >
-                        <div className="flex flex-col gap-1">
-                          <span className="truncate text-sm font-medium text-fg" title={win.label}>
-                            {win.label}
-                          </span>
-                          <span className="flex items-baseline gap-2">
-                            <span className="tnum text-3xl font-semibold text-fg">{remaining}%</span>
-                            <span className="inline-flex items-center gap-2 text-sm text-fg-muted">
-                              <span>left</span>
-                              {pace && <PaceBadge pace={pace} />}
-                            </span>
-                          </span>
-                          {refill > 0 && resetSec !== null && resetSec > 0 && (
-                            <span className="tnum text-xs text-fg-muted">
-                              <span className="font-medium text-fg">↻ +{refill}%</span> in {countdown(resetSec)}
-                            </span>
-                          )}
-                        </div>
-                        <PlanWindowBar
-                          provider={id}
-                          providerLabel={`${label} · ${names}`}
-                          planType={plan.plan_type}
-                          workers={workers}
-                          color={color}
-                          win={win}
-                          nowSec={nowSec}
-                        />
-                      </div>
-                    );
-                  })}
-                </article>
-              );
-            })}
-          </div>
+                </div>
+              </div>
+            </div>
+          ))}
         </section>
       ))}
+      {hasAccounts && (
+        <details open={!hasWindows} className="min-w-0 text-xs text-fg-secondary">
+          <summary className="w-fit cursor-pointer font-medium hover:text-fg">Account details</summary>
+          <div className="mt-3 divide-y divide-line-subtle">
+            {groups.map(({ provider, entries }) => entries.map(({ key, name, instance, plan }) => {
+              const active = plan?.windows.some((w) => w.resets_at == null || w.resets_at > nowSec);
+              const showQuota = instance.enabled && instance.status !== 'disabled' && instance.auth_kind === 'oauth';
+              const message = !showQuota ? null
+                : instance.status === 'expired' ? 'Reconnect in Settings → Providers.'
+                  : plan?.error || (active ? null : plan ? 'No active quota window reported.' : 'No quota data yet.');
+              return (
+                <div key={key} className="flex min-w-0 flex-col gap-1.5 py-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ProviderIcon provider={provider.id} className="size-3.5" />
+                    <span className="font-medium text-fg">{provider.label}</span>
+                    {plan?.plan_type && <span className="capitalize">{plan.plan_type}</span>}
+                    {message && <span>{message}</span>}
+                  </div>
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 pl-5">
+                    <span className="break-all text-fg">{name}</span>
+                    {instance.display_identity && instance.display_identity !== name && (
+                      <span className="break-all">{instance.display_identity}</span>
+                    )}
+                    <AccountStatus source={instance} elapsed={elapsed} nowSec={nowSec} />
+                  </div>
+                </div>
+              );
+            }))}
+          </div>
+        </details>
+      )}
     </section>
   );
 }
@@ -1343,12 +1334,12 @@ function ConnectedPlans({ report, elapsed, hiddenProviders }: {
 export function LimitsDashboard({
   report,
   receivedAt = Date.now(),
-  selectedWorkers = null,
+  selectedAccounts = null,
   hiddenProviders = new Set<AgentCli>(),
 }: {
   report: LimitsReport;
   receivedAt?: number;
-  selectedWorkers?: ReadonlySet<string> | null;
+  selectedAccounts?: ReadonlySet<string> | null;
   hiddenProviders?: ReadonlySet<AgentCli>;
 }) {
   const [clock, setClock] = useState(Date.now);
@@ -1357,16 +1348,7 @@ export function LimitsDashboard({
     return () => clearInterval(timer);
   }, []);
   const elapsed = Math.max(0, Math.floor((clock - receivedAt) / 1000));
-  const filteredReport: LimitsReport = {
-    ...report,
-    provider_instances: selectedWorkers === null || selectedWorkers.has(coordinatorScope) ? report.provider_instances : [],
-    workers: report.workers.filter((w) => selectedWorkers === null || selectedWorkers.has(w.worker_id)),
-  };
-  return (
-    <div className="flex flex-col gap-8">
-      <ConnectedPlans report={filteredReport} elapsed={elapsed} hiddenProviders={hiddenProviders} />
-    </div>
-  );
+  return <ConnectedPlans report={report} elapsed={elapsed} hiddenProviders={hiddenProviders} selectedAccounts={selectedAccounts} />;
 }
 
 export function UsageTabs({ tab, onTab }: { tab: UsageTab; onTab: (tab: UsageTab) => void }) {
@@ -1389,29 +1371,57 @@ export function UsageTabs({ tab, onTab }: { tab: UsageTab; onTab: (tab: UsageTab
   );
 }
 
+function CompactChoice<T extends string>({ label, value, options, onSelect }: {
+  label: string;
+  value: T;
+  options: readonly { id: T; label: string }[];
+  onSelect: (value: T) => void;
+}) {
+  const selected = options.find((option) => option.id === value);
+  return (
+    <label className="relative flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-fg-secondary hover:bg-hover hover:text-fg focus-within:ring-1 focus-within:ring-line">
+      {selected ? <>{selected.label}<ChevronDown size={13} /></> : <Ellipsis size={15} />}
+      <select
+        aria-label={label}
+        value={selected?.id ?? ''}
+        onChange={(event) => onSelect(event.target.value as T)}
+        className="absolute inset-0 w-full cursor-pointer opacity-0"
+      >
+        {!selected && <option value="" hidden>{label}</option>}
+        {options.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+      </select>
+    </label>
+  );
+}
+
 function BreadcrumbMultiMenu<T extends string>({
   ariaLabel,
   allLabel,
   label,
   leading,
+  compactIcon,
   allSelected,
   options,
   isSelected,
   onToggleAll,
   onToggleItem,
+  extra,
 }: {
   ariaLabel: string;
   allLabel: string;
   label: string;
   leading?: ReactNode;
+  compactIcon: ReactNode;
   allSelected: boolean;
   options: { value: T; label: string; icon?: ReactNode }[];
   isSelected: (value: T) => boolean;
   onToggleAll: (checked: boolean) => void;
   onToggleItem: (value: T, checked: boolean) => void;
+  extra?: (close: () => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -1419,7 +1429,10 @@ function BreadcrumbMultiMenu<T extends string>({
       if (rootRef.current && !rootRef.current.contains(event.target as Node)) setOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false);
+      if (event.key === 'Escape') {
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
     };
     window.addEventListener('mousedown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
@@ -1430,26 +1443,37 @@ function BreadcrumbMultiMenu<T extends string>({
   }, [open]);
 
   return (
-    <div ref={rootRef} className="relative">
+    <div
+      ref={rootRef}
+      className="min-w-0 @xl/usage-header:relative"
+      onBlur={(event) => {
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+      }}
+    >
       <button
+        ref={triggerRef}
         type="button"
         aria-label={ariaLabel}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className={`inline-flex h-7 items-center gap-1.5 rounded-md px-1.5 text-sm font-medium transition-colors ${
+        title={label}
+        className={`flex h-7 min-w-0 max-w-full items-center gap-1 rounded-md text-sm font-medium transition-colors ${
           open ? 'bg-hover text-fg' : 'text-fg-secondary hover:bg-hover hover:text-fg'
         }`}
       >
-        {leading}
-        <span className="max-w-44 truncate">{label}</span>
-        <ChevronDown size={13} className="shrink-0 text-fg-faint" aria-hidden="true" />
+        <span className="grid size-7 shrink-0 place-items-center @xl/usage-header:hidden">{leading ?? compactIcon}</span>
+        <span className="hidden min-w-0 items-center gap-1 @xl/usage-header:flex">
+          {leading}
+          <span className="min-w-0 max-w-44 truncate">{label}</span>
+          <ChevronDown size={13} className="shrink-0 text-fg-faint" aria-hidden="true" />
+        </span>
       </button>
       {open && (
         <div
           role="menu"
           aria-label={ariaLabel}
-          className="dropdown-glass animate-pop-in absolute left-0 top-full z-40 mt-1 min-w-52 rounded-lg p-1 shadow-lg"
+          className="dropdown-glass animate-pop-in absolute inset-x-0 top-full z-40 mx-auto mt-1 @xl/usage-header:right-auto @xl/usage-header:mx-0 max-h-[min(26rem,75vh)] w-60 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-lg p-1 shadow-lg"
         >
           <button
             type="button"
@@ -1488,6 +1512,7 @@ function BreadcrumbMultiMenu<T extends string>({
               </Fragment>
             );
           })}
+          {extra?.(() => { setOpen(false); triggerRef.current?.focus(); })}
         </div>
       )}
     </div>
@@ -1503,11 +1528,13 @@ export function UsageView({
   onTab: (tab: UsageTab) => void;
   sidebarCollapsed?: boolean;
 }) {
-  const { loadUsage, loadLimits, refreshLimits, refresh, usageRevision, limitsRevision, workers } = useFactory();
-  const [window, setWindow] = useState<UsageWindow>('7d');
+  const { loadUsage, loadLimits, refreshLimits, refresh, usageRevision, limitsRevision, workers, providers: managed } = useFactory();
+  const [window, setWindow] = useState<UsageWindow>('30d');
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState(false);
   const [hiddenProviders, setHiddenProviders] = useState<ReadonlySet<AgentCli>>(() => new Set());
   const [selectedEnvs, setSelectedEnvs] = useState<ReadonlySet<string> | null>(null);
+  const [selectedAccounts, setSelectedAccounts] = useState<ReadonlySet<string> | null>(null);
   const [account, setAccount] = useState<UsageAccount>();
   const limits = tab === 'limits';
   const visibleProviders = useMemo(() => providers.filter((p) => !hiddenProviders.has(p.id)), [hiddenProviders]);
@@ -1516,14 +1543,17 @@ export function UsageView({
     () => limits || visibleProviders.length === providers.length ? '' : singleProvider || visibleProviders.map((p) => p.id),
     [limits, singleProvider, visibleProviders],
   );
-  const accountId = limits ? undefined : account?.account_id;
+  const activeAccount = !limits && account && managed.some((instance) =>
+    account.account_id === `${instance.provider}:coord:${instance.id}`) ? account : undefined;
+  const accountId = activeAccount?.account_id;
+  const environments = useMemo(() => limits || selectedEnvs === null ? undefined : [...selectedEnvs].sort(), [limits, selectedEnvs]);
   const changeProviders = (hidden: ReadonlySet<AgentCli>) => {
-    if (account && hidden.has(account.provider)) setAccount(undefined);
+    setAccount(undefined);
     setHiddenProviders(hidden);
   };
   const revision = limits ? limitsRevision : usageRevision;
   const loader = limits ? loadLimits : loadUsage;
-  const key = limits ? 'limits' : JSON.stringify([window, providerFilter, accountId]);
+  const key = limits ? 'limits' : JSON.stringify([window, providerFilter, accountId, environments]);
   const [result, setResult] = useState<{ key: string; loader: typeof loader; usage?: UsageReport; limits?: LimitsReport; receivedAt?: number; error?: string }>();
   const current = result?.key === key && result.loader === loader ? result : undefined;
 
@@ -1532,38 +1562,45 @@ export function UsageView({
     const { signal } = controller;
     const request = limits
       ? loadLimits(signal).then((report) => ({ limits: report, receivedAt: Date.now() }))
-      : loadUsage(window, providerFilter, signal, accountId).then((report) => ({ usage: report }));
+      : loadUsage(window, providerFilter, signal, accountId, environments).then((report) => ({ usage: report }));
     void request.then((data) => {
       if (!signal.aborted) setResult({ key, loader, ...data });
     }, (error: unknown) => {
       if (!signal.aborted) setResult({ key, loader, error: error instanceof Error ? error.message : String(error) });
     });
     return () => controller.abort();
-  }, [accountId, key, limits, loadLimits, loader, loadUsage, providerFilter, revision, window]);
+  }, [accountId, environments, key, limits, loadLimits, loader, loadUsage, providerFilter, revision, window]);
 
-  const envOptions = (() => {
-    const seen = new Map<string, { label: string; online: boolean }>();
-    if (current?.limits?.provider_instances?.length) {
-      seen.set(coordinatorScope, { label: 'Coordinator', online: true });
-    }
-    for (const w of workers) seen.set(w.worker_id, { label: w.label || w.worker_id, online: w.status === 'online' });
-    for (const w of current?.limits?.workers ?? []) {
-      if (!seen.has(w.worker_id)) seen.set(w.worker_id, { label: w.label || w.worker_id, online: true });
-    }
-    return [...seen.entries()].sort((a, b) => a[1].label.localeCompare(b[1].label));
-  })();
-
-  const allEnvsSelected = selectedEnvs === null;
-  const selectedEnvLabel = allEnvsSelected
-    ? 'All environments'
-    : selectedEnvs.size === 0
-      ? 'No environments'
-      : selectedEnvs.size === 1
-        ? (envOptions.find(([id]) => selectedEnvs.has(id))?.[1].label ?? [...selectedEnvs][0])
-        : `${selectedEnvs.size} environments`;
+  const usage = current?.usage && managedUsage(current.usage, managed);
+  const accounts = usage?.accounts ?? [];
+  const selected = limits ? selectedAccounts : selectedEnvs;
+  const setSelected = limits ? setSelectedAccounts : setSelectedEnvs;
+  const options = limits
+    ? providers.flatMap(({ id }) => current?.limits ? accountLimits(current.limits, id).map(({ key, name }) => ({
+      value: key, label: name, icon: <ProviderIcon provider={id} className="size-3.5" />,
+    })) : [])
+    : workers.map((worker) => {
+      const name = worker.label || worker.worker_id;
+      const duplicate = workers.some((w) => w !== worker && (w.label || w.worker_id) === name);
+      return {
+        value: worker.worker_id,
+        label: duplicate ? `${name} · ${worker.worker_id}` : name,
+        icon: <span className={`dot ${worker.status === 'online' ? 'dot-pass' : 'dot-muted'}`} />,
+      };
+    }).sort((a, b) => a.label.localeCompare(b.label));
+  const noun = limits ? 'accounts' : 'environments';
+  const activeOptions = options.filter(({ value }) => selected?.has(value));
+  const selectedLabel = selected === null ? `All ${noun}`
+    : activeOptions.length === 0 ? `No ${noun}`
+      : activeOptions.length === 1 ? activeOptions[0].label : `${activeOptions.length} ${noun}`;
+  const canRefresh = !limits || current?.limits?.managed_only === true;
+  const refreshLabel = limits ? 'Refresh limits' : 'Refresh usage';
+  const legacyLimits = current?.limits && !current.limits.managed_only;
+  const updateMessage = 'Update the coordinator to refresh limits from connected accounts.';
 
   const allProvidersSelected = hiddenProviders.size === 0;
-  const selectedProviderMeta = visibleProviders.length === 1 ? visibleProviders[0] : undefined;
+  const selectedProviderMeta = activeAccount ? providers.find((p) => p.id === activeAccount.provider)
+    : visibleProviders.length === 1 ? visibleProviders[0] : undefined;
   const selectedProviderLabel = allProvidersSelected
     ? 'All providers'
     : visibleProviders.length === 0
@@ -1573,37 +1610,51 @@ export function UsageView({
         : `${visibleProviders.length} providers`;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas">
+    <div className="@container/usage-header flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
       <WorkspacePageHeader
         sidebarCollapsed={sidebarCollapsed}
+        className="relative"
         actions={
-          <div className="flex shrink-0 items-center gap-1.5">
-            {!limits && (
-              <div role="group" aria-label="Time window" className={segmentedGroup}>
-                {windows.map((value) => (
-                  <button key={value} type="button" className={choice} aria-pressed={window === value} onClick={() => setWindow(value)}>{value}</button>
-                ))}
-              </div>
-            )}
-            <UsageTabs tab={tab} onTab={onTab} />
-            <SidebarTooltip label={limits ? 'Refresh limits' : 'Refresh usage'} side="bottom">
+          <div className="flex shrink-0 items-center gap-1 @4xl/usage-header:gap-2">
+            <div className="hidden items-center gap-2 @4xl/usage-header:flex">
+              {!limits && (
+                <div role="group" aria-label="Time window" className={segmentedGroup}>
+                  {windows.map(({ id, label }) => (
+                    <button key={id} type="button" className={choice} aria-pressed={window === id} onClick={() => setWindow(id)}>{label}</button>
+                  ))}
+                </div>
+              )}
+              <UsageTabs tab={tab} onTab={onTab} />
+            </div>
+            <div className="flex items-center gap-1 @4xl/usage-header:hidden">
+              {!limits && (
+                <CompactChoice<UsageWindow>
+                  label="Usage period"
+                  value={window}
+                  options={windows}
+                  onSelect={setWindow}
+                />
+              )}
+              <CompactChoice<UsageTab> label="Usage view" value={tab} options={usageTabs} onSelect={onTab} />
+            </div>
+            <SidebarTooltip label={legacyLimits ? updateMessage : refreshLabel} side="bottom">
               <button
                 type="button"
-                aria-label={limits ? 'Refresh limits' : 'Refresh usage'}
+                aria-label={refreshLabel}
                 aria-busy={refreshing}
+                disabled={!canRefresh}
                 onClick={() => {
-                  if (refreshing) return;
+                  if (!canRefresh || refreshing) return;
                   setRefreshing(true);
                   if (limits) {
-                    void refreshLimits().finally(() => {
-                      globalThis.setTimeout(() => setRefreshing(false), 1200);
-                    });
+                    setRefreshError(false);
+                    void refreshLimits().catch(() => setRefreshError(true)).finally(() => setRefreshing(false));
                   } else {
                     refresh();
                     globalThis.setTimeout(() => setRefreshing(false), 700);
                   }
                 }}
-                className={`grid size-7 shrink-0 place-items-center rounded-[var(--control-radius)] text-fg-muted transition-colors hover:bg-hover hover:text-fg ${refreshing ? 'pointer-events-none opacity-50' : ''}`}
+                className={`grid size-7 shrink-0 place-items-center rounded-[var(--control-radius)] text-fg-secondary transition-colors hover:bg-hover hover:text-fg ${refreshing ? 'pointer-events-none opacity-50' : !canRefresh ? 'opacity-50' : ''}`}
               >
                 <RefreshCw className={`size-3.5 ${refreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
               </button>
@@ -1611,43 +1662,40 @@ export function UsageView({
           </div>
         }
       >
-        <nav aria-label="Usage breadcrumb" className="flex min-w-0 flex-wrap items-center gap-1 text-sm">
-          <h1 data-tauri-drag-region className="pr-0.5 font-semibold tracking-tight text-fg">Usage</h1>
-          <span aria-hidden="true" className="select-none text-fg-faint">/</span>
-          {limits ? (
-            <BreadcrumbMultiMenu
-              ariaLabel="Filter by environment"
-              allLabel="All environments"
-              label={selectedEnvLabel}
-              allSelected={allEnvsSelected}
-              isSelected={(id) => selectedEnvs === null || selectedEnvs.has(id)}
-              onToggleAll={(checked) => setSelectedEnvs(checked ? null : new Set())}
-              onToggleItem={(id, checked) => {
-                const next = new Set(selectedEnvs === null ? envOptions.map(([envId]) => envId) : selectedEnvs);
-                if (checked) next.add(id);
-                else next.delete(id);
-                setSelectedEnvs(next.size === envOptions.length ? null : next);
-              }}
-              options={envOptions.map(([id, info]) => ({
-                value: id,
-                label: info.label,
-                icon: <span className={`dot ${info.online ? 'dot-pass' : 'dot-muted'}`} />,
-              }))}
-            />
-          ) : (
-            <UsageAccountFilter
-              accounts={current?.usage?.accounts ?? current?.usage?.breakdowns.account ?? []}
-              selected={account}
-              onChange={setAccount}
-            />
-          )}
+        <nav aria-label="Usage breadcrumb" className="flex min-w-0 items-center gap-2 text-sm sm:gap-3">
+          <h1 data-tauri-drag-region className="shrink-0 font-medium text-fg-secondary @max-[22rem]/usage-header:sr-only">Usage</h1>
+          <span aria-hidden="true" className="select-none text-fg-faint @max-[22rem]/usage-header:hidden">/</span>
+          <BreadcrumbMultiMenu
+            ariaLabel={limits ? 'Filter by account' : 'Filter by environment'}
+            compactIcon={limits ? <Users size={15} /> : <Monitor size={15} />}
+            allLabel={`All ${noun}`}
+            label={selectedLabel}
+            allSelected={selected === null}
+            isSelected={(id) => selected === null || selected.has(id)}
+            onToggleAll={(checked) => setSelected(checked ? null : new Set())}
+            onToggleItem={(id, checked) => {
+              const next = new Set((selected === null ? options : activeOptions).map(({ value }) => value));
+              if (checked) next.add(id);
+              else next.delete(id);
+              setSelected(next.size === options.length ? null : next);
+            }}
+            options={options}
+          />
           <span aria-hidden="true" className="select-none text-fg-faint">/</span>
           <BreadcrumbMultiMenu
             ariaLabel="Filter by provider"
+            compactIcon={<Layers size={15} />}
             allLabel="All providers"
-            label={selectedProviderLabel}
+            label={activeAccount ? accountLabel(activeAccount, accounts) : selectedProviderLabel}
             leading={selectedProviderMeta && <ProviderIcon provider={selectedProviderMeta.id} className="size-3.5" />}
-            allSelected={allProvidersSelected}
+            extra={!limits ? (close) => (
+              <UsageAccountFilter
+                accounts={accounts}
+                selected={activeAccount}
+                onChange={(next) => { setAccount(next); close(); }}
+              />
+            ) : undefined}
+            allSelected={allProvidersSelected && !activeAccount}
             isSelected={(id) => !hiddenProviders.has(id)}
             onToggleAll={(checked) => changeProviders(checked ? new Set() : new Set(providers.map((p) => p.id)))}
             onToggleItem={(id, checked) => {
@@ -1663,19 +1711,35 @@ export function UsageView({
             }))}
           />
         </nav>
+        {!limits && current?.usage?.start_at != null && (
+          <span className="hidden min-w-0 truncate text-xs text-fg-secondary @7xl/usage-header:block">
+            {shortDate.format(current.usage.start_at * 1000)}
+            {window === '24h' && ` ${shortHour.format(current.usage.start_at * 1000)}`}
+            {' to '}
+            {shortDate.format(current.usage.end_at * 1000)}
+            {window === '24h' && ` ${shortHour.format(current.usage.end_at * 1000)} UTC`}
+          </span>
+        )}
       </WorkspacePageHeader>
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto flex max-w-6xl flex-col gap-6 px-4 py-6 sm:px-8 sm:py-8">
+        <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-5 pt-6 pb-12 sm:px-6">
           {!current && <p role="status" className="text-sm text-fg-secondary">Loading {limits ? 'limits' : 'usage'}…</p>}
           {current?.error && <p role="alert" className="text-sm text-block">{current.error}</p>}
-          {!limits && current?.usage && (
-            <UsageDashboard report={current.usage} metric={tab} provider={singleProvider} onSelectAccount={setAccount} />
+          {!limits && usage && (selectedEnvs?.size === 0
+            ? <p className="text-sm text-fg-secondary">Select an environment to see usage.</p>
+            : usage.report
+              ? <UsageDashboard report={usage.report} metric={tab} provider={singleProvider} onSelectAccount={setAccount} />
+              : <p role="status" className="text-sm text-fg-secondary">
+                Update the coordinator to see usage for connected accounts.{accounts.length > 0 && ' You can also select a single account in the provider menu.'}
+              </p>
           )}
+          {legacyLimits && <p role="status" className="text-sm text-fg-secondary">{updateMessage}</p>}
+          {limits && refreshError && <p role="alert" className="text-sm text-block">Couldn’t refresh limits. Try again.</p>}
           {limits && current?.limits && (
             <LimitsDashboard
               report={current.limits}
               receivedAt={current.receivedAt}
-              selectedWorkers={selectedEnvs}
+              selectedAccounts={selectedAccounts}
               hiddenProviders={hiddenProviders}
             />
           )}

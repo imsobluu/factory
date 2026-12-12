@@ -1,81 +1,64 @@
 import type {
-  AccountTelemetry, AgentCli, LimitsReport, ProviderInstanceStatus, ProviderPlanLimits,
+  AgentCli, LimitsReport, ManagedLimits, ProviderInstanceSummary, ProviderPlanLimits,
+  UsageAccount, UsageReport,
 } from '../types/factory';
 
-// Worker IDs cannot contain "@", so the Coordinator is a distinct environment.
-export const coordinatorScope = '@coordinator';
-
-export interface AccountSource {
+export interface AccountLimits {
   key: string;
-  label: string;
-  identity?: string | null;
-  worker?: string;
-  kind?: AccountTelemetry['kind'];
-  status?: AccountTelemetry['status'] | ProviderInstanceStatus;
-  cooldown_remaining_sec?: number | null;
-  rate_limits?: AccountTelemetry['rate_limits'];
-}
-
-interface AccountLimits {
-  key: string;
-  sources: AccountSource[];
+  instance: ManagedLimits;
+  name: string;
   plan?: ProviderPlanLimits;
 }
 
-/** Share quota windows only for confirmed logins. Each worker still has its own activity and cooldown. */
+// Keep generated connection names (often "Provider (email)") and opaque
+// fingerprints out of quota bars, breadcrumbs and usage tables.
+export function compactName(label: string) {
+  if (/^acct_[a-z0-9_]+$/i.test(label)) return 'Account';
+  return label.replace(/([^\s@()]+)@([^\s@()]+)/g, (_, local, domain) =>
+    (local[0] + domain[0]).toUpperCase());
+}
+
+// Distinguish matching labels before applying filters so toggling an account
+// or changing provider priority never renumbers the other connections.
 export function accountLimits(report: LimitsReport, provider: AgentCli): AccountLimits[] {
-  const groups = new Map<string, AccountLimits>();
-  function add(source: AccountSource, plan?: ProviderPlanLimits | null) {
-    const key = plan?.account_id ? `login:${plan.account_id}` : source.key;
-    const group: AccountLimits = groups.get(key) ?? { key, sources: [] };
-    group.sources.push(source);
-    if (plan && (!group.plan || plan.checked_at > group.plan.checked_at)) group.plan = plan;
-    groups.set(key, group);
+  const instances = (report.provider_instances ?? []).filter((item) => item.provider === provider);
+  const labels = new Map<string, string[]>();
+  for (const instance of instances) {
+    const name = compactName(instance.label);
+    const ids = labels.get(name) ?? [];
+    ids.push(instance.id);
+    labels.set(name, ids);
   }
+  for (const ids of labels.values()) ids.sort();
+  return instances.map((instance) => {
+    const name = compactName(instance.label);
+    const ids = labels.get(name);
+    const plan = instance.plan_limits;
+    return {
+      key: instance.id,
+      name: ids && ids.length > 1 ? `${name} · ${ids.indexOf(instance.id) + 1}` : name,
+      instance,
+      plan: instance.enabled && instance.status !== 'disabled' && instance.auth_kind === 'oauth'
+        && plan?.provider === provider && plan.instance_id === instance.id ? plan : undefined,
+    };
+  });
+}
 
-  const managed = (report.provider_instances ?? []).filter((instance) => instance.provider === provider);
-  for (const instance of managed) {
-    const duplicate = managed.some((other) => other.label === instance.label && other.id !== instance.id);
-    add({
-      key: `managed:${instance.id}`,
-      label: duplicate ? `${instance.label} · ${instance.id}` : instance.label,
-      identity: instance.display_identity,
-      kind: instance.auth_kind,
-      status: instance.status,
-      cooldown_remaining_sec: instance.cooldown_remaining_sec,
-      rate_limits: instance.rate_limits,
-    }, instance.plan_limits);
-  }
+// Older coordinators can include unrelated turns in every chart and total.
+// Keep the account filter available, but only show a report if every turn
+// belongs to a current Settings connection.
+export function managedUsage(report: UsageReport, instances: ProviderInstanceSummary[]) {
+  const rows = report.breakdowns.account ?? [];
+  const options = report.accounts ?? rows;
+  if (report.managed_only) return { accounts: options, report };
 
-  for (const worker of report.workers) {
-    const accounts = new Map(worker.accounts.filter((a) => a.provider === provider).map((a) => [a.account_id, a]));
-    const plans = (worker.plan_limits ?? []).filter((plan) => plan.provider === provider);
-    const singleAmbient = plans.filter((plan) => !plan.pool_account_id).length === 1;
-    const duplicate = worker.label && report.workers.some((other) =>
-      other.worker_id !== worker.worker_id && other.label === worker.label);
-    const location = duplicate ? `${worker.label} · ${worker.worker_id}` : worker.label || worker.worker_id;
-    for (const plan of plans) {
-      // A default API key and the ambient CLI login can coexist. Only an OAuth
-      // telemetry row can describe the login that supplied subscription windows.
-      const id = plan.pool_account_id ?? 'default';
-      const account = plan.pool_account_id || singleAmbient ? accounts.get(id) : undefined;
-      const telemetry = account?.kind === 'oauth' ? account : undefined;
-      if (telemetry) accounts.delete(id);
-      add({
-        ...telemetry,
-        key: `plan:${worker.worker_id}:${plan.pool_account_id ?? ''}`,
-        worker: location,
-        label: plan.pool_account_id ?? plan.account_id ?? 'Local CLI',
-      }, plan);
-    }
-    for (const account of accounts.values()) {
-      add({
-        ...account,
-        key: `worker:${worker.worker_id}:${account.account_id}`,
-        worker: location,
-        label: account.account_id,
-      });
-    }
-  }
-  return [...groups.values()];
+  const ids = new Set(instances.map((instance) => `${instance.provider}:coord:${instance.id}`));
+  const connected = (account: UsageAccount) =>
+    account.account_id.startsWith(`${account.provider}:coord:`) && ids.has(account.account_id);
+  const accounts = options.filter(connected);
+  const total = report.totals;
+  const complete = rows.every(connected)
+    && rows.reduce((sum, row) => sum + row.turn_count, 0) === total.turn_count
+    && (total.turn_count > 0 || !(total.total_usd || total.input_tokens || total.output_tokens));
+  return { accounts, report: complete ? { ...report, accounts } : undefined };
 }

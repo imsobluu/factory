@@ -74,7 +74,7 @@ interface FactoryState extends Dashboard {
   syncProviders: (providers: ProviderInstanceSummary[]) => void;
   triggerUpdate: () => Promise<{ ok: boolean; triggered: boolean; throttled?: boolean }>;
   usageRevision: number;
-  loadUsage: (window: UsageWindow, provider: UsageProviderFilter, signal: AbortSignal, account?: string) => Promise<UsageReport>;
+  loadUsage: (window: UsageWindow, provider: UsageProviderFilter, signal: AbortSignal, account?: string, environments?: readonly string[]) => Promise<UsageReport>;
   loadLimits: (signal: AbortSignal) => Promise<LimitsReport>;
   refreshLimits: () => Promise<void>;
   limitsRevision: number;
@@ -119,8 +119,8 @@ export function FactoryProvider({
     () => onRunComplete ? createRunCompletionTracker(onRunComplete) : null,
     [client, onRunComplete],
   );
-  const loadUsage = useCallback(async (window: UsageWindow, provider: UsageProviderFilter, signal: AbortSignal, account?: string) =>
-    client.usage(window, signal, provider, account), [client]);
+  const loadUsage = useCallback(async (window: UsageWindow, provider: UsageProviderFilter, signal: AbortSignal, account?: string, environments?: readonly string[]) =>
+    client.usage(window, signal, provider, account, environments), [client]);
   const loadLimits = useCallback(async (signal: AbortSignal) =>
     client.limits(signal), [client]);
   const refreshLimits = useCallback(async () => {

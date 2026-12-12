@@ -233,15 +233,20 @@ test('usage and limits requests carry filtering, authentication and cancellation
   assert.deepEqual(await client.usage('24h', controller.signal, 'claude'), fixture);
   await client.usage('7d', controller.signal);
   await client.usage('30d', controller.signal, 'codex', 'codex:coord:team-1');
-  await client.usage('7d', controller.signal, ['codex', 'claude'], 'codex:pool:main:worker-1');
+  await client.usage('7d', controller.signal, ['codex', 'claude'], 'codex:coord:team-2');
   await client.usage('24h', controller.signal, []);
+  await client.usage('24h', controller.signal, '', undefined, ['w1', 'w2']);
+  await client.usage('7d', controller.signal, 'codex', 'codex:coord:team', []);
   await client.limits(controller.signal);
   const requests = fetch.mock.calls.map((call) => call.arguments);
   assert.deepEqual(requests.map(([url]) => new URL(url).pathname + new URL(url).search), [
     '/api/v1/usage?window=24h&provider=claude', '/api/v1/usage?window=7d',
     '/api/v1/usage?window=30d&provider=codex&account=codex%3Acoord%3Ateam-1',
-    '/api/v1/usage?window=7d&providers=codex%2Cclaude&account=codex%3Apool%3Amain%3Aworker-1',
-    '/api/v1/usage?window=24h&providers=none', '/api/v1/limits',
+    '/api/v1/usage?window=7d&providers=codex%2Cclaude&account=codex%3Acoord%3Ateam-2',
+    '/api/v1/usage?window=24h&providers=none',
+    '/api/v1/usage?window=24h&environments=w1%2Cw2',
+    '/api/v1/usage?window=7d&provider=codex&account=codex%3Acoord%3Ateam&environments=%40none',
+    '/api/v1/limits',
   ]);
   for (const [, init] of requests) {
     assert.equal(init.headers.get('authorization'), 'Bearer fixture-token');
@@ -342,16 +347,19 @@ test('usage tabs switch between cost, tokens and limits with active shortcuts', 
     assert.equal(tab, name);
     const controls = renderToStaticMarkup(createElement(FactoryProvider, null, createElement(UsageView, { tab, onTab })));
     assert.match(controls, /Usage.*All providers/);
+    assert.match(controls, /max-w-5xl/);
+    assert.match(controls, /aria-label="Usage view"/);
     assert.match(controls, new RegExp(`aria-keyshortcuts="${shortcut}" aria-pressed="true"`));
-    assert.doesNotMatch(controls, /disabled/);
     if (tab === 'limits') {
-      assert.match(controls, /Filter by environment.*All environments/);
-      assert.match(controls, /Loading limits/);
-      assert.doesNotMatch(controls, /aria-label="Time window"/);
-    } else {
       assert.match(controls, /Filter by account.*All accounts/);
-      assert.match(controls, /aria-pressed="true">7d/);
-      assert.match(controls, /24h.*30d.*90d/);
+      assert.match(controls, /Loading limits/);
+      assert.match(controls, /aria-label="Refresh limits"[^>]*disabled/);
+      assert.doesNotMatch(controls, /aria-label="Time window"|Filter by environment|All environments/);
+    } else {
+      assert.doesNotMatch(controls, /disabled/);
+      assert.match(controls, /Filter by environment.*All environments.*Filter by provider/);
+      assert.match(controls, /aria-pressed="true">30 days/);
+      assert.match(controls, /Past 24h.*7 days.*90 days/);
       assert.match(controls, /aria-label="Filter by provider" aria-haspopup="menu"[^>]*>.*All providers/);
     }
   }
@@ -449,12 +457,12 @@ test('usage renders ranked breakdowns and provider-filtered charts, including em
   assert.match(tokens, /aria-label="Usage breakdown"/);
   assert.match(tokens, /<th[^>]*>Model<\/th>/);
   assert.match(tokens, /aria-label="[^"]+ GMT, [^"]+ tokens"/);
-  assert.match(render(emptyReport, 'tokens', 'antigravity'), /No turns were recorded for this selection/);
+  assert.match(render(emptyReport, 'tokens', 'antigravity'), /Daily processed tokens|Hourly processed tokens/);
+  assert.match(render(emptyReport, 'cost'), /No activity in this window/);
 
   const account = [
     { ...report.breakdowns.provider[0], provider: 'codex', name: 'Team', account_id: 'codex:coord:primary' },
     { ...report.breakdowns.provider[1], provider: 'codex', name: 'Team', account_id: 'codex:coord:backup' },
-    { ...emptyReport.totals, provider: 'codex', name: null, account_id: 'codex:unattributed' },
   ];
   const multi = {
     ...report,
@@ -463,8 +471,9 @@ test('usage renders ranked breakdowns and provider-filtered charts, including em
   };
   for (const metric of ['cost', 'tokens']) {
     const html = render(multi, metric, 'codex');
-    assert.match(html, /<th[^>]*>Account<\/th>/);
-    assert.match(html, /Team · codex:coord:primary.*\$0\.75.*Team · codex:coord:backup.*\$0\.52.*Unattributed/);
+    assert.match(html, /<th[^>]*>Model<\/th>/);
+    assert.match(html, /More breakdowns.*Account/);
+    assert.doesNotMatch(html, /codex:coord:/);
   }
 });
 
@@ -476,180 +485,176 @@ test('usage account filter keeps an empty-window selection and switches by ID ev
   let selection = first;
   const picker = UsageAccountFilter({ accounts: [second], selected: first, onChange: (a) => { selection = a; } });
   const markup = renderToStaticMarkup(picker);
-  assert.match(markup, /value="codex:coord:primary" selected="".*Team · codex:coord:primary/);
-  assert.match(markup, /value="codex:coord:secondary".*Team · codex:coord:secondary/);
-  const select = picker.props.children.find((child) => child.type === 'select');
-  select.props.onChange({ target: { value: second.account_id } });
+  assert.match(markup, /aria-checked="true".*Team · 1.*Team · 2/);
+  assert.doesNotMatch(markup, /codex:coord:/);
+  const [all, , other] = picker.props.children[1];
+  other.props.onClick();
   assert.equal(selection, second);
-  select.props.onChange({ target: { value: '' } });
+  all.props.onClick();
   assert.equal(selection, undefined);
 });
 
-test('limits dashboard renders live-account and budget states and handles an empty fleet', async () => {
-  const { createElement } = await import('react');
-  const { renderToStaticMarkup } = await import('react-dom/server');
-  const { LimitsDashboard } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
-  const sampledAt = 1_796_700_000;
-  const agyPlan = {
-    provider: 'antigravity',
-    account_id: 'acct_0123456789abcdef',
-    plan_type: null,
-    checked_at: sampledAt - 10,
-    windows: [
-      { id: 'gemini-5h', kind: 'session', label: 'Gemini Models · 5-hour', used_percent: 0, window_duration_mins: 300, resets_at: null },
-      { id: 'gemini-weekly', kind: 'weekly', label: 'Gemini Models · Weekly', used_percent: 12.5, window_duration_mins: 10080, resets_at: sampledAt + 300000 },
-    ],
-    error: null,
-  };
+test('usage hides mixed totals from older coordinators while keeping connected account filters', async () => {
+  const { managedUsage } = await vite.ssrLoadModule('/src/lib/usageAccounts.ts');
+  const instances = [{ id: 'personal', provider: 'codex' }, { id: 'team', provider: 'codex' }];
+  const rows = instances.map(({ id, provider }) => ({
+    provider, account_id: 'codex:coord:' + id, name: 'Work', turn_count: 1,
+  }));
   const report = {
-    sampled_at: sampledAt,
-    providers: { codex: { active: 1, standby: 0, cooldown: 0 }, claude: { active: 1, standby: 0, cooldown: 0 }, antigravity: { active: 1, standby: 0, cooldown: 0 } },
-    workers: [
-      {
-        worker_id: 'worker-1',
-        label: 'macbook-pro',
-        accounts: [],
-        plan_limits: [
-          {
-            provider: 'codex',
-            account_id: 'acct_codex_1',
-            plan_type: 'prolite',
-            checked_at: sampledAt - 10,
-            windows: [{ id: 'primary', kind: 'weekly', label: 'Weekly', used_percent: 26, window_duration_mins: 10080, resets_at: sampledAt + 200000 }],
-            error: null,
-          },
-          {
-            provider: 'claude',
-            account_id: 'acct_claude_1',
-            plan_type: 'enterprise',
-            checked_at: sampledAt - 10,
-            windows: [{ id: 'five_hour', kind: 'session', label: 'Session', used_percent: 42, window_duration_mins: 300, resets_at: sampledAt + 9000 }],
-            error: null,
-          },
-          agyPlan,
-        ],
-      },
-    ],
-    active_runs: [{ run_id: 'run_1', repo: 'factory', worker_id: 'worker-1', spent_usd: 0.4, cap_usd: 2 }],
-    burn: { cost_24h_usd: 1.2, cost_7d_usd: 4.5 },
+    totals: { turn_count: 2 },
+    accounts: rows,
+    breakdowns: { account: rows },
   };
-  const render = (props) => renderToStaticMarkup(createElement(LimitsDashboard, props));
-  const limits = render({ report });
-  assert.match(limits, /aria-label="Connected plan limits"/);
-  assert.match(limits, /prolite/);
-  assert.match(limits, /enterprise/);
-  assert.match(limits, /74% left/);
-  assert.match(limits, /Gemini Models · Weekly/);
-  // Duplicate Antigravity account on a second worker with matching account_id deduplicates into one row.
-  const dupReport = {
-    ...report,
-    workers: [
-      ...report.workers,
-      {
-        worker_id: 'worker-dup',
-        label: 'oracle-arm64',
-        accounts: [],
-        plan_limits: [{
-          ...agyPlan,
-          checked_at: agyPlan.checked_at + 15,
-          windows: agyPlan.windows.map((w) =>
-            w.id === 'gemini-5h' ? { ...w, resets_at: agyPlan.checked_at + 18015 } : { ...w, resets_at: w.resets_at + 30 },
-          ),
-        }],
-      },
-    ],
-  };
-  const deduped = render({ report: dupReport });
-  assert.equal(deduped.match(/>Gemini Models · Weekly</g)?.length, 1);
-  assert.match(deduped, /\+ 1 more/);
-  assert.doesNotMatch(limits, /Estimated spend · Last 24 hours/);
-  assert.doesNotMatch(limits, /Codex accounts/);
-  assert.doesNotMatch(limits, /Active run budgets/);
-  const empty = render({ report: { ...report, workers: [], active_runs: [] } });
-  assert.match(empty, /No accounts match the selected providers and environments/);
+  assert.deepEqual(managedUsage(report, instances).report, report);
+  assert.equal(managedUsage({ ...report, managed_only: true }, []).report.managed_only, true);
+  for (const account_id of ['codex:pool:work:worker-a', 'codex:ambient:acct_a', 'codex:default:w1', 'codex:unattributed', 'codex:coord:removed', 'claude:coord:personal']) {
+    const mixed = [...rows, { provider: 'codex', account_id, name: 'Work', turn_count: 1 }];
+    const legacy = { accounts: mixed, breakdowns: { account: mixed }, totals: { turn_count: 3 } };
+    const result = managedUsage(legacy, instances);
+    assert.deepEqual(result.accounts, rows);
+    assert.equal(result.report, undefined, account_id);
+    // Selecting one managed account narrows the data, but old coordinators
+    // still return every account in the menu.
+    const selected = { ...legacy, totals: { turn_count: 1 }, breakdowns: { account: [rows[1]] } };
+    assert.deepEqual(managedUsage(selected, instances).report, { ...selected, accounts: rows });
+  }
+  const absent = { ...report, breakdowns: {} };
+  assert.equal(managedUsage(absent, instances).report, undefined);
+  assert.equal(managedUsage({ ...report, totals: { turn_count: 3 } }, instances).report, undefined);
+  const empty = { ...absent, accounts: [], totals: { turn_count: 0, input_tokens: 0, output_tokens: 0, total_usd: 0 } };
+  assert.deepEqual(managedUsage(empty, []).report, empty);
+  assert.equal(managedUsage({ ...empty, totals: { turn_count: 0, total_usd: 2 } }, []).report, undefined);
 });
 
-test('limits join pool plans to the right account and keep managed accounts visible without workers', async () => {
+test('limits use only Settings connections, keep matching names separate and filter by stable IDs', async () => {
   const { createElement } = await import('react');
   const { renderToStaticMarkup } = await import('react-dom/server');
   const { LimitsDashboard } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
-  const { coordinatorScope } = await vite.ssrLoadModule('/src/lib/usageAccounts.ts');
   const now = 1_796_700_000;
-  const plan = (pool_account_id, used_percent) => ({
-    provider: 'codex', pool_account_id, checked_at: now,
-    windows: [{ id: 'week', label: 'Weekly', kind: 'weekly', used_percent, resets_at: now + 600 }],
+  const connection = (provider, id, label, used_percent, plan_type) => ({
+    provider, id, label, enabled: true, auth_kind: 'oauth', status: 'connected',
+    account_fingerprint: 'acct_same',
+    plan_limits: {
+      provider, instance_id: id, checked_at: now, plan_type,
+      windows: [{ id: 'week', label: 'Weekly', kind: 'weekly', used_percent, resets_at: now + 600 }],
+    },
   });
-  const local = { provider: 'codex', kind: 'oauth', status: 'standby' };
-  const rates = {
-    observed_at: now - 5,
-    requests: { remaining: 22, limit: 50, reset_at: now + 60 },
-    tokens: { remaining: 123, limit: null, reset_at: now - 1 },
-  };
-  const managed = { provider: 'codex', auth_kind: 'oauth', status: 'connected' };
-  const report = {
-    sampled_at: now,
-    provider_instances: [
-      { ...managed, id: 'm1', label: 'Personal', display_identity: 'operator@example.com', plan_limits: plan(null, 33) },
-      { ...managed, id: 'm2', label: 'Shared', auth_kind: 'api_key', rate_limits: rates, status: 'disabled' },
+  const provider_instances = [
+    { ...connection('codex', 'm2', 'Team', 25, 'prolite'), display_identity: 'operator@example.test' },
+    { ...connection('codex', 'm1', 'Team', 50, 'plus'), status: 'cooldown', cooldown_remaining_sec: 90 },
+    connection('claude', 'm3', 'Work', 48, 'enterprise'),
+    connection('antigravity', 'm4', 'Personal', 60, null),
+  ];
+  const workers = [{
+    worker_id: 'old-worker', label: 'Legacy laptop',
+    accounts: [{ provider: 'codex', account_id: 'old-profile', kind: 'oauth', status: 'standby' }],
+    plan_limits: [
+      { ...provider_instances[0].plan_limits, instance_id: null, pool_account_id: 'old-profile' },
+      { ...provider_instances[1].plan_limits, instance_id: null, account_id: 'acct_same' },
+      { ...provider_instances[2].plan_limits, instance_id: 'm3', plan_type: 'worker-report' },
     ],
-    workers: [{
-      worker_id: 'w1', label: 'Worker A',
-      accounts: [
-        { ...local, account_id: 'work', status: 'cooldown', cooldown_remaining_sec: 90 },
-        { ...local, account_id: 'backup', status: 'active' },
-        { ...local, account_id: 'service', kind: 'api_key', rate_limits: rates },
-        { ...local, account_id: 'offline' },
-      ],
-      plan_limits: [
-        plan('backup', 75), plan('work', 20),
-        { ...plan('offline', 0), windows: [], error: 'Probe failed' },
-      ],
-    }],
-  };
+  }];
+  const report = { sampled_at: now, provider_instances, workers };
   const render = (props) => renderToStaticMarkup(createElement(LimitsDashboard, { report, ...props }));
   const all = render();
-  assert.equal(all.match(/<article /g)?.length, 6);
-  assert.match(all, /Personal.*operator@example.com.*67% left/);
-  assert.match(all, /Shared.*disabled.*22<\/span> of 50 requests left/);
-  assert.match(all, /work<\/h3>.*Cooldown · 1m 30s.*80% left/);
-  assert.match(all, /backup<\/h3>.*active.*25% left/);
-  assert.match(all, /offline<\/h3>.*Probe failed/);
-  assert.equal(all.match(/of 50 requests left/g)?.length, 2);
-  assert.doesNotMatch(all, /123<\/span> tokens left/);
-  const expired = render({ report: { ...report, sampled_at: now + 601, provider_instances: [
-    report.provider_instances[0],
-    { ...report.provider_instances[1], rate_limits: { ...rates, requests: { remaining: 22, reset_at: null } } },
-  ] } });
-  assert.doesNotMatch(expired, /% left|requests left/);
-  assert.match(expired, /No active quota window reported/);
-  const coordinator = render({ selectedWorkers: new Set([coordinatorScope]) });
-  assert.match(coordinator, /Personal.*Shared/);
-  assert.doesNotMatch(coordinator, /Worker A|backup/);
-  assert.doesNotMatch(render({ selectedWorkers: new Set(['w1']) }), /Personal|Shared/);
-  assert.doesNotMatch(render({ hiddenProviders: new Set(['codex']) }), /<article /);
-  assert.match(render({ report: { ...report, workers: [] } }), /Personal.*Shared/);
+  const [cards, details] = all.split('<details');
+  assert.match(cards, /aria-label="Connected plan limits"/);
+  assert.equal(cards.match(/>Weekly</g)?.length, 3);
+  assert.match(cards, /repeat\(2, minmax\(0, 1fr\)\)/);
+  assert.match(cards, /Team · 1 · Weekly: 50% left/);
+  assert.match(cards, /Team · 2 · Weekly: 75% left/);
+  assert.match(cards, /Work · Weekly: 52% left/);
+  assert.match(cards, /Personal · Weekly: 40% left/);
+  assert.doesNotMatch(cards, /operator@example|prolite|enterprise|Cooldown/);
+  assert.match(details, /prolite.*Team · 2.*operator@example.test/);
+  assert.match(details, /Team · 1.*Cooldown · 1m 30s/);
+  assert.match(details, /enterprise/);
+  assert.doesNotMatch(all, /Legacy|old-worker|old-profile|worker-report|acct_same|standby/);
+  assert.equal(render({ report: { sampled_at: now, provider_instances, managed_only: true } }), all);
+  const one = render({ selectedAccounts: new Set(['m2']) });
+  assert.match(one, /Team · 2 · Weekly: 75% left/);
+  assert.doesNotMatch(one, /Team · 1|Work|Personal/);
+  assert.doesNotMatch(render({ hiddenProviders: new Set(['codex']) }), /Team ·|Codex/);
+  assert.match(render({ selectedAccounts: new Set() }), /No accounts match these filters/);
+  const legacy = render({ report: { sampled_at: now, workers } });
+  assert.match(legacy, /Connect a provider in Settings/);
+  assert.doesNotMatch(legacy, /Legacy|old-profile|Weekly|<details/);
 });
 
-test('limits never merge unrelated anonymous plans or attribute a CLI quota to a default API key', async () => {
-  const { accountLimits } = await vite.ssrLoadModule('/src/lib/usageAccounts.ts');
-  const worker = (id) => ({
-    worker_id: id, label: id,
-    accounts: [{ provider: 'claude', account_id: 'default', kind: 'api_key', status: 'active' }],
-    plan_limits: [{ provider: 'claude', plan_type: 'pro', checked_at: 100, windows: [
-      { id: 'weekly', kind: 'weekly', resets_at: 200, used_percent: 5 },
-    ] }],
+test('limits explain missing or failed quotas and exclude disabled, mismatched and API-key plan windows', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { LimitsDashboard } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
+  const now = 1_796_700_000;
+  const oauth = { provider: 'codex', enabled: true, auth_kind: 'oauth', status: 'connected' };
+  const plan = (instance_id) => ({
+    provider: 'codex', instance_id, checked_at: now,
+    windows: [{ id: 'week', label: 'Weekly', kind: 'weekly', used_percent: 33, resets_at: now + 600 }],
   });
-  const workers = [worker('w1'), worker('w2')];
-  for (const w of workers) w.label = 'Same label';
-  let entries = accountLimits({ workers }, 'claude');
-  assert.equal(entries.length, 4);
-  assert.equal(new Set(entries.map((g) => g.sources[0].worker)).size, 2);
-  assert.equal(entries.filter((g) => g.plan && !g.sources[0].kind).length, 2);
-  for (const w of workers) w.plan_limits[0].account_id = 'same-login';
-  workers[1].plan_limits[0].checked_at = 110;
-  entries = accountLimits({ workers }, 'claude');
-  assert.equal(entries.length, 3);
-  assert.equal(entries.find((g) => g.plan).plan.checked_at, 110);
+  const rate_limits = {
+    observed_at: now - 5,
+    requests: { remaining: 22, limit: 50, reset_at: null },
+    tokens: { remaining: 123, limit: null, reset_at: now - 1 },
+  };
+  const provider_instances = [
+    { ...oauth, id: 'key', label: 'Service', auth_kind: 'api_key', rate_limits, plan_limits: plan('key') },
+    { ...oauth, id: 'disabled', label: 'Off', enabled: false, plan_limits: plan('disabled') },
+    { ...oauth, id: 'other', label: 'Other', plan_limits: plan('wrong-id') },
+    { ...oauth, id: 'expired', label: 'Expired', status: 'expired' },
+    { ...oauth, id: 'pending', label: 'Pending' },
+    { ...oauth, id: 'failed', label: 'Failed', plan_limits: { ...plan('failed'), windows: [], error: 'Quota unavailable.' } },
+  ];
+  const render = (sampled_at, instances = provider_instances) => renderToStaticMarkup(createElement(LimitsDashboard, {
+    report: { managed_only: true, sampled_at, provider_instances: instances },
+  }));
+  const all = render(now);
+  assert.match(all, /<details open/);
+  assert.match(all, /Service.*API key.*22<\/span> of 50 requests left/);
+  assert.match(all, /Off.*disabled/);
+  assert.match(all, /Reconnect in Settings/);
+  assert.match(all, /No quota data yet/);
+  assert.match(all, /Quota unavailable/);
+  assert.doesNotMatch(all, /Weekly|% left|123<\/span> tokens left/);
+  assert.doesNotMatch(render(now + 601), /requests left/);
+  const expired = render(now + 601, [{ ...oauth, id: 'past', label: 'Past', plan_limits: plan('past') }]);
+  assert.doesNotMatch(expired, /% left/);
+  assert.match(expired, /No active quota window reported/);
+});
+
+test('pooled limits weight known capacities, align segments and keep monthly credits separate', async () => {
+  const { quotaPools } = await vite.ssrLoadModule('/src/lib/usagePools.ts');
+  const { accountLimits } = await vite.ssrLoadModule('/src/lib/usageAccounts.ts');
+  const now = 1000;
+  const weekly = { kind: 'weekly', id: 'primary', label: 'Weekly', resets_at: 1800, used_percent: 60 };
+  const session = { ...weekly, kind: 'session', label: 'Session', resets_at: 1400, used_percent: 10 };
+  const connection = (id, plan_type, windows) => ({
+    id, label: id, provider: 'codex', enabled: true, auth_kind: 'oauth', status: 'connected',
+    plan_limits: { provider: 'codex', instance_id: id, checked_at: now, plan_type, windows },
+  });
+  const pools = (...provider_instances) => quotaPools('codex', accountLimits({ provider_instances }, 'codex'), now);
+  const a = connection('Laptop', 'plus', [weekly]);
+  const b = connection('Desktop', 'prolite', [session, { ...weekly, id: 'secondary', used_percent: 0 }]);
+  const rows = pools(a, b);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].columns[1], undefined);
+  assert.equal(rows[1].remaining, 90);
+  assert.deepEqual(rows[1].reset, { at: 1800, percent: 10 });
+  assert.deepEqual(rows[1].columns.map((c) => c.account.name), ['Desktop', 'Laptop']);
+  assert.equal(pools(a, connection('Runner', 'unknown', [{ ...weekly, used_percent: 0 }]))[0].remaining, 70);
+  const monthly = { ...weekly, kind: 'monthly', label: 'Monthly' };
+  const credit = { ...monthly, id: 'individual', label: 'Monthly credit limit' };
+  assert.equal(pools(connection('Free', 'free', [monthly]), connection('Pro', 'pro', [credit])).length, 2);
+  const full = pools(connection('Full', 'plus', [session, { ...weekly, id: 'secondary', used_percent: 100 }]));
+  assert.equal(full[0].remaining, 0);
+  assert.deepEqual(full[0].reset, { at: 1800, percent: 100 });
+  assert.equal(pools(connection('Past', 'pro', [{ ...weekly, resets_at: now }])).length, 0);
+});
+
+test('account labels avoid raw email addresses and internal fingerprints', async () => {
+  const { compactName } = await vite.ssrLoadModule('/src/lib/usageAccounts.ts');
+  assert.equal(compactName('Codex (stella@example.test)'), 'Codex (SE)');
+  assert.equal(compactName('acct_0123456789abcdef'), 'Account');
+  assert.equal(compactName('Team'), 'Team');
 });
 
 test('worker rollout compares full build IDs and handles missing versions', async () => {

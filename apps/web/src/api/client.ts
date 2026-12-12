@@ -147,11 +147,12 @@ export function createFactoryClient({ baseUrl = '', token }: FactoryClientOption
       json<CancelResponse>(`${runPath(id)}/cancel`, { method: 'POST', signal }),
     stats: (filters: StatsQuery = {}, signal?: AbortSignal) =>
       json<Stats>(query('/stats', filters), { signal }),
-    usage: (window: UsageWindow | 'all', signal?: AbortSignal, provider: UsageProviderFilter = '', account?: string) =>
+    usage: (window: UsageWindow | 'all', signal?: AbortSignal, provider: UsageProviderFilter = '', account?: string, environments?: readonly string[]) =>
       json<UsageReport>(query('/usage', {
         window,
         ...(typeof provider === 'string' ? { provider } : { providers: provider.join(',') || 'none' }),
         account,
+        environments: environments && (environments.join(',') || '@none'),
       }), { signal }),
     limits: (signal?: AbortSignal) => json<LimitsReport>('/limits', { signal }),
     refreshLimits: (signal?: AbortSignal) =>
