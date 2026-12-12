@@ -43,6 +43,7 @@ const BASE_ARGS: &[&str] = &[
 const STRIP_ENV_VARS: &[&str] = &["CLAUDECODE", "CLAUDE_CODE_SSE_PORT", "ELECTRON_RUN_AS_NODE"];
 
 const INIT_REQUEST_ID: &str = "init-1";
+const PLAN_LIMITS_ID: &str = "factory-plan-limits";
 const INTERRUPT_REQUEST_ID: &str = "int-1";
 
 const MAX_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -275,6 +276,16 @@ pub async fn run_turn(
         return Err(RpcDriverError::Io(io_err));
     }
 
+    // Request a snapshot inside the existing managed CLI session. Don't wait
+    // for a reply or include control payloads in the run transcript.
+    if req.managed_oauth {
+        let probe = json!({
+            "type": "control_request", "request_id": PLAN_LIMITS_ID,
+            "request": { "subtype": "get_usage" }
+        });
+        let _ = write_ndjson(&mut stdin, &probe).await;
+    }
+
     let mut streamed_text = String::new();
     let mut assistant_text = String::new();
     let mut saw_stream_deltas = false;
@@ -322,9 +333,8 @@ pub async fn run_turn(
         if line.trim().is_empty() {
             continue;
         }
-        append_transcript_line(&mut transcript, &line, &mut transcript_truncated);
-
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            append_transcript_line(&mut transcript, &line, &mut transcript_truncated);
             append_bounded(
                 &mut raw_log,
                 &format!("[stdout] {}\n", sanitize_event_text(&line, 240)),
@@ -332,6 +342,18 @@ pub async fn run_turn(
             );
             continue;
         };
+        if req.managed_oauth
+            && value["type"] == "control_response"
+            && value["response"]["request_id"] == PLAN_LIMITS_ID
+        {
+            if let Some(plan) =
+                crate::plan_limits::parse_claude_usage(&value, chrono::Utc::now().timestamp())
+            {
+                emit_event(req, RpcTurnEvent::PlanLimits(plan));
+            }
+            continue;
+        }
+        append_transcript_line(&mut transcript, &line, &mut transcript_truncated);
 
         match value.get("type").and_then(Value::as_str) {
             Some("control_request") => {
@@ -1368,6 +1390,48 @@ printf '%s\n' '{"type":"control_response","response":{"subtype":"error","request
             .expect_err("policy error must fail");
         assert!(matches!(policy_err, RpcDriverError::Sandbox(_)));
         assert!(!policy_err.is_fallback_eligible());
+    }
+
+    #[tokio::test]
+    async fn managed_usage_is_reported_separately_from_the_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = test_spec(dir.path());
+        let (launcher, _) = ScriptLauncher::new(
+            r#"
+IFS= read -r _init
+echo '{"type":"system","subtype":"init"}'
+IFS= read -r _user
+IFS= read -r probe
+case "$probe" in *get_usage*) ;; *) exit 1 ;; esac
+echo '{"type":"control_response","response":{"request_id":"factory-plan-limits","subtype":"success","response":{"rate_limits":{"five_hour":{"utilization":32}}}}}'
+echo '{"type":"result","subtype":"success","result":"done","is_error":false}'
+"#,
+        );
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let req = RpcTurnRequest {
+            cli: AgentCli::Claude,
+            prompt: "feature",
+            worktree: dir.path(),
+            spec: &spec,
+            env: &BTreeMap::new(),
+            extra_cli_args: &[],
+            model: None,
+            effort: None,
+            managed_oauth: true,
+            pooled_file_auth: false,
+            timeout: Duration::from_secs(5),
+            max_budget_usd: None,
+            mcp_url: None,
+            mcp_nonce: None,
+            event_sink: Some(Arc::new(move |event| sink.lock().unwrap().push(event))),
+        };
+        let outcome = run_turn(&req, &launcher).await.unwrap();
+        assert_eq!(outcome.status, RunStatus::Pass);
+        assert!(!outcome.transcript.unwrap().contains(PLAN_LIMITS_ID));
+        assert!(events.lock().unwrap().iter().any(|event| matches!(event,
+            RpcTurnEvent::PlanLimits(p) if p.windows[0].used_percent == 32.0
+        )));
     }
 
     #[tokio::test]

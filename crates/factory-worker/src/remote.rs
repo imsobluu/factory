@@ -1014,6 +1014,18 @@ async fn run_worker(
     }
 }
 
+/// A refresh covers every local login of the requested providers. Replacing the
+/// whole set also evicts a former login's fingerprint after a sign-out or switch.
+fn replace_plan_limits(
+    cache: &mut Vec<ProviderPlanLimits>,
+    providers: &[AgentCli],
+    fresh: Vec<ProviderPlanLimits>,
+) {
+    cache.retain(|entry| !providers.contains(&entry.provider));
+    cache.extend(fresh);
+    cache.sort_by(|a, b| (a.provider, &a.pool_account_id).cmp(&(b.provider, &b.pool_account_id)));
+}
+
 async fn run_daemon(
     cfg: &RemoteWorkerConfig,
     store: Arc<SqliteStore>,
@@ -1080,7 +1092,9 @@ async fn run_daemon(
         let mut pending_issues_repos: Vec<String> = Vec::new();
         let mut issues_sync_job: Option<tokio::task::JoinHandle<()>> = None;
         let mut cached_plan_limits: Option<Vec<ProviderPlanLimits>> = None;
-        let mut plan_limits_job: Option<tokio::task::JoinHandle<Vec<ProviderPlanLimits>>> = None;
+        // Dropping the set cancels an in-flight batch, including queued profile probes.
+        let mut plan_limits_job =
+            tokio::task::JoinSet::<(Vec<AgentCli>, Vec<ProviderPlanLimits>)>::new();
         let mut next_plan_limits_probe = tokio::time::Instant::now();
         let mut fetched = None;
         let mut applied = None;
@@ -1101,31 +1115,16 @@ async fn run_daemon(
                 // Use the daemon heartbeat to track worker registration and connectivity.
                 // Per-run renewals can fail independently when the coordinator revokes a lease.
                 let now = tokio::time::Instant::now();
-                if plan_limits_job.as_ref().is_some_and(|j| j.is_finished())
-                    && let Some(job) = plan_limits_job.take()
-                {
-                    if let Ok(probed) = job.await {
-                        match cached_plan_limits.as_mut() {
-                            Some(existing) if !probed.is_empty() => {
-                                for fresh in probed {
-                                    if let Some(slot) =
-                                        existing.iter_mut().find(|e| e.provider == fresh.provider)
-                                    {
-                                        *slot = fresh;
-                                    } else {
-                                        existing.push(fresh);
-                                    }
-                                }
-                                existing.sort_by_key(|e| e.provider);
-                            }
-                            None => cached_plan_limits = Some(probed),
-                            _ => {}
-                        }
+                if let Some(result) = plan_limits_job.try_join_next() {
+                    if let Ok((providers, probed)) = result {
+                        let cache = cached_plan_limits.get_or_insert_with(Vec::new);
+                        replace_plan_limits(cache, &providers, probed);
+                        c.account_state.update_ambient_plans(cache);
                     }
                     next_plan_limits_probe = now + Duration::from_secs(300);
                 }
                 if (plan_limits_telemetry || model_catalog_telemetry)
-                    && plan_limits_job.is_none()
+                    && plan_limits_job.is_empty()
                     && !installed.is_empty()
                 {
                     let to_probe = if cached_plan_limits.is_none() {
@@ -1137,12 +1136,30 @@ async fn run_daemon(
                         // Fallback for older Coordinators without single-clock election.
                         installed.clone()
                     } else {
-                        Vec::new()
+                        // Another worker may keep winning the election for a shared login.
+                        // Re-check this host before its cached identity expires at 10 min.
+                        let epoch = chrono::Utc::now().timestamp();
+                        let mut overdue = Vec::new();
+                        for plan in cached_plan_limits.iter().flatten() {
+                            if epoch.saturating_sub(plan.checked_at) >= 540
+                                && !overdue.contains(&plan.provider)
+                            {
+                                overdue.push(plan.provider);
+                            }
+                        }
+                        overdue
                     };
                     if !to_probe.is_empty() {
-                        plan_limits_job = Some(tokio::spawn(async move {
-                            crate::plan_limits::probe_installed_plan_limits(&to_probe).await
-                        }));
+                        // Catalog refresh preserves local profile paths and updates protected repositories.
+                        let effective = config.clone();
+                        let root = cfg.factory_root.clone();
+                        plan_limits_job.spawn(async move {
+                            let limits = crate::plan_limits::probe_installed_plan_limits(
+                                &to_probe, effective, root,
+                            )
+                            .await;
+                            (to_probe, limits)
+                        });
                     }
                 }
                 if issues_sync_job.as_ref().is_some_and(|j| j.is_finished())
@@ -1184,9 +1201,11 @@ async fn run_daemon(
                 };
                 let accounts =
                     account_telemetry.then(|| c.account_state.snapshot(&config, &installed));
-                let plan_limits = plan_limits_telemetry
-                    .then(|| cached_plan_limits.clone())
-                    .flatten();
+                let plan_limits = plan_limits_telemetry.then(|| {
+                    let mut plans = cached_plan_limits.clone().unwrap_or_default();
+                    plans.extend(c.account_state.managed_plans());
+                    plans
+                });
                 let model_catalogs = model_catalog_telemetry
                     .then(crate::plan_limits::cached_model_catalogs)
                     .filter(|catalogs| !catalogs.is_empty());
@@ -1467,6 +1486,30 @@ mod health_tests {
     use serde_json::Value;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::{net::TcpListener, sync::oneshot};
+
+    #[test]
+    fn refresh_replaces_all_logins_of_only_the_requested_provider() {
+        let plan = |provider: AgentCli, profile: Option<&str>, id: &str| {
+            serde_json::from_value::<ProviderPlanLimits>(json!({
+                "provider": provider, "pool_account_id": profile, "account_id": id,
+                "checked_at": 100, "windows": []
+            }))
+            .unwrap()
+        };
+        let claude = plan(AgentCli::Claude, None, "shared");
+        let mut cache = vec![claude.clone(), plan(AgentCli::Codex, None, "previous")];
+        let one = plan(AgentCli::Codex, Some("one"), "new");
+        let two = plan(AgentCli::Codex, Some("two"), "other");
+        replace_plan_limits(
+            &mut cache,
+            &[AgentCli::Codex],
+            vec![two.clone(), one.clone()],
+        );
+        assert_eq!(cache.len(), 3);
+        assert!(cache.contains(&one) && cache.contains(&two) && cache.contains(&claude));
+        replace_plan_limits(&mut cache, &[AgentCli::Codex], vec![]);
+        assert_eq!(cache, vec![claude]);
+    }
 
     #[tokio::test]
     async fn daemon_reports_accounts_after_coordinator_advertises_telemetry() {

@@ -857,6 +857,7 @@ async fn reassigned_worker_inherits_acknowledged_turn_spend() {
         db.enqueue(&run).unwrap();
         let lease = db.acquire_lease(run.run_id, "first", 30).unwrap().unwrap();
         let turn = Turn {
+            account_id: None,
             turn_id: Uuid::new_v4(),
             role: TurnRole::Reviewer(factory_core::ReviewRole::Change),
             cli: AgentCli::Claude,

@@ -43,6 +43,7 @@ struct RpcEventThrottle {
 fn build_rpc_event_sink(
     auth: Option<&TurnAuth<'_>>,
     proxy: Option<&ProxyServer>,
+    accounts: &Arc<AccountState>,
 ) -> (RpcEventSink, tokio::sync::mpsc::Receiver<String>) {
     let mut redactions = Vec::new();
     if let Some(auth) = auth {
@@ -61,7 +62,37 @@ fn build_rpc_event_sink(
             redactions.push(nonce);
         }
     }
-    build_rpc_event_sink_with_limits(redactions, RPC_EVENT_THROTTLE, RPC_EVENT_MAX_PER_TURN)
+    let (log, rx) = build_rpc_event_sink_with_limits(
+        redactions.clone(),
+        RPC_EVENT_THROTTLE,
+        RPC_EVENT_MAX_PER_TURN,
+    );
+    let Some(instance_id) = auth
+        .filter(|a| a.managed_oauth)
+        .and_then(|a| a.id.strip_prefix("coord:"))
+        .map(str::to_owned)
+    else {
+        return (log, rx);
+    };
+    let accounts = accounts.clone();
+    let sink = Arc::new(move |event| {
+        if let RpcTurnEvent::PlanLimits(plan) = event {
+            // The driver only parses structured quota fields. Drop any sample
+            // containing credential material before it can reach a heartbeat.
+            if !redactions.iter().any(|secret| {
+                plan.plan_type.as_ref().is_some_and(|s| s.contains(secret))
+                    || plan
+                        .windows
+                        .iter()
+                        .any(|w| w.label.contains(secret) || w.id.contains(secret))
+            }) {
+                accounts.record_managed_plan(&instance_id, plan);
+            }
+        } else {
+            log(event);
+        }
+    });
+    (sink, rx)
 }
 
 fn build_rpc_event_sink_with_limits(
@@ -863,6 +894,16 @@ impl Task<'_> {
     ) -> Result<()> {
         let transcript_sha = save_turn_transcript(self.dir, turn.turn_id, transcript);
         self.store.record_turn(self.lease, turn, findings)?;
+        if turn.cli == AgentCli::Codex
+            && let Some(id) = turn
+                .account_id
+                .as_deref()
+                .and_then(|id| id.strip_prefix("coord:"))
+            && let Some(("jsonl", raw)) = transcript
+            && let Some(plan) = crate::plan_limits::codex_rollout_limits(raw, now_epoch_sec())
+        {
+            self.opts.account_state.record_managed_plan(id, plan);
+        }
         if let (Some(sha), Some((_, raw))) = (transcript_sha, transcript) {
             let telemetry = scan_turn_transcript(turn.cli, raw);
             let model = telemetry
@@ -1071,11 +1112,12 @@ impl Task<'_> {
                     return Err(WorkerError::Stopped(RunStatus::Error));
                 }
             }
-            let _default_account = auth.is_none().then(|| {
-                self.opts
-                    .account_state
-                    .activate_default(cli, self.proxy.is_some())
-            });
+            let (account_id, _default_account) = self.opts.account_state.begin_turn(
+                &self.opts.config,
+                cli,
+                self.proxy.is_some(),
+                auth.as_ref(),
+            );
             let id = Uuid::new_v4();
             let transport = resolve_transport_mode(self.opts.config.factory.provider_transport);
             let log_path = self.dir.join(format!("turn-{id}.log"));
@@ -1102,7 +1144,11 @@ impl Task<'_> {
                 )
                 .await?
             } else {
-                let (sink, mut rx) = build_rpc_event_sink(auth.as_ref(), self.proxy.as_deref());
+                let (sink, mut rx) = build_rpc_event_sink(
+                    auth.as_ref(),
+                    self.proxy.as_deref(),
+                    &self.opts.account_state,
+                );
                 let default_launcher = SandboxProcessLauncher;
                 let launcher: &dyn RpcProcessLauncher =
                     self.rpc_launcher.as_deref().unwrap_or(&default_launcher);
@@ -1131,6 +1177,7 @@ impl Task<'_> {
                         turn_id: id,
                         role: TurnRole::Builder,
                         cli,
+                        account_id: Some(account_id),
                         model: result.model,
                         effort: result.effort,
                         verdict: None,
@@ -2093,6 +2140,7 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                             turn_id: Uuid::new_v4(),
                             role: TurnRole::Reviewer(role),
                             cli,
+                            account_id: Some(auth.id.clone()),
                             model,
                             effort: telemetry.effort,
                             verdict: result.review.as_ref().map(|r| r.verdict),
@@ -2140,7 +2188,7 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                 let upstream = proxy_parent
                     .as_ref()
                     .filter(|_| cli != AgentCli::Antigravity);
-                let _account = account_state.activate_default(cli, upstream.is_some());
+                let (account_id, _account) = account_state.activate_default(cli, upstream.is_some());
                 // Per-role meters forward to the run-wide proxy so concurrent requests share its cap.
                 let meter = if let Some(parent) = upstream {
                     let mut cfg =
@@ -2196,6 +2244,7 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                     turn_id: Uuid::new_v4(),
                     role: TurnRole::Reviewer(role),
                     cli,
+                    account_id: Some(account_id),
                     model,
                     effort: telemetry.effort,
                     verdict: result.review.as_ref().map(|r| r.verdict),
@@ -2408,9 +2457,9 @@ impl PooledReview<'_> {
                     ))?;
                     auth = Some(turn_auth);
                 }
-                let _default_account = auth
-                    .is_none()
-                    .then(|| self.state.activate_default(cli, false));
+                let (account_id, _default_account) =
+                    self.state
+                        .begin_turn(self.config, cli, self.proxy.is_some(), auth.as_ref());
                 let session = auth.as_ref().and_then(|auth| auth.session.as_ref());
                 let (mut result, mut telemetry, quota) = run_sandboxed_review_role_with_options(
                     opts,
@@ -2453,6 +2502,7 @@ impl PooledReview<'_> {
                         turn_id: Uuid::new_v4(),
                         role: TurnRole::Reviewer(role),
                         cli,
+                        account_id: Some(account_id),
                         model,
                         effort: telemetry.effort,
                         verdict: result.review.as_ref().map(|review| review.verdict),
@@ -2675,7 +2725,14 @@ pub(crate) async fn exercise_account_failover(
     );
     let diff = collect_diff_context(&worktree, Some("HEAD"), "main", "origin")?;
     assert!(reviewers(&task, &diff).await?.ok);
-    assert_eq!(store.turns(run.run_id)?.len(), 4);
+    let turns = store.turns(run.run_id)?;
+    assert_eq!(
+        turns
+            .iter()
+            .map(|turn| turn.account_id.as_deref())
+            .collect::<Vec<_>>(),
+        ["pool:pro", "pool:host", "pool:first", "pool:second"].map(Some)
+    );
     Ok(store
         .events(run.run_id)?
         .into_iter()
@@ -3122,6 +3179,8 @@ async fn coordinator_proxy_builder_and_reviewer_rotate_on_quota_and_fallback_whe
     }
     let turns = store.turns(run.run_id).unwrap();
     assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].account_id.as_deref(), Some("coord:coord-codex-1"));
+    assert_eq!(turns[1].account_id.as_deref(), Some("coord:coord-codex-2"));
     assert_eq!(turns[1].model, "gpt-coord-2");
     assert_eq!(turns[1].usage.input_tokens, 10);
     assert_eq!(turns[1].usage.output_tokens, 5);
@@ -3175,6 +3234,10 @@ async fn coordinator_proxy_builder_and_reviewer_rotate_on_quota_and_fallback_whe
         *relay_log.anthropic_keys.lock().unwrap(),
         vec![Some("fpl_claude_1".into()), Some("fpl_claude_2".into())]
     );
+    let turns = store.turns(run.run_id).unwrap();
+    assert_eq!(turns[2].account_id.as_deref(), Some("default"));
+    assert_eq!(turns[3].account_id.as_deref(), Some("coord:coord-claude-1"));
+    assert_eq!(turns[4].account_id.as_deref(), Some("coord:coord-claude-2"));
     {
         let hits = mock_creds.quota_hits.lock().unwrap();
         assert_eq!(hits.len(), 2);
@@ -3447,6 +3510,14 @@ async fn managed_oauth_builder_rotates_on_quota_hit_without_local_proxy() {
                 .unwrap(),
             expected_msg
         );
+        let turns = store.turns(run.run_id).unwrap();
+        assert_eq!(turns.len(), 2);
+        for (index, turn) in turns.iter().enumerate() {
+            assert_eq!(
+                turn.account_id,
+                Some(format!("coord:managed-{}-{}", cli.binary(), index + 1))
+            );
+        }
     }
 
     assert_eq!(
@@ -3778,6 +3849,12 @@ echo '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr_q",
         other => panic!("expected WorkerError::QuotaDeferred, got {other:?}"),
     }
     {
+        let plans = opts.account_state.managed_plans();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].instance_id.as_deref(), Some("coord-q-1"));
+        assert_eq!(plans[0].windows[0].resets_at, Some(reset_later));
+        assert_eq!(plans[1].instance_id.as_deref(), Some("coord-q-2"));
+        assert_eq!(plans[1].windows[0].resets_at, Some(reset_sooner));
         let hits = creds.quota_hits.lock().unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].instance_id, "coord-q-1");
@@ -4021,6 +4098,7 @@ fn commit_trailers_credit_only_recorded_builders_and_current_passing_reviewers()
         turn_id: Uuid::new_v4(),
         role,
         cli,
+        account_id: None,
         model: model.into(),
         effort: None,
         verdict,
@@ -4075,6 +4153,7 @@ fn commit_trailers_fall_back_to_the_builder_cli_for_unknown_models() {
         turn_id: Uuid::new_v4(),
         role: TurnRole::Builder,
         cli,
+        account_id: None,
         model: "unknown".into(),
         effort: None,
         verdict: None,

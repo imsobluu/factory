@@ -3,7 +3,7 @@ use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use factory_core::{RateLimit, RateLimitSnapshot};
 
-pub(crate) fn snapshot(provider: Provider, headers: &HeaderMap) -> Option<RateLimitSnapshot> {
+pub fn snapshot(provider: Provider, headers: &HeaderMap) -> Option<RateLimitSnapshot> {
     let observed_at = Utc::now().timestamp();
     let read = |dimension| {
         let header = |name| headers.get(name).and_then(|v| v.to_str().ok());

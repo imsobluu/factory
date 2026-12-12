@@ -62,6 +62,8 @@ pub struct UsageGroup {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     #[serde(flatten)]
     pub totals: UsageTotals,
 }
@@ -69,9 +71,17 @@ pub struct UsageGroup {
 #[derive(Debug, Default, Serialize)]
 pub struct UsageBreakdown {
     pub provider: Vec<UsageGroup>,
+    pub account: Vec<UsageGroup>,
     pub model: Vec<UsageGroup>,
     pub repo: Vec<UsageGroup>,
     pub worker: Vec<UsageGroup>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UsageAccount {
+    pub account_id: String,
+    pub provider: String,
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -83,6 +93,8 @@ pub struct UsageReport {
     pub totals: UsageTotals,
     pub buckets: Vec<UsageBucket>,
     pub breakdowns: UsageBreakdown,
+    /// All choices in the window and provider selection, even with one account selected.
+    pub accounts: Vec<UsageAccount>,
 }
 
 impl SqliteStore {
@@ -94,6 +106,18 @@ impl SqliteStore {
         &self,
         window: UsageWindow,
         provider: Option<AgentCli>,
+    ) -> Result<UsageReport> {
+        let providers = provider
+            .as_ref()
+            .map_or(AgentCli::ALL.as_slice(), std::slice::from_ref);
+        self.get_account_usage(window, providers, None)
+    }
+
+    pub fn get_account_usage(
+        &self,
+        window: UsageWindow,
+        providers: &[AgentCli],
+        account: Option<&str>,
     ) -> Result<UsageReport> {
         let db = self.connection()?;
         let end_at: i64 = db.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
@@ -110,11 +134,35 @@ impl SqliteStore {
         } else {
             86_400
         };
-        // Usage is aggregated exclusively from the cached `transcript_usage` index populated by
-        // scanning Coordinator-stored Factory run transcripts.
+        // The transcript index owns the numbers. Join the immutable turn identity so
+        // rescans can never reassign spend to a worker's current login. Worker pool
+        // names are local, but managed instances and login hashes span workers.
+        // Dimension 7 always enumerates the full account menu for this window.
         let groups = list(
             &db,
-            "WITH dimensions(kind) AS (VALUES (0), (1), (2), (3), (4), (5), (6)),
+            "WITH dimensions(kind) AS (VALUES (0), (1), (2), (3), (4), (5), (6), (7)),
+             indexed_turns AS (
+                SELECT u.*, a.account_id, coalesce(a.worker_id, u.worker_id) AS recorded_worker
+                FROM transcript_usage u
+                LEFT JOIN turns a ON a.turn_id=u.turn_id AND a.run_id=u.run_id AND a.cli=u.cli
+                WHERE u.created_at BETWEEN ?1 AND ?2 AND u.cli IN (SELECT value FROM json_each(?4))
+             ),
+             attributed AS (
+                SELECT t.*, t.cli || ':' || CASE
+                    WHEN t.account_id = 'default' OR t.account_id GLOB 'pool:*'
+                        THEN t.account_id || ':' || t.recorded_worker
+                    ELSE coalesce(t.account_id, 'unattributed')
+                END AS account_key,
+                CASE
+                    WHEN t.account_id GLOB 'coord:*' THEN coalesce(p.label, substr(t.account_id, 7))
+                    WHEN t.account_id GLOB 'pool:*' THEN substr(t.account_id, 6) || ' · ' || t.recorded_worker
+                    WHEN t.account_id = 'default' THEN 'Default · ' || t.recorded_worker
+                    WHEN t.account_id GLOB 'ambient:*' THEN substr(t.account_id, 9)
+                END AS account_label
+                FROM indexed_turns t
+                LEFT JOIN provider_instances p ON t.account_id GLOB 'coord:*'
+                    AND p.provider=t.cli AND p.id=substr(t.account_id, 7)
+             ),
              grouped AS (
                 SELECT kind,
                     CASE kind
@@ -122,25 +170,27 @@ impl SqliteStore {
                         WHEN 2 THEN t.cli
                         WHEN 3 THEN CASE WHEN lower(trim(t.model)) IN ('', 'unknown') THEN NULL ELSE trim(t.model) END
                         WHEN 4 THEN t.repo
-                        WHEN 5 THEN nullif(trim(t.worker_id), '')
+                        WHEN 5 THEN nullif(trim(t.recorded_worker), '')
                         WHEN 6 THEN t.created_at / ?3 * ?3
+                        WHEN 7 THEN t.account_key
                     END AS key,
-                    CASE WHEN kind IN (3, 6) THEN t.cli END AS provider,
+                    CASE WHEN kind IN (3, 6, 7) THEN t.cli END AS provider,
                     t.*
-                FROM transcript_usage t CROSS JOIN dimensions
-                WHERE t.created_at BETWEEN ?1 AND ?2 AND (?4 IS NULL OR t.cli = ?4)
+                FROM attributed t CROSS JOIN dimensions
+                WHERE kind=7 OR ?5 IS NULL OR t.account_key=?5
              )
              SELECT kind, key, provider, sum(cost_usd), sum(cache_savings_usd),
                 sum(fast_usd), sum(ultrafast_usd), sum(input_tokens),
                 sum(cached_input_tokens), sum(cache_write_tokens), sum(output_tokens),
-                count(DISTINCT run_id), count(*)
+                count(DISTINCT run_id), count(*), max(CASE WHEN kind=7 THEN account_label END)
              FROM grouped GROUP BY kind, key, provider
              ORDER BY kind, key, provider",
             params![
                 start_at.unwrap_or(i64::MIN),
                 end_at,
                 bucket_seconds,
-                provider.map(name).transpose()?
+                serde_json::to_string(providers)?,
+                account,
             ],
             |row| {
                 let input_tokens: u64 = row.get(7)?;
@@ -171,12 +221,13 @@ impl SqliteStore {
                         0
                     },
                     UsageGroup {
-                        name: if matches!(kind, 1 | 6) {
-                            None
-                        } else {
-                            row.get(1)?
+                        name: match kind {
+                            1 | 6 => None,
+                            7 => row.get(13)?,
+                            _ => row.get(1)?,
                         },
                         provider: row.get(2)?,
+                        account_id: if kind == 7 { row.get(1)? } else { None },
                         totals,
                     },
                 ))
@@ -190,6 +241,7 @@ impl SqliteStore {
             totals: UsageTotals::default(),
             buckets: Vec::new(),
             breakdowns: UsageBreakdown::default(),
+            accounts: Vec::new(),
         };
         let mut provider_costs = BTreeMap::<i64, BTreeMap<String, f64>>::new();
         let mut provider_tokens = BTreeMap::<i64, BTreeMap<String, u64>>::new();
@@ -220,6 +272,18 @@ impl SqliteStore {
                             .entry(start_at)
                             .or_default()
                             .insert(provider, total_tokens);
+                    }
+                }
+                7 => {
+                    if let (Some(id), Some(provider)) = (&group.account_id, &group.provider) {
+                        report.accounts.push(UsageAccount {
+                            account_id: id.clone(),
+                            provider: provider.clone(),
+                            name: group.name.clone(),
+                        });
+                        if account.is_none_or(|selected| selected == id) {
+                            report.breakdowns.account.push(group);
+                        }
                     }
                 }
                 _ => return Err(crate::StoreError::Invalid("unknown usage breakdown")),

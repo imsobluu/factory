@@ -232,10 +232,16 @@ test('usage and limits requests carry filtering, authentication and cancellation
   const client = createFactoryClient({ baseUrl: 'http://127.0.0.1:8787/', token: 'fixture-token' });
   assert.deepEqual(await client.usage('24h', controller.signal, 'claude'), fixture);
   await client.usage('7d', controller.signal);
+  await client.usage('30d', controller.signal, 'codex', 'codex:coord:team-1');
+  await client.usage('7d', controller.signal, ['codex', 'claude'], 'codex:pool:main:worker-1');
+  await client.usage('24h', controller.signal, []);
   await client.limits(controller.signal);
   const requests = fetch.mock.calls.map((call) => call.arguments);
   assert.deepEqual(requests.map(([url]) => new URL(url).pathname + new URL(url).search), [
-    '/api/v1/usage?window=24h&provider=claude', '/api/v1/usage?window=7d', '/api/v1/limits',
+    '/api/v1/usage?window=24h&provider=claude', '/api/v1/usage?window=7d',
+    '/api/v1/usage?window=30d&provider=codex&account=codex%3Acoord%3Ateam-1',
+    '/api/v1/usage?window=7d&providers=codex%2Cclaude&account=codex%3Apool%3Amain%3Aworker-1',
+    '/api/v1/usage?window=24h&providers=none', '/api/v1/limits',
   ]);
   for (const [, init] of requests) {
     assert.equal(init.headers.get('authorization'), 'Bearer fixture-token');
@@ -335,13 +341,15 @@ test('usage tabs switch between cost, tokens and limits with active shortcuts', 
     buttons[index].props.onClick();
     assert.equal(tab, name);
     const controls = renderToStaticMarkup(createElement(FactoryProvider, null, createElement(UsageView, { tab, onTab })));
-    assert.match(controls, /Usage.*All environments.*All providers/);
+    assert.match(controls, /Usage.*All providers/);
     assert.match(controls, new RegExp(`aria-keyshortcuts="${shortcut}" aria-pressed="true"`));
     assert.doesNotMatch(controls, /disabled/);
     if (tab === 'limits') {
+      assert.match(controls, /Filter by environment.*All environments/);
       assert.match(controls, /Loading limits/);
       assert.doesNotMatch(controls, /aria-label="Time window"/);
     } else {
+      assert.match(controls, /Filter by account.*All accounts/);
       assert.match(controls, /aria-pressed="true">7d/);
       assert.match(controls, /24h.*30d.*90d/);
       assert.match(controls, /aria-label="Filter by provider" aria-haspopup="menu"[^>]*>.*All providers/);
@@ -442,6 +450,39 @@ test('usage renders ranked breakdowns and provider-filtered charts, including em
   assert.match(tokens, /<th[^>]*>Model<\/th>/);
   assert.match(tokens, /aria-label="[^"]+ GMT, [^"]+ tokens"/);
   assert.match(render(emptyReport, 'tokens', 'antigravity'), /No turns were recorded for this selection/);
+
+  const account = [
+    { ...report.breakdowns.provider[0], provider: 'codex', name: 'Team', account_id: 'codex:coord:primary' },
+    { ...report.breakdowns.provider[1], provider: 'codex', name: 'Team', account_id: 'codex:coord:backup' },
+    { ...emptyReport.totals, provider: 'codex', name: null, account_id: 'codex:unattributed' },
+  ];
+  const multi = {
+    ...report,
+    accounts: account,
+    breakdowns: { ...report.breakdowns, provider: [{ ...report.totals, name: 'codex' }], account },
+  };
+  for (const metric of ['cost', 'tokens']) {
+    const html = render(multi, metric, 'codex');
+    assert.match(html, /<th[^>]*>Account<\/th>/);
+    assert.match(html, /Team · codex:coord:primary.*\$0\.75.*Team · codex:coord:backup.*\$0\.52.*Unattributed/);
+  }
+});
+
+test('usage account filter keeps an empty-window selection and switches by ID even when labels match', async () => {
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { UsageAccountFilter } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
+  const first = { name: 'Team', provider: 'codex', account_id: 'codex:coord:primary' };
+  const second = { ...first, account_id: 'codex:coord:secondary' };
+  let selection = first;
+  const picker = UsageAccountFilter({ accounts: [second], selected: first, onChange: (a) => { selection = a; } });
+  const markup = renderToStaticMarkup(picker);
+  assert.match(markup, /value="codex:coord:primary" selected="".*Team · codex:coord:primary/);
+  assert.match(markup, /value="codex:coord:secondary".*Team · codex:coord:secondary/);
+  const select = picker.props.children.find((child) => child.type === 'select');
+  select.props.onChange({ target: { value: second.account_id } });
+  assert.equal(selection, second);
+  select.props.onChange({ target: { value: '' } });
+  assert.equal(selection, undefined);
 });
 
 test('limits dashboard renders live-account and budget states and handles an empty fleet', async () => {
@@ -525,7 +566,90 @@ test('limits dashboard renders live-account and budget states and handles an emp
   assert.doesNotMatch(limits, /Codex accounts/);
   assert.doesNotMatch(limits, /Active run budgets/);
   const empty = render({ report: { ...report, workers: [], active_runs: [] } });
-  assert.match(empty, /No connected plans reported by online workers/);
+  assert.match(empty, /No accounts match the selected providers and environments/);
+});
+
+test('limits join pool plans to the right account and keep managed accounts visible without workers', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { LimitsDashboard } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
+  const { coordinatorScope } = await vite.ssrLoadModule('/src/lib/usageAccounts.ts');
+  const now = 1_796_700_000;
+  const plan = (pool_account_id, used_percent) => ({
+    provider: 'codex', pool_account_id, checked_at: now,
+    windows: [{ id: 'week', label: 'Weekly', kind: 'weekly', used_percent, resets_at: now + 600 }],
+  });
+  const local = { provider: 'codex', kind: 'oauth', status: 'standby' };
+  const rates = {
+    observed_at: now - 5,
+    requests: { remaining: 22, limit: 50, reset_at: now + 60 },
+    tokens: { remaining: 123, limit: null, reset_at: now - 1 },
+  };
+  const managed = { provider: 'codex', auth_kind: 'oauth', status: 'connected' };
+  const report = {
+    sampled_at: now,
+    provider_instances: [
+      { ...managed, id: 'm1', label: 'Personal', display_identity: 'operator@example.com', plan_limits: plan(null, 33) },
+      { ...managed, id: 'm2', label: 'Shared', auth_kind: 'api_key', rate_limits: rates, status: 'disabled' },
+    ],
+    workers: [{
+      worker_id: 'w1', label: 'Worker A',
+      accounts: [
+        { ...local, account_id: 'work', status: 'cooldown', cooldown_remaining_sec: 90 },
+        { ...local, account_id: 'backup', status: 'active' },
+        { ...local, account_id: 'service', kind: 'api_key', rate_limits: rates },
+        { ...local, account_id: 'offline' },
+      ],
+      plan_limits: [
+        plan('backup', 75), plan('work', 20),
+        { ...plan('offline', 0), windows: [], error: 'Probe failed' },
+      ],
+    }],
+  };
+  const render = (props) => renderToStaticMarkup(createElement(LimitsDashboard, { report, ...props }));
+  const all = render();
+  assert.equal(all.match(/<article /g)?.length, 6);
+  assert.match(all, /Personal.*operator@example.com.*67% left/);
+  assert.match(all, /Shared.*disabled.*22<\/span> of 50 requests left/);
+  assert.match(all, /work<\/h3>.*Cooldown · 1m 30s.*80% left/);
+  assert.match(all, /backup<\/h3>.*active.*25% left/);
+  assert.match(all, /offline<\/h3>.*Probe failed/);
+  assert.equal(all.match(/of 50 requests left/g)?.length, 2);
+  assert.doesNotMatch(all, /123<\/span> tokens left/);
+  const expired = render({ report: { ...report, sampled_at: now + 601, provider_instances: [
+    report.provider_instances[0],
+    { ...report.provider_instances[1], rate_limits: { ...rates, requests: { remaining: 22, reset_at: null } } },
+  ] } });
+  assert.doesNotMatch(expired, /% left|requests left/);
+  assert.match(expired, /No active quota window reported/);
+  const coordinator = render({ selectedWorkers: new Set([coordinatorScope]) });
+  assert.match(coordinator, /Personal.*Shared/);
+  assert.doesNotMatch(coordinator, /Worker A|backup/);
+  assert.doesNotMatch(render({ selectedWorkers: new Set(['w1']) }), /Personal|Shared/);
+  assert.doesNotMatch(render({ hiddenProviders: new Set(['codex']) }), /<article /);
+  assert.match(render({ report: { ...report, workers: [] } }), /Personal.*Shared/);
+});
+
+test('limits never merge unrelated anonymous plans or attribute a CLI quota to a default API key', async () => {
+  const { accountLimits } = await vite.ssrLoadModule('/src/lib/usageAccounts.ts');
+  const worker = (id) => ({
+    worker_id: id, label: id,
+    accounts: [{ provider: 'claude', account_id: 'default', kind: 'api_key', status: 'active' }],
+    plan_limits: [{ provider: 'claude', plan_type: 'pro', checked_at: 100, windows: [
+      { id: 'weekly', kind: 'weekly', resets_at: 200, used_percent: 5 },
+    ] }],
+  });
+  const workers = [worker('w1'), worker('w2')];
+  for (const w of workers) w.label = 'Same label';
+  let entries = accountLimits({ workers }, 'claude');
+  assert.equal(entries.length, 4);
+  assert.equal(new Set(entries.map((g) => g.sources[0].worker)).size, 2);
+  assert.equal(entries.filter((g) => g.plan && !g.sources[0].kind).length, 2);
+  for (const w of workers) w.plan_limits[0].account_id = 'same-login';
+  workers[1].plan_limits[0].checked_at = 110;
+  entries = accountLimits({ workers }, 'claude');
+  assert.equal(entries.length, 3);
+  assert.equal(entries.find((g) => g.plan).plan.checked_at, 110);
 });
 
 test('worker rollout compares full build IDs and handles missing versions', async () => {

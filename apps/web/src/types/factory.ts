@@ -194,6 +194,7 @@ export type UsageWindow = '24h' | '7d' | '30d' | '90d';
 export type UsageMetric = 'cost' | 'tokens';
 export type UsageTab = UsageMetric | 'limits';
 export type UsageProvider = AgentCli | '';
+export type UsageProviderFilter = UsageProvider | readonly AgentCli[];
 
 export interface UsageTotals {
   total_usd: number;
@@ -214,7 +215,12 @@ export type UsageBucket = UsageTotals & {
   cost_by_provider?: Partial<Record<AgentCli, number>>;
   tokens_by_provider?: Partial<Record<AgentCli, number>>;
 };
-export type UsageGroup = UsageTotals & { name: string | null; provider?: AgentCli };
+export type UsageGroup = UsageTotals & { name: string | null; provider?: AgentCli; account_id?: string };
+export interface UsageAccount {
+  account_id: string;
+  name: string | null;
+  provider: AgentCli;
+}
 
 export interface UsageReport {
   window: UsageWindow | 'all';
@@ -223,7 +229,8 @@ export interface UsageReport {
   bucket_seconds: number;
   totals: UsageTotals;
   buckets: UsageBucket[];
-  breakdowns: Record<'provider' | 'model' | 'repo' | 'worker', UsageGroup[]>;
+  accounts?: UsageAccount[];
+  breakdowns: Record<'provider' | 'model' | 'repo' | 'worker', UsageGroup[]> & { account?: (UsageAccount & UsageTotals)[] };
 }
 
 export interface RateLimit {
@@ -258,6 +265,8 @@ export interface PlanUsageWindow {
 export interface ProviderPlanLimits {
   provider: AgentCli;
   account_id?: string | null;
+  pool_account_id?: string | null;
+  instance_id?: string | null;
   plan_type: string | null;
   checked_at: number;
   windows: PlanUsageWindow[];
@@ -266,6 +275,10 @@ export interface ProviderPlanLimits {
 
 export interface LimitsReport {
   sampled_at: number;
+  provider_instances?: (ProviderInstanceSummary & {
+    plan_limits?: ProviderPlanLimits | null;
+    rate_limits?: AccountTelemetry['rate_limits'];
+  })[];
   providers: Record<AgentCli, Record<AccountTelemetry['status'], number>>;
   workers: {
     worker_id: string;
@@ -394,6 +407,7 @@ export interface StreamEvent {
 
 export interface Turn extends Usage {
   turn_id: string;
+  account_id?: string | null;
   role: string;
   cli: AgentCli;
   model: string;

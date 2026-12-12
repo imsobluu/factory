@@ -12,6 +12,7 @@ pub use mcp::{
     REPO_INFO_TOOL, RepoInfoTool, ScopeError, ToolScope,
 };
 pub use metering::{ModelPrice, PricingTable, Provider, TurnUsage, extract_model, extract_usage};
+pub use rate_limits::snapshot as rate_limit_snapshot;
 pub use relay::{
     DEFAULT_ANTHROPIC_VERSION, DEFAULT_GEMINI_UPSTREAM, RelayTarget, allowed_agent_endpoint,
     build_relay_client, relay_provider_request, validate_provider_api_key, validate_upstream_url,

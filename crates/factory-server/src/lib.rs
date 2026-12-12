@@ -100,7 +100,7 @@ struct PlanLimitsSlot {
 /// subscription limits every 5 minutes (or immediately when an operator clicks Refresh).
 #[derive(Debug, Default)]
 pub(crate) struct PlanLimitsClock {
-    slots: BTreeMap<(AgentCli, Option<String>), PlanLimitsSlot>,
+    slots: BTreeMap<(AgentCli, String), PlanLimitsSlot>,
 }
 
 impl PlanLimitsClock {
@@ -114,8 +114,17 @@ impl PlanLimitsClock {
             return Vec::new();
         };
         let mut to_probe = Vec::new();
-        for entry in entries {
-            let key = (entry.provider, entry.account_id.clone());
+        // Managed sessions report observed data only. Never request their credentials
+        // from an idle worker. Unknown logins must refresh independently.
+        for entry in entries.iter().filter(|entry| entry.instance_id.is_none()) {
+            let identity = entry.account_id.clone().unwrap_or_else(|| {
+                format!(
+                    "{}:{}",
+                    worker_id,
+                    entry.pool_account_id.as_deref().unwrap_or_default()
+                )
+            });
+            let key = (entry.provider, identity);
             let slot = self.slots.entry(key).or_insert_with(|| PlanLimitsSlot {
                 last_checked_at: entry.checked_at,
                 next_due: now + PLAN_LIMITS_POLL_INTERVAL,
@@ -170,6 +179,7 @@ pub struct AppState {
     update_trigger_last: Arc<Mutex<Option<Instant>>>,
     claim_gate: Arc<RwLock<()>>,
     plan_limits_clock: Arc<Mutex<PlanLimitsClock>>,
+    relay_rates: Arc<Mutex<BTreeMap<String, factory_core::RateLimitSnapshot>>>,
     issues_store: Arc<Mutex<issues::IssuesStore>>,
     pub secrets: Arc<ServerSecretStore>,
     relay_client: Result<reqwest::Client, Arc<str>>,
@@ -226,6 +236,7 @@ impl AppState {
             update_trigger_last: Arc::default(),
             claim_gate: Arc::default(),
             plan_limits_clock: Arc::default(),
+            relay_rates: Arc::default(),
             issues_store: Arc::default(),
             secrets: Arc::new(ServerSecretStore::new(secrets_dir)),
             relay_client,

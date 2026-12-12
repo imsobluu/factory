@@ -198,6 +198,7 @@ async fn limits_reports_online_accounts_active_budgets_and_recent_recorded_spend
     let run_id = run["run_id"].as_str().unwrap();
     for (cli, usd) in [(AgentCli::Codex, 1.25), (AgentCli::Claude, 0.5)] {
         let turn = Turn {
+            account_id: None,
             turn_id: Uuid::new_v4(),
             role: TurnRole::Builder,
             cli,
@@ -745,6 +746,7 @@ async fn fleet_worker_lifecycle_end_to_end() {
     assert_eq!(live["repro"]["required"], true);
 
     let builder = Turn {
+        account_id: None,
         turn_id: Uuid::new_v4(),
         role: TurnRole::Builder,
         cli: AgentCli::Codex,
@@ -766,6 +768,7 @@ async fn fleet_worker_lifecycle_end_to_end() {
         detail: "use ?".into(),
     };
     let reviewer = Turn {
+        account_id: None,
         turn_id: Uuid::new_v4(),
         role: TurnRole::Reviewer(ReviewRole::Security),
         cli: AgentCli::Claude,
@@ -970,6 +973,23 @@ async fn fleet_worker_lifecycle_end_to_end() {
         assert_eq!(rows["model"][1]["provider"], "codex");
         assert_eq!(rows["repo"][0]["name"], "factory");
         assert_eq!(rows["worker"][0]["name"], "macbook-pro");
+    }
+    let (_, combined) = fx.get("/api/v1/usage?providers=claude,codex").await;
+    assert_eq!(combined["totals"]["run_count"], 1);
+    assert_eq!(combined["totals"]["turn_count"], 2);
+    assert_eq!(combined["accounts"].as_array().unwrap().len(), 2);
+    let (_, none) = fx.get("/api/v1/usage?providers=none").await;
+    assert_eq!(none["totals"]["turn_count"], 0);
+    assert_eq!(none["accounts"], json!([]));
+    for invalid in [
+        "providers=bogus",
+        "provider=claude&providers=codex",
+        "account=bad/path",
+    ] {
+        assert_eq!(
+            fx.get(&format!("/api/v1/usage?{invalid}")).await.0,
+            Status::BAD_REQUEST
+        );
     }
     let (_, filtered) = fx.get("/api/v1/usage?window=7d&provider=claude").await;
     assert_eq!(filtered["totals"]["turn_count"], 1);
@@ -1290,6 +1310,7 @@ async fn transcript_upload_reconciles_unknown_model_and_rescan_scans_only_stored
                     "role": "builder",
                     "cli": "codex",
                     "model": "unknown",
+                    "account_id": "pool:dev",
                     "effort": null,
                     "verdict": null,
                     "usage": { "cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0 }
@@ -1354,6 +1375,10 @@ async fn transcript_upload_reconciles_unknown_model_and_rescan_scans_only_stored
     let (st, usage) = fx.get("/api/v1/usage?window=24h").await;
     assert_eq!(st, Status::OK);
     assert_eq!(usage["breakdowns"]["model"][0]["name"], "gpt-6.2-sol");
+    assert_eq!(
+        usage["breakdowns"]["account"][0]["account_id"],
+        "codex:pool:dev:w-tr"
+    );
     assert_eq!(usage["totals"]["input_tokens"], 1000);
     assert_eq!(usage["totals"]["cached_input_tokens"], 600);
     assert_eq!(usage["totals"]["output_tokens"], 250);
@@ -1365,6 +1390,15 @@ async fn transcript_upload_reconciles_unknown_model_and_rescan_scans_only_stored
     assert_eq!(rescan["scanned"], 1);
     assert_eq!(rescan["cached"], 1);
     assert_eq!(rescan["updated"], 0);
+    let (st, _) = fx.post("/api/v1/usage/rescan?force=true", json!({})).await;
+    assert_eq!(st, Status::OK);
+    let (_, selected) = fx
+        .get("/api/v1/usage?account=codex%3Apool%3Adev%3Aw-tr")
+        .await;
+    assert_eq!(selected["totals"], usage["totals"]);
+    let (_, other) = fx.get("/api/v1/usage?account=codex:pool:other:w-tr").await;
+    assert_eq!(other["totals"]["turn_count"], 0);
+    assert_eq!(other["accounts"], usage["accounts"]);
     fx.stop().await;
 }
 
@@ -1954,12 +1988,100 @@ async fn holdout_endpoint_requires_authentication_and_observes_changes() {
     fx.stop().await;
 }
 
+#[tokio::test]
+async fn limits_keep_multiple_profiles_and_managed_instances_separate() {
+    let fx = Fx::start(Some("token"), |_| {}).await;
+    let store = SqliteStore::open(fx.dir.path().join("state.db")).unwrap();
+    let now = crate::providers::now_epoch();
+    for (priority, id) in [(1, "primary"), (2, "backup")] {
+        store
+            .upsert_provider_instance(&ProviderInstanceRecord {
+                id: id.into(),
+                provider: AgentCli::Codex,
+                label: format!("Managed {id}"),
+                auth_kind: AccountKind::OAuth,
+                account_fingerprint: None,
+                display_identity: None,
+                priority,
+                enabled: true,
+                expires_at: None,
+                cooldown_until: (priority == 2).then_some(now + 60),
+                last_error: None,
+                last_refreshed_at: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+    }
+    let (_, initial) = fx.get("/api/v1/limits").await;
+    assert_eq!(initial["workers"], json!([]));
+    assert_eq!(initial["provider_instances"][0]["label"], "Managed primary");
+    assert_eq!(initial["provider_instances"][1]["status"], "cooldown");
+
+    let plan = |profile: Option<&str>, instance: Option<&str>, used: u8, age: i64| {
+        json!({
+            "provider":"codex", "pool_account_id":profile, "instance_id":instance,
+            "checked_at":now - age, "windows":[
+                {"id":"primary","label":"Session","kind":"session","used_percent":used}
+            ]
+        })
+    };
+    fx.register("one", &[]).await;
+    fx.register("two", &[]).await;
+    let beat = "/api/v1/workers/one/heartbeat";
+    let profiles = (0..8)
+        .map(|i| plan(Some(&format!("local-{i}")), None, i, 0))
+        .collect::<Vec<_>>();
+    let mut samples = profiles.clone();
+    samples.push(plan(None, Some("primary"), 42, 3));
+    samples.push(plan(None, Some("backup"), 95, 4));
+    assert_eq!(
+        fx.post(beat, json!({"plan_limits": samples})).await.0,
+        Status::OK
+    );
+    fx.post(
+        "/api/v1/workers/two/heartbeat",
+        json!({"plan_limits":[
+            plan(None, Some("primary"), 25, 20),
+            plan(None, Some("backup"), 100, 2)
+        ]}),
+    )
+    .await;
+    // A duplicate profile invalidates only its telemetry sample.
+    fx.post(beat, json!({"plan_limits":[profiles[0],profiles[0]]}))
+        .await;
+    let (_, report) = fx.get("/api/v1/limits").await;
+    assert_eq!(
+        report["workers"][0]["plan_limits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        8
+    );
+    assert_eq!(report["workers"][1]["plan_limits"], json!([]));
+    assert_eq!(
+        report["provider_instances"][0]["plan_limits"]["windows"][0]["used_percent"],
+        42.0
+    );
+    assert_eq!(
+        report["provider_instances"][1]["plan_limits"]["windows"][0]["used_percent"],
+        100.0
+    );
+    let (_, refresh) = fx.post("/api/v1/limits/refresh", json!({})).await;
+    assert_eq!(refresh["queued"], 8);
+    let (_, elected) = fx.post(beat, json!({"plan_limits":samples})).await;
+    assert_eq!(elected["probe_plan_limits"], json!(["codex"]));
+    fx.stop().await;
+}
+
 #[test]
 fn plan_limits_clock_elects_single_worker_per_account_and_supports_refresh() {
     let mut clock = crate::PlanLimitsClock::default();
     let t0 = Instant::now();
     let sample = |checked_at: i64| {
         vec![factory_core::ProviderPlanLimits {
+            pool_account_id: None,
+            instance_id: None,
             provider: AgentCli::Antigravity,
             account_id: Some("acct_0123456789abcdef".into()),
             plan_type: None,
@@ -2092,7 +2214,10 @@ async fn spawn_mock_provider_upstream(
                 )
             }
         },
-    ));
+    )).layer(axum::middleware::map_response(|mut response: axum::response::Response| async move {
+        response.headers_mut().insert("x-ratelimit-remaining-requests", "27".parse().unwrap());
+        response
+    }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind mock upstream");
@@ -2402,6 +2527,12 @@ async fn lease_credentials_and_proxy_relay_enforce_leases_tokens_and_key_injecti
     let openai_body: Value = openai_resp.json().await.unwrap();
     assert_eq!(openai_body["ok"], true);
     assert_eq!(openai_body["path"], "/v1/responses");
+    let (_, limits) = fx.get("/api/v1/limits").await;
+    let instances = limits["provider_instances"].as_array().unwrap();
+    let api = instances.iter().find(|i| i["id"] == codex_id).unwrap();
+    assert_eq!(api["rate_limits"]["requests"]["remaining"], 27);
+    assert!(instances.iter().find(|i| i["id"] == claude_id).unwrap()["rate_limits"].is_null());
+    assert!(!limits.to_string().contains(openai_key));
 
     {
         let reqs = recorded.lock().unwrap();

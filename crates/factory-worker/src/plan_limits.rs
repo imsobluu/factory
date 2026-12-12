@@ -7,19 +7,21 @@
 //!
 //! Window mapping and pace conventions adapted from `pingdotgg/t3code` (MIT License).
 
+use crate::accounts::AccountPolicy;
 use factory_core::{
-    AgentCli, PlanUsageWindow, PlanWindowKind, ProviderModelCatalog, ProviderModelInfo,
-    ProviderPlanLimits, sha256,
+    AgentCli, FactoryConfig, PlanUsageWindow, PlanWindowKind, ProviderAccount,
+    ProviderModelCatalog, ProviderModelInfo, ProviderPlanLimits, SandboxMode, SandboxNetwork,
+    SandboxSpec, SandboxedCommand, sha256,
 };
-use factory_sandbox::find_on_path;
+use factory_sandbox::{build_default_policy, find_on_path, spawn_sandboxed_process};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{ChildStdin, ChildStdout, Command};
 
 static DEFAULT_MODELS: OnceLock<Mutex<BTreeMap<AgentCli, String>>> = OnceLock::new();
 static MODEL_CATALOGS: OnceLock<Mutex<BTreeMap<AgentCli, ProviderModelCatalog>>> = OnceLock::new();
@@ -64,13 +66,6 @@ pub(crate) fn cached_model_catalogs() -> Vec<ProviderModelCatalog> {
         .and_then(|lock| lock.lock().ok())
         .map(|map| map.values().cloned().collect())
         .unwrap_or_default()
-}
-
-/// Probe installed CLIs and return all observed live model catalogs.
-#[allow(dead_code)]
-pub(crate) async fn probe_model_catalogs(installed: &[AgentCli]) -> Vec<ProviderModelCatalog> {
-    let _ = probe_installed_plan_limits(installed).await;
-    cached_model_catalogs()
 }
 
 const MAX_CATALOG_MODELS: usize = 128;
@@ -208,28 +203,220 @@ fn label_for_kind(kind: PlanWindowKind) -> &'static str {
     }
 }
 
-/// Probe all installed CLIs concurrently for their current plan usage limits.
-pub async fn probe_installed_plan_limits(installed: &[AgentCli]) -> Vec<ProviderPlanLimits> {
-    let mut set = tokio::task::JoinSet::new();
+/// A pool replaces the ambient login. The catalog remains provider-wide, so only
+/// the first OAuth entry in priority order may update it, independent of probe order.
+struct Probe {
+    cli: AgentCli,
+    pool_account_id: Option<String>,
+    read_limits: bool,
+    read_catalog: bool,
+}
+
+fn probes(installed: &[AgentCli], local: &FactoryConfig) -> Vec<Probe> {
+    let mut targets = Vec::new();
     for &cli in installed {
-        set.spawn(async move {
-            let checked_at = now_epoch_sec();
-            match cli {
-                AgentCli::Codex => probe_codex(checked_at).await,
-                AgentCli::Claude => probe_claude(checked_at).await,
-                AgentCli::Antigravity => probe_antigravity(checked_at).await,
+        let pool = local.accounts.get(&cli);
+        let mut first = true;
+        for entry in pool.into_iter().flat_map(|pool| &pool.entries) {
+            if let ProviderAccount::OAuth { id, .. } = entry {
+                targets.push(Probe {
+                    cli,
+                    pool_account_id: Some(id.clone()),
+                    read_limits: true,
+                    read_catalog: first,
+                });
+                first = false;
             }
-        });
+        }
+        if first {
+            // A pool containing only API keys has no subscription to query.
+            targets.push(Probe {
+                cli,
+                pool_account_id: None,
+                read_limits: pool.is_none(),
+                read_catalog: true,
+            });
+        }
     }
+    targets
+}
+
+impl Probe {
+    async fn read(
+        &self,
+        checked_at: i64,
+        stdin: ChildStdin,
+        stdout: ChildStdout,
+    ) -> Option<ProviderPlanLimits> {
+        match self.cli {
+            AgentCli::Codex => probe_codex(checked_at, stdin, stdout, self).await,
+            AgentCli::Claude => probe_claude(checked_at, stdin, stdout, self).await,
+            AgentCli::Antigravity => None,
+        }
+    }
+
+    async fn query(
+        &self,
+        bin: &Path,
+        config: &FactoryConfig,
+        root: &Path,
+        checked_at: i64,
+    ) -> Option<ProviderPlanLimits> {
+        // Never load project-local settings from a repository or a builder worktree.
+        let scratch = tempfile::tempdir().ok()?;
+        let cwd = scratch.path().canonicalize().ok()?;
+        let mut env = crate::builder::cli_env(self.cli, None, &cwd);
+        let args = match self.cli {
+            AgentCli::Codex if self.pool_account_id.is_some() => {
+                vec!["app-server", "-c", "cli_auth_credentials_store=\"file\""]
+            }
+            AgentCli::Codex => vec!["app-server"],
+            AgentCli::Claude => {
+                env.insert("CLAUDE_CODE_SAFE_MODE".into(), "1".into());
+                vec![
+                    "-p",
+                    "--input-format",
+                    "stream-json",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--setting-sources",
+                    "",
+                ]
+            }
+            AgentCli::Antigravity => Vec::new(),
+        };
+        if let Some(id) = &self.pool_account_id {
+            let mut spec = SandboxSpec {
+                policy: build_default_policy(
+                    &cwd,
+                    std::slice::from_ref(&config.factory.holdouts_dir),
+                    Some(root),
+                    None,
+                    &[],
+                    SandboxMode::Strict,
+                    SandboxNetwork::Denied,
+                ),
+                worktree: cwd.clone(),
+            };
+            spec.policy
+                .deny_read
+                .extend([root.join("factory.local.toml"), root.join("worktrees")]);
+            spec.policy.deny_read.extend(
+                config
+                    .repos
+                    .values()
+                    .filter_map(|r| r.path.canonicalize().ok()),
+            );
+            // No build caches or ambient profiles are writable during a probe.
+            spec.policy
+                .writable
+                .retain(|dir| dir == &cwd || dir == Path::new("/dev"));
+            let policy = AccountPolicy::new(config, &mut spec).ok()??;
+            policy
+                .configure_oauth(self.cli, id, &mut spec, &mut env)
+                .ok()?;
+            for key in ["HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP"] {
+                env.insert(key.into(), cwd.to_str()?.into());
+            }
+            let command = SandboxedCommand {
+                program: bin.to_owned(),
+                args: args.into_iter().map(String::from).collect(),
+                cwd,
+                env,
+                stdin: None,
+                timeout: PROBE_TIMEOUT,
+            };
+            let mut child = spawn_sandboxed_process(&spec, &command).ok()?;
+            let mut stderr = child.stderr.take()?;
+            let result = tokio::select! {
+                result = self.read(checked_at, child.stdin.take()?, child.stdout.take()?) => result,
+                // Drain diagnostics without retaining any potentially sensitive content.
+                _ = async {
+                    let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+                    std::future::pending::<()>().await
+                } => None,
+            };
+            let _ = child.terminate().await;
+            return result;
+        }
+        let mut command = Command::new(bin);
+        command
+            .env_clear()
+            .envs(env)
+            .current_dir(cwd)
+            .args(args)
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        if self.cli == AgentCli::Antigravity {
+            return probe_antigravity(checked_at, command).await;
+        }
+        let mut child = command.stdin(Stdio::piped()).spawn().ok()?;
+        let result = self
+            .read(checked_at, child.stdin.take()?, child.stdout.take()?)
+            .await;
+        let _ = child.kill().await;
+        result
+    }
+
+    async fn run(
+        self,
+        bin: &Path,
+        config: &FactoryConfig,
+        root: &Path,
+    ) -> Option<ProviderPlanLimits> {
+        let checked_at = now_epoch_sec();
+        let result = self.query(bin, config, root, checked_at).await;
+        if !self.read_limits {
+            return None;
+        }
+        // Keep the failed slot visible to the Coordinator's refresh clock, without
+        // reusing an old login's quota or forwarding CLI errors or profile paths.
+        let mut limits = result
+            .filter(ProviderPlanLimits::is_valid)
+            .unwrap_or_else(|| ProviderPlanLimits {
+                provider: self.cli,
+                account_id: None,
+                pool_account_id: None,
+                instance_id: None,
+                plan_type: None,
+                checked_at,
+                windows: vec![],
+                error: Some("Plan limits unavailable".into()),
+            });
+        limits.pool_account_id = self.pool_account_id;
+        Some(limits)
+    }
+}
+
+/// Bound simultaneous CLI processes independently of the number of configured profiles.
+pub(crate) async fn probe_installed_plan_limits(
+    installed: &[AgentCli],
+    config: Arc<FactoryConfig>,
+    factory_root: PathBuf,
+) -> Vec<ProviderPlanLimits> {
+    let mut targets = probes(installed, &config).into_iter();
+    let mut set = tokio::task::JoinSet::new();
     let mut results = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        if let Ok(Some(limit)) = joined
-            && limit.is_valid()
+    loop {
+        while set.len() < 3
+            && let Some(target) = targets.next()
         {
+            let config = config.clone();
+            let root = factory_root.clone();
+            set.spawn(async move {
+                let bin = resolve_cli_bin(target.cli);
+                target.run(&bin, &config, &root).await
+            });
+        }
+        let Some(joined) = set.join_next().await else {
+            break;
+        };
+        if let Ok(Some(limit)) = joined {
             results.push(limit);
         }
     }
-    results.sort_by_key(|entry| entry.provider);
     results
 }
 
@@ -237,38 +424,37 @@ fn resolve_cli_bin(cli: AgentCli) -> PathBuf {
     find_on_path(cli.binary()).unwrap_or_else(|| PathBuf::from(cli.binary()))
 }
 
-async fn probe_codex(checked_at: i64) -> Option<ProviderPlanLimits> {
+async fn probe_codex(
+    checked_at: i64,
+    mut stdin: ChildStdin,
+    stdout: ChildStdout,
+    probe: &Probe,
+) -> Option<ProviderPlanLimits> {
     let run = async {
-        let mut child = Command::new(resolve_cli_bin(AgentCli::Codex))
-            .arg("app-server")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .ok()?;
-        let mut stdin = child.stdin.take()?;
-        let stdout = child.stdout.take()?;
         let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"factory","version":"0.1.0"}}}"#;
         let read = r#"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}}"#;
         let models = r#"{"jsonrpc":"2.0","id":3,"method":"model/list","params":{}}"#;
         let account = r#"{"jsonrpc":"2.0","id":4,"method":"account/read","params":{}}"#;
         stdin.write_all(init.as_bytes()).await.ok()?;
         stdin.write_all(b"\n").await.ok()?;
-        stdin.write_all(read.as_bytes()).await.ok()?;
-        stdin.write_all(b"\n").await.ok()?;
-        stdin.write_all(models.as_bytes()).await.ok()?;
-        stdin.write_all(b"\n").await.ok()?;
-        stdin.write_all(account.as_bytes()).await.ok()?;
-        stdin.write_all(b"\n").await.ok()?;
+        if probe.read_limits {
+            stdin.write_all(read.as_bytes()).await.ok()?;
+            stdin.write_all(b"\n").await.ok()?;
+            stdin.write_all(account.as_bytes()).await.ok()?;
+            stdin.write_all(b"\n").await.ok()?;
+        }
+        if probe.read_catalog {
+            stdin.write_all(models.as_bytes()).await.ok()?;
+            stdin.write_all(b"\n").await.ok()?;
+        }
         let _ = stdin.flush().await;
 
         let mut lines = BufReader::new(stdout).lines();
         let mut limits = None;
         let mut account_id = None;
-        let mut got_limits = false;
-        let mut got_models = false;
-        let mut got_account = false;
+        let mut got_limits = !probe.read_limits;
+        let mut got_models = !probe.read_catalog;
+        let mut got_account = !probe.read_limits;
         for _ in 0..64 {
             let Some(line) = lines.next_line().await.ok()? else {
                 break;
@@ -281,7 +467,7 @@ async fn probe_codex(checked_at: i64) -> Option<ProviderPlanLimits> {
                     limits = parse_codex_rate_limits(&value, checked_at);
                     got_limits = true;
                 }
-                Some(3) => {
+                Some(3) if probe.read_catalog => {
                     if let Some(default_model) = parse_codex_default_model(&value) {
                         record_default_model(AgentCli::Codex, default_model);
                     }
@@ -300,7 +486,6 @@ async fn probe_codex(checked_at: i64) -> Option<ProviderPlanLimits> {
                 break;
             }
         }
-        let _ = child.kill().await;
         if let Some(ref mut l) = limits {
             l.account_id = account_id;
         }
@@ -514,6 +699,23 @@ pub(crate) fn parse_claude_account_id(control_response: &Value) -> Option<String
     account_fingerprint(AgentCli::Claude, email, workspace)
 }
 
+/// Only consider the provider's structured token-count events from the current
+/// isolated CLI turn. A model's answer can contain arbitrary JSON examples.
+pub(crate) fn codex_rollout_limits(content: &str, checked_at: i64) -> Option<ProviderPlanLimits> {
+    content
+        .lines()
+        .rev()
+        .filter(|line| line.contains("rate_limits"))
+        .find_map(|line| {
+            let event: Value = serde_json::from_str(line).ok()?;
+            if event["type"] != "event_msg" || event["payload"]["type"] != "token_count" {
+                return None;
+            }
+            parse_codex_snapshot(event["payload"].get("rate_limits")?, checked_at)
+                .filter(|p| !p.windows.is_empty())
+        })
+}
+
 pub(crate) fn parse_codex_rate_limits(
     rpc_response: &Value,
     checked_at: i64,
@@ -524,13 +726,21 @@ pub(crate) fn parse_codex_rate_limits(
         .and_then(|m| m.get("codex"))
         .filter(|v| v.is_object())
         .or_else(|| result.get("rateLimits").filter(|v| v.is_object()))?;
-    if let Some(limit_id) = snapshot.get("limitId").and_then(Value::as_str)
+    parse_codex_snapshot(snapshot, checked_at)
+}
+
+fn parse_codex_snapshot(snapshot: &Value, checked_at: i64) -> Option<ProviderPlanLimits> {
+    if let Some(limit_id) = snapshot
+        .get("limitId")
+        .or_else(|| snapshot.get("limit_id"))
+        .and_then(Value::as_str)
         && limit_id != "codex"
     {
         return None;
     }
     let plan_type = snapshot
         .get("planType")
+        .or_else(|| snapshot.get("plan_type"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -551,7 +761,11 @@ pub(crate) fn parse_codex_rate_limits(
         let Some(win) = snapshot.get(id).filter(|v| v.is_object()) else {
             continue;
         };
-        let Some(used) = win.get("usedPercent").and_then(Value::as_f64) else {
+        let Some(used) = win
+            .get("usedPercent")
+            .or_else(|| win.get("used_percent"))
+            .and_then(Value::as_f64)
+        else {
             continue;
         };
         if !used.is_finite() {
@@ -559,6 +773,7 @@ pub(crate) fn parse_codex_rate_limits(
         }
         let mins = win
             .get("windowDurationMins")
+            .or_else(|| win.get("window_minutes"))
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
             .filter(|&v| v > 0)
@@ -570,7 +785,7 @@ pub(crate) fn parse_codex_rate_limits(
             label: label_for_kind(kind).to_string(),
             used_percent: clamp_percent(used),
             window_duration_mins: Some(mins),
-            resets_at: parse_reset_epoch(win.get("resetsAt")),
+            resets_at: parse_reset_epoch(win.get("resetsAt").or_else(|| win.get("resets_at"))),
         });
     }
     if let Some(ind) = snapshot.get("individualLimit").filter(|v| v.is_object())
@@ -592,6 +807,8 @@ pub(crate) fn parse_codex_rate_limits(
     Some(ProviderPlanLimits {
         provider: AgentCli::Codex,
         account_id: None,
+        pool_account_id: None,
+        instance_id: None,
         plan_type,
         checked_at,
         windows,
@@ -599,35 +816,23 @@ pub(crate) fn parse_codex_rate_limits(
     })
 }
 
-async fn probe_claude(checked_at: i64) -> Option<ProviderPlanLimits> {
+async fn probe_claude(
+    checked_at: i64,
+    mut stdin: ChildStdin,
+    stdout: ChildStdout,
+    probe: &Probe,
+) -> Option<ProviderPlanLimits> {
     let run = async {
-        let mut child = Command::new(resolve_cli_bin(AgentCli::Claude))
-            .args([
-                "-p",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--setting-sources",
-                "",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .ok()?;
-        let mut stdin = child.stdin.take()?;
-        let stdout = child.stdout.take()?;
         let init =
             r#"{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}"#;
         let usage =
             r#"{"type":"control_request","request_id":"2","request":{"subtype":"get_usage"}}"#;
         stdin.write_all(init.as_bytes()).await.ok()?;
         stdin.write_all(b"\n").await.ok()?;
-        stdin.write_all(usage.as_bytes()).await.ok()?;
-        stdin.write_all(b"\n").await.ok()?;
+        if probe.read_limits {
+            stdin.write_all(usage.as_bytes()).await.ok()?;
+            stdin.write_all(b"\n").await.ok()?;
+        }
         let _ = stdin.flush().await;
 
         let mut lines = BufReader::new(stdout).lines();
@@ -646,16 +851,20 @@ async fn probe_claude(checked_at: i64) -> Option<ProviderPlanLimits> {
                     .and_then(Value::as_str)
                 {
                     Some("1") => {
-                        if let Some(default_model) = parse_claude_default_model(&value) {
-                            record_default_model(AgentCli::Claude, default_model);
+                        if probe.read_catalog {
+                            if let Some(default_model) = parse_claude_default_model(&value) {
+                                record_default_model(AgentCli::Claude, default_model);
+                            }
+                            if let Some(catalog) = parse_claude_model_catalog(&value, checked_at) {
+                                record_model_catalog(catalog);
+                            }
                         }
-                        if let Some(catalog) = parse_claude_model_catalog(&value, checked_at) {
-                            record_model_catalog(catalog);
+                        if !probe.read_limits {
+                            break;
                         }
                         account_id = parse_claude_account_id(&value);
                     }
                     Some("2") => {
-                        let _ = child.kill().await;
                         let mut limits = parse_claude_usage(&value, checked_at)?;
                         limits.account_id = account_id;
                         return Some(limits);
@@ -664,7 +873,6 @@ async fn probe_claude(checked_at: i64) -> Option<ProviderPlanLimits> {
                 }
             }
         }
-        let _ = child.kill().await;
         None
     };
     tokio::time::timeout(PROBE_TIMEOUT, run)
@@ -881,6 +1089,8 @@ pub(crate) fn parse_claude_usage(
     Some(ProviderPlanLimits {
         provider: AgentCli::Claude,
         account_id: None,
+        pool_account_id: None,
+        instance_id: None,
         plan_type,
         checked_at,
         windows,
@@ -1027,14 +1237,11 @@ pub(crate) fn parse_antigravity_model_catalog(
     catalog.is_valid().then_some(catalog)
 }
 
-async fn probe_antigravity(checked_at: i64) -> Option<ProviderPlanLimits> {
+async fn probe_antigravity(checked_at: i64, mut command: Command) -> Option<ProviderPlanLimits> {
     let run = async {
-        let output = Command::new(resolve_cli_bin(AgentCli::Antigravity))
+        let output = command
             .args(["usage", "--json"])
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
             .output()
             .await
             .ok()?;
@@ -1133,6 +1340,8 @@ pub(crate) fn parse_antigravity_usage(stdout: &str, checked_at: i64) -> Option<P
     Some(ProviderPlanLimits {
         provider: AgentCli::Antigravity,
         account_id: None,
+        pool_account_id: None,
+        instance_id: None,
         plan_type: None,
         checked_at,
         windows,
@@ -1144,6 +1353,119 @@ pub(crate) fn parse_antigravity_usage(stdout: &str, checked_at: i64) -> Option<P
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probes_each_local_oauth_profile_without_ambient_credentials_or_key_entries() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("factory");
+        std::fs::create_dir_all(root.join("worktrees")).unwrap();
+        let local = FactoryConfig::parse_at(
+            temp.path(),
+            include_str!("../../../factory.toml"),
+            Some(
+                r#"
+            [repos.factory]
+            path = "factory"
+            [accounts.codex]
+            entries = [
+                { id = "one", kind = "oauth", profile = "personal" },
+                { id = "api", kind = "api_key" },
+                { id = "two", kind = "oauth", profile = "work" },
+                { id = "blocked", kind = "oauth", profile = "repo-link" },
+            ]
+            [accounts.claude]
+            entries = [{ id = "key", kind = "api_key" }]
+        "#,
+            ),
+        )
+        .unwrap();
+        for name in ["personal", "work", "repo-link"] {
+            std::fs::create_dir(temp.path().join(name)).unwrap();
+            std::fs::write(temp.path().join(name).join("marker"), name).unwrap();
+        }
+        let bad_file = temp.path().join("repo-link/auth.json");
+        symlink(root.join("worktrees/forbidden"), &bad_file).unwrap();
+        let bin = temp.path().join("probe-cli");
+        std::fs::write(&bin, r#"#!/bin/sh
+set -eu
+test "$1" = app-server
+test "$HOME" -ef .
+test -z "${OPENAI_API_KEY:-}${CLAUDE_CONFIG_DIR:-}${FACTORY_SERVER_TOKEN:-}"
+case "$CODEX_HOME" in
+    */personal) used=25; login=personal; other=work ;;
+    */work) used=75; login=work; other=personal ;;
+    *) used=99; login=unexpected; other=personal ;;
+esac
+test -r "$CODEX_HOME/marker"
+if cat "$CODEX_HOME/../$other/marker" >/dev/null 2>&1; then exit 2; fi
+if (echo changed > "$CODEX_HOME/marker") 2>/dev/null; then exit 3; fi
+while read -r cmd; do
+    case "$cmd" in
+        */rateLimits/read*) printf '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":%s}}}}\n' "$used" ;;
+        *account/read*) printf '{"id":4,"result":{"account":{"email":"%s@example.test"}}}\n' "$login" ;;
+        *model/list*) printf '{"id":3,"result":{"data":[]}}\n' ;;
+    esac
+done
+"#).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut targets = probes(&[AgentCli::Codex, AgentCli::Claude], &local);
+        assert_eq!(targets.len(), 4);
+        let key_only = targets.pop().unwrap();
+        assert!(!key_only.read_limits && key_only.read_catalog);
+        assert!(targets[0].read_catalog && !targets[1].read_catalog);
+        let mut plans = Vec::new();
+        for (target, dir) in targets.into_iter().zip(["personal", "work", "repo-link"]) {
+            let fixture = temp.path().join(dir).join("probe-cli");
+            std::fs::copy(&bin, &fixture).unwrap();
+            plans.push(target.run(&fixture, &local, &root).await.unwrap());
+        }
+        if crate::tests::seatbelt::seatbelt_blocked()
+            || !factory_sandbox::is_native_sandbox_available()
+        {
+            assert!(
+                plans
+                    .iter()
+                    .all(|p| p.windows.is_empty() && p.error.is_some())
+            );
+            return;
+        }
+        assert_eq!(plans[0].pool_account_id.as_deref(), Some("one"));
+        assert_eq!(plans[1].pool_account_id.as_deref(), Some("two"));
+        assert_eq!(plans[0].windows[0].used_percent, 25.0);
+        assert_eq!(plans[1].windows[0].used_percent, 75.0);
+        assert_ne!(plans[0].account_id, plans[1].account_id);
+        assert_eq!(plans[2].pool_account_id.as_deref(), Some("blocked"));
+        assert!(plans[2].error.is_some() && plans[2].windows.is_empty());
+        let wire = serde_json::to_string(&plans).unwrap();
+        assert!(!wire.contains("example.test") && !wire.contains("repo-link"));
+        let blocked = temp.path().join("repo-link/probe-cli");
+        std::fs::remove_file(&bad_file).unwrap();
+        std::fs::hard_link(temp.path().join("repo-link/marker"), &bad_file).unwrap();
+        let target = probes(&[AgentCli::Codex], &local).pop().unwrap();
+        assert!(
+            target
+                .run(&blocked, &local, &root)
+                .await
+                .unwrap()
+                .error
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn managed_codex_rollout_uses_only_latest_token_count_quota() {
+        let content = r#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":10}}}}
+{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"plan_type":"plus","primary":{"used_percent":35,"window_minutes":300,"resets_at":456}}}}
+{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"unrelated","primary":{"used_percent":99}}}}
+{"type":"response_item","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":65}}}}"#;
+        let plan = codex_rollout_limits(content, 123).unwrap();
+        assert_eq!(plan.checked_at, 123);
+        assert_eq!(plan.plan_type.as_deref(), Some("plus"));
+        assert_eq!(plan.windows[0].used_percent, 35.);
+        assert_eq!(plan.windows[0].resets_at, Some(456));
+    }
 
     #[test]
     fn parses_codex_rate_limits_snapshot() {

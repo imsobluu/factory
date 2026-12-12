@@ -5,7 +5,7 @@ import type {
   ProofPacket, ProviderAuthFlowSnapshot, ProviderInstanceSummary, ProviderModelCatalog,
   ProviderModelsResponse, ProviderTestResponse, RunDetail,
   RunsQuery, RunSummary, StartProviderAuthRequest, Stats, StatsQuery, Status, UpdateProviderPayload,
-  UsageProvider, UsageReport, UsageWindow, Worker,
+  UsageProviderFilter, UsageReport, UsageWindow, Worker,
 } from '../types/factory';
 
 const tokenKey = 'factory_server_token';
@@ -147,8 +147,12 @@ export function createFactoryClient({ baseUrl = '', token }: FactoryClientOption
       json<CancelResponse>(`${runPath(id)}/cancel`, { method: 'POST', signal }),
     stats: (filters: StatsQuery = {}, signal?: AbortSignal) =>
       json<Stats>(query('/stats', filters), { signal }),
-    usage: (window: UsageWindow | 'all', signal?: AbortSignal, provider: UsageProvider = '') =>
-      json<UsageReport>(query('/usage', { window, provider }), { signal }),
+    usage: (window: UsageWindow | 'all', signal?: AbortSignal, provider: UsageProviderFilter = '', account?: string) =>
+      json<UsageReport>(query('/usage', {
+        window,
+        ...(typeof provider === 'string' ? { provider } : { providers: provider.join(',') || 'none' }),
+        account,
+      }), { signal }),
     limits: (signal?: AbortSignal) => json<LimitsReport>('/limits', { signal }),
     refreshLimits: (signal?: AbortSignal) =>
       json<{ ok: boolean; queued: number }>('/limits/refresh', { method: 'POST', signal }),

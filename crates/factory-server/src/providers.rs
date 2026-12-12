@@ -39,6 +39,7 @@ const MAX_REASON_CHARS: usize = 512;
 const DEFAULT_COOLDOWN_SEC: u64 = 300;
 const MAX_COOLDOWN_SEC: u64 = 86_400;
 const MODEL_CATALOG_STALE_SEC: i64 = 3600;
+pub(crate) const RATE_SAMPLE_TTL_SEC: i64 = 600;
 pub(crate) const DEFAULT_PROVIDER_PRIORITY: i32 = 100;
 
 /// Short-lived lease-scoped relay token (`fpl_<uuid>`) held in Coordinator memory.
@@ -986,7 +987,7 @@ pub(crate) async fn proxy_relay(
         api_key,
         custom_base_url: base_url,
     };
-    relay_provider_request(
+    let response = relay_provider_request(
         client,
         &target,
         method,
@@ -995,5 +996,17 @@ pub(crate) async fn proxy_relay(
         &headers,
         body,
     )
-    .await
+    .await;
+    let source = match provider {
+        AgentCli::Codex => factory_proxy::Provider::OpenAi,
+        AgentCli::Claude => factory_proxy::Provider::Anthropic,
+        AgentCli::Antigravity => return response,
+    };
+    if let Some(sample) = factory_proxy::rate_limit_snapshot(source, response.headers())
+        && let Ok(mut rates) = s.relay_rates.lock()
+    {
+        rates.retain(|_, old| sample.observed_at - old.observed_at <= RATE_SAMPLE_TTL_SEC);
+        rates.insert(rec.id, sample);
+    }
+    response
 }

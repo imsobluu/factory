@@ -65,6 +65,7 @@ impl SqliteStore {
                         "INTEGER NOT NULL DEFAULT 0 CHECK(cached_input_tokens BETWEEN 0 AND input_tokens)",
                     ),
                     ("turns", "worker_id", "TEXT"),
+                    ("turns", "account_id", "TEXT"),
                 ] {
                     let exists: bool = tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
@@ -334,7 +335,7 @@ pub(crate) fn get_run(db: &Connection, id: Uuid) -> Result<Option<RunRecord>> {
         )
         .optional()?)
 }
-pub(crate) const TURN_COLUMNS: &str = "turn_id, role, cli, model, effort, verdict, cost_usd, input_tokens, output_tokens, cached_input_tokens";
+pub(crate) const TURN_COLUMNS: &str = "turn_id, role, cli, model, effort, verdict, cost_usd, input_tokens, output_tokens, cached_input_tokens, account_id";
 pub(crate) fn read_turn(r: &Row) -> rusqlite::Result<Turn> {
     let role: String = r.get(1)?;
     let role = if role == "builder" {
@@ -350,6 +351,7 @@ pub(crate) fn read_turn(r: &Row) -> rusqlite::Result<Turn> {
         effort: r.get(4)?,
         verdict: optional_name(r, 5)?,
         usage: usage(r, 6)?,
+        account_id: r.get(10)?,
     })
 }
 pub(crate) const FINDING_COLUMNS: &str = "severity,file,line,title,detail";

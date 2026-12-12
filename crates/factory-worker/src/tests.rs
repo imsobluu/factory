@@ -1,6 +1,6 @@
 use super::*;
 #[path = "../../test_support/seatbelt.rs"]
-mod seatbelt;
+pub(crate) mod seatbelt;
 
 use factory_core::*;
 use factory_store::SqliteStore;
@@ -435,6 +435,7 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
             .unwrap()
             .unwrap();
         let turn = Turn {
+            account_id: None,
             turn_id: Uuid::new_v4(),
             role: TurnRole::Reviewer(ReviewRole::Change),
             cli: AgentCli::Codex,

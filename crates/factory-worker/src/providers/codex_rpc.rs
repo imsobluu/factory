@@ -32,6 +32,7 @@ const STDERR_DRAIN_GRACE: Duration = Duration::from_secs(2);
 const INITIALIZE_ID: i64 = 1;
 const THREAD_START_ID: i64 = 2;
 const TURN_START_ID: i64 = 3;
+const PLAN_LIMITS_ID: i64 = 4;
 const TURN_INTERRUPT_ID: i64 = 99;
 
 const APPROVAL_METHODS: &[&str] = &[
@@ -266,6 +267,16 @@ pub async fn run_turn(
         });
     }
 
+    // Read quotas using only the already-authorized sandbox session. A failed
+    // probe must not fail, retry or delay completion of the builder turn.
+    if req.managed_oauth {
+        let probe = json!({
+            "jsonrpc": "2.0", "id": PLAN_LIMITS_ID,
+            "method": "account/rateLimits/read", "params": {}
+        });
+        let _ = write_json_line(&mut stdin, &probe, turn_deadline).await;
+    }
+
     // 5. Bidirectional event loop until turn completes, fails, EOF, or timeout
     let mut timed_out = false;
     let mut unexpected_eof = false;
@@ -279,12 +290,21 @@ pub async fn run_turn(
                 if trimmed.is_empty() {
                     continue;
                 }
-                state.record_transcript_line(trimmed);
-
                 let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    state.record_transcript_line(trimmed);
                     state.note_non_json_line(trimmed);
                     continue;
                 };
+                if req.managed_oauth && matches_response_id(&msg, PLAN_LIMITS_ID) {
+                    if let Some(plan) = crate::plan_limits::parse_codex_rate_limits(
+                        &msg,
+                        chrono::Utc::now().timestamp(),
+                    ) {
+                        emit_event(req, RpcTurnEvent::PlanLimits(plan));
+                    }
+                    continue;
+                }
+                state.record_transcript_line(trimmed);
 
                 if is_server_request(&msg) {
                     if let Err(err) = handle_server_request(&mut stdin, &msg, turn_deadline).await {
@@ -811,6 +831,14 @@ fn handle_notification(req: &RpcTurnRequest<'_>, msg: &Value, state: &mut TurnSt
             false
         }
         "account/rateLimits/updated" => {
+            if req.managed_oauth
+                && let Some(plan) = crate::plan_limits::parse_codex_rate_limits(
+                    &json!({ "result": params }),
+                    chrono::Utc::now().timestamp(),
+                )
+            {
+                emit_event(req, RpcTurnEvent::PlanLimits(plan));
+            }
             let (summary, resets_at) = extract_rate_limit_update(params);
             if let Some(ts) = resets_at {
                 state.last_rate_limit_reset_at = Some(ts);

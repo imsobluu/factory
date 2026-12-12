@@ -1,6 +1,7 @@
 use crate::{Result, SqliteStore, db::*};
 use factory_core::{
-    AccountStatus, AccountTelemetry, AgentCli, ProviderPlanLimits, RunOptions, Uuid,
+    AccountKind, AccountStatus, AccountTelemetry, AgentCli, ProviderInstanceSummary,
+    ProviderPlanLimits, RateLimitSnapshot, RunOptions, Uuid,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -9,9 +10,20 @@ use std::collections::BTreeMap;
 pub struct LimitsReport {
     pub sampled_at: i64,
     pub providers: BTreeMap<AgentCli, AccountCounts>,
+    pub provider_instances: Vec<ManagedLimits>,
     pub workers: Vec<WorkerAccounts>,
     pub active_runs: Vec<ActiveBudget>,
     pub burn: Burn,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ManagedLimits {
+    #[serde(flatten)]
+    pub instance: ProviderInstanceSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_limits: Option<ProviderPlanLimits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limits: Option<RateLimitSnapshot>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -46,9 +58,10 @@ pub struct Burn {
 
 impl SqliteStore {
     pub fn get_limits(&self, stale_sec: u32) -> Result<LimitsReport> {
+        let instances = self.list_provider_instances()?;
         let db = self.connection()?;
         let sampled_at: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
-        let workers = list(
+        let mut workers = list(
             &db,
             "SELECT worker_id, label,
                     CASE WHEN ?1 - accounts_sampled_at < ?2 THEN accounts_json ELSE NULL END,
@@ -102,6 +115,42 @@ impl SqliteStore {
                 })
             },
         )?;
+        // A managed login may run on many workers. Show only its newest observation
+        // under the configured instance, never as a separate worker login.
+        let mut observed = BTreeMap::new();
+        for worker in &mut workers {
+            worker.plan_limits.retain(|plan| {
+                let Some(id) = &plan.instance_id else {
+                    return true;
+                };
+                if (-30..=600).contains(&sampled_at.saturating_sub(plan.checked_at))
+                    && !plan.windows.is_empty()
+                    && plan.error.is_none()
+                {
+                    let key = (plan.provider, id.clone());
+                    if observed
+                        .get(&key)
+                        .is_none_or(|old: &ProviderPlanLimits| old.checked_at < plan.checked_at)
+                    {
+                        observed.insert(key, plan.clone());
+                    }
+                }
+                false
+            });
+        }
+        let provider_instances = instances
+            .into_iter()
+            .map(|rec| {
+                let plan_limits = observed
+                    .remove(&(rec.provider, rec.id.clone()))
+                    .filter(|_| rec.auth_kind == AccountKind::OAuth);
+                ManagedLimits {
+                    instance: rec.summary(sampled_at),
+                    plan_limits,
+                    rate_limits: None,
+                }
+            })
+            .collect();
         let mut providers: BTreeMap<_, AccountCounts> = AgentCli::ALL
             .into_iter()
             .map(|cli| (cli, AccountCounts::default()))
@@ -145,6 +194,7 @@ impl SqliteStore {
         Ok(LimitsReport {
             sampled_at,
             providers,
+            provider_instances,
             workers,
             active_runs,
             burn,

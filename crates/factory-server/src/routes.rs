@@ -138,6 +138,7 @@ fn turn_view(t: &Turn) -> Value {
         "turn_id": t.turn_id,
         "role": role_name(t.role),
         "cli": t.cli,
+        "account_id": t.account_id,
         "model": t.model,
         "effort": t.effort,
         "verdict": t.verdict,
@@ -583,13 +584,7 @@ pub(crate) async fn heartbeat(
         });
     let plan_limits = plan_limits
         .and_then(|sample| serde_json::from_value::<Vec<ProviderPlanLimits>>(sample).ok())
-        .filter(|limits| {
-            let mut providers = BTreeSet::new();
-            limits.len() <= AgentCli::ALL.len()
-                && limits
-                    .iter()
-                    .all(|entry| entry.is_valid() && providers.insert(entry.provider))
-        });
+        .filter(|limits| ProviderPlanLimits::valid_sample(limits));
     let model_catalogs = model_catalogs
         .and_then(|sample| serde_json::from_value::<Vec<ProviderModelCatalog>>(sample).ok())
         .filter(|catalogs| {
@@ -1708,14 +1703,38 @@ pub(crate) struct UsageQuery {
     #[serde(default)]
     window: factory_store::UsageWindow,
     provider: Option<AgentCli>,
+    providers: Option<String>,
+    account: Option<String>,
 }
 
 pub(crate) async fn usage(
     State(s): State<AppState>,
     Query(query): Query<UsageQuery>,
 ) -> Result<Json<factory_store::UsageReport>, ApiError> {
+    let providers = match (query.provider, query.providers.as_deref()) {
+        (Some(_), Some(_)) => return Err(ApiError::bad_request("use provider or providers")),
+        (Some(provider), None) => vec![provider],
+        (None, None) => AgentCli::ALL.to_vec(),
+        (None, Some("none")) => vec![],
+        (None, Some(list)) => list
+            .split(',')
+            .map(|raw| {
+                parse_name::<AgentCli>(raw)
+                    .ok_or_else(|| ApiError::bad_request("invalid usage provider"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    let account = non_empty(query.account);
+    if let Some(id) = &account
+        && (id.len() > 224
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)))
+    {
+        return Err(ApiError::bad_request("invalid usage account"));
+    }
     Ok(Json(
-        s.db(move |store| store.get_filtered_usage(query.window, query.provider))
+        s.db(move |store| store.get_account_usage(query.window, &providers, account.as_deref()))
             .await?,
     ))
 }
@@ -1853,7 +1872,17 @@ pub(crate) async fn limits(
     State(s): State<AppState>,
 ) -> Result<Json<factory_store::LimitsReport>, ApiError> {
     let (stale, _) = worker_thresholds(s.lease_ttl_sec());
-    Ok(Json(s.db(move |store| store.get_limits(stale)).await?))
+    let mut report = s.db(move |store| store.get_limits(stale)).await?;
+    if let Ok(rates) = s.relay_rates.lock() {
+        for managed in &mut report.provider_instances {
+            if managed.instance.auth_kind == AccountKind::ApiKey {
+                managed.rate_limits = rates.get(&managed.instance.id).copied().filter(|sample| {
+                    report.sampled_at - sample.observed_at <= crate::providers::RATE_SAMPLE_TTL_SEC
+                });
+            }
+        }
+    }
+    Ok(Json(report))
 }
 
 pub(crate) async fn refresh_limits(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {

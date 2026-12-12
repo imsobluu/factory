@@ -1,11 +1,12 @@
 import { Check, ChevronDown, Gauge, RefreshCw, TrendingDown, TrendingUp, X } from 'lucide-react';
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { formatTokens, formatUsd } from '../lib/format';
+import { accountLimits, coordinatorScope, type AccountSource } from '../lib/usageAccounts';
 import { useFactory } from '../store/FactoryContext';
 import type {
-  AgentCli, LimitsReport, PlanUsageWindow, ProviderPlanLimits, UsageGroup, UsageMetric,
-  UsageProvider, UsageReport, UsageTab, UsageTotals, UsageWindow,
+  AgentCli, LimitsReport, PlanUsageWindow, UsageAccount,
+  UsageGroup, UsageMetric, UsageProvider, UsageProviderFilter, UsageReport, UsageTab, UsageTotals, UsageWindow,
 } from '../types/factory';
 import { ProviderIcon } from './ProviderIcon';
 import { SidebarTooltip } from './sidebar/SidebarTooltip';
@@ -418,7 +419,44 @@ function UsageChart({ report, metric, provider }: { report: UsageReport; metric:
   );
 }
 
-type BreakdownTab = 'model' | 'time' | 'repo' | 'worker';
+type BreakdownTab = 'model' | 'account' | 'time' | 'repo' | 'worker';
+
+function accountLabel(account: UsageAccount, accounts: UsageAccount[]) {
+  const label = account.name ?? 'Unattributed';
+  const duplicate = accounts.some((other) => other.provider === account.provider &&
+    (other.name ?? 'Unattributed') === label && other.account_id !== account.account_id);
+  return duplicate ? `${label} · ${account.account_id}` : label;
+}
+
+export function UsageAccountFilter({ accounts, selected, onChange }: {
+  accounts: UsageAccount[];
+  selected?: UsageAccount;
+  onChange: (account?: UsageAccount) => void;
+}) {
+  // The selected account may have no turns in the newly selected window.
+  const options = selected && !accounts.some((a) => a.account_id === selected.account_id)
+    ? [selected, ...accounts] : accounts;
+  const active = options.find((a) => a.account_id === selected?.account_id);
+  return (
+    <label className="relative inline-flex h-7 min-w-0 items-center rounded-md text-sm font-medium text-fg-secondary hover:bg-hover hover:text-fg">
+      <select
+        aria-label="Filter by account"
+        title={active ? accountLabel(active, options) : 'All accounts'}
+        className="h-full max-w-44 cursor-pointer appearance-none truncate rounded-md bg-transparent pr-6 pl-1.5"
+        value={selected?.account_id ?? ''}
+        onChange={(event) => onChange(options.find((a) => a.account_id === event.target.value))}
+      >
+        <option value="">All accounts</option>
+        {options.map((account) => (
+          <option key={account.account_id} value={account.account_id}>
+            {providers.find((p) => p.id === account.provider)?.label} · {accountLabel(account, options)}
+          </option>
+        ))}
+      </select>
+      <ChevronDown size={13} className="pointer-events-none absolute right-1.5 text-fg-faint" aria-hidden="true" />
+    </label>
+  );
+}
 
 function BreakdownTable({
   label,
@@ -459,9 +497,18 @@ function BreakdownTable({
             const hasBar = value > 0 && peak > 0;
             const share = total > 0 ? (100 * value) / total : 0;
             const provider = providers.find(({ id }) => id === (row.provider ?? row.name));
+            const rowLabel = (
+              <>
+                {provider && <ProviderIcon provider={provider.id} className="size-3.5" />}
+                <span className="break-all">
+                  {row.account_id && provider && <span className="sr-only">{provider.label} · </span>}
+                  {row.name ?? 'Unknown'}
+                </span>
+              </>
+            );
             return (
               <tr
-                key={JSON.stringify([row.provider, row.name, index])}
+                key={row.account_id ?? JSON.stringify([row.provider, row.name, index])}
                 onClick={onSelectRow ? () => onSelectRow(row) : undefined}
                 className={`tnum border-b border-line-subtle text-right whitespace-nowrap text-fg-muted transition-colors hover:bg-hover ${
                   onSelectRow ? 'cursor-pointer' : ''
@@ -478,14 +525,10 @@ function BreakdownTable({
                       }}
                       className={`flex items-center gap-2 text-left text-fg outline-none focus-visible:underline ${hasBar ? '' : 'py-1'}`}
                     >
-                      {provider && <ProviderIcon provider={provider.id} className="size-3.5" />}
-                      <span className="break-all">{row.name ?? 'Unknown'}</span>
+                      {rowLabel}
                     </button>
                   ) : (
-                    <div className="flex items-center gap-2 text-fg">
-                      {provider && <ProviderIcon provider={provider.id} className="size-3.5" />}
-                      <span className="break-all">{row.name ?? 'Unknown'}</span>
-                    </div>
+                    <div className="flex items-center gap-2 text-fg">{rowLabel}</div>
                   )}
                   {hasBar && (
                     <div aria-hidden="true" className="mt-1.5 h-0.5 max-w-48">
@@ -705,10 +748,19 @@ function ModelDetailDialog({
   );
 }
 
-export function UsageDashboard({ report, metric, provider = '' }: { report: UsageReport; metric: UsageMetric; provider?: UsageProvider }) {
-  const [breakdownTab, setBreakdownTab] = useState<BreakdownTab>('model');
+export function UsageDashboard({ report, metric, provider = '', onSelectAccount }: {
+  report: UsageReport;
+  metric: UsageMetric;
+  provider?: UsageProvider;
+  onSelectAccount?: (account: UsageAccount) => void;
+}) {
+  const [breakdownTab, setBreakdownTab] = useState<BreakdownTab>(() =>
+    providers.some(({ id }) => (report.breakdowns.account ?? [])
+      .filter((row) => row.provider === id && row.name !== null).length > 1) ? 'account' : 'model',
+  );
   const [selectedModel, setSelectedModel] = useState<UsageGroup | null>(null);
   const { totals, breakdowns } = report;
+  const accounts = report.accounts ?? breakdowns.account ?? [];
   const totalTokens = metricValue(totals, 'tokens');
   const totalMetric = metricValue(totals, metric);
   const [uncached, cached, cacheWrite, output] = tokenSplit(totals);
@@ -826,11 +878,12 @@ export function UsageDashboard({ report, metric, provider = '' }: { report: Usag
 
       {/* Breakdown table with T3 Code segmented switcher */}
       <section className="flex flex-col gap-3">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-sm font-medium text-fg">Breakdown</h2>
-          <div role="group" aria-label="Usage breakdown" className={segmentedGroup}>
+          <div role="group" aria-label="Usage breakdown" className={`${segmentedGroup} flex-wrap`}>
             {([
               { id: 'model', label: 'Model' },
+              { id: 'account', label: 'Account' },
               { id: 'time', label: hourly ? 'Hour' : 'Day' },
               { id: 'repo', label: 'Repo' },
               { id: 'worker', label: 'Worker' },
@@ -851,11 +904,17 @@ export function UsageDashboard({ report, metric, provider = '' }: { report: Usag
           <TimeBreakdownTable report={report} metric={metric} provider={provider} />
         ) : (
           <BreakdownTable
-            label={breakdownTab === 'model' ? 'Model' : breakdownTab === 'repo' ? 'Repository' : 'Worker'}
-            rows={breakdowns[breakdownTab]}
+            label={{ model: 'Model', account: 'Account', repo: 'Repository', worker: 'Worker' }[breakdownTab]}
+            rows={breakdownTab === 'account'
+              ? (breakdowns.account ?? []).map((row) => ({ ...row, name: accountLabel(row, accounts) }))
+              : breakdowns[breakdownTab]}
             metric={metric}
             total={totalMetric}
-            onSelectRow={breakdownTab === 'model' ? setSelectedModel : undefined}
+            onSelectRow={breakdownTab === 'model' ? setSelectedModel
+              : breakdownTab === 'account' && onSelectAccount ? (row) => {
+                const account = accounts.find((a) => a.account_id === row.account_id);
+                if (account) onSelectAccount(account);
+              } : undefined}
           />
         )}
       </section>
@@ -971,7 +1030,6 @@ function PlanWindowBar({
   color,
   win,
   nowSec,
-  showLabel,
 }: {
   provider: typeof providers[number]['id'];
   providerLabel: string;
@@ -980,7 +1038,6 @@ function PlanWindowBar({
   color: string;
   win: PlanUsageWindow;
   nowSec: number;
-  showLabel?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [flipUp, setFlipUp] = useState(false);
@@ -1004,7 +1061,7 @@ function PlanWindowBar({
     ? new Date(win.resets_at * 1000).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
     : null;
   const summary = [
-    `${win.label}: ${remaining}% left`,
+    `${providerLabel} · ${win.label}: ${remaining}% left`,
     timeLeft !== null ? `${timeLeft}% of window left` : null,
     resetsIn ? `resets ${resetsIn}` : null,
   ].filter(Boolean).join(' · ');
@@ -1054,12 +1111,6 @@ function PlanWindowBar({
           />
         )}
         <div className="relative flex h-full min-w-0 items-center gap-1.5 overflow-hidden rounded-md px-2 text-xs">
-          {showLabel && (
-            <>
-              <span className="min-w-0 truncate font-medium text-fg">{workers[0]}</span>
-              <span className="tnum shrink-0 font-semibold text-fg">{remaining}%</span>
-            </>
-          )}
           {refillPill && (
             <span className="tnum ml-auto flex min-w-0 items-center gap-1.5 overflow-hidden rounded-sm bg-canvas/85 px-1.5 py-0.5 text-[11px] leading-none whitespace-nowrap text-fg">
               {refillPill}
@@ -1103,42 +1154,6 @@ function PlanWindowBar({
       )}
     </div>
   );
-}
-
-interface GroupedPlan {
-  plan: ProviderPlanLimits;
-  workers: string[];
-}
-
-function samePlanSnapshot(a: ProviderPlanLimits, b: ProviderPlanLimits): boolean {
-  if (a.provider !== b.provider) return false;
-  if (a.account_id && b.account_id) return a.account_id === b.account_id;
-  if (a.plan_type !== b.plan_type) return false;
-  if (a.windows.length !== b.windows.length) return false;
-  if (a.windows.some((wa, i) => wa.id !== b.windows[i]?.id)) return false;
-
-  // Fallback for legacy workers without account_id: anchor on stable long-window reset
-  // timestamps (weekly/monthly) when available, and ignore untouched rolling windows.
-  const longAnchors = a.windows
-    .map((wa, i) => [wa, b.windows[i]] as const)
-    .filter(([wa, wb]) =>
-      (wa.kind === 'weekly' || wa.kind === 'monthly') &&
-      wa.resets_at !== null &&
-      wb.resets_at !== null,
-    );
-  if (longAnchors.length > 0) {
-    return longAnchors.every(([wa, wb]) => Math.abs((wa.resets_at ?? 0) - (wb.resets_at ?? 0)) <= 600);
-  }
-
-  for (let i = 0; i < a.windows.length; i++) {
-    const wa = a.windows[i];
-    const wb = b.windows[i];
-    const untouched = wa.used_percent < 0.5 || wb.used_percent < 0.5;
-    if (!untouched && wa.resets_at !== null && wb.resets_at !== null) {
-      if (Math.abs(wa.resets_at - wb.resets_at) > 600) return false;
-    }
-  }
-  return true;
 }
 
 function WorkersBadge({ workers }: { workers: string[] }) {
@@ -1191,98 +1206,136 @@ function WorkersBadge({ workers }: { workers: string[] }) {
   );
 }
 
-function ConnectedPlans({ report, elapsed }: { report: LimitsReport; elapsed: number }) {
-  const nowSec = report.sampled_at + elapsed;
-  const byProvider = new Map<typeof providers[number]['id'], GroupedPlan[]>();
-  for (const worker of report.workers) {
-    for (const plan of worker.plan_limits ?? []) {
-      const list = byProvider.get(plan.provider) ?? [];
-      const existing = list.find((entry) => samePlanSnapshot(entry.plan, plan));
-      if (existing) {
-        if (!existing.workers.includes(worker.label)) existing.workers.push(worker.label);
-        if (plan.checked_at > existing.plan.checked_at) existing.plan = plan;
-      } else {
-        list.push({ plan, workers: [worker.label] });
-      }
-      byProvider.set(plan.provider, list);
-    }
-  }
+function AccountStatus({ source, elapsed, nowSec }: { source: AccountSource; elapsed: number; nowSec: number }) {
+  const { status, rate_limits: rates } = source;
+  const cooldown = (source.cooldown_remaining_sec ?? 0) - elapsed;
+  const cooling = status === 'cooldown' && cooldown > 0;
+  const statusLabel = status === 'cooldown'
+    ? (cooling ? `Cooldown · ${countdown(cooldown)}` : 'Cooldown ended')
+    : status;
+  const tone = cooling || status === 'expired' ? 'text-queued'
+    : status === 'error' ? 'text-block'
+      : status === 'active' || status === 'connected' ? 'text-pass' : 'text-fg-muted';
+  return (
+    <>
+      {source.kind && <span className="badge badge-neutral">{source.kind === 'oauth' ? 'OAuth' : 'API key'}</span>}
+      {statusLabel && <span className={`tnum first-letter:uppercase ${tone}`}>{statusLabel}</span>}
+      {rates && nowSec - rates.observed_at <= 600 && (['requests', 'tokens'] as const).map((dimension) => {
+        const limit = rates[dimension];
+        if (!limit || (limit.reset_at != null && limit.reset_at <= nowSec)) return null;
+        return (
+          <span key={dimension} className="tnum" title={`Observed ${new Date(rates.observed_at * 1000).toLocaleString()}`}>
+            <span className="text-fg">{fullNumber.format(limit.remaining)}</span>
+            {limit.limit != null && ` of ${fullNumber.format(limit.limit)}`} {dimension} left
+            {limit.reset_at != null && ` · resets in ${countdown(limit.reset_at - nowSec)}`}
+          </span>
+        );
+      })}
+    </>
+  );
+}
 
-  const hasAny = [...byProvider.values()].some((list) => list.length > 0);
-  if (!hasAny) {
+function ConnectedPlans({ report, elapsed, hiddenProviders }: {
+  report: LimitsReport;
+  elapsed: number;
+  hiddenProviders: ReadonlySet<AgentCli>;
+}) {
+  const nowSec = report.sampled_at + elapsed;
+  const groups = providers.filter((p) => !hiddenProviders.has(p.id))
+    .map((provider) => ({ ...provider, entries: accountLimits(report, provider.id) }));
+  if (!groups.some(({ entries }) => entries.length > 0)) {
     return (
       <section aria-label="Connected plan limits" className="rounded-lg border border-line-subtle p-4 text-xs text-fg-muted">
-        No connected plans reported by online workers.
+        No accounts match the selected providers and environments.
       </section>
     );
   }
 
   return (
     <section aria-label="Connected plan limits" className="flex flex-col gap-7">
-      {providers.map(({ id, label, color }) => {
-        const entries = byProvider.get(id) ?? [];
-        if (entries.length === 0) return null;
-        return entries.map(({ plan, workers }, idx) => (
-          <section key={`${id}-${idx}`} className="flex flex-col gap-3">
-            <h2 className="flex flex-wrap items-center gap-2 text-sm font-medium text-fg">
-              <ProviderIcon provider={id} className="size-4" />
-              <span>{label}</span>
-              {plan.plan_type && (
-                <span className="rounded-md bg-input px-1.5 py-0.5 text-[11px] font-medium capitalize text-fg-secondary">
-                  {plan.plan_type}
-                </span>
-              )}
-              <WorkersBadge workers={workers} />
-            </h2>
-              {plan.windows.length === 0 ? (
-                <p className="rounded-lg border border-line-subtle p-4 text-xs text-fg-muted">
-                  {plan.error ?? 'Connected — no active quota window reported.'}
-                </p>
-              ) : (
-                plan.windows.map((win) => {
-                  const remaining = remainingPercent(win);
-                  const refill = Math.max(0, 100 - remaining);
-                  const pace = paceOf(win, nowSec);
-                  const resetSec = win.resets_at == null ? null : Math.max(0, win.resets_at - nowSec);
-                  return (
-                    <div
-                      key={win.id}
-                      className="grid items-center gap-x-6 gap-y-3 rounded-lg border border-line-subtle p-4 md:grid-cols-[11rem_minmax(0,1fr)]"
-                    >
-                      <div className="flex flex-col gap-1">
-                        <span className="truncate text-sm font-medium text-fg" title={win.label}>
-                          {win.label}
-                        </span>
-                        <span className="flex items-baseline gap-2">
-                          <span className="tnum text-3xl font-semibold text-fg">{remaining}%</span>
-                          <span className="inline-flex items-center gap-2 text-sm text-fg-muted">
-                            <span>left</span>
-                            {pace && <PaceBadge pace={pace} />}
-                          </span>
-                        </span>
-                        {refill > 0 && resetSec !== null && resetSec > 0 && (
-                          <span className="tnum text-xs text-fg-muted">
-                            <span className="font-medium text-fg">↻ +{refill}%</span> in {countdown(resetSec)}
-                          </span>
-                        )}
-                      </div>
-                      <PlanWindowBar
-                        provider={id}
-                        providerLabel={label}
-                        planType={plan.plan_type}
-                        workers={workers}
-                        color={color}
-                        win={win}
-                        nowSec={nowSec}
-                        showLabel={entries.length > 1}
-                      />
+      {groups.map(({ id, label, color, entries }) => entries.length > 0 && (
+        <section key={id} className="flex min-w-0 flex-col gap-3">
+          <h2 className="flex items-center gap-2 text-sm font-medium text-fg">
+            <ProviderIcon provider={id} className="size-4" />
+            {label}
+          </h2>
+          <div className="divide-y divide-line-subtle">
+            {entries.map(({ key, sources, plan }) => {
+              const workers = [...new Set(sources.flatMap((s) => s.worker ? [s.worker] : []))];
+              const names = [...new Set(sources.map((s) => s.label))].join(' / ');
+              const activeWindows = plan?.windows.filter((win) => win.resets_at == null || win.resets_at > nowSec);
+              return (
+                <article key={key} aria-label={`${label} · ${names}`} className="flex flex-col gap-2.5 py-3 first:pt-0 last:pb-0">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-muted">
+                    <h3 className="break-all text-sm font-medium text-fg">{names}</h3>
+                    {plan?.plan_type && (
+                      <span className="rounded-md bg-input px-1.5 py-0.5 text-[11px] font-medium capitalize text-fg-secondary">
+                        {plan.plan_type}
+                      </span>
+                    )}
+                    {sources.length === 1 && (
+                      <>
+                        {sources[0].identity && sources[0].identity !== names && <span className="break-all">{sources[0].identity}</span>}
+                        <AccountStatus source={sources[0]} elapsed={elapsed} nowSec={nowSec} />
+                        {!plan && sources[0].kind === 'oauth' && <span>No quota data reported</span>}
+                      </>
+                    )}
+                    {workers.length > 0 ? <WorkersBadge workers={workers} /> : <span className="ml-auto">Coordinator</span>}
+                  </div>
+                  {sources.length > 1 && sources.map((source) => source.status && (
+                    <div key={source.key} className="flex flex-wrap items-center gap-2 text-xs text-fg-muted">
+                      <span className="break-all">{source.worker ?? 'Coordinator'} · {source.label}</span>
+                      <AccountStatus source={source} elapsed={elapsed} nowSec={nowSec} />
                     </div>
-                  );
-                })
-              )}
-            </section>
-          ));
-      })}
+                  ))}
+                  {plan && activeWindows?.length === 0 && (
+                    <p className="text-xs text-fg-muted">{plan.error ?? 'No active quota window reported.'}</p>
+                  )}
+                  {plan && activeWindows?.map((win) => {
+                    const remaining = remainingPercent(win);
+                    const refill = Math.max(0, 100 - remaining);
+                    const pace = paceOf(win, nowSec);
+                    const resetSec = win.resets_at == null ? null : Math.max(0, win.resets_at - nowSec);
+                    return (
+                      <div
+                        key={win.id}
+                        className="grid items-center gap-x-6 gap-y-3 rounded-lg border border-line-subtle p-4 md:grid-cols-[11rem_minmax(0,1fr)]"
+                      >
+                        <div className="flex flex-col gap-1">
+                          <span className="truncate text-sm font-medium text-fg" title={win.label}>
+                            {win.label}
+                          </span>
+                          <span className="flex items-baseline gap-2">
+                            <span className="tnum text-3xl font-semibold text-fg">{remaining}%</span>
+                            <span className="inline-flex items-center gap-2 text-sm text-fg-muted">
+                              <span>left</span>
+                              {pace && <PaceBadge pace={pace} />}
+                            </span>
+                          </span>
+                          {refill > 0 && resetSec !== null && resetSec > 0 && (
+                            <span className="tnum text-xs text-fg-muted">
+                              <span className="font-medium text-fg">↻ +{refill}%</span> in {countdown(resetSec)}
+                            </span>
+                          )}
+                        </div>
+                        <PlanWindowBar
+                          provider={id}
+                          providerLabel={`${label} · ${names}`}
+                          planType={plan.plan_type}
+                          workers={workers}
+                          color={color}
+                          win={win}
+                          nowSec={nowSec}
+                        />
+                      </div>
+                    );
+                  })}
+                </article>
+              );
+            })}
+          </div>
+        </section>
+      ))}
     </section>
   );
 }
@@ -1306,18 +1359,12 @@ export function LimitsDashboard({
   const elapsed = Math.max(0, Math.floor((clock - receivedAt) / 1000));
   const filteredReport: LimitsReport = {
     ...report,
-    workers: report.workers
-      .filter((w) => selectedWorkers === null || selectedWorkers.has(w.worker_id))
-      .map((w) => ({
-        ...w,
-        plan_limits: hiddenProviders.size > 0
-          ? (w.plan_limits ?? []).filter((p) => !hiddenProviders.has(p.provider))
-          : w.plan_limits,
-      })),
+    provider_instances: selectedWorkers === null || selectedWorkers.has(coordinatorScope) ? report.provider_instances : [],
+    workers: report.workers.filter((w) => selectedWorkers === null || selectedWorkers.has(w.worker_id)),
   };
   return (
     <div className="flex flex-col gap-8">
-      <ConnectedPlans report={filteredReport} elapsed={elapsed} />
+      <ConnectedPlans report={filteredReport} elapsed={elapsed} hiddenProviders={hiddenProviders} />
     </div>
   );
 }
@@ -1447,76 +1494,6 @@ function BreadcrumbMultiMenu<T extends string>({
   );
 }
 
-function filterUsageByProviders(report: UsageReport, hidden: ReadonlySet<AgentCli>): UsageReport {
-  if (hidden.size === 0) return report;
-  const keepProvider = (name: string | null | undefined) => !name || !hidden.has(name as AgentCli);
-  const keptProviders = report.breakdowns.provider.filter((row) => keepProvider(row.name));
-  const keptModels = report.breakdowns.model.filter((row) => keepProvider(row.provider));
-  const input_tokens = keptProviders.reduce((sum, r) => sum + r.input_tokens, 0);
-  const cached_input_tokens = keptProviders.reduce((sum, r) => sum + r.cached_input_tokens, 0);
-  const cache_write_tokens = keptProviders.reduce((sum, r) => sum + (r.cache_write_tokens ?? 0), 0);
-  const output_tokens = keptProviders.reduce((sum, r) => sum + r.output_tokens, 0);
-  const total_usd = keptProviders.reduce((sum, r) => sum + r.total_usd, 0);
-  const cache_savings_usd = keptProviders.reduce((sum, r) => sum + (r.cache_savings_usd ?? 0), 0);
-  const fast_usd = keptProviders.reduce((sum, r) => sum + (r.fast_usd ?? 0), 0);
-  const ultrafast_usd = keptProviders.reduce((sum, r) => sum + (r.ultrafast_usd ?? 0), 0);
-  const turn_count = keptProviders.reduce((sum, r) => sum + r.turn_count, 0);
-  const run_count = keptProviders.reduce((max, r) => Math.max(max, r.run_count), 0);
-  const totals: UsageTotals = {
-    total_usd,
-    cache_savings_usd,
-    fast_usd,
-    ultrafast_usd,
-    input_tokens,
-    cached_input_tokens,
-    cache_write_tokens,
-    output_tokens,
-    cache_hit_rate_pct: input_tokens > 0 ? (100 * cached_input_tokens) / input_tokens : 0,
-    run_count,
-    turn_count,
-  };
-  const buckets = report.buckets.map((bucket) => {
-    const cost_by_provider: Partial<Record<AgentCli, number>> = {};
-    const tokens_by_provider: Partial<Record<AgentCli, number>> = {};
-    let bCost = 0;
-    let bTok = 0;
-    for (const p of providers) {
-      if (hidden.has(p.id)) continue;
-      const c = bucket.cost_by_provider?.[p.id] ?? 0;
-      const t = bucket.tokens_by_provider?.[p.id] ?? 0;
-      if (c > 0) {
-        cost_by_provider[p.id] = c;
-        bCost += c;
-      }
-      if (t > 0) {
-        tokens_by_provider[p.id] = t;
-        bTok += t;
-      }
-    }
-    const origTok = bucket.input_tokens + bucket.output_tokens;
-    const ratio = origTok > 0 && bTok > 0 ? Math.min(1, bTok / origTok) : (bucket.total_usd > 0 ? Math.min(1, bCost / bucket.total_usd) : 0);
-    return {
-      ...bucket,
-      total_usd: bCost,
-      input_tokens: Math.round(bucket.input_tokens * ratio),
-      cached_input_tokens: Math.round(bucket.cached_input_tokens * ratio),
-      output_tokens: Math.round(bucket.output_tokens * ratio),
-      cost_by_provider,
-      tokens_by_provider,
-    };
-  });
-  return {
-    ...report,
-    totals,
-    buckets,
-    breakdowns: {
-      ...report.breakdowns,
-      provider: keptProviders,
-      model: keptModels,
-    },
-  };
-}
-
 export function UsageView({
   tab,
   onTab,
@@ -1531,12 +1508,22 @@ export function UsageView({
   const [refreshing, setRefreshing] = useState(false);
   const [hiddenProviders, setHiddenProviders] = useState<ReadonlySet<AgentCli>>(() => new Set());
   const [selectedEnvs, setSelectedEnvs] = useState<ReadonlySet<string> | null>(null);
+  const [account, setAccount] = useState<UsageAccount>();
   const limits = tab === 'limits';
-  const visibleProviders = providers.filter((p) => !hiddenProviders.has(p.id));
+  const visibleProviders = useMemo(() => providers.filter((p) => !hiddenProviders.has(p.id)), [hiddenProviders]);
   const singleProvider: UsageProvider = visibleProviders.length === 1 ? visibleProviders[0].id : '';
+  const providerFilter = useMemo<UsageProviderFilter>(
+    () => limits || visibleProviders.length === providers.length ? '' : singleProvider || visibleProviders.map((p) => p.id),
+    [limits, singleProvider, visibleProviders],
+  );
+  const accountId = limits ? undefined : account?.account_id;
+  const changeProviders = (hidden: ReadonlySet<AgentCli>) => {
+    if (account && hidden.has(account.provider)) setAccount(undefined);
+    setHiddenProviders(hidden);
+  };
   const revision = limits ? limitsRevision : usageRevision;
   const loader = limits ? loadLimits : loadUsage;
-  const key = limits ? 'limits' : `${window}/${singleProvider}`;
+  const key = limits ? 'limits' : JSON.stringify([window, providerFilter, accountId]);
   const [result, setResult] = useState<{ key: string; loader: typeof loader; usage?: UsageReport; limits?: LimitsReport; receivedAt?: number; error?: string }>();
   const current = result?.key === key && result.loader === loader ? result : undefined;
 
@@ -1545,17 +1532,20 @@ export function UsageView({
     const { signal } = controller;
     const request = limits
       ? loadLimits(signal).then((report) => ({ limits: report, receivedAt: Date.now() }))
-      : loadUsage(window, singleProvider, signal).then((report) => ({ usage: report }));
+      : loadUsage(window, providerFilter, signal, accountId).then((report) => ({ usage: report }));
     void request.then((data) => {
       if (!signal.aborted) setResult({ key, loader, ...data });
     }, (error: unknown) => {
       if (!signal.aborted) setResult({ key, loader, error: error instanceof Error ? error.message : String(error) });
     });
     return () => controller.abort();
-  }, [key, limits, loadLimits, loader, loadUsage, revision, singleProvider, window]);
+  }, [accountId, key, limits, loadLimits, loader, loadUsage, providerFilter, revision, window]);
 
   const envOptions = (() => {
     const seen = new Map<string, { label: string; online: boolean }>();
+    if (current?.limits?.provider_instances?.length) {
+      seen.set(coordinatorScope, { label: 'Coordinator', online: true });
+    }
     for (const w of workers) seen.set(w.worker_id, { label: w.label || w.worker_id, online: w.status === 'online' });
     for (const w of current?.limits?.workers ?? []) {
       if (!seen.has(w.worker_id)) seen.set(w.worker_id, { label: w.label || w.worker_id, online: true });
@@ -1581,12 +1571,6 @@ export function UsageView({
       : visibleProviders.length === 1
         ? visibleProviders[0].label
         : `${visibleProviders.length} providers`;
-
-  const displayedUsage = current?.usage
-    ? (singleProvider || allProvidersSelected
-        ? current.usage
-        : filterUsageByProviders(current.usage, hiddenProviders))
-    : undefined;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas">
@@ -1630,25 +1614,33 @@ export function UsageView({
         <nav aria-label="Usage breadcrumb" className="flex min-w-0 flex-wrap items-center gap-1 text-sm">
           <h1 data-tauri-drag-region className="pr-0.5 font-semibold tracking-tight text-fg">Usage</h1>
           <span aria-hidden="true" className="select-none text-fg-faint">/</span>
-          <BreadcrumbMultiMenu
-            ariaLabel="Filter by environment"
-            allLabel="All environments"
-            label={selectedEnvLabel}
-            allSelected={allEnvsSelected}
-            isSelected={(id) => selectedEnvs === null || selectedEnvs.has(id)}
-            onToggleAll={(checked) => setSelectedEnvs(checked ? null : new Set())}
-            onToggleItem={(id, checked) => {
-              const next = new Set(selectedEnvs === null ? envOptions.map(([envId]) => envId) : selectedEnvs);
-              if (checked) next.add(id);
-              else next.delete(id);
-              setSelectedEnvs(next.size === envOptions.length ? null : next);
-            }}
-            options={envOptions.map(([id, info]) => ({
-              value: id,
-              label: info.label,
-              icon: <span className={`dot ${info.online ? 'dot-pass' : 'dot-muted'}`} />,
-            }))}
-          />
+          {limits ? (
+            <BreadcrumbMultiMenu
+              ariaLabel="Filter by environment"
+              allLabel="All environments"
+              label={selectedEnvLabel}
+              allSelected={allEnvsSelected}
+              isSelected={(id) => selectedEnvs === null || selectedEnvs.has(id)}
+              onToggleAll={(checked) => setSelectedEnvs(checked ? null : new Set())}
+              onToggleItem={(id, checked) => {
+                const next = new Set(selectedEnvs === null ? envOptions.map(([envId]) => envId) : selectedEnvs);
+                if (checked) next.add(id);
+                else next.delete(id);
+                setSelectedEnvs(next.size === envOptions.length ? null : next);
+              }}
+              options={envOptions.map(([id, info]) => ({
+                value: id,
+                label: info.label,
+                icon: <span className={`dot ${info.online ? 'dot-pass' : 'dot-muted'}`} />,
+              }))}
+            />
+          ) : (
+            <UsageAccountFilter
+              accounts={current?.usage?.accounts ?? current?.usage?.breakdowns.account ?? []}
+              selected={account}
+              onChange={setAccount}
+            />
+          )}
           <span aria-hidden="true" className="select-none text-fg-faint">/</span>
           <BreadcrumbMultiMenu
             ariaLabel="Filter by provider"
@@ -1657,12 +1649,12 @@ export function UsageView({
             leading={selectedProviderMeta && <ProviderIcon provider={selectedProviderMeta.id} className="size-3.5" />}
             allSelected={allProvidersSelected}
             isSelected={(id) => !hiddenProviders.has(id)}
-            onToggleAll={(checked) => setHiddenProviders(checked ? new Set() : new Set(providers.map((p) => p.id)))}
+            onToggleAll={(checked) => changeProviders(checked ? new Set() : new Set(providers.map((p) => p.id)))}
             onToggleItem={(id, checked) => {
               const next = new Set(hiddenProviders);
               if (checked) next.delete(id);
               else next.add(id);
-              setHiddenProviders(next);
+              changeProviders(next);
             }}
             options={providers.map(({ id, label }) => ({
               value: id,
@@ -1676,8 +1668,8 @@ export function UsageView({
         <div className="mx-auto flex max-w-6xl flex-col gap-6 px-4 py-6 sm:px-8 sm:py-8">
           {!current && <p role="status" className="text-sm text-fg-secondary">Loading {limits ? 'limits' : 'usage'}…</p>}
           {current?.error && <p role="alert" className="text-sm text-block">{current.error}</p>}
-          {!limits && displayedUsage && (
-            <UsageDashboard report={displayedUsage} metric={tab} provider={singleProvider} />
+          {!limits && current?.usage && (
+            <UsageDashboard report={current.usage} metric={tab} provider={singleProvider} onSelectAccount={setAccount} />
           )}
           {limits && current?.limits && (
             <LimitsDashboard

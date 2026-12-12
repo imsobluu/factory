@@ -47,10 +47,7 @@ impl SqliteStore {
         plan_limits: Option<&[ProviderPlanLimits]>,
     ) -> Result<()> {
         let resources = resources.filter(|sample| sample.is_valid());
-        let plan_limits = plan_limits.filter(|limits| {
-            limits.len() <= AgentCli::ALL.len() * 2
-                && limits.iter().all(ProviderPlanLimits::is_valid)
-        });
+        let plan_limits = plan_limits.filter(|limits| ProviderPlanLimits::valid_sample(limits));
         if self.connection()?.execute(
             "UPDATE workers SET last_heartbeat_at=unixepoch(),
                 resources_json=coalesce(?1, resources_json),
@@ -598,6 +595,16 @@ impl StateStore for SqliteStore {
 }
 
 fn validate_turn(turn: &Turn, findings: &[StructuredFinding]) -> Result<()> {
+    if let Some(id) = turn.account_id.as_deref() {
+        let valid = match id.split_once(':') {
+            Some(("coord" | "pool", key)) => valid_provider_instance_id(key),
+            Some(("ambient", hash)) => valid_ambient_account_id(hash),
+            _ => id == "default",
+        };
+        if !valid {
+            return Err(StoreError::Invalid("invalid turn account ID"));
+        }
+    }
     let u = turn.usage;
     if !u.cost_usd.is_finite() || u.cost_usd < 0.0 {
         return Err(StoreError::Invalid("invalid turn cost"));
@@ -652,8 +659,8 @@ fn record_turn(
     }
     db.execute(
         "INSERT INTO turns(turn_id, run_id, role, cli, model, effort, verdict, cost_usd,
-            input_tokens, output_tokens, cached_input_tokens, worker_id)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            input_tokens, output_tokens, cached_input_tokens, worker_id, account_id)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             turn_id,
             id,
@@ -666,7 +673,8 @@ fn record_turn(
             u.input_tokens,
             u.output_tokens,
             u.cached_input_tokens,
-            lease.worker_id
+            lease.worker_id,
+            turn.account_id
         ],
     )?;
     db.execute(

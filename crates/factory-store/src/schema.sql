@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS turns (
     cost_usd REAL NOT NULL CHECK(cost_usd>=0), input_tokens INTEGER NOT NULL CHECK(input_tokens>=0),
     output_tokens INTEGER NOT NULL CHECK(output_tokens>=0), created_at INTEGER NOT NULL DEFAULT(unixepoch()),
     cached_input_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cached_input_tokens BETWEEN 0 AND input_tokens),
-    worker_id TEXT
+    worker_id TEXT, account_id TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS turns_run ON turns(run_id);
 CREATE TABLE IF NOT EXISTS findings (

@@ -26,9 +26,18 @@ struct Selection {
     cursor: usize,
     cooling: BTreeMap<String, Instant>,
     telemetry: BTreeMap<(AccountKind, String), Activity>,
+    ambient: Option<(String, i64)>,
+    managed_plans: BTreeMap<String, ProviderPlanLimits>,
 }
 
 pub(crate) const DEFAULT_ACCOUNT_ID: &str = "default";
+const MAX_MANAGED_PLANS_PER_PROVIDER: usize = 32;
+
+// Do not keep attributing usage or reporting quotas for a login after two
+// missed five-minute polling intervals.
+fn recent_plan(checked_at: i64, now: i64) -> bool {
+    (0..=600).contains(&now.saturating_sub(checked_at))
+}
 
 #[derive(Default)]
 struct Activity {
@@ -76,8 +85,107 @@ impl AccountState {
         }
     }
 
-    pub(crate) fn activate_default(&self, cli: AgentCli, proxy: bool) -> ActiveAccount<'_> {
-        self.activate(cli, default_kind(cli, proxy), DEFAULT_ACCOUNT_ID)
+    /// Replace the ambient identities from the worker's complete plan cache. A
+    /// pooled login must never identify an unrelated default CLI invocation.
+    pub(crate) fn update_ambient_plans(&self, plans: &[ProviderPlanLimits]) {
+        let mut state = self.selections();
+        for selection in state.values_mut() {
+            selection.ambient = None;
+        }
+        for plan in plans {
+            if plan.pool_account_id.is_none()
+                && plan.instance_id.is_none()
+                && plan.error.is_none()
+                && let Some(id) = plan.account_id.as_deref()
+                && valid_ambient_account_id(id)
+            {
+                state.entry(plan.provider).or_default().ambient =
+                    Some((format!("ambient:{id}"), plan.checked_at));
+            }
+        }
+    }
+
+    /// Associate an observed quota with the credential that launched the RPC,
+    /// never with an identity returned in the event payload.
+    pub(crate) fn record_managed_plan(&self, instance_id: &str, mut plan: ProviderPlanLimits) {
+        plan.instance_id = Some(instance_id.into());
+        plan.account_id = None;
+        plan.pool_account_id = None;
+        if !plan.is_valid()
+            || plan.error.is_some()
+            || plan.windows.is_empty()
+            || !recent_plan(plan.checked_at, chrono::Utc::now().timestamp())
+        {
+            return;
+        }
+        let mut state = self.selections();
+        let plans = &mut state.entry(plan.provider).or_default().managed_plans;
+        if plans
+            .get(instance_id)
+            .is_some_and(|prev| prev.checked_at > plan.checked_at)
+        {
+            return;
+        }
+        plans.insert(instance_id.into(), plan);
+        if plans.len() > MAX_MANAGED_PLANS_PER_PROVIDER
+            && let Some((oldest, _)) = plans.iter().min_by_key(|(_, plan)| plan.checked_at)
+        {
+            plans.remove(&oldest.clone());
+        }
+    }
+
+    pub(crate) fn managed_plans(&self) -> Vec<ProviderPlanLimits> {
+        let now = chrono::Utc::now().timestamp();
+        let mut plans = Vec::new();
+        for selection in self.selections().values_mut() {
+            selection
+                .managed_plans
+                .retain(|_, plan| recent_plan(plan.checked_at, now));
+            plans.extend(selection.managed_plans.values().cloned());
+        }
+        plans
+    }
+
+    pub(crate) fn activate_default(
+        &self,
+        cli: AgentCli,
+        proxy: bool,
+    ) -> (String, ActiveAccount<'_>) {
+        let kind = default_kind(cli, proxy);
+        let active = self.activate(cli, kind, DEFAULT_ACCOUNT_ID);
+        // Only a direct CLI login can use a plan's identity.
+        if kind == AccountKind::OAuth
+            && let Some((id, checked_at)) =
+                self.selections().get(&cli).and_then(|s| s.ambient.clone())
+            && recent_plan(checked_at, chrono::Utc::now().timestamp())
+        {
+            return (id, active);
+        }
+        (DEFAULT_ACCOUNT_ID.into(), active)
+    }
+
+    /// Capture identity at launch, before another probe or quota retry can
+    /// change the active account. Explicit auth already owns its activity guard.
+    pub(crate) fn begin_turn(
+        &self,
+        config: &FactoryConfig,
+        cli: AgentCli,
+        proxy: bool,
+        auth: Option<&TurnAuth<'_>>,
+    ) -> (String, Option<ActiveAccount<'_>>) {
+        let Some(auth) = auth else {
+            let (id, active) = self.activate_default(cli, proxy);
+            return (id, Some(active));
+        };
+        let id = if auth.id.starts_with("coord:") {
+            auth.id.clone()
+        } else if config.accounts.contains_key(&cli) {
+            format!("pool:{}", auth.id)
+        } else {
+            // AccountPolicy synthesizes a default API key for an unconfigured CLI.
+            DEFAULT_ACCOUNT_ID.into()
+        };
+        (id, None)
     }
 
     pub(crate) fn note_default_quota(&self, cli: AgentCli, proxy: bool) {
@@ -173,6 +281,17 @@ impl AccountState {
                 let kind = default_kind(cli, proxy);
                 let used = selection
                     .is_some_and(|s| s.telemetry.contains_key(&(kind, DEFAULT_ACCOUNT_ID.into())));
+                // Installing a CLI does not imply a host API key exists. In
+                // particular, managed relay credentials are separate accounts.
+                if kind == AccountKind::ApiKey
+                    && !used
+                    && cli
+                        .api_key_env()
+                        .and_then(std::env::var_os)
+                        .is_none_or(|value| value.is_empty())
+                {
+                    continue;
+                }
                 if pooled
                     || ((config.accounts.is_empty() || cli == AgentCli::Antigravity)
                         && (used || installed.contains(&cli)))
@@ -398,6 +517,70 @@ impl AccountPolicy {
         Ok(Some(Self(pools)))
     }
 
+    /// Grant just one validated OAuth profile to a turn or subscription probe.
+    pub(crate) fn configure_oauth(
+        &self,
+        cli: AgentCli,
+        id: &str,
+        spec: &mut SandboxSpec,
+        env: &mut BTreeMap<String, String>,
+    ) -> Result<()> {
+        if spec.policy.mode != SandboxMode::Strict {
+            return Err(WorkerError::Invalid(
+                "provider account pools require strict sandboxing".into(),
+            ));
+        }
+        let Some(ProviderAccount::OAuth { profile, .. }) = self
+            .0
+            .get(&cli)
+            .and_then(|pool| pool.entries.iter().find(|account| account.id() == id))
+        else {
+            return Err(WorkerError::Invalid("unknown OAuth profile".into()));
+        };
+        if profile.canonicalize().ok().as_ref() != Some(profile) || !profile.is_dir() {
+            return Err(WorkerError::Invalid(format!(
+                "{cli:?} OAuth profile {id} changed on disk"
+            )));
+        }
+        spec.policy.network = SandboxNetwork::AllowOutbound;
+        spec.policy.deny_read.retain(|path| path != profile);
+        spec.policy.readable.push(profile.clone());
+        // Seatbelt needs an explicit deny under a writable ancestor.
+        if cfg!(target_os = "macos") {
+            spec.policy.deny_write.push(profile.clone());
+        }
+        let credential = profile.join(match cli {
+            AgentCli::Codex => "auth.json",
+            AgentCli::Claude => ".credentials.json",
+            AgentCli::Antigravity => {
+                return Err(WorkerError::Invalid(
+                    "Antigravity uses its own cached CLI login".into(),
+                ));
+            }
+        });
+        // shortcut: supports in-place updates, use per-turn profiles if a CLI needs atomic replacement.
+        match credential.symlink_metadata() {
+            Ok(meta) => {
+                #[cfg(unix)]
+                let single_link = std::os::unix::fs::MetadataExt::nlink(&meta) == 1;
+                #[cfg(not(unix))]
+                let single_link = true;
+                if !meta.is_file() || !single_link {
+                    return Err(WorkerError::Invalid(format!(
+                        "invalid {cli:?} OAuth credential file for {id}"
+                    )));
+                }
+                spec.policy.writable.push(credential);
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        if let Some(key) = cli.profile_env() {
+            env.insert(key.into(), path_env(profile)?);
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare<'a>(
         &self,
         state: &'a AccountState,
@@ -430,48 +613,8 @@ impl AccountPolicy {
             let session = match account {
                 // Direct OAuth traffic cannot reserve budget in the shared proxy ledger.
                 ProviderAccount::OAuth { .. } if access.capped => continue,
-                ProviderAccount::OAuth { profile, .. } => {
-                    if profile.canonicalize().ok().as_ref() != Some(profile) || !profile.is_dir() {
-                        return Err(WorkerError::Invalid(format!(
-                            "{cli:?} OAuth profile {id} changed on disk"
-                        )));
-                    }
-                    spec.policy.network = SandboxNetwork::AllowOutbound;
-                    spec.policy.deny_read.retain(|path| path != profile);
-                    spec.policy.readable.push(profile.clone());
-                    // Seatbelt needs an explicit deny under a writable ancestor.
-                    if cfg!(target_os = "macos") {
-                        spec.policy.deny_write.push(profile.clone());
-                    }
-                    let credential = profile.join(match cli {
-                        AgentCli::Codex => "auth.json",
-                        AgentCli::Claude => ".credentials.json",
-                        AgentCli::Antigravity => {
-                            return Err(WorkerError::Invalid(
-                                "Antigravity uses its own cached CLI login".into(),
-                            ));
-                        }
-                    });
-                    // shortcut: supports in-place updates, use per-turn profiles if a CLI needs atomic replacement.
-                    match credential.symlink_metadata() {
-                        Ok(meta) => {
-                            #[cfg(unix)]
-                            let single_link = std::os::unix::fs::MetadataExt::nlink(&meta) == 1;
-                            #[cfg(not(unix))]
-                            let single_link = true;
-                            if !meta.is_file() || !single_link {
-                                return Err(WorkerError::Invalid(format!(
-                                    "invalid {cli:?} OAuth credential file for {id}"
-                                )));
-                            }
-                            spec.policy.writable.push(credential);
-                        }
-                        Err(error) if error.kind() == ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                    if let Some(key) = cli.profile_env() {
-                        env.insert(key.into(), path_env(profile)?);
-                    }
+                ProviderAccount::OAuth { .. } => {
+                    self.configure_oauth(cli, &id, &mut spec, &mut env)?;
                     None
                 }
                 ProviderAccount::ApiKey { key_env, .. } => {
@@ -874,11 +1017,10 @@ pub(crate) async fn resolve_coordinator_auth<'a>(
                 lease_token,
                 ..
             } => {
-                if instance_id.is_empty() || tried_ids.contains(&instance_id) {
+                if !valid_provider_instance_id(&instance_id) || tried_ids.contains(&instance_id) {
                     tracing::warn!(
                         run_id,
-                        instance_id = %instance_id,
-                        "coordinator returned duplicate or empty instance id; falling back to local credentials"
+                        "coordinator returned duplicate or invalid instance id; falling back to local credentials"
                     );
                     return None;
                 }
@@ -972,11 +1114,10 @@ pub(crate) async fn resolve_coordinator_auth<'a>(
                 token_mode,
                 expires_at,
             } => {
-                if instance_id.is_empty() || tried_ids.contains(&instance_id) {
+                if !valid_provider_instance_id(&instance_id) || tried_ids.contains(&instance_id) {
                     tracing::warn!(
                         run_id,
-                        instance_id = %instance_id,
-                        "coordinator returned duplicate or empty managed instance id; falling back to local credentials"
+                        "coordinator returned duplicate or invalid managed instance id; falling back to local credentials"
                     );
                     return None;
                 }
@@ -1095,6 +1236,77 @@ fn selection_rotates_and_cooldown_expires() {
         state.next(&pool, &BTreeSet::new(), after).unwrap().id(),
         "first"
     );
+}
+
+#[test]
+fn default_turn_uses_only_a_fresh_ambient_login_for_its_own_provider() {
+    let state = AccountState::default();
+    let cli = AgentCli::Codex;
+    let mut plan = ProviderPlanLimits {
+        provider: cli,
+        account_id: Some("acct_0123456789abcdef".into()),
+        pool_account_id: None,
+        instance_id: None,
+        plan_type: None,
+        checked_at: chrono::Utc::now().timestamp(),
+        windows: vec![],
+        error: None,
+    };
+    let mut pooled = plan.clone();
+    pooled.account_id = Some("acct_fedcba9876543210".into());
+    pooled.pool_account_id = Some("personal".into());
+    state.update_ambient_plans(&[plan.clone(), pooled.clone()]);
+    let (at_launch, _guard) = state.activate_default(cli, false);
+    assert_eq!(at_launch, "ambient:acct_0123456789abcdef");
+    assert_eq!(state.activate_default(cli, true).0, "default");
+    assert_eq!(state.activate_default(AgentCli::Claude, false).0, "default");
+    state.update_ambient_plans(&[pooled]);
+    assert_eq!(state.activate_default(cli, false).0, "default");
+    plan.checked_at -= 601;
+    state.update_ambient_plans(&[plan]);
+    assert_eq!(state.activate_default(cli, false).0, "default");
+}
+
+#[test]
+fn managed_plans_are_fresh_bounded_and_isolated_by_instance() {
+    let state = AccountState::default();
+    let now = chrono::Utc::now().timestamp();
+    let plan = |age, used_percent| ProviderPlanLimits {
+        provider: AgentCli::Codex,
+        instance_id: None,
+        account_id: Some("acct_0123456789abcdef".into()),
+        pool_account_id: None,
+        plan_type: None,
+        checked_at: now - age,
+        windows: vec![PlanUsageWindow {
+            id: "session".into(),
+            kind: PlanWindowKind::Session,
+            label: "Session".into(),
+            used_percent,
+            window_duration_mins: Some(300),
+            resets_at: None,
+        }],
+        error: None,
+    };
+    state.record_managed_plan("a", plan(20, 40.));
+    state.record_managed_plan("b", plan(10, 80.));
+    state.record_managed_plan("b", plan(11, 77.));
+    state.record_managed_plan("old", plan(601, 5.));
+    state.record_managed_plan("invalid/id", plan(1, 10.));
+    let plans = state.managed_plans();
+    assert_eq!(plans.len(), 2);
+    assert_eq!(plans[0].instance_id.as_deref(), Some("a"));
+    assert_eq!(plans[0].windows[0].used_percent, 40.);
+    assert_eq!(plans[1].instance_id.as_deref(), Some("b"));
+    assert_eq!(plans[1].windows[0].used_percent, 80.);
+    assert!(plans.iter().all(|p| p.account_id.is_none()));
+    for i in 1..MAX_MANAGED_PLANS_PER_PROVIDER {
+        state.record_managed_plan(&format!("id-{i}"), plan(0, 10.));
+    }
+    let plans = state.managed_plans();
+    assert_eq!(plans.len(), MAX_MANAGED_PLANS_PER_PROVIDER);
+    assert_eq!(plans[0].instance_id.as_deref(), Some("b"));
+    assert!(ProviderPlanLimits::valid_sample(&plans));
 }
 
 #[test]

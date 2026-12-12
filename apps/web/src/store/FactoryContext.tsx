@@ -12,7 +12,7 @@ import { normalizeKey, statusMeta } from '../lib/format';
 import type {
   ConfigCatalog, EnqueuePayload, Finding, Health, IssueDetail, IssueListSort, IssueListState,
   IssuesResponse, LimitsReport, PlanResponse, ProofPacket, ProviderInstanceSummary,
-  ProviderModelCatalog, RunDetail, RunSummary, Stats, Status, UsageProvider, UsageReport,
+  ProviderModelCatalog, RunDetail, RunSummary, Stats, Status, UsageProviderFilter, UsageReport,
   UsageWindow, Worker,
 } from '../types/factory';
 
@@ -74,7 +74,7 @@ interface FactoryState extends Dashboard {
   syncProviders: (providers: ProviderInstanceSummary[]) => void;
   triggerUpdate: () => Promise<{ ok: boolean; triggered: boolean; throttled?: boolean }>;
   usageRevision: number;
-  loadUsage: (window: UsageWindow, provider: UsageProvider, signal: AbortSignal) => Promise<UsageReport>;
+  loadUsage: (window: UsageWindow, provider: UsageProviderFilter, signal: AbortSignal, account?: string) => Promise<UsageReport>;
   loadLimits: (signal: AbortSignal) => Promise<LimitsReport>;
   refreshLimits: () => Promise<void>;
   limitsRevision: number;
@@ -119,8 +119,8 @@ export function FactoryProvider({
     () => onRunComplete ? createRunCompletionTracker(onRunComplete) : null,
     [client, onRunComplete],
   );
-  const loadUsage = useCallback(async (window: UsageWindow, provider: UsageProvider, signal: AbortSignal) =>
-    client.usage(window, signal, provider), [client]);
+  const loadUsage = useCallback(async (window: UsageWindow, provider: UsageProviderFilter, signal: AbortSignal, account?: string) =>
+    client.usage(window, signal, provider, account), [client]);
   const loadLimits = useCallback(async (signal: AbortSignal) =>
     client.limits(signal), [client]);
   const refreshLimits = useCallback(async () => {

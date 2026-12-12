@@ -71,6 +71,7 @@ fn worker(id: &str, capacity: u32) -> WorkerRegistration {
 }
 fn turn(role: TurnRole) -> Turn {
     Turn {
+        account_id: None,
         turn_id: Uuid::new_v4(),
         role,
         cli: AgentCli::Claude,
@@ -253,6 +254,7 @@ fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
         .execute_batch(
             "ALTER TABLE turns DROP COLUMN cached_input_tokens;
          ALTER TABLE turns DROP COLUMN worker_id;
+         ALTER TABLE turns DROP COLUMN account_id;
          ALTER TABLE runs DROP COLUMN cached_input_tokens;
          DROP TABLE transcript_usage;
          UPDATE turns SET created_at = unixepoch() - 91 * 86400;",
@@ -261,7 +263,8 @@ fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
 
     let store = SqliteStore::open(&f.path).unwrap();
     assert_eq!(store.turns(run.run_id).unwrap(), [legacy.clone()]);
-    let recent = turn(TurnRole::Builder);
+    let mut recent = turn(TurnRole::Builder);
+    recent.account_id = Some("pool:primary".into());
     for _ in 0..2 {
         store.record_turn(&first, &recent, &[]).unwrap();
     }
@@ -277,6 +280,7 @@ fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
         .unwrap();
     let mut other = turn(TurnRole::Builder);
     other.cli = AgentCli::Codex;
+    other.account_id = Some("default".into());
     store.record_turn(&second, &other, &[]).unwrap();
     store
         .connection()
@@ -366,6 +370,20 @@ fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
     );
     assert_eq!(daily.breakdowns.worker[0].name.as_deref(), Some("second"));
     let all = reopened.get_usage(UsageWindow::All).unwrap();
+    assert_eq!(all.breakdowns.account.len(), 3);
+    assert_eq!(all.accounts[0].account_id, "claude:pool:primary:first");
+    assert_eq!(all.accounts[1].account_id, "claude:unattributed");
+    assert_eq!(all.accounts[1].name, None);
+    assert_eq!(all.accounts[2].account_id, "codex:default:second");
+    let historical = reopened
+        .get_account_usage(
+            UsageWindow::All,
+            &AgentCli::ALL,
+            Some("claude:unattributed"),
+        )
+        .unwrap();
+    assert_eq!(historical.totals.turn_count, 1);
+    assert_eq!(historical.breakdowns.worker[0].name, None);
     assert_eq!(
         (
             all.totals.input_tokens,
@@ -391,6 +409,113 @@ fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
         2,
         "same model name across providers"
     );
+}
+
+#[test]
+fn account_usage_preserves_credential_choice_through_retries_renames_and_rescans() {
+    let f = Fixture::new();
+    let (run, lease) = f.claimed();
+    let store = &f.store;
+    let mut record = provider_record("blue", AgentCli::Claude, AccountKind::OAuth, 1, 10);
+    store.upsert_provider_instance(&record).unwrap();
+    let mut other = record.clone();
+    other.id = "green".into(); // Identical labels must not merge accounts.
+    store.upsert_provider_instance(&other).unwrap();
+    for (id, n) in [
+        ("coord:blue", 1),
+        ("coord:green", 2),
+        ("coord:blue", 3),
+        ("pool:blue", 4),
+    ] {
+        let mut t = turn(TurnRole::Builder);
+        t.account_id = Some(id.into());
+        t.usage.input_tokens = n * 100;
+        t.usage.cost_usd = n as f64;
+        store.record_turn(&lease, &t, &[]).unwrap();
+        store.record_turn(&lease, &t, &[]).unwrap();
+        let mut conflict = t.clone();
+        conflict.account_id = Some("default".into());
+        assert!(store.record_turn(&lease, &conflict, &[]).is_err());
+        let mut usage = TranscriptUsageRecord {
+            turn_id: t.turn_id,
+            run_id: run.run_id,
+            repo: run.repo.clone(),
+            worker_id: lease.worker_id.clone(),
+            cli: t.cli,
+            model: t.model.clone(),
+            effort: t.effort.clone(),
+            input_tokens: t.usage.input_tokens,
+            cached_input_tokens: 30,
+            output_tokens: 5,
+            cache_write_tokens: 0,
+            cost_usd: t.usage.cost_usd,
+            cache_savings_usd: 0.5,
+            fast_usd: 0.0,
+            ultrafast_usd: 0.0,
+            transcript_sha256: "a".repeat(64),
+            created_at: None,
+        };
+        assert!(store.upsert_transcript_usage(&usage).unwrap());
+        usage.transcript_sha256 = "b".repeat(64);
+        usage.worker_id = "later-worker".into();
+        assert!(store.upsert_transcript_usage(&usage).unwrap());
+        assert!(!store.upsert_transcript_usage(&usage).unwrap());
+    }
+    let mut invalid = turn(TurnRole::Builder);
+    invalid.account_id = Some("pool:/home/user/key".into());
+    assert!(store.record_turn(&lease, &invalid, &[]).is_err());
+    let report = store.get_usage(UsageWindow::Day).unwrap();
+    assert_eq!(report.totals.run_count, 1);
+    assert_eq!(report.totals.total_usd, 10.0);
+    assert_eq!(report.breakdowns.account.len(), 3);
+    assert_eq!(report.accounts[0].name, report.accounts[1].name);
+    assert_eq!(report.accounts[2].account_id, "claude:pool:blue:w");
+    assert_eq!(report.breakdowns.worker[0].name.as_deref(), Some("w"));
+    record.label = "New label".into();
+    store.upsert_provider_instance(&record).unwrap();
+    let selected = store
+        .get_account_usage(
+            UsageWindow::Day,
+            &[AgentCli::Claude],
+            Some("claude:coord:blue"),
+        )
+        .unwrap();
+    assert_eq!(selected.accounts.len(), 3);
+    assert_eq!(selected.breakdowns.account.len(), 1);
+    assert_eq!(
+        selected.breakdowns.account[0].name.as_deref(),
+        Some("New label")
+    );
+    assert_eq!(selected.totals.run_count, 1);
+    assert_eq!(selected.totals.turn_count, 2);
+    assert_eq!(selected.totals.input_tokens, 400);
+    assert_eq!(selected.totals.output_tokens, 10);
+    assert_eq!(selected.totals.cache_savings_usd, 1.0);
+    assert_eq!(selected.breakdowns.model[0].totals.total_usd, 4.0);
+    assert_eq!(
+        selected
+            .buckets
+            .iter()
+            .map(|b| b
+                .tokens_by_provider
+                .get("claude")
+                .copied()
+                .unwrap_or_default())
+            .sum::<u64>(),
+        410
+    );
+    assert_eq!(
+        selected
+            .buckets
+            .iter()
+            .map(|b| b.totals.total_usd)
+            .sum::<f64>(),
+        4.0
+    );
+    store.delete_provider_instance("blue").unwrap();
+    let deleted = store.get_usage(UsageWindow::Day).unwrap();
+    assert_eq!(deleted.accounts[0].name.as_deref(), Some("blue"));
+    assert_eq!(deleted.totals.total_usd, 10.0);
 }
 
 #[test]
