@@ -4,7 +4,7 @@ import {
 import type { ReactNode, SetStateAction } from 'react';
 import { ApiError, createFactoryClient, loadSessionToken, saveSessionToken } from '../api/client';
 import type { FactoryClient, FactoryClientOptions } from '../api/client';
-import { connectEvents } from '../api/sse';
+import { connectEvents, createUsageUpdates } from '../api/sse';
 import type { SseStatus } from '../api/sse';
 import { createRunCompletionTracker } from '../lib/desktop';
 import type { RunNotification } from '../lib/desktop';
@@ -74,6 +74,9 @@ interface FactoryState extends Dashboard {
   syncProviders: (providers: SetStateAction<ProviderInstanceSummary[]>) => void;
   triggerUpdate: () => Promise<{ ok: boolean; triggered: boolean; throttled?: boolean }>;
   usageRevision: number;
+  usageUpdates: ReturnType<typeof createUsageUpdates>;
+  refreshUsageRates: FactoryClient['refreshUsageRates'];
+  saveUsagePricing: FactoryClient['saveUsagePricing'];
   loadUsage: (window: UsageWindow, provider: UsageProviderFilter, signal: AbortSignal, account?: string, environments?: readonly string[]) => Promise<UsageReport>;
   loadLimits: (signal: AbortSignal) => Promise<LimitsReport>;
   refreshLimits: () => Promise<void>;
@@ -115,6 +118,7 @@ export function FactoryProvider({
 }: FactoryProviderProps) {
   const [authToken, setStoredToken] = useState(() => initialAuthToken ?? loadSessionToken());
   const client = useMemo(() => createFactoryClient({ baseUrl, token: token ?? authToken }), [baseUrl, token, authToken]);
+  const usageUpdates = useMemo(createUsageUpdates, [client]);
   const completions = useMemo(
     () => onRunComplete ? createRunCompletionTracker(onRunComplete) : null,
     [client, onRunComplete],
@@ -222,6 +226,7 @@ export function FactoryProvider({
       completions?.event(event);
       const { type, data } = event;
       const kind = normalizeKey(type === 'message' ? data.type : type);
+      if (usageUpdates.handle(kind)) return;
       schedule(!kind.includes('worker') && !kind.includes('heartbeat'));
     }, (status) => {
       setConnection({ client, status });
@@ -237,7 +242,7 @@ export function FactoryProvider({
       clearInterval(poll);
       clearTimeout(timer);
     };
-  }, [client, completions, refresh]);
+  }, [client, completions, refresh, usageUpdates]);
 
   const { repo } = filters;
   const { repo: compactRepo, days } = compactFilters;
@@ -385,6 +390,9 @@ export function FactoryProvider({
       syncProviders,
       triggerUpdate,
       usageRevision: revision,
+      usageUpdates,
+      refreshUsageRates: client.refreshUsageRates,
+      saveUsagePricing: client.saveUsagePricing,
       loadUsage,
       loadLimits,
       refreshLimits,

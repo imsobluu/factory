@@ -1,4 +1,4 @@
-import { Check, ChevronDown, Ellipsis, ExternalLink, Gauge, Info, Layers, Monitor, RefreshCw, Ticket, TrendingDown, TrendingUp, Users, X } from 'lucide-react';
+import { Check, ChevronDown, Ellipsis, ExternalLink, Gauge, Info, Layers, Monitor, Tag, RefreshCw, Ticket, TrendingDown, TrendingUp, Users, X } from 'lucide-react';
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { formatTokens, formatUsd } from '../lib/format';
@@ -16,6 +16,7 @@ import { availableCredits, creditLabel, ResetCreditDialog, ResetOptions, type Re
 import { ProviderAccountIcon } from './ProviderAccountIcon';
 import { ProviderIcon } from './ProviderIcon';
 import { SidebarTooltip } from './sidebar/SidebarTooltip';
+import { UsagePricingDialog } from './UsagePricingDialog';
 import { WorkspacePageHeader } from './WorkspacePageHeader';
 
 const windows = [
@@ -59,8 +60,8 @@ const fullNumber = new Intl.NumberFormat();
 const exactUsd = new Intl.NumberFormat(undefined, {
   style: 'currency', currency: 'USD', maximumFractionDigits: 14,
 });
-const shortDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
-const shortHour = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' });
+const shortDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+const shortHour = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
 
 const VIEW_WIDTH = 960;
 const VIEW_HEIGHT = 260;
@@ -192,7 +193,9 @@ function ShareBar({
   label,
   segments,
   format,
+  premium,
 }: {
+  premium?: number;
   label: string;
   segments: readonly { label: string; value: number; color: string }[];
   format: (value: number) => string;
@@ -204,7 +207,10 @@ function ShareBar({
 
   return (
     <div className="flex min-w-0 flex-col gap-2.5">
-      <h3 className="text-sm font-medium text-fg">{label}</h3>
+      <div className="flex items-baseline justify-between gap-2">
+        <h3 className="text-sm font-medium text-fg">{label}</h3>
+        {premium != null && <span className="text-xs text-fg-secondary">Premium <span className="tnum text-fg">{formatUsd(premium)}</span></span>}
+      </div>
       <div aria-hidden="true" className="relative flex h-2 gap-0.5">
         {visible.map((segment) => {
           const pct = (100 * segment.value) / total;
@@ -494,6 +500,10 @@ export function UsageAccountFilter({ accounts, selected, onChange }: {
   );
 }
 
+function unpriced(row: UsageTotals) {
+  return row.total_usd === 0 && (row.unpriced_tokens ?? 0) > 0;
+}
+
 function BreakdownTable({
   label,
   rows,
@@ -578,8 +588,8 @@ function BreakdownTable({
                     </div>
                   )}
                 </td>
-                <td className="py-2.5 pl-6 text-fg">{displayValue(row.total_usd, 'cost')}</td>
-                <td className="hidden py-2.5 pl-6 sm:table-cell">{share.toFixed(1)}%</td>
+                <td className="py-2.5 pl-6 text-fg">{unpriced(row) ? <span className="text-fg-secondary">Unpriced</span> : displayValue(row.total_usd, 'cost')}</td>
+                <td className="hidden py-2.5 pl-6 sm:table-cell">{metric === 'cost' && unpriced(row) ? '' : share.toFixed(1) + '%'}</td>
                 <td className="py-2.5 pr-2 pl-6">{formatTokens(metricValue(row, 'tokens'))}</td>
               </tr>
             );
@@ -654,31 +664,9 @@ function TimeBreakdownTable({
   );
 }
 
-function estimateCacheSavingsUsd(totals: UsageTotals): number {
-  if (typeof totals.cache_savings_usd === 'number' && Number.isFinite(totals.cache_savings_usd)) {
-    return totals.cache_savings_usd;
-  }
-  const [uncached, cached, cacheWrite, output] = tokenSplit(totals);
-  if (cached <= 0 || totals.total_usd <= 0) return 0;
-  // Standard API pricing: cached input ~0.1x input, cache write ~1.25x input, output ~4x input.
-  const denom = uncached + 0.1 * cached + 1.25 * cacheWrite + 4 * output;
-  return denom > 0 ? totals.total_usd * ((0.9 * cached) / denom) : 0;
-}
-
 function costTypeSegments(totals: UsageTotals) {
-  const [uncached, cached, cacheWrite, output] = tokenSplit(totals);
-  const wInput = uncached;
-  const wCache = 0.1 * cached;
-  const wWrite = 1.25 * cacheWrite;
-  const wOutput = 4 * output;
-  const denom = wInput + wCache + wWrite + wOutput;
-  if (denom <= 0 || totals.total_usd <= 0) return [];
-  return [
-    { label: tokenSeries[0].label, value: (totals.total_usd * wInput) / denom, color: tokenSeries[0].color },
-    { label: tokenSeries[1].label, value: (totals.total_usd * wCache) / denom, color: tokenSeries[1].color },
-    { label: tokenSeries[2].label, value: (totals.total_usd * wWrite) / denom, color: tokenSeries[2].color },
-    { label: tokenSeries[3].label, value: (totals.total_usd * wOutput) / denom, color: tokenSeries[3].color },
-  ];
+  const costs = [totals.input_usd, totals.cache_read_usd, totals.cache_write_usd, totals.output_usd];
+  return tokenSeries.map((series, index) => ({ ...series, value: costs[index] ?? 0 }));
 }
 
 function tokenTypeSegments(totals: UsageTotals) {
@@ -703,7 +691,8 @@ function speedCostSegments(totals: UsageTotals) {
 }
 
 // Adapted from pingdotgg/t3code (MIT) UsageModelDialog.tsx
-export function ModelDetailDialog({ row, report, metric, onClose }: {
+export function ModelDetailDialog({ row, report, metric, onClose, onSetPrice }: {
+  onSetPrice?: (model: string) => void;
   row: UsageGroup;
   report: UsageReport;
   metric: UsageMetric;
@@ -722,7 +711,7 @@ export function ModelDetailDialog({ row, report, metric, onClose }: {
   const costShare = totalCost > 0 ? (100 * row.total_usd) / totalCost : 0;
   const perMillion = totalTokens > 0 && row.total_usd > 0 ? (row.total_usd / totalTokens) * 1_000_000 : null;
   const stats = [
-    { label: 'Cost', value: displayValue(row.total_usd, 'cost') },
+    { label: 'Cost', value: unpriced(row) ? 'Unpriced' : displayValue(row.total_usd, 'cost') },
     { label: 'Tokens', value: formatTokens(totalTokens) },
     perMillion === null ? null : { label: 'Per 1M tokens', value: formatUsd(perMillion) },
     row.input_tokens > 0 ? { label: 'Cache hit', value: `${row.cache_hit_rate_pct.toFixed(1)}%` } : null,
@@ -778,15 +767,23 @@ export function ModelDetailDialog({ row, report, metric, onClose }: {
           )}
           <ShareBar label="Tokens by type" segments={tokenTypeSegments(row)} format={(v) => formatTokens(v)} />
           {((row.fast_usd ?? 0) + (row.ultrafast_usd ?? 0) > 0) && (
-            <ShareBar label="Cost by speed" segments={speedCostSegments(row)} format={formatUsd} />
+            <ShareBar label="Cost by speed" segments={speedCostSegments(row)} format={formatUsd} premium={row.speed_premium_usd} />
           )}
         </div>
+        {!!row.unpriced_tokens && (
+          <footer className="flex flex-wrap items-center justify-between gap-2 text-xs text-fg-secondary">
+            <span>{formatTokens(row.unpriced_tokens)} {row.unpriced_tokens === 1 ? 'token has' : 'tokens have'} no known price</span>
+            {row.name && onSetPrice && <button type="button" className="h-8 rounded-md bg-accent px-3 font-medium text-accent-fg hover:opacity-90"
+              onClick={() => { onClose(); onSetPrice(row.name!); }}>Set price</button>}
+          </footer>
+        )}
       </div>
     </dialog>
   );
 }
 
-export function UsageDashboard({ report, metric, provider = '', onSelectAccount }: {
+export function UsageDashboard({ report, metric, provider = '', onSelectAccount, onSetPrice }: {
+  onSetPrice?: (model: string) => void;
   report: UsageReport;
   metric: UsageMetric;
   provider?: UsageProvider;
@@ -827,7 +824,15 @@ export function UsageDashboard({ report, metric, provider = '', onSelectAccount 
             <p className="tnum text-xs text-fg-secondary">
               {fullNumber.format(totals.run_count)} {runWord} · {fullNumber.format(totals.turn_count)} {turnWord}
               {metric === 'cost' ? ' · API estimate' : ''}
+              {metric === 'cost' && !!totals.unpriced_records && (
+                <SidebarTooltip label={`API estimate excludes ${fullNumber.format(totals.unpriced_records)} unpriced records.`} side="bottom">
+                  <button type="button" aria-label="Unpriced usage" className="ml-1 inline-flex align-middle hover:text-fg"><Info size={13} /></button>
+                </SidebarTooltip>
+              )}
             </p>
+            {!!totals.t3_records && <p className="tnum text-xs text-fg-secondary" title={report.t3_synced_at != null ? 'Last sync · ' + new Date(report.t3_synced_at * 1000).toLocaleString() : undefined}>
+              {fullNumber.format(totals.t3_records)} {totals.t3_records === 1 ? 'record' : 'records'} from T3 Code
+            </p>}
           </div>
           {rankedProviders.map((row) => {
             const meta = providers.find(({ id }) => id === row.name);
@@ -888,7 +893,7 @@ export function UsageDashboard({ report, metric, provider = '', onSelectAccount 
           </div>
           <div className="flex min-w-0 flex-col gap-0.5">
             <dt className="text-xs text-fg-secondary">Cache savings</dt>
-            <dd className="text-base font-medium text-fg">{formatUsd(estimateCacheSavingsUsd(totals))}</dd>
+            <dd className="text-base font-medium text-fg">{totals.cache_savings_usd != null ? formatUsd(totals.cache_savings_usd) : '—'}</dd>
           </div>
         </dl>
       </section>
@@ -901,7 +906,7 @@ export function UsageDashboard({ report, metric, provider = '', onSelectAccount 
             <>
               <ShareBar label="Cost by type" segments={costSegments} format={(value) => formatUsd(value)} />
               {((totals.fast_usd ?? 0) + (totals.ultrafast_usd ?? 0) > 0) && (
-                <ShareBar label="Cost by speed" segments={speedCostSegments(totals)} format={(value) => formatUsd(value)} />
+                <ShareBar label="Cost by speed" segments={speedCostSegments(totals)} format={formatUsd} premium={totals.speed_premium_usd} />
               )}
             </>
           )}
@@ -966,6 +971,7 @@ export function UsageDashboard({ report, metric, provider = '', onSelectAccount 
           report={report}
           metric={metric}
           onClose={() => setSelectedModel(null)}
+          onSetPrice={onSetPrice}
         />
       )}
     </div>
@@ -1638,7 +1644,10 @@ export function UsageView({
   onTab: (tab: UsageTab) => void;
   sidebarCollapsed?: boolean;
 }) {
-  const { loadUsage, loadLimits, refreshLimits, refresh, usageRevision, limitsRevision, workers, providers: managed } = useFactory();
+  const { loadUsage, loadLimits, refreshLimits, refresh, usageRevision, limitsRevision, workers, providers: managed,
+    refreshUsageRates, saveUsagePricing, usageUpdates } = useFactory();
+  const [pricingEditor, setPricingEditor] = useState<{ model?: string }>();
+  const [reportRevision, setReportRevision] = useState(0);
   const [preferences] = useState(usagePreferences);
   const [window, setWindow] = useState<UsageWindow>(preferences.window);
   const [refreshing, setRefreshing] = useState(false);
@@ -1649,6 +1658,9 @@ export function UsageView({
   const [selectedAccounts, setSelectedAccounts] = useState<ReadonlySet<string> | null>(null);
   const [account, setAccount] = useState<UsageAccount>();
   const limits = tab === 'limits';
+  useEffect(() => {
+    if (!limits) return usageUpdates.subscribe(() => setReportRevision((n) => n + 1));
+  }, [limits, usageUpdates]);
   useEffect(() => saveUsagePreferences(tab, window, hiddenProviders), [tab, window, hiddenProviders]);
   useEffect(() => {
     if (limits) return;
@@ -1669,8 +1681,8 @@ export function UsageView({
     () => limits || visibleProviders.length === providers.length ? '' : singleProvider || visibleProviders.map((p) => p.id),
     [limits, singleProvider, visibleProviders],
   );
-  const accountId = !limits && account && managed.some((instance) =>
-    account.account_id === `${instance.provider}:coord:${instance.id}`) ? account.account_id : undefined;
+  const accountId = !limits && account && (account.account_id === `${account.provider}:t3` || managed.some((instance) =>
+    account.account_id === `${instance.provider}:coord:${instance.id}`)) ? account.account_id : undefined;
   const environments = useMemo(() => limits || selectedEnvs === null ? undefined : [...selectedEnvs].sort(), [limits, selectedEnvs]);
   const changeProviders = (hidden: ReadonlySet<AgentCli>) => {
     setAccount(undefined);
@@ -1698,10 +1710,12 @@ export function UsageView({
       if (!signal.aborted) setDelayed(false);
     });
     return () => { clearTimeout(delay); controller.abort(); };
-  }, [accountId, environments, key, limits, loadLimits, loader, loadUsage, providerFilter, revision, window]);
+  }, [accountId, environments, key, limits, loadLimits, loader, loadUsage, providerFilter, revision, reportRevision, window]);
 
   const usage = current?.usage && managedUsage(current.usage, managed);
   const accounts = usage?.accounts ?? [];
+  const pricing = usage?.report?.pricing;
+  const syncedAt = usage?.report?.t3_synced_at;
   const activeAccount = accountId ? accounts.find((item) => item.account_id === accountId) ?? account : undefined;
   const selected = limits ? selectedAccounts : selectedEnvs;
   const setSelected = limits ? setSelectedAccounts : setSelectedEnvs;
@@ -1718,6 +1732,9 @@ export function UsageView({
         icon: <span className={`dot ${worker.status === 'online' ? 'dot-pass' : 'dot-muted'}`} />,
       };
     }).sort((a, b) => a.label.localeCompare(b.label));
+  if (!limits && syncedAt != null) {
+    options.push({ value: '@t3', label: 'T3 Code', icon: <Monitor size={13} aria-hidden="true" /> });
+  }
   const noun = limits ? 'accounts' : 'environments';
   const activeOptions = options.filter(({ value }) => selected?.has(value));
   const selectedLabel = selected === null ? `All ${noun}`
@@ -1801,6 +1818,15 @@ export function UsageView({
           <BreadcrumbMultiMenu
             ariaLabel={limits ? 'Filter by account' : 'Filter by environment'}
             compactIcon={limits ? <Users size={15} /> : <Monitor size={15} />}
+            extra={pricing ? (close) => (
+              <>
+                <div role="separator" className="my-1 h-px bg-line-subtle" />
+                <button type="button" role="menuitem" onClick={() => { close(); setPricingEditor({}); }}
+                  className="flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] text-fg-secondary hover:bg-hover hover:text-fg">
+                  <Tag size={14} /> Model prices
+                </button>
+              </>
+            ) : undefined}
             allLabel={`All ${noun}`}
             label={selectedLabel}
             allSelected={selected === null}
@@ -1850,7 +1876,7 @@ export function UsageView({
             {window === '24h' && ` ${shortHour.format(current.usage.start_at * 1000)}`}
             {' to '}
             {shortDate.format(current.usage.end_at * 1000)}
-            {window === '24h' && ` ${shortHour.format(current.usage.end_at * 1000)} UTC`}
+            {window === '24h' && ` ${shortHour.format(current.usage.end_at * 1000)}`}
           </span>
         )}
       </WorkspacePageHeader>
@@ -1862,10 +1888,29 @@ export function UsageView({
           {!limits && usage && (selectedEnvs?.size === 0
             ? <p className="text-sm text-fg-secondary">Select an environment to see usage.</p>
             : usage.report
-              ? <UsageDashboard report={usage.report} metric={tab} provider={singleProvider} onSelectAccount={setAccount} />
+              ? <UsageDashboard report={usage.report} metric={tab} provider={singleProvider} onSelectAccount={setAccount}
+                onSetPrice={pricing ? (model) => setPricingEditor({ model }) : undefined} />
               : <p role="status" className="text-sm text-fg-secondary">
                 Update the coordinator to see usage for connected accounts.{accounts.length > 0 && ' You can also select a single account in the provider menu.'}
               </p>
+          )}
+          {pricing && pricingEditor && usage?.report && (
+            <UsagePricingDialog
+              pricing={pricing}
+              models={usage.report.breakdowns.model.flatMap(({ name }) => name ? [name] : [])}
+              model={pricingEditor.model}
+              onClose={() => setPricingEditor(undefined)}
+              onRefresh={async () => {
+                const refreshed = await refreshUsageRates(AbortSignal.timeout(40_000));
+                usageUpdates.refresh();
+                return refreshed;
+              }}
+              onSave={async (settings) => {
+                const saved = await saveUsagePricing(settings, AbortSignal.timeout(40_000));
+                usageUpdates.refresh();
+                return saved;
+              }}
+            />
           )}
           {legacyLimits && <p role="status" className="text-sm text-fg-secondary">{updateMessage}</p>}
           {limits && refreshError && <p role="alert" className="text-sm text-block">Couldn’t refresh limits. Try again.</p>}

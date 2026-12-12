@@ -5,7 +5,7 @@ import type {
   ProofPacket, ProviderAuthFlowSnapshot, ProviderInstanceSummary, ProviderModelCatalog,
   ProviderModelsResponse, ProviderTestResponse, ResetResult, RunDetail,
   RunsQuery, RunSummary, StartProviderAuthRequest, Stats, StatsQuery, Status, UpdateProviderPayload,
-  UsageProviderFilter, UsageReport, UsageWindow, Worker,
+  UsagePricing, UsagePricingSettings, UsageProviderFilter, UsageReport, UsageWindow, Worker,
 } from '../types/factory';
 
 const tokenKey = 'factory_server_token';
@@ -45,6 +45,15 @@ function query(path: string, values: object) {
     if (value !== undefined && value !== '') params.set(key, String(value));
   }
   return params.size ? `${path}?${params}` : path;
+}
+
+// Send local calendar boundaries so the server can bin days correctly even
+// when a daylight saving transition changes the offset within the window.
+export function usageDayStarts(window: UsageWindow | 'all', today = new Date()) {
+  const days = { '7d': 7, '30d': 30, '90d': 90, '24h': 0, all: 0 }[window];
+  if (!days) return undefined;
+  return Array.from({ length: days }, (_, i) =>
+    new Date(today.getFullYear(), today.getMonth(), today.getDate() + i + 1 - days).getTime() / 1000);
 }
 
 function runPath(id: string) {
@@ -153,7 +162,12 @@ export function createFactoryClient({ baseUrl = '', token }: FactoryClientOption
         ...(typeof provider === 'string' ? { provider } : { providers: provider.join(',') || 'none' }),
         account,
         environments: environments && (environments.join(',') || '@none'),
+        day_starts: usageDayStarts(window)?.join(','),
       }), { signal }),
+    refreshUsageRates: (signal?: AbortSignal) =>
+      json<UsagePricing>('/usage/rates/refresh', { method: 'POST', signal }),
+    saveUsagePricing: (settings: UsagePricingSettings, signal?: AbortSignal) =>
+      json<UsagePricing>('/usage/pricing', { method: 'PUT', body: JSON.stringify(settings), signal }),
     limits: (signal?: AbortSignal) => json<LimitsReport>('/limits', { signal }),
     refreshLimits: (signal?: AbortSignal) =>
       json<{ ok: boolean; queued: number }>('/limits/refresh', { method: 'POST', signal }),

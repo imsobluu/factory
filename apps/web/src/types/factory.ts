@@ -198,6 +198,15 @@ export type UsageProviderFilter = UsageProvider | readonly AgentCli[];
 
 export interface UsageTotals {
   total_usd: number;
+  input_usd?: number;
+  cache_read_usd?: number;
+  cache_write_usd?: number;
+  output_usd?: number;
+  speed_premium_usd?: number;
+  unpriced_records?: number;
+  unpriced_tokens?: number;
+  t3_records?: number;
+  reasoning_tokens?: number;
   input_tokens: number;
   cached_input_tokens: number;
   cache_write_tokens?: number;
@@ -229,8 +238,30 @@ export interface UsageAccount {
   accent_color?: string;
 }
 
+export interface UsagePriceOverride {
+  input_cost_per_million_tokens: number;
+  output_cost_per_million_tokens: number;
+  cache_read_cost_per_million_tokens?: number;
+  cache_write_cost_per_million_tokens?: number;
+}
+
+export interface UsagePricingSettings {
+  usage_price_overrides: Record<string, UsagePriceOverride>;
+  usage_model_aliases: Record<string, string>;
+}
+
+export interface UsagePricing {
+  status: 'fresh' | 'stale' | 'unavailable';
+  fetched_at: number | null;
+  known_models: number;
+  source: string;
+  settings: UsagePricingSettings;
+}
+
 export interface UsageReport {
   managed_only?: boolean;
+  pricing?: UsagePricing;
+  t3_synced_at?: number | null;
   window: UsageWindow | 'all';
   start_at: number | null;
   end_at: number;

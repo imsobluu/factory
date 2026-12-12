@@ -225,6 +225,33 @@ test('issues client carries state, sort and repo filters and renders IssuesView'
   assert.match(html, />Filters</);
 });
 
+test('usage sync debounces day imports, skips unopened views and cancels a pending refresh after a local save', async (t) => {
+  const { createUsageUpdates } = await vite.ssrLoadModule('/src/api/sse.ts');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let count = 0;
+  const updates = createUsageUpdates();
+  assert.equal(updates.handle('usage_synced'), true);
+  const unsubscribe = updates.subscribe(() => count++);
+  t.mock.timers.tick(3000);
+  assert.equal(count, 0);
+  assert.equal(updates.handle('run_updated'), false);
+  for (let n = 0; n < 20; n++) {
+    assert.equal(updates.handle('usage_synced'), true);
+    t.mock.timers.tick(500);
+  }
+  assert.equal(count, 0);
+  t.mock.timers.tick(1500);
+  assert.equal(count, 1);
+  updates.handle('usage_rates');
+  updates.refresh();
+  t.mock.timers.tick(3000);
+  assert.equal(count, 2);
+  updates.handle('usage_rates');
+  unsubscribe();
+  t.mock.timers.tick(3000);
+  assert.equal(count, 2);
+});
+
 test('usage and limits requests carry filtering, authentication and cancellation', async (t) => {
   const { createFactoryClient } = await vite.ssrLoadModule('/src/api/client.ts');
   const fixture = { window: '24h', totals: { total_usd: 0.25, cached_input_tokens: 80 } };
@@ -238,17 +265,38 @@ test('usage and limits requests carry filtering, authentication and cancellation
   await client.usage('24h', controller.signal, []);
   await client.usage('24h', controller.signal, '', undefined, ['w1', 'w2']);
   await client.usage('7d', controller.signal, 'codex', 'codex:coord:team', []);
+  await client.usage('7d', controller.signal, 'claude', 'claude:t3', ['@t3']);
+  const pricing = { usage_model_aliases: { custom: 'gpt-5' }, usage_price_overrides: {} };
+  await client.saveUsagePricing(pricing, controller.signal);
+  await client.refreshUsageRates(controller.signal);
   await client.limits(controller.signal);
   const requests = fetch.mock.calls.map((call) => call.arguments);
-  assert.deepEqual(requests.map(([url]) => new URL(url).pathname + new URL(url).search), [
+  assert.deepEqual(requests.map(([url]) => {
+    const parsed = new URL(url);
+    const window = parsed.searchParams.get('window');
+    if (['7d', '30d', '90d'].includes(window)) {
+      const days = parsed.searchParams.get('day_starts').split(',').map(Number);
+      assert.equal(days.length, Number.parseInt(window, 10));
+      assert.ok(days.every((day, i) => new Date(day * 1000).getHours() === 0 && (!i || day > days[i - 1])));
+    } else assert.ok(!parsed.searchParams.has('day_starts'));
+    parsed.searchParams.delete('day_starts');
+    return parsed.pathname + parsed.search;
+  }), [
     '/api/v1/usage?window=24h&provider=claude', '/api/v1/usage?window=7d',
     '/api/v1/usage?window=30d&provider=codex&account=codex%3Acoord%3Ateam-1',
     '/api/v1/usage?window=7d&providers=codex%2Cclaude&account=codex%3Acoord%3Ateam-2',
     '/api/v1/usage?window=24h&providers=none',
     '/api/v1/usage?window=24h&environments=w1%2Cw2',
     '/api/v1/usage?window=7d&provider=codex&account=codex%3Acoord%3Ateam&environments=%40none',
+    '/api/v1/usage?window=7d&provider=claude&account=claude%3At3&environments=%40t3',
+    '/api/v1/usage/pricing',
+    '/api/v1/usage/rates/refresh',
     '/api/v1/limits',
   ]);
+  assert.equal(requests.at(-3)[1].method, 'PUT');
+  assert.deepEqual(JSON.parse(requests.at(-3)[1].body), pricing);
+  assert.equal(requests.at(-2)[1].method, 'POST');
+  assert.equal(requests.at(-2)[1].body, undefined);
   for (const [, init] of requests) {
     assert.equal(init.headers.get('authorization'), 'Bearer fixture-token');
     assert.equal(init.signal, controller.signal);
@@ -447,6 +495,22 @@ test('usage renders ranked breakdowns and provider-filtered charts, including em
   assert.match(cost, /\$1\.27/);
   assert.match(cost, /Hourly cost/);
   assert.match(cost, /<svg.*<line.*<path/);
+  assert.doesNotMatch(cost, /Cost by type/); // Do not guess category rates for legacy servers.
+  const synced = render({
+    ...report,
+    t3_synced_at: baseTs,
+    totals: { ...report.totals, input_usd: 0.24, cache_read_usd: 0.19, cache_write_usd: 0.13,
+      output_usd: 0.71, fast_usd: 0.37, speed_premium_usd: 0.16, t3_records: 2, unpriced_records: 1 },
+    breakdowns: {
+      ...report.breakdowns,
+      model: [...report.breakdowns.model, { ...report.breakdowns.model[0], total_usd: 0, unpriced_tokens: 234, name: 'new-model' }],
+    },
+  }, 'cost');
+  assert.match(synced, /2 records from T3 Code/);
+  assert.match(synced, /Unpriced usage/);
+  assert.match(synced, /Cost by type.*Input.*\$0\.24.*Cache read.*\$0\.19.*Cache write.*\$0\.13.*Output.*\$0\.71/);
+  assert.match(synced, /Cost by speed.*Premium.*\$0\.16/);
+  assert.match(synced, /new-model.*Unpriced/);
   assert.doesNotMatch(render(claudeOnly, 'cost', 'claude'), />Codex<|>Antigravity</);
 
   const tokens = render(report, 'tokens');
@@ -476,6 +540,35 @@ test('usage renders ranked breakdowns and provider-filtered charts, including em
     assert.match(html, /More breakdowns.*Account/);
     assert.doesNotMatch(html, /codex:coord:/);
   }
+});
+
+test('usage prices round-trip mappings, reject cycles and distinguish blank cache rates from free', async () => {
+  const { priceRows, parsePriceRows, newPriceRow } = await vite.ssrLoadModule('/src/lib/usagePricing.ts');
+  const settings = {
+    usage_price_overrides: { pro: { input_cost_per_million_tokens: 1, output_cost_per_million_tokens: 2, cache_read_cost_per_million_tokens: 0 } },
+    usage_model_aliases: { custom: 'pro' },
+  };
+  const rows = priceRows(settings);
+  assert.deepEqual(parsePriceRows(rows), { settings });
+  const fresh = newPriceRow(2, 'new');
+  assert.match(parsePriceRows([...rows, fresh]).error, /Input is required/);
+  assert.match(parsePriceRows([...rows, { ...fresh, input: '0', output: '-1' }]).error, /non-negative/);
+  assert.match(parsePriceRows([...rows, { ...fresh, model: ' pro ' }]).error, /already has a row/);
+  assert.match(parsePriceRows(rows.map((row) => row.model === 'pro' ? { ...row, alias: 'custom' } : row)).error, /cycle/);
+  const reset = rows.map((row) => ({ ...row, removed: true }));
+  assert.deepEqual(parsePriceRows(reset).settings, { usage_price_overrides: {}, usage_model_aliases: {} });
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { UsagePricingDialog } = await vite.ssrLoadModule('/src/components/UsagePricingDialog.tsx');
+  const html = renderToStaticMarkup(createElement(UsagePricingDialog, {
+    pricing: { status: 'stale', source: 'LiteLLM', settings, known_models: 15, fetched_at: 123 },
+    models: ['pro'], model: 'new', onClose() {}, onSave() {}, onRefresh() {},
+  }));
+  assert.match(html, /Custom model prices.*LiteLLM.*Stale.*Refresh model prices/);
+  assert.match(html, /New model ID.*value="new"/);
+  assert.match(html, /Counted as pro/);
+  assert.match(html, /Reset price for pro to automatic/);
+  assert.match(html, /USD \/ million tokens/);
 });
 
 test('usage account filter keeps an empty-window selection and switches by ID even when labels match', async () => {
@@ -2768,7 +2861,7 @@ test('model details chart follows the selected metric with empty buckets and no 
   };
   const row = { ...bucket, name: 'One model', provider: 'codex', fast_usd: 1, buckets: [bucket] };
   const render = (metric, changes) => renderToStaticMarkup(createElement(ModelDetailDialog, {
-    row: { ...row, ...changes }, report, metric, onClose() {},
+    row: { ...row, ...changes }, report, metric, onClose() {}, onSetPrice() {},
   }));
   const cost = render('cost');
   assert.match(cost, /aria-label="Hourly cost by provider"/);
@@ -2778,6 +2871,7 @@ test('model details chart follows the selected metric with empty buckets and no 
   assert.doesNotMatch(cost, /\$33|\$50|>Hourly cost/);
   assert.match(render('tokens'), /01:00:00 GMT, 100 tokens/);
   assert.match(render('cost', { total_usd: 0, fast_usd: 0 }), /Hourly processed tokens by provider/);
+  assert.match(render('cost', { total_usd: 0, fast_usd: 0, unpriced_tokens: 100 }), /Unpriced.*100 tokens have no known price.*Set price/);
   assert.doesNotMatch(render('cost', { buckets: undefined, fast_usd: 0 }), /Hourly cost|Cost by speed/);
 });
 
