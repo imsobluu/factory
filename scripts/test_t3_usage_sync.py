@@ -46,7 +46,10 @@ class Handler(BaseHTTPRequestHandler):
         if api.redirect:
             return self.respond("private diagnostic", 302)
         if self.path == bridge.API + "?source=" + api.source:
-            return self.respond(dict(version=1, days=api.days, instances=api.instances))
+            data = dict(version=1, days=api.days, instances=api.instances)
+            if api.mapping:
+                data.update(profile_mapping=1, identity_keys=api.keys, profiles=api.profiles)
+            return self.respond(data)
         if self.path == bridge.API + "/native":
             return self.respond(api.pages[0])
         if self.path == bridge.API + "/native?after=" + CURSOR:
@@ -57,6 +60,16 @@ class Handler(BaseHTTPRequestHandler):
         api = self.server
         parts = urlsplit(self.path)
         query = parse_qs(parts.query)
+        if api.mapping and parts.path == bridge.API + "/profiles":
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            api.registrations.append(payload)
+            api.profiles = []
+            for p in payload["profiles"]:
+                mode, instance = api.modes.get(p["name"], ("auto", p["detection"].get("instance_id")))
+                api.profiles.append(dict(profile_id=p["profile_id"], source=api.source,
+                    provider=p["provider"], active=True, mode=mode, instance_id=instance,
+                    session_matching=p["session_matching"], reason="shared" if p["shared"] else "identity"))
+            return self.respond(dict(profiles=api.profiles))
         if (parts.path != bridge.API or query.get("source") != [api.source]
                 or self.headers["Content-Type"] != "application/json"
                 or self.headers["Authorization"] != "Bearer test-only"):
@@ -103,6 +116,7 @@ class SyncTest(unittest.TestCase):
         api = self.api = HTTPServer(("127.0.0.1", 0), Handler)
         api.source = hashlib.sha256(b"private-machine").hexdigest()
         api.days, api.uploads, api.calls, api.redirect = {}, [], [], False
+        api.mapping, api.profiles, api.registrations, api.modes = False, [], [], {}
         api.instances = [dict(id=i, provider="codex") for i in ("a", "b")]
         api.pages = [dict(events=[native("a", "a")], next=CURSOR),
                      dict(events=[native("b", "b")], next=None)]
@@ -233,6 +247,81 @@ class SyncTest(unittest.TestCase):
         host.symlink_to(self.state / "usage-summary-cache-v1.json")
         with self.assertRaises(bridge.SyncError):
             bridge._source(self.state)
+
+    def test_mapped_round_trip_retains_session_evidence_and_private_ids(self):
+        configs = {"custom-" + instance: dict(driver="codex", usageAccess="allowed",
+                    displayName="Codex " + instance, config={"homePath": str(root.parent)})
+                   for instance, root in (("a", self.first), ("b", self.second))}
+        (self.state / "settings.json").write_text(json.dumps({"providerInstances": configs}))
+        api = self.api
+        api.mapping = True
+        api.keys = [dict(id=i, version=i * 64, display_hash=None,
+                         fingerprint="acct_" + bridge._sha(("codex:private-id-" + i).encode())[:12])
+                    for i in ("a", "b")]
+        sid = bridge.inbound._hash("codex", "session", "private-session")
+        owners = {self.first: {sid: "private-id-a", "other": "private-id-b"},
+                  self.second: {sid: "private-id-b"}}
+        with patch.object(bridge.matching.identity, "codex_sessions", side_effect=owners.get):
+            self.assertEqual(self.sync()["imports"], 4)
+            self.assertEqual(api.registrations, [])
+            counts = self.sync(apply=True)
+            self.assertEqual(counts["created"], 2)
+            self.assertEqual(len(list(self.first.rglob("*.jsonl"))), 1)
+            self.assertEqual(len(list(self.second.rglob("*.jsonl"))), 1)
+            request = api.registrations[0]
+            self.assertEqual(request["source"], api.source)
+            self.assertTrue(request["profiles"][0]["shared"])
+            self.assertFalse(request["profiles"][1]["shared"])
+            self.assertEqual(request["profiles"][1]["detection"]["instance_id"], "b")
+            uploaded = [r for _, body in api.uploads for r in json.loads(body)]
+            self.assertCountEqual([e["instance_id"] for e in uploaded], ["a", "a", "a", "b"])
+            self.assertEqual({e["profile_id"] for e in uploaded},
+                             {p["profile_id"] for p in request["profiles"]})
+            for event in uploaded:
+                self.assertEqual(event["session_version"], event["instance_id"] * 64)
+            for raw in (json.dumps(uploaded), json.dumps(request)):
+                for forbidden in ("private", str(self.state.parent), "custom-a", "fingerprint"):
+                    self.assertNotIn(forbidden, raw)
+            self.assertEqual(self.sync(apply=True)["days"], 0)
+            # A manual choice takes priority over automatic outbound placement.
+            api.modes = {"Codex a": ("manual", "b"), "Codex b": ("manual", "a")}
+            counts = self.sync(apply=True)
+            self.assertEqual((counts["created"], counts["removed"], counts["days"]), (2, 2, 0))
+            # Assignments are report-time choices. No daily re-upload is needed.
+            api.modes = {"Codex a": ("unmapped", None), "Codex b": ("unmapped", None)}
+            counts = self.sync(apply=True)
+            self.assertEqual((counts["removed"], counts["skipped"]), (2, 2))
+            owners[self.first] = {}
+            with self.assertRaises(bridge.SyncError):
+                self.sync(apply=True)
+            self.assertEqual(len(api.uploads), 3)
+
+    def test_no_export_into_unverified_or_ambiguous_single_user_folder(self):
+        api = self.api
+        api.mapping = True
+        api.keys = []
+        configs = {i: dict(driver="codex", usageAccess="allowed", displayName=i,
+                          config={"homePath": str(root.parent)})
+                   for i, root in (("a", self.first), ("b", self.second))}
+        (self.state / "settings.json").write_text(json.dumps({"providerInstances": configs}))
+        counts = self.sync(apply=True)
+        self.assertEqual(counts["skipped"], 2)
+        self.assertFalse(list(self.first.rglob("*.jsonl")))
+        self.assertFalse(list(self.second.rglob("*.jsonl")))
+
+    def test_local_matching_rejects_duplicates_and_conflicting_evidence(self):
+        match = bridge.matching._match
+        keys = {"one": dict(fingerprint="acct_" + bridge._sha(b"codex:account")[:12],
+                            display_hash=bridge._sha(b"person@example.org"), version="a" * 64),
+                "two": dict(display_hash=bridge._sha(b"other@example.org"), version="b" * 64)}
+        self.assertEqual(match("codex", {}, keys)["kind"], "none")
+        self.assertEqual(match("codex", {"account_id": "account"}, keys)["instance_id"], "one")
+        self.assertEqual(match("codex", {"email": " PERSON@EXAMPLE.ORG "}, keys)["instance_id"], "one")
+        self.assertEqual(match("codex", {"account_id": "account", "email": "other@example.org"},
+                               keys)["kind"], "ambiguous")
+        keys["copy"] = dict(keys["one"])
+        self.assertEqual(match("codex", {"email": "person@example.org"}, keys)["kind"], "ambiguous")
+        self.assertEqual(match("codex", {"account_id": "missing"}, keys)["kind"], "unmatched")
 
 
 if __name__ == "__main__":

@@ -18,9 +18,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 if __package__:
-    from . import t3_usage_export as outbound, t3_usage_import as inbound
+    from . import t3_usage_export as outbound, t3_usage_import as inbound, t3_usage_matching as matching
 else:
-    import t3_usage_export as outbound, t3_usage_import as inbound
+    import t3_usage_export as outbound, t3_usage_import as inbound, t3_usage_matching as matching
 
 
 API = "/api/v1/usage/sync"
@@ -119,6 +119,12 @@ class Factory:
                     or not isinstance(provider, str)):
                 raise SyncError("Invalid Factory account list.")
             instances[instance] = provider
+        self.profiles = None
+        if "profile_mapping" in data:
+            if data["profile_mapping"] != 1 or not isinstance(data.get("profiles"), list):
+                raise SyncError("Unsupported usage mapping protocol.")
+            self.profiles = data["profiles"]
+            self.identity_keys = data["identity_keys"]
         return days, instances
 
     def native(self, instances):
@@ -163,15 +169,19 @@ def _mappings(roots, instances, bindings):
     for instance, provider in instances.items():
         if provider in defaults:
             destinations.setdefault(instance, defaults[provider])
+    return assigned, _with_retired(managed, destinations)
+
+
+def _with_retired(managed, destinations):
     # Include former destinations so an explicit remap or disconnection can
     # retire stale projections, but only after a complete snapshot is verified.
     for i, root in enumerate(managed):
         if root not in destinations.values():
             destinations[f"retired:{i}"] = root
-    return assigned, destinations
+    return destinations
 
 
-def _plan(state, roots, assigned, days, now):
+def _plan(state, roots, assigned, days, now, inventory=None):
     first_day = now // DAY_MS - 92
     keys = {f"source-{i}": root for i, root in enumerate(roots)}
     # A pruned cache can start part of the way through a UTC day. Sending
@@ -184,7 +194,11 @@ def _plan(state, roots, assigned, days, now):
     grouped = defaultdict(list)
     for row in rows:
         if row["timestamp_ms"] <= now:
-            row["instance_id"] = assigned.get(keys[row["instance_id"]])
+            root = keys[row["instance_id"]]
+            if inventory is not None:
+                inventory.annotate(root, row)
+            else:
+                row["instance_id"] = assigned.get(root)
             grouped[row["timestamp_ms"] // DAY_MS].append(row)
 
     # Missing local days can reflect cache eviction. Never send an empty
@@ -202,7 +216,7 @@ def _plan(state, roots, assigned, days, now):
     return changes
 
 
-def sync(server, state, bindings=(), *, apply=False, import_only=False):
+def sync(server, state, bindings=(), *, apply=False, import_only=False, offline_status=False):
     client = Factory(server)
     state = state.expanduser()
     source = _source(state)
@@ -211,10 +225,30 @@ def sync(server, state, bindings=(), *, apply=False, import_only=False):
         raise SyncError("Refresh the T3 Usage page to obtain a complete local scan.")
     days, instances = client.manifest(source)
     assigned, destinations = _mappings(roots, instances, bindings)
-    changes = _plan(state, roots, assigned, days, time.time_ns() // 1_000_000)
+    inventory = None
+    if client.profiles is not None:
+        inventory = matching.Inventory(state, roots, instances, client.identity_keys,
+                                       offline_status=offline_status)
+        previous = {m["profile_id"] for m in client.profiles if m.get("session_matching")}
+        if any(p["profile_id"] in previous and p["configured"] and not p["session_matching"]
+               for p in inventory.profiles.values()):
+            raise SyncError("The Codex session index is unavailable. Will retry on the next sync.")
+    changes = _plan(state, roots, assigned, days, time.time_ns() // 1_000_000, inventory)
     counts = dict(applied=int(apply), days=len(changes), imports=sum(n for _, _, n in changes))
     if not import_only:
         events = client.native(instances)
+    if inventory is not None:
+        profiles = client.profiles
+        if apply:
+            # Register only after validating both inputs. Dry runs never send
+            # an inventory, or any new profile names, to the coordinator.
+            payload = inventory.payload(source, assigned)
+            profiles = client.request("/profiles", json.dumps(payload).encode())["profiles"]
+        if not import_only:
+            destinations = inventory.destinations(source, instances, profiles, assigned, preview=not apply)
+            managed = [root for root in roots if os.path.lexists(root[1] / outbound.DIRECTORY)]
+            _with_retired(managed, destinations)
+    if not import_only:
         counts.update(outbound.sync_exports(events, destinations))
     if apply:
         for day, body, count in changes:
@@ -238,12 +272,15 @@ def main(argv=None):
     parser.add_argument("--state-dir", type=Path, default=Path("~/.t3/userdata"),
                         help="Nightly cache directory (default ~/.t3/userdata)")
     parser.add_argument("--bind", action="append", default=[], metavar="INSTANCE_ID=/SCAN/ROOT",
-                        help="Assign this active T3 root to a Factory account. Repeat for distinct roots.")
+                        help="Save a manual assignment on --apply. Repeat for distinct roots.")
+    parser.add_argument("--offline-status", action="store_true",
+                        help="Also check Claude's local login status offline on macOS")
     parser.add_argument("--import-only", action="store_true", help="Skip Factory to T3 export")
     parser.add_argument("--apply", action="store_true", help="Write changes after validating both snapshots")
     args = parser.parse_args(argv)
     try:
-        counts = sync(args.server, args.state_dir, args.bind, apply=args.apply, import_only=args.import_only)
+        counts = sync(args.server, args.state_dir, args.bind, apply=args.apply, import_only=args.import_only,
+                      offline_status=args.offline_status)
     except SyncError as error:
         print(error, file=sys.stderr)
         return 1
