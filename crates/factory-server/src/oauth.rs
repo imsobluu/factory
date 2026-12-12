@@ -27,6 +27,7 @@ use factory_core::{
     parse_oauth_callback_input, pkce_code_challenge_s256, valid_worker_id,
 };
 use factory_proxy::{constant_time_eq, validate_upstream_url};
+use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -47,6 +48,10 @@ use tokio::{
 };
 
 pub(crate) const OAUTH_REFRESH_WINDOW_SEC: i64 = 180;
+const RENEWAL_RETRY_SEC: i64 = 300;
+const REFRESH_REJECTED: &str = "factory_refresh_rejected";
+const RECONNECT_REQUIRED: &str =
+    "invalid_grant: OAuth renewal was rejected. Reconnect this account in Settings.";
 const FLOW_TTL_SEC: i64 = 15 * 60;
 const TERMINAL_RETENTION_SEC: i64 = 15 * 60;
 const MAX_CONCURRENT_FLOWS: usize = 64;
@@ -1917,6 +1922,8 @@ enum OAuthExchangeError {
     Pending { slow_down: bool },
     Expired(String),
     Denied(String),
+    Temporary(String),
+    InvalidGrant(String),
     Failed(String),
 }
 
@@ -1924,7 +1931,11 @@ impl OAuthExchangeError {
     fn message(&self) -> &str {
         match self {
             Self::Pending { .. } => "authorization pending",
-            Self::Expired(m) | Self::Denied(m) | Self::Failed(m) => m,
+            Self::Expired(m)
+            | Self::Denied(m)
+            | Self::Temporary(m)
+            | Self::InvalidGrant(m)
+            | Self::Failed(m) => m,
         }
     }
 }
@@ -2039,6 +2050,17 @@ async fn read_bounded_body(resp: reqwest::Response) -> Result<Vec<u8>, String> {
 }
 
 fn parse_oauth_error(status: StatusCode, body: &[u8], secrets: &[&str]) -> OAuthExchangeError {
+    if status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        )
+    {
+        return OAuthExchangeError::Temporary(format!(
+            "OAuth provider returned HTTP {}",
+            status.as_u16()
+        ));
+    }
     if let Ok(val) = serde_json::from_slice::<Value>(body) {
         let code = val
             .get("error")
@@ -2089,7 +2111,17 @@ fn parse_oauth_error(status: StatusCode, body: &[u8], secrets: &[&str]) -> OAuth
             (true, false) => desc.to_owned(),
             (true, true) => format!("OAuth token endpoint returned HTTP {}", status.as_u16()),
         };
-        return OAuthExchangeError::Failed(sanitize_oauth_error(&combined, secrets));
+        let message = sanitize_oauth_error(&combined, secrets);
+        return match code {
+            "temporarily_unavailable" | "server_error" => OAuthExchangeError::Temporary(message),
+            "invalid_grant"
+            | "invalid_refresh_token"
+            | "token_expired"
+            | "refresh_token_expired"
+            | "refresh_token_invalidated"
+            | "refresh_token_reused" => OAuthExchangeError::InvalidGrant(message),
+            _ => OAuthExchangeError::Failed(message),
+        };
     }
     let text = String::from_utf8_lossy(body);
     let raw = if text.trim().is_empty() {
@@ -2172,6 +2204,12 @@ fn parse_token_response(
         })
         .map(str::to_owned);
     let mut extra = BTreeMap::new();
+    if let Some(earliest) = val
+        .get("earliest_refresh_at")
+        .and_then(parse_expiry_timestamp)
+    {
+        extra.insert("earliest_refresh_at".to_owned(), earliest.to_string());
+    }
     if let Some(scope) = val.get("scope").and_then(Value::as_str)
         && !scope.trim().is_empty()
     {
@@ -2222,7 +2260,7 @@ async fn post_token_request(
     }
 
     let resp = req.send().await.map_err(|e| {
-        OAuthExchangeError::Failed(sanitize_oauth_error(
+        OAuthExchangeError::Temporary(sanitize_oauth_error(
             &format!("OAuth token request failed: {e}"),
             secrets_to_redact,
         ))
@@ -2230,7 +2268,7 @@ async fn post_token_request(
     let status = resp.status();
     let body = read_bounded_body(resp)
         .await
-        .map_err(OAuthExchangeError::Failed)?;
+        .map_err(OAuthExchangeError::Temporary)?;
     parse_token_response(status, &body, secrets_to_redact)
 }
 
@@ -2522,6 +2560,11 @@ async fn persist_completed_oauth(
 ) -> Result<ProviderInstanceSummary, ApiError> {
     let provider = flow.snapshot.provider;
     let is_reconnect = flow.reconnect_instance_id.is_some();
+    // Replace a session only after any in-flight rotation has finished saving.
+    let _guard = match &flow.reconnect_instance_id {
+        Some(id) => Some(s.oauth_refresh_locks.lock_for(id).lock_owned().await),
+        None => None,
+    };
 
     let existing = match flow.reconnect_instance_id.clone() {
         Some(target_id) => {
@@ -2562,13 +2605,16 @@ async fn persist_completed_oauth(
         .map(|secs| now.saturating_add(secs))
         .or(token_resp.expires_at);
 
+    // A new sign-in starts a new session, regardless of any previous rejection.
+    let mut extra = token_resp.extra;
+    extra.remove(REFRESH_REJECTED);
     let payload = ProviderSecretPayload::OAuth {
         access_token: token_resp.access_token,
         refresh_token: token_resp.refresh_token,
         id_token: token_resp.id_token,
         account_id: identity.account_id,
         expires_at,
-        extra: token_resp.extra,
+        extra,
     };
 
     let secrets = s.secrets.clone();
@@ -2669,7 +2715,83 @@ pub(crate) fn managed_oauth_token_mode_and_id_token(
     }
 }
 
+/// Run a health check at startup and once a minute thereafter. The timer only
+/// reads public metadata unless an enabled connection has a known, due expiry.
+pub(crate) async fn renewal_loop(state: AppState, interval: Duration) {
+    let mut shutdown = state.shutdown.subscribe();
+    let mut timer = tokio::time::interval(interval);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => break,
+            _ = timer.tick() => {}
+        }
+        // Don't cancel a rotation between receiving and persisting a new token.
+        renew_due(&state).await;
+    }
+}
+
+fn renewal_due(rec: &ProviderInstanceRecord, now: i64) -> bool {
+    rec.enabled
+        && rec.auth_kind == AccountKind::OAuth
+        && rec
+            .expires_at
+            .is_some_and(|exp| exp <= now.saturating_add(OAUTH_REFRESH_WINDOW_SEC))
+        && !(rec.last_error.is_some()
+            && rec.cooldown_until.is_none_or(|until| until <= now)
+            && rec
+                .last_refreshed_at
+                .is_some_and(|at| now.saturating_sub(at) < RENEWAL_RETRY_SEC))
+}
+
+pub(crate) async fn renew_due(s: &AppState) {
+    if s.is_draining() || *s.shutdown.borrow() {
+        return;
+    }
+    let Ok(instances) = s.db(|st| st.list_provider_instances()).await else {
+        tracing::warn!("could not list managed connections for OAuth renewal");
+        return;
+    };
+    let now = now_epoch();
+    // A slow provider must not hold up the other accounts. Only one sweep runs at a time.
+    stream::iter(instances.into_iter().filter(|rec| renewal_due(rec, now)))
+        .for_each_concurrent(4, |rec| async move {
+            if *s.shutdown.borrow() || s.is_draining() {
+                return;
+            }
+            let Ok(_guard) = s.oauth_refresh_locks.lock_for(&rec.id).try_lock_owned() else {
+                return;
+            };
+            // A reconnect, manual check, disable or delete may have won the lock.
+            let Ok(Some(rec)) = s.db(move |st| st.get_provider_instance(&rec.id)).await else {
+                return;
+            };
+            if !renewal_due(&rec, now_epoch()) {
+                return;
+            }
+            let payload = match read_oauth_secret(s, &rec).await {
+                Ok(payload) => payload,
+                Err(_) => {
+                    tracing::warn!(provider = ?rec.provider, "could not read credentials for OAuth renewal");
+                    return;
+                }
+            };
+            let ProviderSecretPayload::OAuth { refresh_token: Some(token), extra, .. } = &payload else {
+                return;
+            };
+            if token.trim().is_empty() || extra.contains_key(REFRESH_REJECTED) {
+                return;
+            }
+            if refresh_locked(s, &rec, payload, now).await.is_err() {
+                tracing::warn!(provider = ?rec.provider, "background OAuth renewal failed");
+            }
+        })
+        .await;
+}
+
 pub(crate) struct RefreshedOAuthToken {
+    pub(crate) renewed: bool,
     pub(crate) access_token: String,
     pub(crate) id_token: Option<String>,
     pub(crate) account_id: Option<String>,
@@ -2688,43 +2810,136 @@ pub(crate) async fn ensure_fresh_oauth_token(
     let lock = s.oauth_refresh_locks.lock_for(&rec.id);
     let _guard = lock.lock().await;
 
-    // Re-read secret after acquiring the lock in case another task already refreshed it.
+    let id = rec.id.clone();
+    let latest = s
+        .db(move |st| st.get_provider_instance(&id))
+        .await
+        .map_err(|_| "could not read the OAuth connection".to_owned())?
+        .ok_or_else(|| "OAuth connection no longer exists".to_owned())?;
+    let payload = read_oauth_secret(s, &latest).await?;
+    refresh_locked(s, &latest, payload, initial_now).await
+}
+
+// Always read after acquiring the session lock, including when a lease raced
+// a scheduled renewal. A provider may rotate a refresh token on every use.
+pub(super) async fn read_oauth_secret(
+    s: &AppState,
+    rec: &ProviderInstanceRecord,
+) -> Result<ProviderSecretPayload, String> {
     let secrets = s.secrets.clone();
     let secret_id = rec.id.clone();
     let provider = rec.provider;
-    let payload = tokio::task::spawn_blocking(move || secrets.get(provider, &secret_id))
+    tokio::task::spawn_blocking(move || secrets.get(provider, &secret_id))
         .await
         .map_err(|_| "secret store read task failed".to_owned())?
-        .map_err(|_| "failed to load OAuth credentials from secret store".to_owned())?;
+        .map_err(|_| "failed to load OAuth credentials from secret store".to_owned())?
+        .ok_or_else(|| "OAuth credentials missing from secret store".to_owned())
+}
 
-    let Some(ProviderSecretPayload::OAuth {
+async fn save_rotation(
+    s: &AppState,
+    rec: &ProviderInstanceRecord,
+    payload: ProviderSecretPayload,
+) -> Result<(), String> {
+    let secrets = s.secrets.clone();
+    let id = rec.id.clone();
+    let provider = rec.provider;
+    tokio::task::spawn_blocking(move || secrets.put(provider, &id, &payload))
+        .await
+        .map_err(|_| "secret store write task failed".to_owned())?
+        .map_err(|_| "failed to persist refreshed OAuth secret".to_owned())
+}
+
+async fn publish_renewal(
+    s: &AppState,
+    rec: &ProviderInstanceRecord,
+    expires_at: Option<i64>,
+    now: i64,
+    identity: Option<ExtractedIdentity>,
+) -> Result<(), String> {
+    let id = rec.id.clone();
+    let updated = s
+        .db(move |st| {
+            st.record_oauth_renewal(
+                &id,
+                expires_at,
+                now,
+                identity.as_ref().map(|v| v.account_fingerprint.as_str()),
+                identity
+                    .as_ref()
+                    .and_then(|v| v.display_identity.as_deref()),
+            )
+        })
+        .await;
+    if !matches!(updated, Ok(true)) {
+        return Err("Failed to update OAuth metadata after renewal".to_owned());
+    }
+    s.emit(
+        "providers_updated",
+        json!({
+            "type": "provider_refreshed",
+            "id": rec.id,
+            "provider": rec.provider,
+        }),
+    );
+    Ok(())
+}
+
+/// Callers hold the per-instance lock through both secret and metadata writes.
+pub(super) async fn refresh_locked(
+    s: &AppState,
+    rec: &ProviderInstanceRecord,
+    payload: ProviderSecretPayload,
+    initial_now: i64,
+) -> Result<RefreshedOAuthToken, String> {
+    let ProviderSecretPayload::OAuth {
         access_token,
         refresh_token,
         id_token,
         account_id,
         expires_at,
         extra,
-    }) = payload
+    } = payload
     else {
         return Err("OAuth credentials missing from secret store".to_owned());
     };
-
+    let provider = rec.provider;
     let now = now_epoch().max(initial_now);
-    let needs_refresh =
-        expires_at.is_none_or(|exp| exp <= now.saturating_add(OAUTH_REFRESH_WINDOW_SEC));
-    if !needs_refresh {
+    if extra.contains_key(REFRESH_REJECTED) {
+        return Err(RECONNECT_REQUIRED.to_owned());
+    }
+    let current = || {
         let (token_mode, grant_id_token) =
-            managed_oauth_token_mode_and_id_token(provider, &extra, id_token);
-        return Ok(RefreshedOAuthToken {
-            access_token,
+            managed_oauth_token_mode_and_id_token(provider, &extra, id_token.clone());
+        RefreshedOAuthToken {
+            renewed: false,
+            access_token: access_token.clone(),
             id_token: grant_id_token,
-            account_id,
+            account_id: account_id.clone(),
             email: rec.display_identity.clone(),
             token_mode,
             expires_at,
-        });
+        }
+    };
+    if expires_at.is_some_and(|exp| exp > now.saturating_add(OAUTH_REFRESH_WINDOW_SEC)) {
+        // Recover from a restart after the secret was rotated but before its
+        // metadata was updated. Never exchange the already-rotated token again.
+        if rec.expires_at != expires_at {
+            publish_renewal(s, rec, expires_at, now, None).await?;
+        }
+        return Ok(current());
     }
-
+    if extra
+        .get("earliest_refresh_at")
+        .and_then(|v| v.parse::<i64>().ok())
+        .is_some_and(|earliest| earliest > now)
+    {
+        return if expires_at.is_some_and(|exp| exp > now) {
+            Ok(current())
+        } else {
+            Err("The provider does not allow renewal yet. Try again shortly.".to_owned())
+        };
+    }
     let Some(current_refresh_token) = refresh_token.as_deref().filter(|t| !t.trim().is_empty())
     else {
         if expires_at.is_some_and(|exp| exp <= now) {
@@ -2732,16 +2947,7 @@ pub(crate) async fn ensure_fresh_oauth_token(
             record_refresh_error(s, &rec.id, &msg, now).await;
             return Err(msg);
         }
-        let (token_mode, grant_id_token) =
-            managed_oauth_token_mode_and_id_token(provider, &extra, id_token);
-        return Ok(RefreshedOAuthToken {
-            access_token,
-            id_token: grant_id_token,
-            account_id,
-            email: rec.display_identity.clone(),
-            token_mode,
-            expires_at,
-        });
+        return Ok(current());
     };
 
     let Some(cfg) = s.oauth_configs.get(provider) else {
@@ -2758,18 +2964,9 @@ pub(crate) async fn ensure_fresh_oauth_token(
         || effective_client_id == DEFAULT_CODEX_DYNAMIC_CLIENT_ID
     {
         if expires_at.is_some_and(|exp| exp > now) {
-            let (token_mode, grant_id_token) =
-                managed_oauth_token_mode_and_id_token(provider, &extra, id_token);
-            return Ok(RefreshedOAuthToken {
-                access_token,
-                id_token: grant_id_token,
-                account_id,
-                email: rec.display_identity.clone(),
-                token_mode,
-                expires_at,
-            });
+            return Ok(current());
         }
-        let msg = "OAuth token expired; reconnect this account in Settings -> Providers".to_owned();
+        let msg = "OAuth token expired. Reconnect this account in Settings.".to_owned();
         record_refresh_error(s, &rec.id, &msg, now).await;
         return Err(msg);
     }
@@ -2809,8 +3006,32 @@ pub(crate) async fn ensure_fresh_oauth_token(
 
     let token_resp = match post_token_request(client, cfg, pairs, &redact).await {
         Ok(resp) => resp,
+        Err(OAuthExchangeError::Temporary(_))
+            if expires_at.is_some_and(|exp| exp > now_epoch().max(now)) =>
+        {
+            // A temporary outage does not invalidate the existing access token.
+            return Ok(current());
+        }
         Err(err) => {
-            let sanitized = sanitize_oauth_error(err.message(), &redact);
+            let sanitized = match err {
+                OAuthExchangeError::InvalidGrant(_) => {
+                    // Tie a terminal rejection to the credential, not to a quota
+                    // message or a mutable health field on the public record.
+                    let mut extra = extra;
+                    extra.insert(REFRESH_REJECTED.into(), "true".into());
+                    let rejected = ProviderSecretPayload::OAuth {
+                        access_token,
+                        refresh_token,
+                        id_token,
+                        account_id,
+                        expires_at,
+                        extra,
+                    };
+                    save_rotation(s, rec, rejected).await?;
+                    RECONNECT_REQUIRED.to_owned()
+                }
+                _ => sanitize_oauth_error(err.message(), &redact),
+            };
             record_refresh_error(s, &rec.id, &sanitized, now).await;
             return Err(sanitized);
         }
@@ -2827,13 +3048,14 @@ pub(crate) async fn ensure_fresh_oauth_token(
         .map(|secs| now.saturating_add(secs))
         .or(token_resp.expires_at);
     let mut merged_extra = extra;
+    merged_extra.remove("earliest_refresh_at");
     for (k, v) in token_resp.extra {
         merged_extra.insert(k, v);
     }
     let new_access_token = token_resp.access_token;
     let new_refresh_token = token_resp.refresh_token.or(refresh_token);
     let new_id_token = token_resp.id_token.or(id_token);
-    let new_account_id = identity.account_id.or(account_id);
+    let new_account_id = identity.account_id.clone().or(account_id);
     let (token_mode, grant_id_token) =
         managed_oauth_token_mode_and_id_token(provider, &merged_extra, new_id_token.clone());
 
@@ -2846,65 +3068,18 @@ pub(crate) async fn ensure_fresh_oauth_token(
         extra: merged_extra,
     };
 
-    let secrets = s.secrets.clone();
-    let save_id = rec.id.clone();
-    if let Err(err) =
-        tokio::task::spawn_blocking(move || secrets.put(provider, &save_id, &updated_payload))
-            .await
-            .map_err(|_| "secret store write task failed".to_owned())
-            .and_then(|res| res.map_err(|_| "failed to persist refreshed OAuth secret".to_owned()))
-    {
+    if let Err(err) = save_rotation(s, rec, updated_payload).await {
         record_refresh_error(s, &rec.id, &err, now).await;
         return Err(err);
     }
-
-    // Reload latest metadata so concurrent label/priority/enabled edits are preserved.
-    let lookup_id = rec.id.clone();
-    let latest = s
-        .db(move |st| st.get_provider_instance(&lookup_id))
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| rec.clone());
-    let updated_rec = ProviderInstanceRecord {
-        id: latest.id.clone(),
-        provider: latest.provider,
-        label: latest.label,
-        auth_kind: AccountKind::OAuth,
-        account_fingerprint: latest
-            .account_fingerprint
-            .or(Some(identity.account_fingerprint)),
-        display_identity: identity
-            .display_identity
-            .clone()
-            .or(latest.display_identity),
-        priority: latest.priority,
-        enabled: latest.enabled,
-        expires_at: new_expires_at,
-        cooldown_until: None,
-        last_error: None,
-        last_refreshed_at: Some(now),
-        created_at: latest.created_at,
-        updated_at: now,
-    };
     let email_out = identity
         .email
-        .or_else(|| updated_rec.display_identity.clone());
-    let db_rec = updated_rec.clone();
-    if let Err(err) = s.db(move |st| st.upsert_provider_instance(&db_rec)).await {
-        tracing::error!(instance_id = %rec.id, error = ?err, "failed to update OAuth metadata after refresh");
-    }
-
-    s.emit(
-        "providers_updated",
-        json!({
-            "type": "provider_refreshed",
-            "id": updated_rec.id,
-            "provider": updated_rec.provider,
-        }),
-    );
+        .clone()
+        .or_else(|| identity.display_identity.clone());
+    publish_renewal(s, rec, new_expires_at, now, Some(identity)).await?;
 
     Ok(RefreshedOAuthToken {
+        renewed: true,
         access_token: new_access_token,
         id_token: grant_id_token,
         account_id: new_account_id,
@@ -3414,7 +3589,12 @@ pub(crate) async fn status(
                 .unwrap_or(flow.snapshot);
             Ok(Json(json!({ "flow": snap })))
         }
-        Err(OAuthExchangeError::Denied(msg)) | Err(OAuthExchangeError::Failed(msg)) => {
+        Err(
+            OAuthExchangeError::Denied(msg)
+            | OAuthExchangeError::Failed(msg)
+            | OAuthExchangeError::Temporary(msg)
+            | OAuthExchangeError::InvalidGrant(msg),
+        ) => {
             let snap = s
                 .auth_flows
                 .mark_failed(&flow_id, msg, false, now_epoch())

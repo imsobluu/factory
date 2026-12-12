@@ -408,11 +408,14 @@ pub(crate) async fn test_provider(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     validate_instance_id(&id)?;
+    // A manual check must publish its result before a concurrent reconnect
+    // or automatic renewal can replace this session.
+    let _guard = s.oauth_refresh_locks.lock_for(&id).lock_owned().await;
     let lookup_id = id.clone();
-    let rec = s
-        .db(move |st| st.get_provider_instance(&lookup_id))
-        .await?
-        .ok_or_else(|| ApiError::not_found("provider instance not found"))?;
+    let Some(rec) = s.db(move |st| st.get_provider_instance(&lookup_id)).await? else {
+        s.oauth_refresh_locks.remove(&id);
+        return Err(ApiError::not_found("provider instance not found"));
+    };
 
     let secrets = s.secrets.clone();
     let secret_id = id.clone();
@@ -442,45 +445,21 @@ pub(crate) async fn test_provider(
                 Err(msg) => (false, msg.clone(), Some(msg)),
             }
         }
-        Some(ProviderSecretPayload::OAuth {
-            refresh_token,
-            expires_at,
-            ..
-        }) => {
-            let check_now = now_epoch();
-            let needs_refresh = expires_at
-                .is_none_or(|exp| exp <= check_now.saturating_add(OAUTH_REFRESH_WINDOW_SEC));
-            if !needs_refresh {
-                let mins = expires_at
-                    .map(|exp| exp.saturating_sub(check_now) / 60)
-                    .unwrap_or(0);
-                (
-                    true,
-                    format!("OAuth session is valid (expires in {mins}m)"),
-                    None,
-                )
-            } else if refresh_token
-                .as_deref()
-                .is_some_and(|t| !t.trim().is_empty())
-            {
-                match ensure_fresh_oauth_token(&s, &rec, check_now).await {
-                    Ok(_) => (
-                        true,
-                        "OAuth access token refreshed successfully".to_owned(),
-                        None,
-                    ),
-                    Err(msg) => (false, msg.clone(), Some(msg)),
+        Some(payload @ ProviderSecretPayload::OAuth { .. }) => {
+            let now = now_epoch();
+            match crate::oauth::refresh_locked(&s, &rec, payload, now).await {
+                Ok(fresh) => {
+                    let message = if fresh.renewed {
+                        "OAuth access token refreshed successfully".to_owned()
+                    } else if let Some(expiry) = fresh.expires_at {
+                        let mins = expiry.saturating_sub(now) / 60;
+                        format!("OAuth session is valid (expires in {mins}m)")
+                    } else {
+                        "OAuth session is active".to_owned()
+                    };
+                    (true, message, None)
                 }
-            } else if expires_at.is_some_and(|exp| exp <= check_now) {
-                let msg = "OAuth token expired and no refresh token is stored; reconnect required"
-                    .to_owned();
-                (false, msg.clone(), Some(msg))
-            } else {
-                (
-                    true,
-                    "OAuth session is active (no refresh token stored)".to_owned(),
-                    None,
-                )
+                Err(msg) => (false, msg.clone(), Some(msg)),
             }
         }
         None => {
@@ -522,13 +501,14 @@ pub(crate) async fn delete(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     validate_instance_id(&id)?;
+    let _guard = s.oauth_refresh_locks.lock_for(&id).lock_owned().await;
     s.lease_tokens.revoke_instance(&id);
-    s.oauth_refresh_locks.remove(&id);
 
     let lookup_id = id.clone();
     let existing = s.db(move |st| st.get_provider_instance(&lookup_id)).await?;
 
     let Some(rec) = existing else {
+        s.oauth_refresh_locks.remove(&id);
         return Ok(Json(json!({ "deleted": false })));
     };
 
@@ -550,7 +530,11 @@ pub(crate) async fn delete(
     let deleted = s
         .db(move |st| st.delete_provider_instance(&delete_id))
         .await?;
+    s.oauth_refresh_locks.remove(&id);
     if deleted {
+        if let Ok(mut rates) = s.relay_rates.lock() {
+            rates.remove(&id);
+        }
         s.emit(
             "providers_updated",
             json!({

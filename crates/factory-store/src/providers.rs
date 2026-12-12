@@ -152,6 +152,38 @@ impl SqliteStore {
         })
     }
 
+    /// A credential rotation must not replace account settings, recreate a deleted
+    /// instance, or unblock a worker that is waiting for a quota reset.
+    pub fn record_oauth_renewal(
+        &self,
+        id: &str,
+        expires_at: Option<i64>,
+        refreshed_at: i64,
+        fingerprint: Option<&str>,
+        display_identity: Option<&str>,
+    ) -> Result<bool> {
+        self.write(|db| {
+            let changed = db.execute(
+                "UPDATE provider_instances SET
+                    expires_at = ?2, last_refreshed_at = ?3, updated_at = ?3,
+                    account_fingerprint = coalesce(account_fingerprint, ?4),
+                    display_identity = coalesce(?5, display_identity),
+                    last_error = CASE WHEN cooldown_until > ?3 THEN last_error END,
+                    cooldown_until = CASE WHEN cooldown_until > ?3 THEN cooldown_until END
+                 WHERE id = ?1 AND auth_kind = ?6",
+                params![
+                    id,
+                    expires_at,
+                    refreshed_at,
+                    fingerprint,
+                    display_identity,
+                    name(AccountKind::OAuth)?
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     pub fn record_provider_cooldown(
         &self,
         id: &str,

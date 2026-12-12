@@ -2795,6 +2795,8 @@ struct MockOAuthState {
     device_fail_error: Option<String>,
     refresh_count: usize,
     refresh_delay_ms: u64,
+    fail_temporarily: bool,
+    earliest_refresh_at: Option<Value>,
     fail_refresh_tokens: Vec<String>,
     next_access_token: String,
     next_refresh_token: String,
@@ -2962,6 +2964,9 @@ async fn spawn_mock_oauth_server(
                         }
                         "refresh_token" => {
                             guard.refresh_count += 1;
+                            if guard.fail_temporarily {
+                                return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"error":"temporarily_unavailable"})));
+                            }
                             let supplied = params.get("refresh_token").cloned().unwrap_or_default();
                             if guard.fail_refresh_tokens.contains(&supplied) {
                                 return (
@@ -2982,6 +2987,7 @@ async fn spawn_mock_oauth_server(
                                     "access_token": guard.next_access_token,
                                     "refresh_token": guard.next_refresh_token,
                                     "id_token": id_token,
+                                    "earliest_refresh_at": guard.earliest_refresh_at,
                                     "expires_in": 3600,
                                     "token_type": "Bearer"
                                 })),
@@ -3502,6 +3508,342 @@ async fn oauth_device_code_polls_pending_then_completes_and_handles_expiry() {
     mock_task.abort();
 }
 
+fn oauth_record(id: &str, now: i64, expires_at: Option<i64>) -> ProviderInstanceRecord {
+    ProviderInstanceRecord {
+        id: id.into(),
+        label: id.into(),
+        provider: AgentCli::Codex,
+        auth_kind: AccountKind::OAuth,
+        enabled: true,
+        display_identity: None,
+        account_fingerprint: None,
+        priority: 10,
+        expires_at,
+        cooldown_until: None,
+        last_error: None,
+        last_refreshed_at: Some(now - 3600),
+        created_at: now - 3600,
+        updated_at: now - 3600,
+    }
+}
+
+#[tokio::test]
+async fn oauth_renewal_respects_earliest_time_and_keeps_only_unexpired_tokens_during_outages() {
+    let now = providers::now_epoch();
+    let mock = Arc::new(Mutex::new(MockOAuthState {
+        next_access_token: "fixture-access-fresh".into(),
+        next_refresh_token: "fixture-refresh-fresh".into(),
+        earliest_refresh_at: Some(json!(
+            chrono::DateTime::from_timestamp(now + 3300, 0)
+                .unwrap()
+                .to_rfc3339()
+        )),
+        ..Default::default()
+    }));
+    let (base, upstream) = spawn_mock_oauth_server(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SqliteStore::open(dir.path().join("state.db")).unwrap());
+    let config = FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap();
+    let mut state = AppState::new(
+        store.clone(),
+        config,
+        dir.path().join("runs"),
+        None,
+        "coordinator",
+    );
+    state.oauth_configs = Arc::new(mock_oauth_configs(&base));
+    let id = "idle";
+    let seed = |expires_at: i64, earliest: i64| {
+        let rec = oauth_record(id, now, Some(expires_at));
+        state
+            .secrets
+            .put(
+                AgentCli::Codex,
+                id,
+                &ProviderSecretPayload::OAuth {
+                    access_token: "fixture-access-old".into(),
+                    refresh_token: Some("fixture-refresh-old".into()),
+                    account_id: None,
+                    id_token: None,
+                    expires_at: rec.expires_at,
+                    extra: BTreeMap::from([("earliest_refresh_at".into(), earliest.to_string())]),
+                },
+            )
+            .unwrap();
+        store.upsert_provider_instance(&rec).unwrap();
+        rec
+    };
+    let stored = || store.get_provider_instance(id).unwrap().unwrap();
+
+    let rec = seed(now + 120, now + 60);
+    oauth::renew_due(&state).await;
+    let fresh = oauth::ensure_fresh_oauth_token(&state, &rec, now)
+        .await
+        .unwrap();
+    assert!(!fresh.renewed);
+    assert_eq!(fresh.access_token, "fixture-access-old");
+    assert_eq!(mock.lock().unwrap().refresh_count, 0);
+    let expired = seed(now - 1, now + 60);
+    assert!(
+        oauth::ensure_fresh_oauth_token(&state, &expired, now)
+            .await
+            .is_err()
+    );
+    assert_eq!(mock.lock().unwrap().refresh_count, 0);
+
+    // The same transient provider failure is safe to ride out only until expiry.
+    mock.lock().unwrap().fail_temporarily = true;
+    let valid = seed(now + 120, now - 1);
+    let fresh = oauth::ensure_fresh_oauth_token(&state, &valid, now)
+        .await
+        .unwrap();
+    assert!(!fresh.renewed);
+    assert_eq!(fresh.access_token, "fixture-access-old");
+    assert_eq!(stored(), valid);
+    let expired = seed(now - 1, now - 2);
+    assert!(
+        oauth::ensure_fresh_oauth_token(&state, &expired, now)
+            .await
+            .is_err()
+    );
+    assert!(stored().last_error.is_some());
+    assert_eq!(mock.lock().unwrap().refresh_count, 2);
+
+    mock.lock().unwrap().fail_temporarily = false;
+    oauth::renew_due(&state).await;
+    assert_eq!(
+        mock.lock().unwrap().refresh_count,
+        2,
+        "an expired session with a recent failure must back off"
+    );
+    let mut retry = stored();
+    retry.last_refreshed_at = Some(now - 301);
+    store.upsert_provider_instance(&retry).unwrap();
+    oauth::renew_due(&state).await;
+    assert_eq!(mock.lock().unwrap().refresh_count, 3);
+    assert_eq!(
+        stored().summary(now).status,
+        ProviderInstanceStatus::Connected
+    );
+    let Some(ProviderSecretPayload::OAuth { extra, .. }) =
+        state.secrets.get(AgentCli::Codex, id).unwrap()
+    else {
+        panic!("missing credential");
+    };
+    assert_eq!(extra["earliest_refresh_at"], (now + 3300).to_string());
+
+    // Simulate a restart after the rotated secret was saved but before SQLite
+    // received the new expiry. Catch up without using the new refresh token.
+    let renewed_expiry = stored().expires_at;
+    store.upsert_provider_instance(&expired).unwrap();
+    oauth::renew_due(&state).await;
+    assert_eq!(stored().expires_at, renewed_expiry);
+    assert_eq!(mock.lock().unwrap().refresh_count, 3);
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn periodic_renewal_finishes_rotation_even_if_shutdown_starts_during_the_exchange() {
+    let mock = Arc::new(Mutex::new(MockOAuthState {
+        next_access_token: "fixture-new-access".into(),
+        next_refresh_token: "fixture-new-refresh".into(),
+        refresh_delay_ms: 100,
+        ..Default::default()
+    }));
+    let (base, upstream) = spawn_mock_oauth_server(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SqliteStore::open(dir.path().join("state.db")).unwrap());
+    let config = FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap();
+    let mut state = AppState::new(
+        store.clone(),
+        config,
+        dir.path().join("runs"),
+        None,
+        "coordinator",
+    );
+    state.oauth_configs = Arc::new(mock_oauth_configs(&base));
+    let now = providers::now_epoch();
+    let rec = oauth_record("periodic", now, Some(now + 60));
+    state
+        .secrets
+        .put(
+            rec.provider,
+            &rec.id,
+            &ProviderSecretPayload::OAuth {
+                access_token: "fixture-old-access".into(),
+                refresh_token: Some("fixture-old-refresh".into()),
+                account_id: None,
+                id_token: None,
+                expires_at: rec.expires_at,
+                extra: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    store.upsert_provider_instance(&rec).unwrap();
+    // Hold the account lock for the initial pass. A later tick must retry.
+    let guard = state
+        .oauth_refresh_locks
+        .lock_for(&rec.id)
+        .lock_owned()
+        .await;
+    let task = tokio::spawn(oauth::renewal_loop(
+        state.clone(),
+        Duration::from_millis(20),
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(mock.lock().unwrap().token_requests.is_empty());
+    drop(guard);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mock.lock().unwrap().token_requests.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        state.shutdown.send_replace(true);
+        task.await.unwrap();
+    })
+    .await
+    .expect("shutdown should drain the exchange then stop the timer");
+    assert_eq!(mock.lock().unwrap().refresh_count, 1);
+    let Some(ProviderSecretPayload::OAuth { refresh_token, .. }) =
+        state.secrets.get(rec.provider, &rec.id).unwrap()
+    else {
+        panic!("missing rotated secret");
+    };
+    assert_eq!(refresh_token.as_deref(), Some("fixture-new-refresh"));
+    assert!(
+        store
+            .get_provider_instance(&rec.id)
+            .unwrap()
+            .unwrap()
+            .expires_at
+            > rec.expires_at
+    );
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn startup_renews_idle_codex_accounts_and_preserves_quota_cooldown() {
+    let mock = Arc::new(Mutex::new(MockOAuthState {
+        next_access_token: "fixture-access-rotated".into(),
+        next_refresh_token: "fixture-refresh-rotated".into(),
+        ..Default::default()
+    }));
+    let (base, upstream) = spawn_mock_oauth_server(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SqliteStore::open(dir.path().join("state.db")).unwrap());
+    let config = FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap();
+    let mut opts = ServerOptions::new(config, store.clone(), dir.path().join("runs"));
+    opts.bind = "127.0.0.1:0".parse().unwrap();
+    opts.server_token = Some("coord-tok".into());
+    opts.oauth_configs = Some(mock_oauth_configs(&base));
+    let secrets = ServerSecretStore::new(default_secrets_dir(&opts.runs_dir));
+    let now = providers::now_epoch();
+    let mut unchanged = Vec::new();
+    for (id, expires_at) in [
+        ("expired", Some(now - 30)),
+        ("cooling", Some(now + 90)),
+        ("fresh", Some(now + 3600)),
+        ("no_expiry", None),
+        ("disabled", Some(now - 30)),
+        ("no_refresh", Some(now - 30)),
+        ("api_key", Some(now - 30)),
+    ] {
+        let (auth_kind, payload) = if id == "api_key" {
+            (
+                AccountKind::ApiKey,
+                ProviderSecretPayload::ApiKey {
+                    api_key: "fixture-key".into(),
+                    base_url: None,
+                },
+            )
+        } else {
+            (
+                AccountKind::OAuth,
+                ProviderSecretPayload::OAuth {
+                    access_token: format!("fixture-access-{id}"),
+                    refresh_token: (id != "no_refresh").then(|| format!("fixture-refresh-{id}")),
+                    id_token: None,
+                    account_id: Some(id.into()),
+                    expires_at,
+                    extra: BTreeMap::from([("client_id".into(), format!("client-{id}"))]),
+                },
+            )
+        };
+        secrets.put(AgentCli::Codex, id, &payload).unwrap();
+        let rec = ProviderInstanceRecord {
+            auth_kind,
+            enabled: id != "disabled",
+            cooldown_until: (id == "cooling").then_some(now + 900),
+            last_error: (id == "cooling").then(|| "quota reached".into()),
+            ..oauth_record(id, now, expires_at)
+        };
+        store.upsert_provider_instance(&rec).unwrap();
+        if !matches!(id, "expired" | "cooling") {
+            unchanged.push(rec);
+        }
+    }
+
+    // No worker lease, UI test request or manual sweep initiates these renewals.
+    let handle = start_server(opts).await.unwrap();
+    let mut events = handle.state.events.subscribe();
+    let mut renewed = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while renewed.len() < 2 {
+            let event = events.recv().await.unwrap();
+            assert_eq!(event.kind, "providers_updated");
+            assert_eq!(event.data["type"], "provider_refreshed");
+            assert!(!event.data.to_string().contains("fixture-"));
+            renewed.push(event.data["id"].as_str().unwrap().to_owned());
+        }
+    })
+    .await
+    .expect("the initial sweep renews both accounts");
+    renewed.sort();
+    assert_eq!(renewed, ["cooling", "expired"]);
+
+    // A second pass must leave fresh credentials alone.
+    oauth::renew_due(&handle.state).await;
+    let Json(public) = providers::list(axum::extract::State(handle.state.clone()))
+        .await
+        .unwrap();
+    assert!(!public.to_string().contains("fixture-"));
+    handle.shutdown().await.unwrap();
+    upstream.abort();
+    let requests = &mock.lock().unwrap().token_requests;
+    assert_eq!(requests.len(), 2);
+    for id in renewed {
+        assert!(requests.iter().any(|request| {
+            request["grant_type"] == "refresh_token"
+                && request["client_id"] == format!("client-{id}")
+                && request["refresh_token"] == format!("fixture-refresh-{id}")
+        }));
+        let rec = store.get_provider_instance(&id).unwrap().unwrap();
+        let ProviderSecretPayload::OAuth {
+            access_token,
+            refresh_token,
+            expires_at,
+            ..
+        } = secrets.get(AgentCli::Codex, &id).unwrap().unwrap()
+        else {
+            panic!("missing OAuth credential")
+        };
+        assert_eq!(access_token, "fixture-access-rotated");
+        assert_eq!(refresh_token.as_deref(), Some("fixture-refresh-rotated"));
+        assert_eq!(rec.expires_at, expires_at);
+        assert!(rec.expires_at.unwrap() >= now + 3600);
+        let status = rec.summary(now).status;
+        if id == "cooling" {
+            assert_eq!(status, ProviderInstanceStatus::Cooldown);
+            assert_eq!(rec.cooldown_until, Some(now + 900));
+            assert_eq!(rec.last_error.as_deref(), Some("quota reached"));
+        } else {
+            assert_eq!(status, ProviderInstanceStatus::Connected);
+        }
+    }
+    for rec in unchanged {
+        assert_eq!(store.get_provider_instance(&rec.id).unwrap().unwrap(), rec);
+    }
+}
+
 #[tokio::test]
 async fn lease_credentials_refreshes_expiring_oauth_once_under_lock_and_hides_refresh_token() {
     let mock_state = Arc::new(std::sync::Mutex::new(MockOAuthState {
@@ -3562,10 +3904,11 @@ async fn lease_credentials_refreshes_expiring_oauth_once_under_lock_and_hides_re
         })
         .unwrap();
 
-    // Fire 4 concurrent lease credential requests; per-instance lock must refresh AT MOST ONCE.
+    // A scheduled renewal racing four lease requests must rotate the token only once.
     let path = format!("/api/v1/worker/leases/{run_id}/credentials");
     let body = json!({ "worker_id": "worker-a", "provider": "codex" });
-    let (r1, r2, r3, r4) = tokio::join!(
+    let ((), r1, r2, r3, r4) = tokio::join!(
+        oauth::renew_due(state),
         fx.post(&path, body.clone()),
         fx.post(&path, body.clone()),
         fx.post(&path, body.clone()),
@@ -3673,6 +4016,16 @@ async fn lease_credentials_refreshes_expiring_oauth_once_under_lock_and_hides_re
     let err_text = failed_rec.last_error.expect("recorded refresh error");
     assert!(err_text.contains("invalid_grant"), "{err_text}");
     assert!(!err_text.contains(bad_refresh), "{err_text}");
+
+    // A rejected refresh token requires a reconnect, even after later quota
+    // reports change the public error and the retry interval passes.
+    let attempts = mock_state.lock().unwrap().refresh_count;
+    state
+        .store
+        .record_provider_health(&failing_id, Some("quota reached"), now - 600, false)
+        .unwrap();
+    oauth::renew_due(state).await;
+    assert_eq!(mock_state.lock().unwrap().refresh_count, attempts);
 
     fx.stop().await;
     mock_task.abort();

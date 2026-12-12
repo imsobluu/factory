@@ -313,6 +313,11 @@ export function ProvidersSettingsSection({
   const [rowNotices, setRowNotices] = useState<Record<string, RowNotice>>({});
   const isLocalCoordinator = isLocalCoordinatorUrl(client?.baseUrl);
 
+  // The Coordinator can renew a connection while this page is open.
+  useEffect(() => {
+    if (!initialProviders) setProviders(contextProviders);
+  }, [contextProviders, initialProviders]);
+
   useEffect(() => {
     if (!client) return;
     const controller = new AbortController();

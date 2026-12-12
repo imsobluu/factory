@@ -495,23 +495,27 @@ pub struct ServerHandle {
     pub state: AppState,
     server: JoinHandle<io::Result<()>>,
     reaper: JoinHandle<()>,
+    oauth_renewal: JoinHandle<()>,
     config_watch: Option<JoinHandle<()>>,
 }
 
 impl ServerHandle {
-    /// Stop accepting connections, end SSE streams and the reaper, then wait for both tasks.
+    /// Stop accepting connections and wait for in-flight credential rotations to persist.
     pub async fn shutdown(self) -> Result<(), ServerError> {
         self.state.shutdown.send_replace(true);
-        self.reaper.await?;
-        if let Some(watcher) = self.config_watch {
-            watcher.await?;
-        }
-        Ok(self.server.await??)
+        self.wait().await
     }
 
     /// Wait until the server exits on its own (e.g. after an I/O error).
     pub async fn wait(self) -> Result<(), ServerError> {
-        Ok(self.server.await??)
+        let result = self.server.await;
+        self.state.shutdown.send_replace(true);
+        self.oauth_renewal.await?;
+        self.reaper.await?;
+        if let Some(watcher) = self.config_watch {
+            watcher.await?;
+        }
+        Ok(result??)
     }
 }
 
@@ -552,6 +556,7 @@ pub async fn start_server(opts: ServerOptions) -> Result<ServerHandle, ServerErr
         state.shutdown.subscribe(),
     );
     let mut stop = state.shutdown.subscribe();
+    let oauth_renewal = tokio::spawn(oauth::renewal_loop(state.clone(), Duration::from_secs(60)));
     let config_watch = state.config_source.clone().map(|source| {
         let state = state.clone();
         let mut shutdown = state.shutdown.subscribe();
@@ -591,6 +596,7 @@ pub async fn start_server(opts: ServerOptions) -> Result<ServerHandle, ServerErr
         state,
         server,
         reaper,
+        oauth_renewal,
         config_watch,
     })
 }
