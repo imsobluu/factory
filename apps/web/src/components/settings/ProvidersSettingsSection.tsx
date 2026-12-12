@@ -395,7 +395,7 @@ export function ProvidersSettingsSection({
     reconnect?: ProviderInstanceSummary,
   ) {
     if (!client || startingFlowKey) return;
-    const flowKey = reconnect ? `reconnect:${reconnect.id}` : `${meta.id}:${method}`;
+    const flowKey = reconnect ? `reconnect:${reconnect.id}:${method}` : `${meta.id}:${method}`;
     setStartingFlowKey(flowKey);
     setCardError((prev) => ({ ...prev, [meta.id]: undefined }));
     setCardSuccess((prev) => ({ ...prev, [meta.id]: undefined }));
@@ -553,6 +553,9 @@ export function ProvidersSettingsSection({
           : null;
         const secondaryLabel =
           secondaryOAuthMethod === 'oauth_pkce' ? 'Browser sign-in (paste URL)' : 'Device code';
+        const reconnectMethods = secondaryOAuthMethod === 'oauth_device_code'
+          ? [primaryOAuthMethod, secondaryOAuthMethod]
+          : [primaryOAuthMethod];
         const startingPrimary = startingFlowKey === `${meta.id}:${primaryOAuthMethod}`;
         const startingSecondary =
           secondaryOAuthMethod !== null && startingFlowKey === `${meta.id}:${secondaryOAuthMethod}`;
@@ -713,7 +716,6 @@ export function ProvidersSettingsSection({
                     const isTesting = testingId === inst.id;
                     const isToggling = togglingId === inst.id;
                     const isDeleting = deletingId === inst.id;
-                    const isReconnecting = startingFlowKey === `reconnect:${inst.id}`;
                     const isConfirmingDelete = confirmDeleteId === inst.id;
                     const needsReconnect =
                       inst.auth_kind === 'oauth' &&
@@ -764,28 +766,35 @@ export function ProvidersSettingsSection({
                             )}
                           </div>
 
-                          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                            {inst.auth_kind === 'oauth' && (
-                              <button
-                                type="button"
-                                disabled={isStartingAny || isDeleting}
-                                onClick={() => void handleStartOAuth(meta, primaryOAuthMethod, inst)}
-                                className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-                                  needsReconnect
-                                    ? inst.status === 'error'
-                                      ? 'border-[var(--status-block-border)] bg-[var(--status-block-bg)] text-block hover:brightness-110'
-                                      : 'border-[var(--status-queued-border)] bg-[var(--status-queued-bg)] text-queued hover:brightness-110'
-                                    : 'border-sidebar-border bg-input text-fg-secondary hover:border-line hover:bg-hover hover:text-fg'
-                                }`}
-                              >
-                                <RefreshCw
-                                  size={11}
-                                  aria-hidden="true"
-                                  className={isReconnecting ? 'animate-spin [animation-duration:700ms]' : ''}
-                                />
-                                {isReconnecting ? 'Reconnecting…' : 'Reconnect'}
-                              </button>
-                            )}
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            {inst.auth_kind === 'oauth' && reconnectMethods.map((method) => {
+                              const isReconnecting = startingFlowKey === `reconnect:${inst.id}:${method}`;
+                              const label = method === 'oauth_device_code' ? 'Reconnect with device code' : 'Reconnect';
+                              return (
+                                <button
+                                  key={method}
+                                  type="button"
+                                  data-oauth-method={method}
+                                  aria-label={`${label} · ${inst.label}`}
+                                  disabled={isStartingAny || isDeleting}
+                                  onClick={() => void handleStartOAuth(meta, method, inst)}
+                                  className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                                    needsReconnect
+                                      ? inst.status === 'error'
+                                        ? 'border-[var(--status-block-border)] bg-[var(--status-block-bg)] text-block hover:brightness-110'
+                                        : 'border-[var(--status-queued-border)] bg-[var(--status-queued-bg)] text-queued hover:brightness-110'
+                                      : 'border-sidebar-border bg-input text-fg-secondary hover:border-line hover:bg-hover hover:text-fg'
+                                  }`}
+                                >
+                                  <RefreshCw
+                                    size={11}
+                                    aria-hidden="true"
+                                    className={isReconnecting ? 'animate-spin [animation-duration:700ms]' : ''}
+                                  />
+                                  {isReconnecting ? 'Reconnecting…' : label}
+                                </button>
+                              );
+                            })}
 
                             <button
                               type="button"

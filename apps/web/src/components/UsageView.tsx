@@ -1,9 +1,9 @@
-import { Check, ChevronDown, Ellipsis, Gauge, Layers, Monitor, RefreshCw, TrendingDown, TrendingUp, Users, X } from 'lucide-react';
+import { Check, ChevronDown, Ellipsis, ExternalLink, Gauge, Layers, Monitor, RefreshCw, TrendingDown, TrendingUp, Users, X } from 'lucide-react';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { ReactNode } from 'react';
 import { formatTokens, formatUsd } from '../lib/format';
-import { accountLimits, compactName, managedUsage } from '../lib/usageAccounts';
+import { accountLimits, compactName, managedUsage, type AccountLimits } from '../lib/usageAccounts';
 import { quotaPools, windowTimeLeft, type QuotaSegment } from '../lib/usagePools';
 import { useFactory } from '../store/FactoryContext';
 import type {
@@ -1235,6 +1235,11 @@ function AccountStatus({ source, elapsed, nowSec }: { source: ManagedLimits; ela
   );
 }
 
+function externalCodexUsage({ instance, plan }: AccountLimits) {
+  return instance.provider === 'codex' && instance.status === 'connected' && !plan?.windows.length
+    ? plan?.error : undefined;
+}
+
 function ConnectedPlans({ report, elapsed, hiddenProviders, selectedAccounts }: {
   report: LimitsReport;
   elapsed: number;
@@ -1245,25 +1250,48 @@ function ConnectedPlans({ report, elapsed, hiddenProviders, selectedAccounts }: 
   const groups = providers.filter((p) => !hiddenProviders.has(p.id)).map((provider) => {
     const entries = accountLimits(report, provider.id)
       .filter(({ key }) => selectedAccounts === null || selectedAccounts.has(key));
-    return { provider, entries, pools: quotaPools(provider.id, entries, nowSec) };
+    // Show shared guidance once, next to the affected accounts, even when details are collapsed.
+    const notices = new Map<string, string[]>();
+    for (const entry of entries) {
+      const error = externalCodexUsage(entry);
+      if (error) notices.set(error, [...(notices.get(error) ?? []), entry.name]);
+    }
+    return { provider, entries, notices, pools: quotaPools(provider.id, entries, nowSec) };
   });
   const hasWindows = groups.some(({ pools }) => pools.length > 0);
   const hasAccounts = groups.some(({ entries }) => entries.length > 0);
+  const visible = groups.filter(({ pools, notices }) => pools.length || notices.size);
   return (
     <section aria-label="Connected plan limits" className="flex flex-col gap-8">
-      {!hasWindows && (
+      {!visible.length && (
         <p role="status" className="text-sm text-fg-secondary">
           {!report.provider_instances?.length ? 'Connect a provider in Settings → Providers to see limits.'
             : !hasAccounts ? 'No accounts match these filters.'
               : 'No active subscription limits for these accounts.'}
         </p>
       )}
-      {groups.map(({ provider, pools }) => pools.length > 0 && (
+      {visible.map(({ provider, pools, notices }) => (
         <section key={provider.id} className="flex min-w-0 flex-col gap-3">
           <h2 className="flex items-center gap-2 text-sm font-medium text-fg">
             <span className="grid size-5 place-items-center"><ProviderIcon provider={provider.id} className="size-4" /></span>
             {provider.label}
+            {notices.size > 0 && (
+              <a
+                href="https://chatgpt.com/#settings/Usage"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-xs font-normal text-fg-secondary hover:text-fg hover:underline"
+              >
+                View in ChatGPT <ExternalLink size={12} aria-hidden="true" />
+              </a>
+            )}
           </h2>
+          {Array.from(notices, ([error, names]) => (
+            <p key={error} className="break-words text-xs text-fg-secondary">
+              <span className="font-medium text-fg">{names.join(', ')}</span>
+              {' · '}{error}
+            </p>
+          ))}
           {pools.map(({ key, label, remaining, reset, pace, columns }) => (
             <div
               key={key}
@@ -1300,10 +1328,11 @@ function ConnectedPlans({ report, elapsed, hiddenProviders, selectedAccounts }: 
         <details open={!hasWindows} className="min-w-0 text-xs text-fg-secondary">
           <summary className="w-fit cursor-pointer font-medium hover:text-fg">Account details</summary>
           <div className="mt-3 divide-y divide-line-subtle">
-            {groups.map(({ provider, entries }) => entries.map(({ key, name, instance, plan }) => {
+            {groups.map(({ provider, entries }) => entries.map((entry) => {
+              const { key, name, instance, plan } = entry;
               const active = plan?.windows.some((w) => w.resets_at == null || w.resets_at > nowSec);
               const showQuota = instance.enabled && instance.status !== 'disabled' && instance.auth_kind === 'oauth';
-              const message = !showQuota ? null
+              const message = !showQuota || externalCodexUsage(entry) ? null
                 : instance.status === 'expired' ? 'Reconnect in Settings → Providers.'
                   : plan?.error || (active ? null : plan ? 'No active quota window reported.' : 'No quota data yet.');
               return (

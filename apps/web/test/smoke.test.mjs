@@ -621,6 +621,47 @@ test('limits explain missing or failed quotas and exclude disabled, mismatched a
   assert.match(expired, /No active quota window reported/);
 });
 
+test('Codex limits show one safe ChatGPT link and group affected accounts even with other active windows', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { LimitsDashboard } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
+  const guidance = 'ChatGPT token sharing does not include plan limits. Reconnect with a device code in Settings → Providers to see limits here.';
+  const account = (id, provider = 'codex') => ({
+    id, label: id, provider, enabled: true, auth_kind: 'oauth', status: 'connected',
+    plan_limits: { instance_id: id, provider, checked_at: 1000, windows: [], error: guidance },
+  });
+  const claude = account('Work', 'claude');
+  claude.plan_limits = { ...claude.plan_limits, error: null, windows: [
+    { id: 'week', label: 'Weekly', kind: 'weekly', used_percent: 20, resets_at: 1600 },
+  ] };
+  const render = (provider_instances, props) => renderToStaticMarkup(createElement(LimitsDashboard, {
+    report: { managed_only: true, sampled_at: 1000, provider_instances }, ...props,
+  }));
+  const accounts = [account('Team'), account('Personal'), claude];
+  const html = render(accounts);
+  const [cards, details] = html.split('<details');
+  assert.match(cards, /href="https:\/\/chatgpt\.com\/#settings\/Usage" target="_blank" rel="noopener noreferrer"[^>]*>View in ChatGPT/);
+  assert.equal(html.match(/View in ChatGPT/g)?.length, 1);
+  assert.ok(cards.includes('Team, Personal</span> · ' + guidance));
+  assert.equal(html.split(guidance).length, 2);
+  assert.match(cards, /Work · Weekly: 80% left/);
+  assert.doesNotMatch(details, /open=""|token sharing/);
+  assert.doesNotMatch(render(accounts, { hiddenProviders: new Set(['codex']) }), /ChatGPT|Team|Personal/);
+  const selected = render(accounts, { selectedAccounts: new Set(['Team']) });
+  assert.match(selected, /View in ChatGPT/);
+  assert.doesNotMatch(selected, /No active subscription limits|Personal|Work/);
+  const other = account('Other');
+  other.plan_limits.error = 'Unavailable. https://example.test';
+  assert.doesNotMatch(render([other]), /href="https:\/\/example\.test/);
+  assert.doesNotMatch(render([
+    { ...account('Off'), enabled: false },
+    { ...account('Key'), auth_kind: 'api_key' },
+    { ...account('Expired'), status: 'expired' },
+    { ...account('Mismatch'), id: 'different' },
+    account('Other', 'antigravity'),
+  ]), /View in ChatGPT/);
+});
+
 test('pooled limits weight known capacities, align segments and keep monthly credits separate', async () => {
   const { quotaPools } = await vite.ssrLoadModule('/src/lib/usagePools.ts');
   const { accountLimits } = await vite.ssrLoadModule('/src/lib/usageAccounts.ts');
@@ -2334,6 +2375,26 @@ test('Remote vs Local ChatGPT OAuth buttons, numbered 3-step remote paste UX, an
   assert.match(localBaseHtml, /data-oauth-method="oauth_pkce"[^>]*>.*?Sign in with ChatGPT/);
   assert.match(localBaseHtml, /data-oauth-method="oauth_device_code"[^>]*>.*?Device code/);
   assert.doesNotMatch(localBaseHtml, /Browser sign-in \(paste URL\)/);
+
+  const reconnectButtons = (baseUrl) => renderToStaticMarkup(createElement(
+    FactoryProvider, { baseUrl }, createElement(ProvidersSettingsSection, {
+      initialProviders: [
+        { id: 'primary', provider: 'codex', auth_kind: 'oauth', label: 'Work', status: 'connected', enabled: true },
+        { id: 'secondary', provider: 'codex', auth_kind: 'oauth', label: 'Personal', status: 'connected', enabled: true },
+        { id: 'key', provider: 'codex', auth_kind: 'api_key', label: 'Service', status: 'connected', enabled: true },
+      ],
+    }),
+  ));
+  const localRows = reconnectButtons('http://localhost:8787');
+  const remoteRows = reconnectButtons('https://factory.example.com');
+  for (const rows of [localRows, remoteRows]) {
+    assert.match(rows, /data-oauth-method="oauth_device_code" aria-label="Reconnect with device code · Work"/);
+    assert.match(rows, /data-oauth-method="oauth_device_code" aria-label="Reconnect with device code · Personal"/);
+    assert.equal(rows.match(/>Reconnect with device code</g)?.length, 2);
+    assert.doesNotMatch(rows, /Reconnect[^"]* · Service/);
+  }
+  assert.match(localRows, /data-oauth-method="oauth_pkce" aria-label="Reconnect · Work"/);
+  assert.doesNotMatch(remoteRows, /aria-label="Reconnect · Work"/);
 
   // 3. Worker-preparing state (pending_browser with auth_url: null) + numbered 3-step remote Codex paste UX.
   const activeUxHtml = renderToStaticMarkup(createElement(
