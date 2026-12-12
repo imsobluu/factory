@@ -1,0 +1,239 @@
+"""Exercise the bridge with a loopback coordinator and synthetic caches only."""
+
+import hashlib
+import io
+import json
+import os
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+if __package__:
+    from . import t3_usage_sync as bridge
+else:
+    import t3_usage_sync as bridge
+
+
+DAY = bridge.DAY_MS
+NOW = 21_000 * DAY + 123_456
+CURSOR = "01234567-1234-4567-89ab-0123456789ab"
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def respond(self, data, status=200):
+        body = json.dumps(data).encode()
+        self.send_response(status)
+        if status == 302:
+            self.send_header("Location", "/forbidden")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        api = self.server
+        api.calls.append(self.path)
+        if self.headers["Authorization"] != "Bearer test-only":
+            return self.respond({}, 401)
+        if api.redirect:
+            return self.respond("private diagnostic", 302)
+        if self.path == bridge.API + "?source=" + api.source:
+            return self.respond(dict(version=1, days=api.days, instances=api.instances))
+        if self.path == bridge.API + "/native":
+            return self.respond(api.pages[0])
+        if self.path == bridge.API + "/native?after=" + CURSOR:
+            return self.respond(api.pages[1])
+        self.respond({}, 404)
+
+    def do_POST(self):
+        api = self.server
+        parts = urlsplit(self.path)
+        query = parse_qs(parts.query)
+        if (parts.path != bridge.API or query.get("source") != [api.source]
+                or self.headers["Content-Type"] != "application/json"
+                or self.headers["Authorization"] != "Bearer test-only"):
+            return self.respond({}, 400)
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        day = query["day"][0]
+        api.uploads.append((day, body))
+        api.days[day] = hashlib.sha256(body).hexdigest()
+        self.respond(dict(count=len(json.loads(body))))
+
+
+def native(instance, key):
+    return dict(origin="factory", instance_id=instance, provider="codex", event_id=key * 64,
+                session_id=key * 64, timestamp_ms=NOW, model="gpt-synthetic",
+                uncached_input_tokens=20, cached_input_tokens=5, cache_creation_tokens=0,
+                cache_creation_1h_tokens=0, output_tokens=8, reasoning_tokens=3, speed="fast")
+
+
+def scan(ms, key):
+    return [ms, 0, 0, 10, 5, 0, 8, 0, key, None, 0]
+
+
+@unittest.skipUnless(os.name == "posix", "Secure sidecar writes require POSIX")
+class SyncTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        self.state = base / "userdata"
+        self.first, self.second = base / "one" / "sessions", base / "two" / "sessions"
+        for path in (self.first, self.second, self.state):
+            path.mkdir(parents=True)
+        (base / "usage-host-id").write_text("private-machine\n")
+        self.sources = [dict(status="ok", fingerprint=dict(provider="codex", resolvedHomePath=str(p)))
+                        for p in (self.first, self.second)]
+        rows = [scan(NOW, "private-new"), scan(NOW - DAY, "private-yesterday"),
+                scan(20_908 * DAY, "private-old"), scan(20_908 * DAY - 1, "expired"),
+                scan(NOW + 1, "future"), scan(NOW, "factory-usage-v1-echo")]
+        self.scan = dict(version=18, models=["gpt-synthetic"], sessions=["private-session"],
+                         coveredSince={"codex\0" + str(p): 0 for p in (self.first, self.second)},
+                         files={str(self.first / "private.jsonl"): dict(p="codex", r=rows, t=[]),
+                                str(self.second / "private.jsonl"): dict(p="codex", r=[scan(NOW, "private-b")], t=[])})
+        self.write_cache()
+        api = self.api = HTTPServer(("127.0.0.1", 0), Handler)
+        api.source = hashlib.sha256(b"private-machine").hexdigest()
+        api.days, api.uploads, api.calls, api.redirect = {}, [], [], False
+        api.instances = [dict(id=i, provider="codex") for i in ("a", "b")]
+        api.pages = [dict(events=[native("a", "a")], next=CURSOR),
+                     dict(events=[native("b", "b")], next=None)]
+        thread = threading.Thread(target=api.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        self.addCleanup(api.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(api.shutdown)
+        self.server = "http://127.0.0.1:" + str(api.server_port)
+        env = patch.dict(os.environ, FACTORY_SERVER_TOKEN="test-only", FACTORY_SERVER_URL=self.server)
+        env.start()
+        self.addCleanup(env.stop)
+        clock = patch.object(bridge.time, "time_ns", return_value=NOW * 1_000_000)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def write_cache(self):
+        summary = dict(version=1, entries=[dict(summary=dict(readAt="latest", sources=self.sources))])
+        (self.state / "usage-summary-cache-v1.json").write_text(json.dumps(summary))
+        (self.state / "usage-scan-cache-v18.json").write_text(json.dumps(self.scan))
+
+    def sync(self, **kwargs):
+        return bridge.sync(self.server, self.state, **kwargs)
+
+    def test_round_trip_is_private_idempotent_and_bounded_by_utc_day(self):
+        plan = self.sync()
+        self.assertEqual((plan["imports"], plan["days"], plan["events"]), (4, 3, 2))
+        self.assertEqual(self.api.uploads, [])
+        self.assertEqual(list(self.first.iterdir()), [])
+        counts = self.sync(apply=True)
+        self.assertEqual({**plan, "applied": 1}, counts)
+        self.assertEqual([k for k, _ in self.api.uploads], ["20908", "20999", "21000"])
+        for day, body in self.api.uploads:
+            self.assertNotIn(b"private", body)
+            self.assertNotIn(str(self.state.parent).encode(), body)
+            for event in json.loads(body):
+                self.assertIsNone(event["instance_id"])
+                self.assertEqual(event["timestamp_ms"] // DAY, int(day))
+        self.assertEqual(len(list(self.first.rglob("*.jsonl"))), 2)
+        self.assertEqual(list(self.second.iterdir()), [])
+        counts = self.sync(apply=True)
+        self.assertEqual((counts["days"], counts["unchanged"]), (0, 2))
+        self.assertEqual(len(self.api.uploads), 3)
+        next(iter(self.scan["files"].values()))["r"][0][3] += 1
+        self.write_cache()
+        self.assertEqual(self.sync(apply=True)["days"], 1)
+        self.assertEqual([d for d, _ in self.api.uploads[3:]], ["21000"])
+
+    def test_explicit_accounts_relocate_owned_files_and_disconnected_exports_are_retired(self):
+        self.sync(apply=True)
+        result = self.sync(bindings=["b=" + str(self.second)], apply=True)
+        self.assertEqual((result["created"], result["removed"]), (1, 1))
+        self.assertEqual(len(list(self.second.rglob("*.jsonl"))), 1)
+        self.assertCountEqual([e["instance_id"] for e in json.loads(self.api.uploads[-1][1])], [None, "b"])
+        for binds in (["unknown=" + str(self.second)], ["a=/unknown"],
+                      ["a=" + str(self.first), "b=" + str(self.first)]):
+            with self.assertRaises(bridge.SyncError):
+                self.sync(bindings=binds, apply=True)
+        self.api.instances = []
+        self.api.pages = [dict(events=[], next=None)]
+        self.assertEqual(self.sync(apply=True)["removed"], 2)
+
+    def test_shorter_history_and_import_only_preserve_remote_days_and_local_projections(self):
+        self.scan["coveredSince"]["codex\0" + str(self.second)] = (20_999 * DAY) + 1
+        self.write_cache()
+        self.api.days["20998"] = "0" * 64
+        result = self.sync(apply=True, import_only=True)
+        self.assertEqual((result["days"], result["imports"]), (1, 2))
+        self.assertEqual(len(self.api.calls), 1)
+        self.assertEqual([d for d, _ in self.api.uploads], ["21000"])
+        self.assertEqual(list(self.first.iterdir()), [])
+
+    def test_partial_errors_and_loops_cannot_clear_or_upload(self):
+        self.sync(apply=True)
+        self.api.uploads.clear()
+        self.api.days.clear()
+        self.sources[0]["status"] = "partial"
+        self.write_cache()
+        with self.assertRaises(ValueError):
+            self.sync(apply=True)
+        self.sources[0]["status"] = "ok"
+        self.write_cache()
+        for page in (dict(events=[]), dict(events=[native("b", "b")], next=CURSOR),
+                     dict(events=[{**native("b", "b"), "origin": "t3"}], next=None)):
+            self.api.pages[1] = page
+            with self.assertRaises(bridge.SyncError):
+                self.sync(apply=True)
+        self.assertEqual(self.api.uploads, [])
+        self.assertEqual(len(list(self.first.rglob("*.jsonl"))), 2)
+
+    def test_all_days_checked_before_any_upload(self):
+        for setting in ("MAX_EVENTS", "MAX_BYTES"):
+            with patch.object(bridge, setting, 1 if setting == "MAX_EVENTS" else 500):
+                with self.assertRaises(bridge.SyncError):
+                    self.sync(import_only=True, apply=True)
+        self.assertEqual(self.api.uploads, [])
+
+    def test_environment_no_redirects_no_sensitive_errors_or_metrics(self):
+        args = ["--state-dir", str(self.state)]
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(bridge.main(args), 0)
+        self.assertTrue(all(type(n) is int for n in json.loads(output.getvalue()).values()))
+        self.api.calls.clear()
+        self.api.redirect = True
+        error = io.StringIO()
+        with redirect_stderr(error):
+            self.assertEqual(bridge.main(args + ["--apply"]), 1)
+            self.assertEqual(bridge.main(args + ["--server", "https://private:password@example.org"]), 1)
+            with self.assertRaises(SystemExit):
+                bridge.main(["--token", "private-token"])
+        self.assertEqual(len(self.api.calls), 1)
+        for value in ("private", "test-only", "password", str(self.state)):
+            self.assertNotIn(value, error.getvalue())
+
+    def test_server_must_be_secure_and_host_identity_is_stable(self):
+        for bad in ("http://factory.example", "http://192.0.2.1", "http://localhost@outside",
+                    "https://host/path", "https://host?token=bad", "https://host/#key",
+                    "http://127.0.0.1:0", "https://host\n", "file:///tmp"):
+            with self.assertRaises(bridge.SyncError):
+                bridge._endpoint(bad)
+        for ok in ("https://factory.example:8888/", "http://127.0.0.1", "http://[::1]", "http://localhost"):
+            bridge._endpoint(ok)
+        host = self.state.parent / "usage-host-id"
+        host.unlink()
+        self.assertEqual(bridge._source(self.state), bridge._source(self.state))
+        self.assertNotEqual(bridge._source(self.state), bridge._source(self.state.parent / "other"))
+        host.symlink_to(self.state / "usage-summary-cache-v1.json")
+        with self.assertRaises(bridge.SyncError):
+            bridge._source(self.state)
+
+
+if __name__ == "__main__":
+    unittest.main()
