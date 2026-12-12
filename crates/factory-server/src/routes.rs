@@ -529,7 +529,6 @@ struct HeartbeatBody {
     leases: Vec<Lease>,
     /// Decode telemetry separately so incompatible samples cannot block lease renewal.
     resources: Option<Value>,
-    accounts: Option<Value>,
     plan_limits: Option<Value>,
     model_catalogs: Option<Value>,
 }
@@ -543,7 +542,6 @@ pub(crate) async fn heartbeat(
     let HeartbeatBody {
         leases,
         resources,
-        accounts,
         plan_limits,
         model_catalogs,
     } = optional_body(&body)?;
@@ -563,28 +561,9 @@ pub(crate) async fn heartbeat(
     let check_idle = release.is_some() && leases.is_empty();
     let resources =
         resources.and_then(|sample| serde_json::from_value::<WorkerResources>(sample).ok());
-    let accounts = accounts
-        .and_then(|sample| serde_json::from_value::<Vec<AccountTelemetry>>(sample).ok())
-        .filter(|accounts| {
-            let mut ids = BTreeSet::new();
-            accounts.len() <= AgentCli::ALL.len() * 32
-                && accounts.iter().all(|account| {
-                    let id = &account.account_id;
-                    !id.is_empty()
-                        && id.len() <= 64
-                        && id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                        && ids.insert((account.provider, id))
-                        && (1..=32).contains(&account.priority)
-                        && (account.status == AccountStatus::Cooldown)
-                            == (account.cooldown_remaining_sec > 0)
-                        && (account.kind == AccountKind::ApiKey || account.rate_limits.is_none())
-                })
-        });
     let plan_limits = plan_limits
         .and_then(|sample| serde_json::from_value::<Vec<ProviderPlanLimits>>(sample).ok())
-        .filter(|limits| ProviderPlanLimits::valid_sample(limits));
+        .filter(|plans| !plans.is_empty() && plans.len() <= AgentCli::ALL.len() * 32);
     let model_catalogs = model_catalogs
         .and_then(|sample| serde_json::from_value::<Vec<ProviderModelCatalog>>(sample).ok())
         .filter(|catalogs| {
@@ -595,7 +574,6 @@ pub(crate) async fn heartbeat(
                     .iter()
                     .all(|catalog| catalog.is_valid() && providers.insert(catalog.provider))
         });
-    let probe_plan_limits = s.plan_limits_heartbeat(&worker_id, plan_limits.as_deref());
     let worker_tags = snapshot
         .effective
         .fleet
@@ -608,14 +586,13 @@ pub(crate) async fn heartbeat(
     if let Some(sample) = resources.as_ref().filter(|sample| sample.is_valid()) {
         event["resources"] = json!(sample);
     }
+    let cache = s.limits.clone();
     let (renewed, lost, idle) = s
         .db(move |st| {
-            st.report_heartbeat(
-                &id,
-                resources.as_ref(),
-                accounts.as_deref(),
-                plan_limits.as_deref(),
-            )?;
+            st.heartbeat(&id, resources.as_ref())?;
+            if let Some(plans) = plan_limits {
+                cache.observe(plans, &st.list_provider_instances()?);
+            }
             if let Some(catalogs) = model_catalogs.as_deref() {
                 st.record_worker_model_catalog(&id, catalogs)?;
             }
@@ -637,10 +614,7 @@ pub(crate) async fn heartbeat(
         "ok": true,
         "worker_id": worker_id,
         "leases": renewed,
-        "account_telemetry": true,
-        "plan_limits_telemetry": true,
-        "model_catalog_telemetry": true,
-        "probe_plan_limits": probe_plan_limits,
+        "managed_telemetry": true,
         "sync_issues_repos": sync_issues_repos,
         "transcript_storage": true,
         "lost_run_ids": lost,
@@ -1891,11 +1865,11 @@ pub(crate) async fn rescan_usage(
 pub(crate) async fn limits(
     State(s): State<AppState>,
 ) -> Result<Json<factory_store::LimitsReport>, ApiError> {
-    let (stale, _) = worker_thresholds(s.lease_ttl_sec());
-    let mut report = s.db(move |store| store.get_limits(stale)).await?;
+    let mut report = s.db(SqliteStore::get_limits).await?;
+    s.limits.populate(&mut report);
     if let Ok(rates) = s.relay_rates.lock() {
         for managed in &mut report.provider_instances {
-            if managed.instance.auth_kind == AccountKind::ApiKey {
+            if managed.instance.enabled && managed.instance.auth_kind == AccountKind::ApiKey {
                 managed.rate_limits = rates.get(&managed.instance.id).copied().filter(|sample| {
                     report.sampled_at - sample.observed_at <= crate::providers::RATE_SAMPLE_TTL_SEC
                 });
@@ -1906,7 +1880,7 @@ pub(crate) async fn limits(
 }
 
 pub(crate) async fn refresh_limits(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let queued = s.request_plan_limits_refresh();
+    let queued = crate::limits::refresh(&s, true).await?;
     Ok(Json(json!({ "ok": true, "queued": queued })))
 }
 

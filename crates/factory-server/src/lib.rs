@@ -5,6 +5,7 @@ mod config;
 mod holdouts;
 mod intake;
 mod issues;
+mod limits;
 mod oauth;
 mod providers;
 mod reaper;
@@ -26,10 +27,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, get, patch, post},
 };
-use factory_core::{
-    AgentCli, ConfigError, FactoryConfig, MAX_CATALOG_BYTES, ProviderPlanLimits, ReleaseManifest,
-    sha256,
-};
+use factory_core::{ConfigError, FactoryConfig, MAX_CATALOG_BYTES, ReleaseManifest, sha256};
 use factory_store::{ServerSecretStore, SqliteStore, StoreError};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -85,82 +83,6 @@ impl ConfigSnapshot {
     }
 }
 
-const PLAN_LIMITS_POLL_INTERVAL: Duration = Duration::from_secs(300);
-const PLAN_LIMITS_LEASE_TIMEOUT: Duration = Duration::from_secs(30);
-
-#[derive(Debug)]
-struct PlanLimitsSlot {
-    last_checked_at: i64,
-    next_due: Instant,
-    in_flight: Option<(String, Instant)>,
-    force_refresh: bool,
-}
-
-/// Single Coordinator clock that elects one online worker per `(provider, account_id)` to probe
-/// subscription limits every 5 minutes (or immediately when an operator clicks Refresh).
-#[derive(Debug, Default)]
-pub(crate) struct PlanLimitsClock {
-    slots: BTreeMap<(AgentCli, String), PlanLimitsSlot>,
-}
-
-impl PlanLimitsClock {
-    pub(crate) fn on_heartbeat(
-        &mut self,
-        worker_id: &str,
-        reported: Option<&[ProviderPlanLimits]>,
-        now: Instant,
-    ) -> Vec<AgentCli> {
-        let Some(entries) = reported else {
-            return Vec::new();
-        };
-        let mut to_probe = Vec::new();
-        // Managed sessions report observed data only. Never request their credentials
-        // from an idle worker. Unknown logins must refresh independently.
-        for entry in entries.iter().filter(|entry| entry.instance_id.is_none()) {
-            let identity = entry.account_id.clone().unwrap_or_else(|| {
-                format!(
-                    "{}:{}",
-                    worker_id,
-                    entry.pool_account_id.as_deref().unwrap_or_default()
-                )
-            });
-            let key = (entry.provider, identity);
-            let slot = self.slots.entry(key).or_insert_with(|| PlanLimitsSlot {
-                last_checked_at: entry.checked_at,
-                next_due: now + PLAN_LIMITS_POLL_INTERVAL,
-                in_flight: None,
-                force_refresh: false,
-            });
-            if entry.checked_at > slot.last_checked_at {
-                slot.last_checked_at = entry.checked_at;
-                slot.next_due = now + PLAN_LIMITS_POLL_INTERVAL;
-                slot.in_flight = None;
-                slot.force_refresh = false;
-            }
-            if let Some((_, leased_at)) = &slot.in_flight
-                && now.saturating_duration_since(*leased_at) >= PLAN_LIMITS_LEASE_TIMEOUT
-            {
-                slot.in_flight = None;
-            }
-            if (slot.force_refresh || now >= slot.next_due) && slot.in_flight.is_none() {
-                slot.in_flight = Some((worker_id.to_owned(), now));
-                if !to_probe.contains(&entry.provider) {
-                    to_probe.push(entry.provider);
-                }
-            }
-        }
-        to_probe
-    }
-
-    pub(crate) fn request_refresh(&mut self) -> usize {
-        for slot in self.slots.values_mut() {
-            slot.force_refresh = true;
-            slot.in_flight = None;
-        }
-        self.slots.len()
-    }
-}
-
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<SqliteStore>,
@@ -178,7 +100,7 @@ pub struct AppState {
     update_trigger_file: Option<Arc<PathBuf>>,
     update_trigger_last: Arc<Mutex<Option<Instant>>>,
     claim_gate: Arc<RwLock<()>>,
-    plan_limits_clock: Arc<Mutex<PlanLimitsClock>>,
+    limits: Arc<limits::Cache>,
     local_review: Option<std::sync::Weak<(String, String)>>,
     relay_rates: Arc<Mutex<BTreeMap<String, factory_core::RateLimitSnapshot>>>,
     issues_store: Arc<Mutex<issues::IssuesStore>>,
@@ -236,7 +158,7 @@ impl AppState {
             update_trigger_file: None,
             update_trigger_last: Arc::default(),
             claim_gate: Arc::default(),
-            plan_limits_clock: Arc::default(),
+            limits: Arc::default(),
             local_review: None,
             relay_rates: Arc::default(),
             issues_store: Arc::default(),
@@ -264,24 +186,6 @@ impl AppState {
             return Vec::new();
         };
         store.on_heartbeat(worker_id, worker_tags, &cfg.repos, Instant::now())
-    }
-
-    pub(crate) fn plan_limits_heartbeat(
-        &self,
-        worker_id: &str,
-        reported: Option<&[ProviderPlanLimits]>,
-    ) -> Vec<AgentCli> {
-        let Ok(mut clock) = self.plan_limits_clock.lock() else {
-            return Vec::new();
-        };
-        clock.on_heartbeat(worker_id, reported, Instant::now())
-    }
-
-    pub(crate) fn request_plan_limits_refresh(&self) -> usize {
-        let Ok(mut clock) = self.plan_limits_clock.lock() else {
-            return 0;
-        };
-        clock.request_refresh()
     }
 
     pub(crate) fn emit(&self, kind: &'static str, data: Value) {
@@ -506,6 +410,8 @@ pub struct ServerOptions {
     pub drain_file: Option<PathBuf>,
     pub update_trigger_file: Option<PathBuf>,
     pub oauth_configs: Option<OAuthConfigMap>,
+    /// Allow embedded servers to opt out of background provider requests.
+    pub poll_provider_limits: bool,
 }
 
 impl ServerOptions {
@@ -521,6 +427,7 @@ impl ServerOptions {
             drain_file: None,
             update_trigger_file: None,
             oauth_configs: None,
+            poll_provider_limits: true,
             config,
             store,
             runs_dir,
@@ -546,6 +453,7 @@ pub struct ServerHandle {
     server: JoinHandle<io::Result<()>>,
     reaper: JoinHandle<()>,
     oauth_renewal: JoinHandle<()>,
+    usage_poll: Option<JoinHandle<()>>,
     config_watch: Option<JoinHandle<()>>,
 }
 
@@ -561,6 +469,9 @@ impl ServerHandle {
         let result = self.server.await;
         self.state.shutdown.send_replace(true);
         self.oauth_renewal.await?;
+        if let Some(poll) = self.usage_poll {
+            poll.await?;
+        }
         self.reaper.await?;
         if let Some(watcher) = self.config_watch {
             watcher.await?;
@@ -607,6 +518,9 @@ pub async fn start_server(opts: ServerOptions) -> Result<ServerHandle, ServerErr
     );
     let mut stop = state.shutdown.subscribe();
     let oauth_renewal = tokio::spawn(oauth::renewal_loop(state.clone(), Duration::from_secs(60)));
+    let usage_poll = opts
+        .poll_provider_limits
+        .then(|| tokio::spawn(limits::poll_loop(state.clone())));
     let config_watch = state.config_source.clone().map(|source| {
         let state = state.clone();
         let mut shutdown = state.shutdown.subscribe();
@@ -647,6 +561,7 @@ pub async fn start_server(opts: ServerOptions) -> Result<ServerHandle, ServerErr
         server,
         reaper,
         oauth_renewal,
+        usage_poll,
         config_watch,
     })
 }

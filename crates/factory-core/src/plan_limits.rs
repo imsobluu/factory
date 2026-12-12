@@ -167,8 +167,6 @@ pub fn parse_codex_snapshot(snapshot: &Value, checked_at: i64) -> Option<Provide
     }
     Some(ProviderPlanLimits {
         provider: AgentCli::Codex,
-        account_id: None,
-        pool_account_id: None,
         instance_id: None,
         plan_type,
         checked_at,
@@ -395,8 +393,6 @@ pub fn parse_claude_limits(
     }
     Some(ProviderPlanLimits {
         provider: AgentCli::Claude,
-        account_id: None,
-        pool_account_id: None,
         instance_id: None,
         plan_type,
         checked_at,

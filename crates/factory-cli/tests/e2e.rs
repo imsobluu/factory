@@ -358,6 +358,8 @@ printf '%s\n' '{"type":"thread.started","model":"gpt-fixture","reasoning_effort"
     )
     .unwrap();
     opts.config_root = Some(catalog_root);
+    // Keep fixture credentials offline.
+    opts.poll_provider_limits = false;
     let handle = start_server(opts).await.unwrap();
     for provider in [AgentCli::Codex, AgentCli::Claude] {
         connect(&db, &handle.state.secrets, provider, None);

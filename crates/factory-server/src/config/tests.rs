@@ -37,6 +37,7 @@ impl Fixture {
             drain_file: None,
             update_trigger_file: None,
             oauth_configs: None,
+            poll_provider_limits: true,
         })
         .await
         .unwrap();

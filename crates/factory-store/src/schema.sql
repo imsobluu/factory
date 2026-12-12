@@ -3,8 +3,7 @@ CREATE TABLE IF NOT EXISTS workers (
     os TEXT NOT NULL, arch TEXT NOT NULL, tags_json TEXT NOT NULL,
     max_concurrency INTEGER NOT NULL CHECK(max_concurrency > 0),
     active_run_id TEXT REFERENCES runs(run_id), last_heartbeat_at INTEGER NOT NULL,
-    build_id TEXT, resources_json TEXT, accounts_json TEXT, accounts_sampled_at INTEGER,
-    plan_limits_json TEXT, plan_limits_sampled_at INTEGER,
+    build_id TEXT, resources_json TEXT,
     model_catalog_json TEXT, model_catalog_sampled_at INTEGER, claim_tags_json TEXT,
     accepts_pull INTEGER NOT NULL DEFAULT 1 CHECK(accepts_pull IN (0, 1))
 ) STRICT;

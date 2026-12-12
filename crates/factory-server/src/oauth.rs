@@ -2678,6 +2678,7 @@ async fn persist_completed_oauth(
         return Err(err);
     }
 
+    s.limits.forget(&rec.id);
     let summary = rec.summary(now);
     s.emit(
         "providers_updated",
@@ -2871,6 +2872,7 @@ async fn publish_renewal(
     if !matches!(updated, Ok(true)) {
         return Err("Failed to update OAuth metadata after renewal".to_owned());
     }
+    s.limits.forget(&rec.id);
     s.emit(
         "providers_updated",
         json!({

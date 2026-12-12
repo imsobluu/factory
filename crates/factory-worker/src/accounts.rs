@@ -641,8 +641,6 @@ fn managed_plans_are_fresh_bounded_and_isolated_by_instance() {
     let now = chrono::Utc::now().timestamp();
     let plan = |age, used_percent| ProviderPlanLimits {
         provider: AgentCli::Codex,
-        account_id: None,
-        pool_account_id: None,
         instance_id: None,
         plan_type: None,
         checked_at: now - age,

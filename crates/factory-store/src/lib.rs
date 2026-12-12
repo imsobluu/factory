@@ -39,35 +39,6 @@ pub enum StoreError {
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 impl SqliteStore {
-    pub fn report_heartbeat(
-        &self,
-        worker_id: &str,
-        resources: Option<&WorkerResources>,
-        accounts: Option<&[AccountTelemetry]>,
-        plan_limits: Option<&[ProviderPlanLimits]>,
-    ) -> Result<()> {
-        let resources = resources.filter(|sample| sample.is_valid());
-        let plan_limits = plan_limits.filter(|limits| ProviderPlanLimits::valid_sample(limits));
-        if self.connection()?.execute(
-            "UPDATE workers SET last_heartbeat_at=unixepoch(),
-                resources_json=coalesce(?1, resources_json),
-                accounts_json=coalesce(?2, accounts_json),
-                accounts_sampled_at=CASE WHEN ?2 IS NOT NULL THEN unixepoch() ELSE accounts_sampled_at END,
-                plan_limits_json=coalesce(?3, plan_limits_json),
-                plan_limits_sampled_at=CASE WHEN ?3 IS NOT NULL THEN unixepoch() ELSE plan_limits_sampled_at END
-                WHERE worker_id=?4",
-            params![
-                resources.map(serde_json::to_string).transpose()?,
-                accounts.map(serde_json::to_string).transpose()?,
-                plan_limits.map(serde_json::to_string).transpose()?,
-                worker_id
-            ],
-        )? == 0
-        {
-            return Err(StoreError::UnknownWorker);
-        }
-        Ok(())
-    }
     fn register(&self, w: &WorkerRegistration, accepts_pull: bool) -> Result<()> {
         if w.worker_id.trim().is_empty() || w.max_concurrency == 0 {
             return Err(StoreError::Invalid("invalid worker registration"));
@@ -81,8 +52,6 @@ impl SqliteStore {
                 arch=excluded.arch, tags_json=excluded.tags_json, max_concurrency=excluded.max_concurrency,
                 last_heartbeat_at=excluded.last_heartbeat_at, build_id=excluded.build_id,
                 claim_tags_json=NULL, accepts_pull=excluded.accepts_pull,
-                accounts_json=NULL, accounts_sampled_at=NULL,
-                plan_limits_json=NULL, plan_limits_sampled_at=NULL,
                 model_catalog_json=NULL, model_catalog_sampled_at=NULL",
             params![
                 w.worker_id,
@@ -325,7 +294,17 @@ impl StateStore for SqliteStore {
         self.register(w, false)
     }
     fn heartbeat(&self, worker_id: &str, resources: Option<&WorkerResources>) -> Result<()> {
-        self.report_heartbeat(worker_id, resources, None, None)
+        let resources = resources.filter(|sample| sample.is_valid());
+        if self.connection()?.execute(
+            "UPDATE workers SET last_heartbeat_at=unixepoch(),
+                resources_json=coalesce(?1, resources_json)
+                WHERE worker_id=?2",
+            params![resources.map(serde_json::to_string).transpose()?, worker_id],
+        )? == 0
+        {
+            return Err(StoreError::UnknownWorker);
+        }
+        Ok(())
     }
     fn workers(&self, stale: u32, offline: u32) -> Result<Vec<WorkerInfo>> {
         if stale == 0 || offline <= stale {

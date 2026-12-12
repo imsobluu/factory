@@ -173,64 +173,63 @@ fn worker_build_id_migrates_existing_rows_and_persists_registration_updates() {
 }
 
 #[test]
-fn limits_migrates_telemetry_ages_out_samples_and_counts_burn_by_turn_time() {
+fn limits_ignore_legacy_worker_samples_and_retain_budgets_and_burn() {
     let f = Fixture::new();
     let (run, lease) = f.claimed();
     f.store
         .connection()
         .unwrap()
         .execute_batch(
-            "ALTER TABLE workers DROP COLUMN accounts_json;
-         ALTER TABLE workers DROP COLUMN accounts_sampled_at;",
+            "ALTER TABLE workers ADD COLUMN accounts_json TEXT;
+             ALTER TABLE workers ADD COLUMN accounts_sampled_at INTEGER;
+             ALTER TABLE workers ADD COLUMN plan_limits_json TEXT;
+             ALTER TABLE workers ADD COLUMN plan_limits_sampled_at INTEGER;
+             UPDATE workers SET accounts_json='old data', accounts_sampled_at=unixepoch(),
+                plan_limits_json='old data', plan_limits_sampled_at=unixepoch();",
         )
         .unwrap();
     let store = SqliteStore::open(&f.path).unwrap();
-    let account = AccountTelemetry {
-        provider: AgentCli::Codex,
-        account_id: "fixture".into(),
-        kind: AccountKind::OAuth,
-        priority: 1,
-        strategy: AccountStrategy::Priority,
-        status: AccountStatus::Cooldown,
-        cooldown_remaining_sec: 5,
-        last_quota_limit_at: Some(1),
-        rate_limits: None,
-    };
-    store
-        .report_heartbeat("w", None, Some(&[account]), None)
-        .unwrap();
+    store.heartbeat("w", None).unwrap();
+    assert_eq!(store.workers(90, 270).unwrap().len(), 1);
+    assert!(store.get_limits().unwrap().provider_instances.is_empty());
+    for id in ["blue", "green"] {
+        store
+            .upsert_provider_instance(&provider_record(
+                id,
+                AgentCli::Codex,
+                AccountKind::OAuth,
+                1,
+                10,
+            ))
+            .unwrap();
+    }
     let mut turn = turn(TurnRole::Builder);
     turn.usage.cost_usd = 2.0;
     store.record_turn(&lease, &turn, &[]).unwrap();
     store
         .connection()
         .unwrap()
-        .execute_batch(
-            "UPDATE workers SET accounts_sampled_at=unixepoch()-10;
-         UPDATE turns SET created_at=unixepoch()-2*86400;",
-        )
+        .execute("UPDATE turns SET created_at=unixepoch()-2*86400", [])
         .unwrap();
-    store.heartbeat("w", None).unwrap();
-    let aged = serde_json::to_value(store.get_limits(90).unwrap()).unwrap();
-    assert_eq!(aged["providers"]["codex"]["standby"], 1);
-    assert_eq!(
-        aged["workers"][0]["accounts"][0]["cooldown_remaining_sec"],
-        0
+    let limits = serde_json::to_value(store.get_limits().unwrap()).unwrap();
+    assert_eq!(limits["managed_only"], true);
+    assert!(limits.get("providers").is_none());
+    assert!(limits.get("workers").is_none());
+    let instances = limits["provider_instances"].as_array().unwrap();
+    assert_eq!(instances.len(), 2);
+    assert!(
+        instances
+            .iter()
+            .all(|instance| instance.get("plan_limits").is_none()
+                && instance.get("rate_limits").is_none())
     );
-    assert_eq!(aged["active_runs"][0]["run_id"], run.run_id.to_string());
-    assert_eq!(aged["active_runs"][0]["spent_usd"], 2.0);
-    assert!(aged["active_runs"][0]["cap_usd"].is_null());
-    assert_eq!(aged["burn"]["cost_24h_usd"], 0.0);
-    assert_eq!(aged["burn"]["cost_7d_usd"], 2.0);
-    assert!(store.get_limits(10).unwrap().workers.is_empty());
+    assert_eq!(limits["active_runs"][0]["run_id"], run.run_id.to_string());
+    assert_eq!(limits["active_runs"][0]["spent_usd"], 2.0);
+    assert!(limits["active_runs"][0]["cap_usd"].is_null());
+    assert_eq!(limits["burn"]["cost_24h_usd"], 0.0);
+    assert_eq!(limits["burn"]["cost_7d_usd"], 2.0);
     f.expire(&lease);
-    assert!(store.get_limits(90).unwrap().active_runs.is_empty());
-    store
-        .connection()
-        .unwrap()
-        .execute("UPDATE workers SET last_heartbeat_at=0", [])
-        .unwrap();
-    assert!(store.get_limits(90).unwrap().workers.is_empty());
+    assert!(store.get_limits().unwrap().active_runs.is_empty());
 }
 
 #[test]

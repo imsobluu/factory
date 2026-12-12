@@ -389,6 +389,7 @@ pub(crate) async fn patch(
 
     if enabled == Some(false) {
         s.lease_tokens.revoke_instance(&updated.id);
+        s.limits.forget(&updated.id);
     }
 
     let summary = updated.summary(now_epoch());
@@ -532,6 +533,7 @@ pub(crate) async fn delete(
         .await?;
     s.oauth_refresh_locks.remove(&id);
     if deleted {
+        s.limits.forget(&id);
         if let Ok(mut rates) = s.relay_rates.lock() {
             rates.remove(&id);
         }

@@ -70,6 +70,7 @@ impl Fx {
             drain_file: with_release.then(|| dir.path().join("drain")),
             update_trigger_file: None,
             oauth_configs,
+            poll_provider_limits: true,
         })
         .await
         .expect("start server");
@@ -138,7 +139,7 @@ impl Fx {
 }
 
 #[tokio::test]
-async fn limits_reports_online_accounts_active_budgets_and_recent_recorded_spend() {
+async fn limits_rejects_worker_accounts_and_preserves_active_budgets_and_spend() {
     let fx = Fx::start(Some("fixture-token"), |_| {}).await;
     let path = "/api/v1/limits";
     assert_eq!(
@@ -152,41 +153,25 @@ async fn limits_reports_online_accounts_active_budgets_and_recent_recorded_spend
     );
     let (status, empty) = fx.get(path).await;
     assert_eq!(status, Status::OK);
-    assert_eq!(empty["workers"], json!([]));
+    assert!(empty.get("workers").is_none());
+    assert_eq!(empty["managed_only"], true);
+    assert_eq!(empty["provider_instances"], json!([]));
     assert_eq!(empty["active_runs"], json!([]));
     assert_eq!(empty["burn"]["cost_24h_usd"], 0.0);
-    assert_eq!(empty["providers"]["antigravity"]["active"], 0);
+    assert!(empty.get("providers").is_none());
 
     fx.register("macbook-pro", &["rust", "os:macos"]).await;
     fx.register("fixture-peer", &[]).await;
     let beat = "/api/v1/workers/macbook-pro/heartbeat";
-    let cooling = json!({
-        "provider": "codex", "account_id": "primary", "kind": "api_key",
-        "priority": 1, "strategy": "priority", "status": "cooldown",
-        "cooldown_remaining_sec": 60, "last_quota_limit_at": empty["sampled_at"],
-        "rate_limits": {"observed_at": empty["sampled_at"], "tokens": null,
-            "requests": {"limit": 100, "remaining": 0, "reset_at": empty["sampled_at"]}}
-    });
-    let standby = json!({
-        "provider": "claude", "account_id": "review", "kind": "oauth",
-        "priority": 2, "strategy": "round_robin", "status": "standby",
-        "cooldown_remaining_sec": 0, "last_quota_limit_at": null, "rate_limits": null
-    });
-    let (status, reply) = fx.post(beat, json!({"accounts": [cooling, standby]})).await;
-    assert_eq!(status, Status::OK);
-    assert_eq!(reply["account_telemetry"], true);
     assert_eq!(
-        fx.post(
-            "/api/v1/workers/fixture-peer/heartbeat",
-            json!({"accounts":[{
-                "provider":"antigravity", "account_id":"default", "kind":"oauth", "priority":1,
-                "strategy":"priority", "status":"active", "cooldown_remaining_sec":0
-            }]})
-        )
-        .await
-        .0,
-        Status::OK
+        fx.post(beat, json!({"accounts":[]})).await.0,
+        Status::BAD_REQUEST
     );
+    let (status, reply) = fx.post(beat, json!({})).await;
+    assert_eq!(status, Status::OK);
+    assert!(reply.get("account_telemetry").is_none());
+    assert!(reply.get("probe_plan_limits").is_none());
+    assert_eq!(reply["managed_telemetry"], true);
     let run = fx.enqueue(json!({
         "repo": "factory", "task": "Fixture task", "blueprint": "feature", "max_budget_usd": 5.0,
     })).await;
@@ -225,30 +210,14 @@ async fn limits_reports_online_accounts_active_budgets_and_recent_recorded_spend
         .post(
             beat,
             json!({
-                "leases":[lease], "accounts":[{"provider":"codex", "account_id":"invalid/account"}]
+                "leases":[lease], "plan_limits":[{"provider":"codex", "instance_id":"invalid/account"}]
             }),
         )
         .await;
     assert_eq!(status, Status::OK);
     assert_eq!(renewed["leases"].as_array().unwrap().len(), 1);
     let (_, report) = fx.get(path).await;
-    assert_eq!(report["workers"].as_array().unwrap().len(), 2);
-    assert_eq!(
-        report["providers"]["codex"],
-        json!({"active":0,"standby":0,"cooldown":1})
-    );
-    assert_eq!(report["providers"]["claude"]["standby"], 1);
-    assert_eq!(report["providers"]["antigravity"]["active"], 1);
-    assert_eq!(
-        report["workers"][1]["accounts"][0]["rate_limits"]["requests"]["remaining"],
-        0
-    );
-    assert!(
-        report["workers"][1]["accounts"][0]["cooldown_remaining_sec"]
-            .as_u64()
-            .unwrap()
-            > 0
-    );
+    assert_eq!(report["provider_instances"], json!([]));
     assert_eq!(
         report["active_runs"][0],
         json!({
@@ -259,8 +228,6 @@ async fn limits_reports_online_accounts_active_budgets_and_recent_recorded_spend
         report["burn"],
         json!({"cost_24h_usd":1.75,"cost_7d_usd":1.75})
     );
-    assert_eq!(fx.post(beat, json!({"accounts":[]})).await.0, Status::OK);
-    assert_eq!(fx.get(path).await.1["providers"]["codex"]["cooldown"], 0);
     fx.stop().await;
 }
 
@@ -2002,7 +1969,7 @@ async fn holdout_endpoint_requires_authentication_and_observes_changes() {
 }
 
 #[tokio::test]
-async fn limits_keep_multiple_profiles_and_managed_instances_separate() {
+async fn only_fresh_observations_for_matching_managed_instances_reach_limits() {
     let fx = Fx::start(Some("token"), |_| {}).await;
     let store = SqliteStore::open(fx.dir.path().join("state.db")).unwrap();
     let now = crate::providers::now_epoch();
@@ -2027,117 +1994,43 @@ async fn limits_keep_multiple_profiles_and_managed_instances_separate() {
             .unwrap();
     }
     let (_, initial) = fx.get("/api/v1/limits").await;
-    assert_eq!(initial["workers"], json!([]));
+    assert!(initial.get("workers").is_none());
     assert_eq!(initial["provider_instances"][0]["label"], "Managed primary");
     assert_eq!(initial["provider_instances"][1]["status"], "cooldown");
 
-    let plan = |profile: Option<&str>, instance: Option<&str>, used: u8, age: i64| {
+    let plan = |provider: &str, instance: Option<&str>, used: u8, age: i64| {
         json!({
-            "provider":"codex", "pool_account_id":profile, "instance_id":instance,
-            "checked_at":now - age, "windows":[
+            "provider":provider, "instance_id":instance, "checked_at":now - age, "windows":[
                 {"id":"primary","label":"Session","kind":"session","used_percent":used}
             ]
         })
     };
     fx.register("one", &[]).await;
-    fx.register("two", &[]).await;
     let beat = "/api/v1/workers/one/heartbeat";
-    let profiles = (0..8)
-        .map(|i| plan(Some(&format!("local-{i}")), None, i, 0))
-        .collect::<Vec<_>>();
-    let mut samples = profiles.clone();
-    samples.push(plan(None, Some("primary"), 42, 3));
-    samples.push(plan(None, Some("backup"), 95, 4));
-    assert_eq!(
-        fx.post(beat, json!({"plan_limits": samples})).await.0,
-        Status::OK
-    );
-    fx.post(
-        "/api/v1/workers/two/heartbeat",
-        json!({"plan_limits":[
-            plan(None, Some("primary"), 25, 20),
-            plan(None, Some("backup"), 100, 2)
-        ]}),
-    )
-    .await;
-    // A duplicate profile invalidates only its telemetry sample.
-    fx.post(beat, json!({"plan_limits":[profiles[0],profiles[0]]}))
-        .await;
+    for plans in [
+        vec![
+            plan("codex", Some("primary"), 25, 0),
+            plan("codex", Some("backup"), 80, 0),
+        ],
+        vec![
+            plan("codex", None, 88, 0),
+            plan("codex", Some("unknown"), 61, 0),
+            plan("claude", Some("primary"), 62, 0),
+            plan("codex", Some("backup"), 40, 601),
+            plan("codex", Some("backup"), 55, -600),
+        ],
+    ] {
+        assert_eq!(
+            fx.post(beat, json!({"plan_limits": plans})).await.0,
+            Status::OK
+        );
+    }
     let (_, report) = fx.get("/api/v1/limits").await;
-    assert_eq!(
-        report["workers"][0]["plan_limits"]
-            .as_array()
-            .unwrap()
-            .len(),
-        8
-    );
-    assert_eq!(report["workers"][1]["plan_limits"], json!([]));
-    assert_eq!(
-        report["provider_instances"][0]["plan_limits"]["windows"][0]["used_percent"],
-        42.0
-    );
-    assert_eq!(
-        report["provider_instances"][1]["plan_limits"]["windows"][0]["used_percent"],
-        100.0
-    );
-    let (_, refresh) = fx.post("/api/v1/limits/refresh", json!({})).await;
-    assert_eq!(refresh["queued"], 8);
-    let (_, elected) = fx.post(beat, json!({"plan_limits":samples})).await;
-    assert_eq!(elected["probe_plan_limits"], json!(["codex"]));
+    let rows = report["provider_instances"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["plan_limits"]["windows"][0]["used_percent"], 25.0);
+    assert_eq!(rows[1]["plan_limits"]["windows"][0]["used_percent"], 80.0);
     fx.stop().await;
-}
-
-#[test]
-fn plan_limits_clock_elects_single_worker_per_account_and_supports_refresh() {
-    let mut clock = crate::PlanLimitsClock::default();
-    let t0 = Instant::now();
-    let sample = |checked_at: i64| {
-        vec![factory_core::ProviderPlanLimits {
-            pool_account_id: None,
-            instance_id: None,
-            provider: AgentCli::Antigravity,
-            account_id: Some("acct_0123456789abcdef".into()),
-            plan_type: None,
-            checked_at,
-            windows: Vec::new(),
-            error: None,
-        }]
-    };
-
-    // Initial startup reports register the slot without triggering an immediate second probe.
-    assert!(clock.on_heartbeat("w1", Some(&sample(100)), t0).is_empty());
-    assert!(clock.on_heartbeat("w2", Some(&sample(100)), t0).is_empty());
-
-    // After the 5-minute interval elapses, only the first worker to heartbeat is elected.
-    let t_due = t0 + Duration::from_secs(301);
-    assert_eq!(
-        clock.on_heartbeat("w1", Some(&sample(100)), t_due),
-        vec![AgentCli::Antigravity]
-    );
-    assert!(
-        clock
-            .on_heartbeat("w2", Some(&sample(100)), t_due + Duration::from_secs(5))
-            .is_empty()
-    );
-
-    // Once w1 reports a newer checked_at, the clock resets for another 5 minutes.
-    assert!(
-        clock
-            .on_heartbeat("w1", Some(&sample(401)), t_due + Duration::from_secs(10))
-            .is_empty()
-    );
-
-    // Manual Refresh immediately queues all known slots for the next heartbeat.
-    assert_eq!(clock.request_refresh(), 1);
-    assert_eq!(
-        clock.on_heartbeat("w2", Some(&sample(401)), t_due + Duration::from_secs(12)),
-        vec![AgentCli::Antigravity]
-    );
-    assert!(
-        clock
-            .on_heartbeat("w1", Some(&sample(401)), t_due + Duration::from_secs(13))
-            .is_empty()
-    );
 }
 
 #[derive(Debug, Clone)]
@@ -4117,8 +4010,7 @@ async fn heartbeat_model_catalog_ingestion_and_provider_models_api_merge_live_an
         )
         .await;
     assert_eq!(status, Status::OK, "{hb1}");
-    assert_eq!(hb1["plan_limits_telemetry"], true);
-    assert_eq!(hb1["model_catalog_telemetry"], true);
+    assert_eq!(hb1["managed_telemetry"], true);
 
     let (status, hb2) = fx
         .post(
@@ -4161,7 +4053,7 @@ async fn heartbeat_model_catalog_ingestion_and_provider_models_api_merge_live_an
         )
         .await;
     assert_eq!(status, Status::OK, "{hb2}");
-    assert_eq!(hb2["model_catalog_telemetry"], true);
+    assert_eq!(hb2["managed_telemetry"], true);
 
     // Malformed model_catalogs must be ignored leniently without failing heartbeat or wiping valid data.
     let (status, hb_bad) = fx
@@ -5527,6 +5419,159 @@ async fn codex_device_code_flow_omits_resource_indicator_on_exchange_and_refresh
 
     mock_task.abort();
     fx.stop().await;
+}
+
+#[tokio::test]
+async fn idle_limits_poll_each_enabled_connection_and_keep_tokens_on_the_coordinator() {
+    use axum::{extract::Request, http::StatusCode, routing::any};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fx = Fx::start(Some("fixture-coordinator"), |_| {}).await;
+    let s = &fx.handle.as_ref().unwrap().state;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let calls = hits.clone();
+    let app = Router::new().fallback(any(move |request: Request| {
+        let calls = calls.clone();
+        async move {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let path = request.uri().path().to_owned();
+            let auth = request.headers()["authorization"].to_str().unwrap();
+            let data = match path.as_str() {
+                "/backend-api/wham/usage" => {
+                    let id = request.headers()["chatgpt-account-id"].to_str().unwrap();
+                    assert_eq!(auth, format!("Bearer fixture-{id}"));
+                    if id == "denied" {
+                        return (StatusCode::FORBIDDEN, "secret upstream response").into_response();
+                    }
+                    if id == "redirect" {
+                        return axum::response::Redirect::temporary("/unexpected").into_response();
+                    }
+                    assert!(matches!(id, "a" | "b"));
+                    json!({"plan_type": "plus", "rate_limit": {
+                        "primary_window": {"used_percent": if id == "a" { 20 } else { 70 },
+                            "limit_window_seconds": 18000, "reset_at": 4102444800_i64},
+                        "secondary_window": {"used_percent": 42, "limit_window_seconds": 604800}
+                    }})
+                }
+                "/api/oauth/usage" => {
+                    assert_eq!(auth, "Bearer fixture-claude");
+                    assert_eq!(request.headers()["anthropic-beta"], "oauth-2025-04-20");
+                    json!({"five_hour":{"utilization":1, "resets_at":"2030-01-01T00:00:00Z"},
+                        "seven_day":{"utilization":45}})
+                }
+                "/v1internal:loadCodeAssist" => {
+                    assert_eq!(auth, "Bearer fixture-agy");
+                    json!({"cloudaicompanionProject":{"id":"testproject"},"paidTier":{"name":"Pro"}})
+                }
+                "/v1internal:retrieveUserQuotaSummary" => {
+                    assert_eq!(auth, "Bearer fixture-agy");
+                    let body = axum::body::to_bytes(request.into_body(), 1024).await.unwrap();
+                    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"project":"testproject"}));
+                    json!({"response":{"groups":[{"buckets":[
+                        {"bucketId":"gemini-weekly","remaining":{"remainingFraction":0.75}},
+                        {"bucketId":"gemini-5h","remaining":{"case":"remainingFraction","value":0.5}},
+                        {"bucketId":"3p-weekly"}
+                    ]}]}})
+                }
+                _ => return StatusCode::NOT_FOUND.into_response(),
+            };
+            Json(data).into_response()
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let now = providers::now_epoch();
+    for (id, provider) in [
+        ("a", AgentCli::Codex),
+        ("b", AgentCli::Codex),
+        ("disabled", AgentCli::Codex),
+        ("key", AgentCli::Codex),
+        ("denied", AgentCli::Codex),
+        ("redirect", AgentCli::Codex),
+        ("claude", AgentCli::Claude),
+        ("agy", AgentCli::Antigravity),
+    ] {
+        let mut rec = oauth_record(id, now, Some(now + 7200));
+        rec.provider = provider;
+        rec.enabled = id != "disabled";
+        let payload = if id == "key" {
+            rec.auth_kind = AccountKind::ApiKey;
+            ProviderSecretPayload::ApiKey {
+                api_key: "fixture-api".into(),
+                base_url: None,
+            }
+        } else {
+            ProviderSecretPayload::OAuth {
+                access_token: format!("fixture-{id}"),
+                refresh_token: Some("fixture-refresh".into()),
+                id_token: None,
+                account_id: Some(id.into()),
+                expires_at: rec.expires_at,
+                extra: Default::default(),
+            }
+        };
+        s.secrets.put(provider, id, &payload).unwrap();
+        s.store.upsert_provider_instance(&rec).unwrap();
+    }
+    s.limits.origin.set(origin).unwrap();
+    // New sign-ins wake the actual background task. No worker has registered.
+    s.limits.forget("a");
+    let report = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let (_, report) = fx.get("/api/v1/limits").await;
+            if report["provider_instances"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row.get("plan_limits").is_some())
+                .count()
+                == 6
+            {
+                break report;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(hits.load(Ordering::Relaxed), 7);
+    let rows = report["provider_instances"].as_array().unwrap();
+    let plan = |id: &str| &rows.iter().find(|row| row["id"] == id).unwrap()["plan_limits"];
+    for (id, used) in [("a", 20.0), ("b", 70.0), ("claude", 1.0), ("agy", 25.0)] {
+        assert_eq!(plan(id)["instance_id"], id);
+        assert_eq!(plan(id)["windows"][0]["used_percent"], used);
+        assert_eq!(plan(id)["windows"].as_array().unwrap().len(), 2);
+    }
+    assert_eq!(plan("a")["windows"][0]["resets_at"], 4102444800_i64);
+    assert_eq!(plan("b")["windows"][1]["kind"], "weekly");
+    assert!(plan("disabled").is_null() && plan("key").is_null());
+    assert!(plan("denied")["error"].is_string() && plan("redirect")["error"].is_string());
+    assert!(!report.to_string().contains("fixture-"));
+    assert!(!report.to_string().contains("secret upstream"));
+    assert_eq!(limits::refresh(s, false).await.unwrap(), 0);
+    let (status, result) = fx.post("/api/v1/limits/refresh", json!({})).await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(result["queued"], 6);
+    assert_eq!(hits.load(Ordering::Relaxed), 14);
+    let deleted = fx
+        .http
+        .delete(format!("{}/api/v1/providers/a", fx.base))
+        .bearer_auth("fixture-coordinator")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), Status::OK);
+    let (_, report) = fx.get("/api/v1/limits").await;
+    assert!(
+        report["provider_instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] != "a")
+    );
+    fx.stop().await;
+    upstream.abort();
 }
 
 #[tokio::test]

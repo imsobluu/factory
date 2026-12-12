@@ -45,10 +45,6 @@ impl SqliteStore {
                 for (table, column, definition) in [
                     ("workers", "build_id", "TEXT"),
                     ("workers", "resources_json", "TEXT"),
-                    ("workers", "accounts_json", "TEXT"),
-                    ("workers", "accounts_sampled_at", "INTEGER"),
-                    ("workers", "plan_limits_json", "TEXT"),
-                    ("workers", "plan_limits_sampled_at", "INTEGER"),
                     ("workers", "model_catalog_json", "TEXT"),
                     ("workers", "model_catalog_sampled_at", "INTEGER"),
                     ("workers", "claim_tags_json", "TEXT"),
