@@ -30,7 +30,10 @@ import type {
   ProviderInstanceSummary,
   StartProviderAuthRequest,
 } from '../../types/factory';
+import { providerName } from '../../lib/providerAppearance';
 import { ProviderIcon } from '../ProviderIcon';
+import { ProviderAccountIcon } from '../ProviderAccountIcon';
+import { ProviderAppearance } from './ProviderAppearance';
 
 interface ProviderMeta {
   readonly id: AgentCli;
@@ -286,9 +289,8 @@ export function ProvidersSettingsSection({
     syncProviders,
     refreshProviders,
   } = useFactory();
-  const [providers, setProviders] = useState<ProviderInstanceSummary[]>(() =>
-    initialProviders ? [...initialProviders] : [...contextProviders],
-  );
+  const [seed, setSeed] = useState(initialProviders);
+  const providers = seed ?? contextProviders;
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
@@ -313,11 +315,6 @@ export function ProvidersSettingsSection({
   const [rowNotices, setRowNotices] = useState<Record<string, RowNotice>>({});
   const isLocalCoordinator = isLocalCoordinatorUrl(client?.baseUrl);
 
-  // The Coordinator can renew a connection while this page is open.
-  useEffect(() => {
-    if (!initialProviders) setProviders(contextProviders);
-  }, [contextProviders, initialProviders]);
-
   useEffect(() => {
     if (!client) return;
     const controller = new AbortController();
@@ -328,7 +325,7 @@ export function ProvidersSettingsSection({
       .then((res) => {
         if (controller.signal.aborted) return;
         const list = Array.isArray(res.providers) ? res.providers : [];
-        setProviders(list);
+        setSeed(undefined);
         syncProviders(list);
         setLoading(false);
       })
@@ -342,15 +339,9 @@ export function ProvidersSettingsSection({
 
   const upsertInstance = useCallback(
     (updated: ProviderInstanceSummary) => {
-      setProviders((prev) => {
-        const idx = prev.findIndex((item) => item.id === updated.id);
-        const next =
-          idx === -1
-            ? [...prev, updated]
-            : prev.map((item, i) => (i === idx ? updated : item));
-        syncProviders(next);
-        return next;
-      });
+      syncProviders((prev) => prev.some((item) => item.id === updated.id)
+        ? prev.map((item) => item.id === updated.id ? updated : item)
+        : [...prev, updated]);
     },
     [syncProviders],
   );
@@ -368,7 +359,7 @@ export function ProvidersSettingsSection({
         }
         setReloadTick((n) => n + 1);
         refreshProviders();
-        const label = nextFlow.instance?.label || reconnectLabel || provider;
+        const label = nextFlow.instance ? providerName(nextFlow.instance) : reconnectLabel || provider;
         setCardSuccess((prev) => ({
           ...prev,
           [provider]: reconnectLabel
@@ -420,7 +411,7 @@ export function ProvidersSettingsSection({
         [meta.id]: {
           flow,
           reconnectInstanceId: reconnect?.id,
-          reconnectLabel: reconnect?.label,
+          reconnectLabel: reconnect && providerName(reconnect),
         },
       }));
       if (flow.status === 'pending_browser' || flow.status === 'pending_code_paste') {
@@ -491,11 +482,7 @@ export function ProvidersSettingsSection({
     setDeletingId(inst.id);
     try {
       await client.deleteProvider(inst.id);
-      setProviders((prev) => {
-        const next = prev.filter((item) => item.id !== inst.id);
-        syncProviders(next);
-        return next;
-      });
+      syncProviders((prev) => prev.filter((item) => item.id !== inst.id));
       setConfirmDeleteId(null);
       setRowNotices((prev) => {
         const { [inst.id]: _ignored, ...rest } = prev;
@@ -713,6 +700,7 @@ export function ProvidersSettingsSection({
                 <ul className="divide-y divide-sidebar-border/70">
                   {instances.map((inst) => {
                     const statusInfo = formatProviderStatus(inst.status, inst.cooldown_remaining_sec);
+                    const name = providerName(inst);
                     const identity = inst.display_identity || inst.account_fingerprint;
                     const isTesting = testingId === inst.id;
                     const isToggling = togglingId === inst.id;
@@ -732,7 +720,10 @@ export function ProvidersSettingsSection({
                         <div className="flex flex-wrap items-start justify-between gap-3">
                           <div className="min-w-0 flex-1 space-y-1">
                             <div className="flex flex-wrap items-center gap-2">
-                              <span className="truncate text-[13px] font-medium text-fg">{inst.label}</span>
+                              <span className="grid size-5 shrink-0 place-items-center">
+                                <ProviderAccountIcon provider={inst.provider} name={name} accent={inst.accent_color} />
+                              </span>
+                              <span className="truncate text-[13px] font-medium text-fg">{name}</span>
                               <span className="badge badge-neutral">
                                 {inst.auth_kind === 'oauth' ? 'OAuth' : 'API Key'}
                               </span>
@@ -776,7 +767,7 @@ export function ProvidersSettingsSection({
                                   key={method}
                                   type="button"
                                   data-oauth-method={method}
-                                  aria-label={`${label} · ${inst.label}`}
+                                  aria-label={`${label} · ${name}`}
                                   disabled={isStartingAny || isDeleting}
                                   onClick={() => void handleStartOAuth(meta, method, inst)}
                                   className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
@@ -854,6 +845,16 @@ export function ProvidersSettingsSection({
                             )}
                           </div>
                         </div>
+                        <ProviderAppearance
+                          instance={inst}
+                          placeholder={meta.name}
+                          client={client}
+                          disabled={isDeleting}
+                          onSaved={(updated) => syncProviders((prev) => prev.map((item) =>
+                            item.id === updated.id
+                              ? { ...item, display_name: updated.display_name, accent_color: updated.accent_color }
+                              : item))}
+                        />
                       </li>
                     );
                   })}

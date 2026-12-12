@@ -1,3 +1,4 @@
+import { providerName } from './providerAppearance';
 import type {
   AgentCli, LimitsReport, ManagedLimits, ProviderInstanceSummary, ProviderPlanLimits,
   UsageAccount, UsageReport,
@@ -24,14 +25,14 @@ export function accountLimits(report: LimitsReport, provider: AgentCli): Account
   const instances = (report.provider_instances ?? []).filter((item) => item.provider === provider);
   const labels = new Map<string, string[]>();
   for (const instance of instances) {
-    const name = compactName(instance.label);
+    const name = compactName(providerName(instance));
     const ids = labels.get(name) ?? [];
     ids.push(instance.id);
     labels.set(name, ids);
   }
   for (const ids of labels.values()) ids.sort();
   return instances.map((instance) => {
-    const name = compactName(instance.label);
+    const name = compactName(providerName(instance));
     const ids = labels.get(name);
     const plan = instance.plan_limits;
     return {

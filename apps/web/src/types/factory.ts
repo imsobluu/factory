@@ -215,11 +215,18 @@ export type UsageBucket = UsageTotals & {
   cost_by_provider?: Partial<Record<AgentCli, number>>;
   tokens_by_provider?: Partial<Record<AgentCli, number>>;
 };
-export type UsageGroup = UsageTotals & { name: string | null; provider?: AgentCli; account_id?: string };
+export type UsageGroup = UsageTotals & {
+  name: string | null;
+  provider?: AgentCli;
+  account_id?: string;
+  accent_color?: string;
+  buckets?: UsageBucket[];
+};
 export interface UsageAccount {
   account_id: string;
   name: string | null;
   provider: AgentCli;
+  accent_color?: string;
 }
 
 export interface UsageReport {
@@ -553,6 +560,8 @@ export interface ProviderInstanceSummary {
   id: string;
   provider: AgentCli;
   label: string;
+  display_name?: string | null;
+  accent_color?: string | null;
   auth_kind: 'oauth' | 'api_key';
   account_fingerprint?: string | null;
   display_identity?: string | null;
@@ -579,6 +588,8 @@ export interface ConnectApiKeyPayload {
 
 export interface UpdateProviderPayload {
   label?: string;
+  display_name?: string;
+  accent_color?: string;
   priority?: number;
   enabled?: boolean;
 }

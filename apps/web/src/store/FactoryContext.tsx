@@ -1,7 +1,7 @@
 import {
   createContext, useCallback, useContext, useEffect, useMemo, useRef, useState,
 } from 'react';
-import type { ReactNode } from 'react';
+import type { ReactNode, SetStateAction } from 'react';
 import { ApiError, createFactoryClient, loadSessionToken, saveSessionToken } from '../api/client';
 import type { FactoryClient, FactoryClientOptions } from '../api/client';
 import { connectEvents } from '../api/sse';
@@ -71,7 +71,7 @@ interface FactoryState extends Dashboard {
   refresh: () => void;
   refreshProviders: () => void;
   refreshProviderModels: () => void;
-  syncProviders: (providers: ProviderInstanceSummary[]) => void;
+  syncProviders: (providers: SetStateAction<ProviderInstanceSummary[]>) => void;
   triggerUpdate: () => Promise<{ ok: boolean; triggered: boolean; throttled?: boolean }>;
   usageRevision: number;
   loadUsage: (window: UsageWindow, provider: UsageProviderFilter, signal: AbortSignal, account?: string, environments?: readonly string[]) => Promise<UsageReport>;
@@ -188,14 +188,16 @@ export function FactoryProvider({
     setFleetRevision((value) => value + 1);
   }, []);
 
-  const syncProviders = useCallback((nextProviders: ProviderInstanceSummary[]) => {
+  const providerRevision = useRef(0);
+  const syncProviders = useCallback((nextProviders: SetStateAction<ProviderInstanceSummary[]>) => {
+    providerRevision.current += 1;
     setLive((previous) => {
       const data = previous.client === client ? previous.data : emptyDashboard;
       return {
         client,
         data: {
           ...data,
-          providers: nextProviders,
+          providers: typeof nextProviders === 'function' ? nextProviders(data.providers) : nextProviders,
         },
       };
     });
@@ -284,6 +286,7 @@ export function FactoryProvider({
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
+    const started = providerRevision.current;
     void Promise.allSettled([
       client.status(false, signal),
       client.workers(signal),
@@ -294,7 +297,7 @@ export function FactoryProvider({
       setLive((previous) => {
         const data = previous.client === client ? previous.data : emptyDashboard;
         const nextProviders =
-          providersRes.status === 'fulfilled' && Array.isArray(providersRes.value.providers)
+          started === providerRevision.current && providersRes.status === 'fulfilled' && Array.isArray(providersRes.value.providers)
             ? providersRes.value.providers
             : data.providers;
         const nextProviderModels =
