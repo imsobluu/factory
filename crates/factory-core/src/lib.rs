@@ -9,6 +9,7 @@ mod release;
 mod review;
 mod runtime;
 mod state;
+pub mod usage_pricing;
 mod util;
 
 pub use cli_usage::*;
