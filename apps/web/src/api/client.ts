@@ -5,7 +5,7 @@ import type {
   ProofPacket, ProviderAuthFlowSnapshot, ProviderInstanceSummary, ProviderModelCatalog,
   ProviderModelsResponse, ProviderTestResponse, ResetResult, RunDetail,
   RunsQuery, RunSummary, StartProviderAuthRequest, Stats, StatsQuery, Status, UpdateProviderPayload,
-  UsagePricing, UsagePricingSettings, UsageProviderFilter, UsageReport, UsageWindow, Worker,
+  UsagePricing, UsagePricingSettings, UsageProfile, UsageProfileUpdate, UsageProviderFilter, UsageReport, UsageWindow, Worker,
 } from '../types/factory';
 
 const tokenKey = 'factory_server_token';
@@ -181,6 +181,12 @@ export function createFactoryClient({ baseUrl = '', token }: FactoryClientOption
       json<FindingsResponse>(query('/findings', filters), { signal }),
     providers: (signal?: AbortSignal) =>
       json<{ providers: ProviderInstanceSummary[] }>('/providers', { signal }),
+    usageProfiles: (signal?: AbortSignal) =>
+      json<{ profiles: UsageProfile[] }>('/usage/sync/profiles', { signal, cache: 'no-store' }),
+    updateUsageProfile: (payload: UsageProfileUpdate, signal?: AbortSignal) =>
+      json<{ profiles: UsageProfile[] }>('/usage/sync/profiles', {
+        method: 'PUT', body: JSON.stringify(payload), signal,
+      }),
     async getProviderModels(signal?: AbortSignal): Promise<ProviderModelCatalog[]> {
       try {
         const response = await request('/providers/models', { signal });

@@ -625,6 +625,27 @@ export interface ProviderInstanceSummary {
   updated_at: number;
 }
 
+export interface UsageProfile {
+  source: string;
+  profile_id: string;
+  provider: AgentCli;
+  name: string;
+  mode: 'auto' | 'manual' | 'unmapped';
+  instance_id: string | null;
+  suggested_instance_id: string | null;
+  reason: 'identity' | 'name' | 'ambiguous' | 'unmatched' | 'shared' | 'conflict' | 'manual' | 'unmapped' | 'unavailable';
+  last_seen_at: number;
+  active: boolean;
+  configured: boolean;
+  shared: boolean;
+  session_matching: boolean;
+}
+
+export type UsageProfileUpdate = Pick<UsageProfile, 'source' | 'profile_id'> & (
+  | { mode: 'manual'; instance_id: string }
+  | { mode: 'auto' | 'unmapped'; instance_id: null }
+);
+
 export interface ConnectApiKeyPayload {
   provider: AgentCli;
   label: string;

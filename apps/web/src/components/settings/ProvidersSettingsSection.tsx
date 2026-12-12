@@ -34,6 +34,7 @@ import { providerName } from '../../lib/providerAppearance';
 import { ProviderIcon } from '../ProviderIcon';
 import { ProviderAccountIcon } from '../ProviderAccountIcon';
 import { ProviderAppearance } from './ProviderAppearance';
+import { UsageProfiles, useUsageProfiles } from './UsageProfiles';
 
 interface ProviderMeta {
   readonly id: AgentCli;
@@ -291,6 +292,7 @@ export function ProvidersSettingsSection({
   } = useFactory();
   const [seed, setSeed] = useState(initialProviders);
   const providers = seed ?? contextProviders;
+  const usageProfiles = useUsageProfiles(providers);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
@@ -524,6 +526,12 @@ export function ProvidersSettingsSection({
         </div>
       )}
 
+      {!loadError && usageProfiles.loadError && (
+        <p role="status" className="flex flex-wrap items-center gap-2 text-xs text-fg-muted">
+          {usageProfiles.loadError}
+          <button type="button" className="font-medium text-fg hover:underline" onClick={usageProfiles.retry}>Retry</button>
+        </p>
+      )}
       {PROVIDERS.map((meta) => {
         const instances = providers.filter((item) => item.provider === meta.id);
         const connectedCount = instances.filter((item) => item.status === 'connected').length;
@@ -861,6 +869,7 @@ export function ProvidersSettingsSection({
                 </ul>
               )}
             </div>
+            <UsageProfiles provider={meta.id} instances={instances} {...usageProfiles} />
           </section>
         );
       })}

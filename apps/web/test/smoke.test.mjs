@@ -2897,3 +2897,89 @@ test('an explicit zero Claude cap fills a missing monthly column without changin
   assert.match(format(), /Monthly spend.*\$0 cap/);
   assert.doesNotMatch(format(new Set(['A', 'C'])), /Monthly spend|\$0 cap/);
 });
+
+test('T3 profile mappings require explicit confirmation of name matches and scope overrides to a source', async (t) => {
+  const { profileChange } = await vite.ssrLoadModule('/src/components/settings/UsageProfiles.tsx');
+  const { createFactoryClient, ApiError } = await vite.ssrLoadModule('/src/api/client.ts');
+  const source = 'a'.repeat(64);
+  const profile_id = 'b'.repeat(64);
+  const profile = { source, profile_id, name: 'My account', reason: 'name', suggested_instance_id: 'auto' };
+  const client = createFactoryClient({ token: 'fixture-token' });
+  const signal = new AbortController().signal;
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ profiles: [profile] }));
+  assert.deepEqual(await client.usageProfiles(signal), { profiles: [profile] });
+  assert.equal(fetch.mock.calls[0].arguments[1].cache, 'no-store');
+  for (const [value, mode, instance_id] of [
+    ['account:auto', 'manual', 'auto'], ['account:unmapped', 'manual', 'unmapped'],
+    ['unmapped', 'unmapped', null], ['auto', 'auto', null],
+  ]) {
+    const update = profileChange(profile, value);
+    assert.deepEqual(update, { source, profile_id, mode, instance_id });
+    assert.deepEqual(await client.updateUsageProfile(update, signal), { profiles: [profile] });
+    const [, init] = fetch.mock.calls.at(-1).arguments;
+    assert.equal(init.method, 'PUT');
+    assert.deepEqual(JSON.parse(init.body), update);
+  }
+  for (const { arguments: [url, init] } of fetch.mock.calls) {
+    assert.equal(url, '/api/v1/usage/sync/profiles');
+    assert.equal(init.headers.get('authorization'), 'Bearer fixture-token');
+    assert.equal(init.signal, signal);
+  }
+  fetch.mock.mockImplementation(async () => Response.json({ error: 'Already assigned' }, { status: 400 }));
+  await assert.rejects(client.updateUsageProfile(profileChange(profile, 'account:work')), (err) =>
+    err instanceof ApiError && err.message === 'Already assigned');
+});
+
+test('T3 profile pickers separate providers, preserve overrides, and flag shared or inactive histories', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { UsageProfiles } = await vite.ssrLoadModule('/src/components/settings/UsageProfiles.tsx');
+  const source = 'a'.repeat(64);
+  const otherSource = 'c'.repeat(64);
+  const profile = { source, profile_id: 'q'.repeat(64), mode: 'auto', active: true, configured: true, shared: false,
+    provider: 'codex', name: 'Plus', reason: 'name', suggested_instance_id: 'work', instance_id: null };
+  const work = { provider: 'codex', id: 'work', label: 'Original', display_name: 'Work' };
+  const instances = [work, { provider: 'codex', id: 'home', label: 'Home' },
+    { provider: 'antigravity', id: 'other', label: 'Other account' }];
+  const render = (profiles, extra = {}) => renderToStaticMarkup(createElement(UsageProfiles, {
+    profiles, provider: 'codex', instances, save() {}, ...extra,
+  }));
+  assert.equal(render([]), '');
+  const suggestion = render([profile, { ...profile, provider: 'claude', name: 'Other profile' }]);
+  assert.match(suggestion, /T3 Code usage/);
+  assert.match(suggestion, /Name match only.*Use Work/);
+  assert.match(suggestion, /value="auto" selected="">Automatic</);
+  assert.match(suggestion, /value="account:work">Work · Suggested/);
+  assert.doesNotMatch(suggestion, /Other profile|Other account|Original|aaaaaaa/);
+
+  const identity = { ...profile, reason: 'identity', instance_id: 'home', suggested_instance_id: null };
+  const matched = render([identity]);
+  assert.match(matched, /Matched by account identity/);
+  assert.match(matched, /value="auto" selected="">Automatic · Home/);
+  assert.doesNotMatch(matched, /Suggested|Use Work/);
+
+  const mixed = render([{ ...profile, shared: true, reason: 'shared', session_matching: true, suggested_instance_id: null }]);
+  assert.match(mixed, /Automatic · By session/);
+  assert.match(mixed, /Unknown sessions stay unassigned/);
+  assert.match(mixed, /overrides affect every session/);
+  assert.doesNotMatch(mixed, /Use Work|matching is off/);
+
+  const manual = { ...profile, profile_id: 'm'.repeat(64), name: 'Shared', mode: 'manual', reason: 'manual',
+    suggested_instance_id: null, instance_id: 'work', shared: true };
+  const combined = render([manual, profile, { ...profile, source: otherSource }]);
+  assert.match(combined, /profile’s entire usage history/);
+  assert.match(combined, /Multiple accounts share this profile/);
+  assert.match(combined, /value="account:work" selected="">Work</);
+  assert.match(combined, /value="account:work" disabled="">Work · Assigned to Shared/);
+  assert.match(combined, /Source cccccccc.*Use Work/);
+  assert.equal(combined.match(/Use Work/g)?.length, 1);
+  assert.doesNotMatch(combined, /a{64}|m{64}|q{64}/);
+  const legacy = render([{ ...profile, mode: 'unmapped', reason: 'unmapped', active: false, configured: false,
+    last_seen_at: 123456 }]);
+  assert.match(legacy, /Legacy and inactive profiles \(1\).*Inactive · Last seen/);
+  assert.match(legacy, /value="unmapped" selected="">Unassigned/);
+  assert.match(legacy, /value="account:work" disabled=""/);
+  assert.match(legacy, /Legacy profile outside/);
+  assert.match(render([manual], { failed: { update: manual, message: 'Conflict' } }), /role="alert"[^>]*>Conflict/);
+  assert.match(render([profile], { pending: profile }), /Saving….*<select[^>]*disabled=""/);
+});

@@ -4,7 +4,7 @@ import type { StreamEvent } from '../types/factory';
 export type SseStatus = 'connecting' | 'live' | 'reconnecting' | 'disconnected';
 
 // A historical sync emits one event per imported day. Keep those events off
-// the dashboard refresh path and only reload an open Cost or Tokens view.
+// the dashboard refresh path and only notify open Usage and provider views.
 export function createUsageUpdates() {
   const listeners = new Set<() => void>();
   let timer: ReturnType<typeof setTimeout> | undefined;
