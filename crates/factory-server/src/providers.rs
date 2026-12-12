@@ -2,9 +2,7 @@
 //! and upstream inference relay endpoints.
 use crate::{
     ApiError, AppState,
-    oauth::{
-        OAUTH_REFRESH_WINDOW_SEC, ensure_fresh_oauth_token, managed_oauth_token_mode_and_id_token,
-    },
+    oauth::{ensure_fresh_oauth_token, managed_oauth_token_mode_and_id_token, refresh_window_sec},
 };
 use axum::{
     Json,
@@ -657,7 +655,7 @@ pub(crate) async fn lease_credentials(
                 extra,
             }) => {
                 let needs_refresh = expires_at
-                    .is_none_or(|exp| exp <= now.saturating_add(OAUTH_REFRESH_WINDOW_SEC));
+                    .is_none_or(|exp| exp <= now.saturating_add(refresh_window_sec(rec.provider)));
                 if needs_refresh {
                     if refresh_token
                         .as_deref()

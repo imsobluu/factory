@@ -5459,20 +5459,6 @@ async fn idle_limits_poll_each_enabled_connection_and_keep_tokens_on_the_coordin
                     json!({"five_hour":{"utilization":1, "resets_at":"2030-01-01T00:00:00Z"},
                         "seven_day":{"utilization":45}})
                 }
-                "/v1internal:loadCodeAssist" => {
-                    assert_eq!(auth, "Bearer fixture-agy");
-                    json!({"cloudaicompanionProject":{"id":"testproject"},"paidTier":{"name":"Pro"}})
-                }
-                "/v1internal:retrieveUserQuotaSummary" => {
-                    assert_eq!(auth, "Bearer fixture-agy");
-                    let body = axum::body::to_bytes(request.into_body(), 1024).await.unwrap();
-                    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"project":"testproject"}));
-                    json!({"response":{"groups":[{"buckets":[
-                        {"bucketId":"gemini-weekly","remaining":{"remainingFraction":0.75}},
-                        {"bucketId":"gemini-5h","remaining":{"case":"remainingFraction","value":0.5}},
-                        {"bucketId":"3p-weekly"}
-                    ]}]}})
-                }
                 _ => return StatusCode::NOT_FOUND.into_response(),
             };
             Json(data).into_response()
@@ -5490,7 +5476,7 @@ async fn idle_limits_poll_each_enabled_connection_and_keep_tokens_on_the_coordin
         ("denied", AgentCli::Codex),
         ("redirect", AgentCli::Codex),
         ("claude", AgentCli::Claude),
-        ("agy", AgentCli::Antigravity),
+        ("sharing", AgentCli::Codex),
     ] {
         let mut rec = oauth_record(id, now, Some(now + 7200));
         rec.provider = provider;
@@ -5508,7 +5494,11 @@ async fn idle_limits_poll_each_enabled_connection_and_keep_tokens_on_the_coordin
                 id_token: None,
                 account_id: Some(id.into()),
                 expires_at: rec.expires_at,
-                extra: Default::default(),
+                extra: if id == "sharing" {
+                    BTreeMap::from([("client_id".into(), "oaiapp_fixture".into())])
+                } else {
+                    Default::default()
+                },
             }
         };
         s.secrets.put(provider, id, &payload).unwrap();
@@ -5535,16 +5525,23 @@ async fn idle_limits_poll_each_enabled_connection_and_keep_tokens_on_the_coordin
     })
     .await
     .unwrap();
-    assert_eq!(hits.load(Ordering::Relaxed), 7);
+    assert_eq!(hits.load(Ordering::Relaxed), 5);
     let rows = report["provider_instances"].as_array().unwrap();
     let plan = |id: &str| &rows.iter().find(|row| row["id"] == id).unwrap()["plan_limits"];
-    for (id, used) in [("a", 20.0), ("b", 70.0), ("claude", 1.0), ("agy", 25.0)] {
+    for (id, used) in [("a", 20.0), ("b", 70.0), ("claude", 1.0)] {
         assert_eq!(plan(id)["instance_id"], id);
         assert_eq!(plan(id)["windows"][0]["used_percent"], used);
         assert_eq!(plan(id)["windows"].as_array().unwrap().len(), 2);
     }
     assert_eq!(plan("a")["windows"][0]["resets_at"], 4102444800_i64);
     assert_eq!(plan("b")["windows"][1]["kind"], "weekly");
+    assert_eq!(plan("sharing")["windows"], json!([]));
+    assert!(
+        plan("sharing")["error"]
+            .as_str()
+            .unwrap()
+            .contains("device code")
+    );
     assert!(plan("disabled").is_null() && plan("key").is_null());
     assert!(plan("denied")["error"].is_string() && plan("redirect")["error"].is_string());
     assert!(!report.to_string().contains("fixture-"));
@@ -5553,7 +5550,25 @@ async fn idle_limits_poll_each_enabled_connection_and_keep_tokens_on_the_coordin
     let (status, result) = fx.post("/api/v1/limits/refresh", json!({})).await;
     assert_eq!(status, Status::OK);
     assert_eq!(result["queued"], 6);
-    assert_eq!(hits.load(Ordering::Relaxed), 14);
+    assert_eq!(hits.load(Ordering::Relaxed), 10);
+    // A real observation from this managed session is still usable. The
+    // unsupported background poll cannot erase or fabricate quota windows.
+    let mut observed: ProviderPlanLimits = serde_json::from_value(plan("a").clone()).unwrap();
+    observed.instance_id = Some("sharing".into());
+    s.limits
+        .observe(vec![observed], &s.store.list_provider_instances().unwrap());
+    limits::refresh(s, true).await.unwrap();
+    let (_, fresh) = fx.get("/api/v1/limits").await;
+    let sharing = fresh["provider_instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "sharing")
+        .unwrap();
+    assert_eq!(sharing["status"], "connected");
+    assert!(sharing["plan_limits"]["error"].is_null());
+    assert_eq!(sharing["plan_limits"]["windows"][0]["used_percent"], 20.0);
+    assert_eq!(hits.load(Ordering::Relaxed), 15);
     let deleted = fx
         .http
         .delete(format!("{}/api/v1/providers/a", fx.base))
@@ -5616,4 +5631,194 @@ async fn standalone_review_grant_is_bound_to_its_command_and_cannot_manage_setti
             .status(),
         Status::NOT_FOUND
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_usage_only_sees_the_selected_access_token_and_discards_its_home() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("agy");
+    let homes = dir.path().join("homes");
+    fs::write(&bin, r#"#!/bin/sh
+set -eu
+test "$*" = "usage --json"
+test "$HOME" = "$USERPROFILE"
+test "$HOME" = "$XDG_CONFIG_HOME"
+test "$HOME" = "$TMPDIR"
+test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true
+test "$AGY_ACP_FORCE_FILE_STORAGE" = 1
+test -n "$SSH_CONNECTION"
+test -z "${FACTORY_SERVER_TOKEN-}${GEMINI_API_KEY-}${GOOGLE_APPLICATION_CREDENTIALS-}"
+echo "$HOME" >> "$(dirname "$0")/homes"
+file="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+test -f "$file"
+test -z "$(find "$file" ! -perm 600)"
+test -z "$(find "$HOME" -maxdepth 0 ! -perm 700)"
+grep -q '"auth_method":"consumer"' "$file"
+grep -q '"expiry":' "$file"
+if grep -Eq 'refresh_token|id_token|fixture-refresh|fixture-private' "$file"; then exit 21; fi
+if grep -q 'access-first' "$file"; then
+    left=0.75
+elif grep -q 'access-second' "$file"; then
+    left=0.50
+else
+    echo "fixture-private" >&2
+    echo '{"status":"FAILURE","response":"fixture-private"}'
+    exit 1
+fi
+cat <<EOF
+{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+{"name":"Gemini","buckets":[
+{"id":"gemini-weekly","window":"weekly","remaining_fraction":$left,"reset_time":"2030-01-01T00:00:00Z"},
+{"id":"gemini-5h","window":"5h","remaining_fraction":1,"disabled":true}]},
+{"name":"Claude & GPT","buckets":[
+{"id":"3p-5h","window":"5h","remaining_fraction":0},
+{"id":"3p-weekly","window":"weekly","remaining_fraction":1.5}]}]}}}
+EOF
+"#).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = mock_oauth_configs("http://127.0.0.1:1");
+    let mut agy = config.get(AgentCli::Antigravity).unwrap().clone();
+    agy.cli_login_bin = Some(bin);
+    config.insert(AgentCli::Antigravity, agy);
+    let fx = Fx::start_with_oauth(Some("coordinator"), config).await;
+    let s = &fx.handle.as_ref().unwrap().state;
+    let now = providers::now_epoch();
+    for id in ["first", "second", "failure"] {
+        let mut rec = oauth_record(id, now, Some(now + 3600));
+        rec.provider = AgentCli::Antigravity;
+        s.secrets
+            .put(
+                rec.provider,
+                id,
+                &ProviderSecretPayload::OAuth {
+                    access_token: format!("access-{id}"),
+                    refresh_token: Some("fixture-refresh".into()),
+                    id_token: Some("fixture-private".into()),
+                    account_id: None,
+                    expires_at: rec.expires_at,
+                    extra: Default::default(),
+                },
+            )
+            .unwrap();
+        s.store.upsert_provider_instance(&rec).unwrap();
+    }
+    s.limits.origin.set("http://127.0.0.1:1".into()).unwrap();
+    limits::refresh(s, true).await.unwrap();
+    let (_, report) = fx.get("/api/v1/limits").await;
+    let rows = report["provider_instances"].as_array().unwrap();
+    let plan = |id: &str| &rows.iter().find(|row| row["id"] == id).unwrap()["plan_limits"];
+    for (id, used) in [("first", 25.0), ("second", 50.0)] {
+        let windows = &plan(id)["windows"];
+        assert_eq!(plan(id)["instance_id"], id);
+        assert_eq!(windows.as_array().unwrap().len(), 2, "{report}");
+        assert_eq!(windows[0]["kind"], "weekly");
+        assert_eq!(windows[0]["used_percent"], used);
+        assert_eq!(windows[0]["resets_at"], 1_893_456_000);
+        assert_eq!(windows[1]["kind"], "session");
+        assert_eq!(windows[1]["used_percent"], 100.0);
+    }
+    assert!(plan("failure")["error"].is_string());
+    assert!(!report.to_string().contains("fixture-"));
+    assert!(!report.to_string().contains("access-"));
+    let dirs = fs::read_to_string(homes).unwrap();
+    let unique = dirs.lines().collect::<std::collections::HashSet<_>>();
+    assert!(unique.len() >= 3);
+    assert_eq!(unique.len(), dirs.lines().count());
+    assert!(unique.iter().all(|home| !Path::new(home).exists()));
+    fx.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_native_renewal_persists_rotation_even_when_quota_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("agy");
+    fs::write(&bin, r#"#!/bin/sh
+set -eu
+test "$*" = "usage --json"
+file="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+grep -q '"refresh_token":"old-refresh"' "$file"
+echo "$HOME" >> "$(dirname "$0")/homes"
+if grep -q '"access_token":"old-access"' "$file"; then
+  echo '{"auth_method":"consumer","token":{"access_token":"rotated-access","refresh_token":"rotated-refresh","expires_in":3600}}' > "$file"
+fi
+echo "old-refresh" >&2
+exit 1
+"#).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = mock_oauth_configs("http://127.0.0.1:1");
+    let mut agy = config.get(AgentCli::Antigravity).unwrap().clone();
+    agy.use_cli_login = true;
+    agy.cli_login_bin = Some(bin);
+    config.insert(AgentCli::Antigravity, agy);
+    // Control the sweep explicitly, without a concurrent startup timer.
+    let mut state = AppState::new(
+        Arc::new(SqliteStore::open(dir.path().join("state.db")).unwrap()),
+        FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap(),
+        dir.path().join("runs"),
+        None,
+        "coordinator",
+    );
+    state.oauth_configs = Arc::new(config);
+    let s = &state;
+    let now = providers::now_epoch();
+    for (id, expires_at) in [
+        ("due", now + 250),
+        ("expired", now - 10),
+        ("later", now + 3600),
+    ] {
+        let mut rec = oauth_record(id, now, Some(expires_at));
+        rec.provider = AgentCli::Antigravity;
+        rec.display_identity = Some("test@example.com".into());
+        let token = if id == "expired" {
+            "stale-access"
+        } else {
+            "old-access"
+        };
+        s.secrets
+            .put(
+                rec.provider,
+                id,
+                &ProviderSecretPayload::OAuth {
+                    access_token: token.into(),
+                    refresh_token: Some("old-refresh".into()),
+                    id_token: None,
+                    account_id: None,
+                    expires_at: rec.expires_at,
+                    extra: BTreeMap::from([("client_id".into(), "native-test".into())]),
+                },
+            )
+            .unwrap();
+        s.store.upsert_provider_instance(&rec).unwrap();
+    }
+    tokio::join!(oauth::renew_due(s), oauth::renew_due(s));
+    let rec = s.store.get_provider_instance("due").unwrap().unwrap();
+    assert!(rec.expires_at.unwrap() >= now + 3500);
+    assert!(rec.last_error.is_none());
+    assert_eq!(rec.display_identity.as_deref(), Some("test@example.com"));
+    let saved = s
+        .secrets
+        .get(AgentCli::Antigravity, "due")
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(saved, ProviderSecretPayload::OAuth { access_token, refresh_token, extra, .. }
+        if access_token == "rotated-access" && refresh_token.as_deref() == Some("rotated-refresh")
+            && extra.get("client_id").is_some_and(|v| v == "native-test"))
+    );
+    let expired = s.store.get_provider_instance("expired").unwrap().unwrap();
+    assert_eq!(expired.expires_at, Some(now - 10));
+    assert!(
+        expired
+            .last_error
+            .is_some_and(|s| !s.contains("old-refresh"))
+    );
+    let homes = fs::read_to_string(dir.path().join("homes")).unwrap();
+    assert_eq!(homes.lines().count(), 2);
+    assert!(homes.lines().all(|home| !Path::new(home).exists()));
 }

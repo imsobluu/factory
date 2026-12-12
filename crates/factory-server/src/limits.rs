@@ -2,11 +2,12 @@
 use crate::{ApiError, AppState, oauth, providers::now_epoch};
 use factory_core::{
     AccountKind, AgentCli, PlanUsageWindow, PlanWindowKind, ProviderInstanceRecord,
-    ProviderPlanLimits, ProviderSecretPayload, parse_claude_limits, parse_codex_snapshot,
+    ProviderPlanLimits, ProviderSecretPayload, decode_jwt_claims_unverified, parse_claude_limits,
+    parse_codex_snapshot,
 };
 use factory_store::LimitsReport;
 use futures_util::{StreamExt, stream};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard},
@@ -204,7 +205,6 @@ async fn request(
     url: &'static str,
     token: &str,
     account: Option<&str>,
-    body: Option<Value>,
 ) -> UsageResult<Value> {
     // Only call the fixed provider endpoints below, with redirects disabled. Never derive
     // an origin from a stored credential, worker report, or response body.
@@ -217,10 +217,7 @@ async fn request(
     #[cfg(test)]
     let url = url.as_str();
     let client = s.relay_client().map_err(|_| UNAVAILABLE)?;
-    let mut req = match body {
-        Some(json) => client.post(url).json(&json),
-        None => client.get(url),
-    };
+    let mut req = client.get(url);
     if let Some(account) = account {
         req = req.header("ChatGPT-Account-Id", account);
     }
@@ -254,12 +251,14 @@ async fn request(
 async fn fetch(s: &AppState, rec: &ProviderInstanceRecord) -> UsageResult<ProviderPlanLimits> {
     // Rotation is owned by the renewal loop. Sampling must never consume another
     // refresh token or race a reconnect while reading credentials.
-    let (token, account) = {
+    let (token, account, expiry) = {
         let _guard = s.oauth_refresh_locks.lock_for(&rec.id).lock_owned().await;
         let ProviderSecretPayload::OAuth {
             access_token,
             account_id,
             expires_at,
+            extra,
+            id_token,
             ..
         } = oauth::read_oauth_secret(s, rec)
             .await
@@ -270,7 +269,19 @@ async fn fetch(s: &AppState, rec: &ProviderInstanceRecord) -> UsageResult<Provid
         if expires_at.is_some_and(|t| t <= now_epoch()) || access_token.trim().is_empty() {
             return Err("Check this connection in Settings → Providers.");
         }
-        (access_token, account_id)
+        // ChatGPT token sharing authorizes model calls, not the subscription dashboard.
+        // Preserve any fresh quota reported by a managed turn without polling this endpoint.
+        let account = if rec.provider == AgentCli::Codex {
+            if oauth::codex_token_sharing(&extra) {
+                return Err(
+                    "ChatGPT token sharing does not include plan limits. Reconnect with a device code in Settings → Providers to see limits here.",
+                );
+            }
+            codex_account(&access_token, id_token.as_deref(), account_id)
+        } else {
+            None
+        };
+        (access_token, account, expires_at)
     };
     let plan = match rec.provider {
         AgentCli::Codex => {
@@ -279,7 +290,6 @@ async fn fetch(s: &AppState, rec: &ProviderInstanceRecord) -> UsageResult<Provid
                 "https://chatgpt.com/backend-api/wham/usage",
                 &token,
                 account.as_deref(),
-                None,
             )
             .await?;
             let mut rates = data["rate_limit"].clone();
@@ -290,44 +300,13 @@ async fn fetch(s: &AppState, rec: &ProviderInstanceRecord) -> UsageResult<Provid
             parse_codex_snapshot(&rates, now_epoch())
         }
         AgentCli::Claude => {
-            let data = request(
-                s,
-                "https://api.anthropic.com/api/oauth/usage",
-                &token,
-                None,
-                None,
-            )
-            .await?;
+            let data =
+                request(s, "https://api.anthropic.com/api/oauth/usage", &token, None).await?;
             parse_claude_limits(&data, data.get("subscription_type"), now_epoch(), false)
         }
         AgentCli::Antigravity => {
-            let metadata = json!({
-                "ideType": "ANTIGRAVITY",
-                "platform": "PLATFORM_UNSPECIFIED",
-                "pluginType": "GEMINI"
-            });
-            let setup = request(
-                s,
-                "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
-                &token,
-                None,
-                Some(json!({"metadata": metadata})),
-            )
-            .await?;
-            let project = &setup["cloudaicompanionProject"];
-            let body = project
-                .as_str()
-                .or_else(|| project["id"].as_str())
-                .map_or_else(|| json!({}), |id| json!({"project": id}));
-            let data = request(
-                s,
-                "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
-                &token,
-                None,
-                Some(body),
-            )
-            .await?;
-            antigravity(&data, &setup)
+            let data = oauth::antigravity::usage(s, &token, expiry).await?;
+            Some(antigravity_plan(&data)?)
         }
     };
     let mut plan = plan.ok_or(NO_WINDOWS)?;
@@ -349,64 +328,102 @@ async fn fetch(s: &AppState, rec: &ProviderInstanceRecord) -> UsageResult<Provid
     Ok(plan)
 }
 
-fn antigravity(data: &Value, setup: &Value) -> Option<ProviderPlanLimits> {
+// The stored identity can be a generic OAuth subject or organization. Neither is a
+// ChatGPT workspace. Use the token's workspace claim when available.
+fn codex_account(
+    access: &str,
+    id_token: Option<&str>,
+    mut stored: Option<String>,
+) -> Option<String> {
+    for token in std::iter::once(access).chain(id_token) {
+        let Some(claims) = decode_jwt_claims_unverified(token) else {
+            continue;
+        };
+        if let Some(id) = claims["https://api.openai.com/auth"]["chatgpt_account_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && !id.chars().any(char::is_control))
+        {
+            return Some(id.to_owned());
+        }
+        if stored
+            .as_deref()
+            .is_some_and(|id| claims["sub"] == id || claims["org_id"] == id)
+        {
+            stored = None;
+        }
+    }
+    stored
+}
+
+fn antigravity_plan(data: &Value) -> UsageResult<ProviderPlanLimits> {
+    if data["status"] != "SUCCESS" || data["command"]["name"] != "usage" {
+        return Err(UNAVAILABLE);
+    }
     let mut windows = Vec::new();
-    for group in data
-        .get("response")
-        .unwrap_or(data)
-        .get("groups")?
-        .as_array()?
+    for group in data["command"]["data"]["groups"]
+        .as_array()
+        .ok_or(NO_WINDOWS)?
     {
         for bucket in group["buckets"].as_array().into_iter().flatten() {
-            let Some(id) = bucket["bucketId"].as_str() else {
+            if bucket["disabled"] == true {
+                continue;
+            }
+            let Some(id) = bucket["id"].as_str() else {
                 continue;
             };
-            let (group, period) = match id.split_once('-') {
-                Some(("gemini", period)) => ("Gemini", period),
-                Some(("3p", period)) => ("Claude & GPT", period),
+            let family = match id.split_once('-') {
+                Some(("gemini", _)) => "Gemini",
+                Some(("3p", _)) => "Claude & GPT",
                 _ => continue,
             };
-            let (kind, mins, label) = match period {
-                "weekly" => (PlanWindowKind::Weekly, 7 * 24 * 60, "Weekly"),
-                "5h" => (PlanWindowKind::Session, 300, "Session"),
+            let (kind, mins, label) = match bucket["window"].as_str() {
+                Some("weekly") => (PlanWindowKind::Weekly, 7 * 24 * 60, "Weekly"),
+                Some("5h") => (PlanWindowKind::Session, 300, "Session"),
                 _ => continue,
             };
-            let remaining = &bucket["remaining"];
-            let fraction = remaining
-                .get("remainingFraction")
-                .or_else(|| bucket.get("remainingFraction"))
-                .or_else(|| {
-                    (remaining["case"] == "remainingFraction").then_some(&remaining["value"])
-                });
-            let Some(left) = fraction
-                .and_then(Value::as_f64)
+            let Some(left) = bucket["remaining_fraction"]
+                .as_f64()
                 .filter(|f| (0.0..=1.0).contains(f))
             else {
                 continue;
             };
             windows.push(PlanUsageWindow {
-                id: id.into(),
-                label: format!("{label} · {group}"),
+                id: id.to_owned(),
+                label: format!("{label} · {family}"),
                 kind,
                 used_percent: (1.0 - left) * 100.0,
                 window_duration_mins: Some(mins),
-                resets_at: bucket["resetTime"]
+                resets_at: bucket["reset_time"]
                     .as_str()
                     .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
                     .map(|t| t.timestamp()),
             });
         }
     }
-    let plan_type = ["paidTier", "currentTier"]
-        .iter()
-        .find_map(|key| setup[key]["name"].as_str())
-        .map(str::to_owned);
-    Some(ProviderPlanLimits {
+    Ok(ProviderPlanLimits {
         provider: AgentCli::Antigravity,
         instance_id: None,
-        plan_type,
+        plan_type: None,
         checked_at: now_epoch(),
         windows,
         error: None,
     })
+}
+
+#[test]
+fn codex_usage_only_sends_an_account_id_for_the_chatgpt_workspace() {
+    let jwt = |body: &str| format!("a.{}.c", factory_core::base64url_encode(body.as_bytes()));
+    let subject = jwt(r#"{"sub":"subject","org_id":"org"}"#);
+    let workspace = jwt(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"workspace"}}"#);
+    assert_eq!(codex_account(&subject, None, Some("subject".into())), None);
+    assert_eq!(codex_account(&subject, None, Some("org".into())), None);
+    assert_eq!(
+        codex_account(&subject, Some(&workspace), Some("subject".into())).as_deref(),
+        Some("workspace")
+    );
+    assert_eq!(
+        codex_account("opaque", None, Some("stored".into())).as_deref(),
+        Some("stored")
+    );
 }

@@ -1,9 +1,11 @@
 //! Coordinator-hosted OAuth 2.0 subscription flows (PKCE S256 callback, Device Code,
 //! Code/URL Paste) and per-instance Managed OAuth Token Refresh broker.
 //!
-//! All outbound OAuth HTTP calls use `AppState::relay_client()` which enforces
+//! Direct OAuth HTTP calls use `AppState::relay_client()` which enforces
 //! `reqwest::redirect::Policy::none()`, validate endpoint URLs against HTTPS/loopback,
 //! and scrub secrets from errors and logs.
+pub(super) mod antigravity;
+
 use crate::{
     ApiError, AppState,
     providers::{
@@ -47,7 +49,13 @@ use tokio::{
     sync::{Notify, watch},
 };
 
-pub(crate) const OAUTH_REFRESH_WINDOW_SEC: i64 = 180;
+pub(super) fn refresh_window_sec(provider: AgentCli) -> i64 {
+    match provider {
+        // The native client attempts renewal in its final five minutes.
+        AgentCli::Antigravity => 300,
+        AgentCli::Codex | AgentCli::Claude => 180,
+    }
+}
 const RENEWAL_RETRY_SEC: i64 = 300;
 const REFRESH_REJECTED: &str = "factory_refresh_rejected";
 const RECONNECT_REQUIRED: &str =
@@ -1501,7 +1509,7 @@ fn read_antigravity_cli_credentials(
     dir: &StdPath,
     captured_client_id: Option<&str>,
 ) -> Result<TokenEndpointResponse, ApiError> {
-    let token_path = dir.join("antigravity-acp").join("antigravity-oauth-token");
+    let token_path = dir.join("antigravity-oauth-token");
     let val = read_regular_json_file(&token_path)?;
     // `agy acp --login` writes `{ "token": { "access_token", "refresh_token", "token_type", "expiry", "expires_in" }, "auth_method", "id_token_email" }`.
     // Support both the nested `token` schema and legacy flat top-level fields.
@@ -1893,7 +1901,7 @@ async fn complete_cli_login(
     match session.provider {
         AgentCli::Claude => read_claude_cli_credentials(session.temp_dir.path()),
         AgentCli::Antigravity => read_antigravity_cli_credentials(
-            session.temp_dir.path(),
+            &session.temp_dir.path().join("antigravity-acp"),
             session.captured_client_id.as_deref(),
         ),
         AgentCli::Codex => Err(ApiError::internal()),
@@ -2693,6 +2701,12 @@ async fn persist_completed_oauth(
 
 // ---------------------------------------------------------------- managed refresh broker
 
+pub(super) fn codex_token_sharing(extra: &BTreeMap<String, String>) -> bool {
+    extra
+        .get("client_id")
+        .is_some_and(|cid| cid.starts_with("oaiapp_"))
+}
+
 pub(crate) fn managed_oauth_token_mode_and_id_token(
     provider: AgentCli,
     extra: &BTreeMap<String, String>,
@@ -2700,10 +2714,7 @@ pub(crate) fn managed_oauth_token_mode_and_id_token(
 ) -> (Option<String>, Option<String>) {
     match provider {
         AgentCli::Codex => {
-            if extra
-                .get("client_id")
-                .is_some_and(|cid| cid.starts_with("oaiapp_"))
-            {
+            if codex_token_sharing(extra) {
                 (Some("openai_token_sharing".to_owned()), None)
             } else {
                 (Some("chatgpt_auth_json".to_owned()), id_token)
@@ -2735,7 +2746,7 @@ fn renewal_due(rec: &ProviderInstanceRecord, now: i64) -> bool {
         && rec.auth_kind == AccountKind::OAuth
         && rec
             .expires_at
-            .is_some_and(|exp| exp <= now.saturating_add(OAUTH_REFRESH_WINDOW_SEC))
+            .is_some_and(|exp| exp <= now.saturating_add(refresh_window_sec(rec.provider)))
         && !(rec.last_error.is_some()
             && rec.cooldown_until.is_none_or(|until| until <= now)
             && rec
@@ -2920,7 +2931,7 @@ pub(super) async fn refresh_locked(
             expires_at,
         }
     };
-    if expires_at.is_some_and(|exp| exp > now.saturating_add(OAUTH_REFRESH_WINDOW_SEC)) {
+    if expires_at.is_some_and(|exp| exp > now.saturating_add(refresh_window_sec(rec.provider))) {
         // Recover from a restart after the secret was rotated but before its
         // metadata was updated. Never exchange the already-rotated token again.
         if rec.expires_at != expires_at {
@@ -2954,46 +2965,6 @@ pub(super) async fn refresh_locked(
         record_refresh_error(s, &rec.id, &msg, now).await;
         return Err(msg);
     };
-    let effective_client_id = extra
-        .get("client_id")
-        .map(String::as_str)
-        .filter(|id| !id.trim().is_empty())
-        .unwrap_or(&cfg.client_id);
-    if effective_client_id.trim().is_empty()
-        || effective_client_id == DEFAULT_CODEX_DYNAMIC_CLIENT_ID
-    {
-        if expires_at.is_some_and(|exp| exp > now) {
-            return Ok(current());
-        }
-        let msg = "OAuth token expired. Reconnect this account in Settings.".to_owned();
-        record_refresh_error(s, &rec.id, &msg, now).await;
-        return Err(msg);
-    }
-
-    let client = match s.relay_client() {
-        Ok(c) => c,
-        Err(_) => {
-            let msg = "OAuth HTTP client unavailable".to_owned();
-            record_refresh_error(s, &rec.id, &msg, now).await;
-            return Err(msg);
-        }
-    };
-
-    let mut pairs: Vec<(&str, &str)> = vec![
-        ("grant_type", "refresh_token"),
-        ("refresh_token", current_refresh_token),
-        ("client_id", effective_client_id),
-    ];
-    if let Some(resource) = extra.get("resource").map(String::as_str).or_else(|| {
-        (provider == AgentCli::Codex && effective_client_id.starts_with("oaiapp_"))
-            .then_some(cfg.resource.as_deref())
-            .flatten()
-    }) {
-        pairs.push(("resource", resource));
-    }
-    if let Some(secret) = cfg.client_secret.as_deref() {
-        pairs.push(("client_secret", secret));
-    }
     let redact: Vec<&str> = [
         Some(current_refresh_token),
         Some(access_token.as_str()),
@@ -3003,7 +2974,55 @@ pub(super) async fn refresh_locked(
     .flatten()
     .collect();
 
-    let token_resp = match post_token_request(client, cfg, pairs, &redact).await {
+    // CLI sign-ins belong to the native client. A direct Google exchange with
+    // only the captured public client ID fails with a missing client secret.
+    let exchange =
+        if provider == AgentCli::Antigravity && cfg.use_cli_login && cfg.client_secret.is_none() {
+            antigravity::renew(s, &access_token, expires_at, current_refresh_token).await
+        } else {
+            let effective_client_id = extra
+                .get("client_id")
+                .map(String::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or(&cfg.client_id);
+            if effective_client_id.trim().is_empty()
+                || effective_client_id == DEFAULT_CODEX_DYNAMIC_CLIENT_ID
+            {
+                if expires_at.is_some_and(|exp| exp > now) {
+                    return Ok(current());
+                }
+                let msg = "OAuth token expired. Reconnect this account in Settings.".to_owned();
+                record_refresh_error(s, &rec.id, &msg, now).await;
+                return Err(msg);
+            }
+
+            let client = match s.relay_client() {
+                Ok(c) => c,
+                Err(_) => {
+                    let msg = "OAuth HTTP client unavailable".to_owned();
+                    record_refresh_error(s, &rec.id, &msg, now).await;
+                    return Err(msg);
+                }
+            };
+
+            let mut pairs: Vec<(&str, &str)> = vec![
+                ("grant_type", "refresh_token"),
+                ("refresh_token", current_refresh_token),
+                ("client_id", effective_client_id),
+            ];
+            if let Some(resource) = extra.get("resource").map(String::as_str).or_else(|| {
+                (provider == AgentCli::Codex && effective_client_id.starts_with("oaiapp_"))
+                    .then_some(cfg.resource.as_deref())
+                    .flatten()
+            }) {
+                pairs.push(("resource", resource));
+            }
+            if let Some(secret) = cfg.client_secret.as_deref() {
+                pairs.push(("client_secret", secret));
+            }
+            post_token_request(client, cfg, pairs, &redact).await
+        };
+    let token_resp = match exchange {
         Ok(resp) => resp,
         Err(OAuthExchangeError::Temporary(_))
             if expires_at.is_some_and(|exp| exp > now_epoch().max(now)) =>
