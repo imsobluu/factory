@@ -3547,79 +3547,49 @@ pub(crate) async fn status(
         DevicePollAction::PollUpstream(flow) => flow,
     };
 
-    let Some(cfg) = s.oauth_configs.get(flow.snapshot.provider) else {
-        let snap = s
-            .auth_flows
-            .mark_failed(
-                &flow_id,
-                "OAuth configuration missing".to_owned(),
-                false,
-                now,
-            )
-            .unwrap_or(flow.snapshot);
-        return Ok(Json(json!({ "flow": snap })));
-    };
-    let Some(device_code) = flow.device_code.as_deref() else {
-        let snap = s
-            .auth_flows
-            .mark_failed(
-                &flow_id,
-                "device_code missing from flow".to_owned(),
-                false,
-                now,
-            )
-            .unwrap_or(flow.snapshot);
-        return Ok(Json(json!({ "flow": snap })));
-    };
-    let client = s.relay_client()?;
+    // The browser can disconnect after the provider has consumed a single-use
+    // code. Let the claimed poll finish and publish its result independently
+    // so a later status request can resume without exchanging the code twice.
+    let snap = tokio::spawn(finish_device_poll(s, *flow))
+        .await
+        .map_err(|_| ApiError::internal())?;
+    Ok(Json(json!({ "flow": snap })))
+}
 
-    match poll_device_code_token(client, cfg, device_code, flow.device_user_code.as_deref()).await {
-        Ok(token_resp) => {
-            let done_now = now_epoch();
-            match persist_completed_oauth(&s, &flow, token_resp, done_now).await {
-                Ok(summary) => {
-                    let snap = s
-                        .auth_flows
-                        .mark_completed(&flow_id, summary, done_now)
-                        .unwrap_or(flow.snapshot);
-                    Ok(Json(json!({ "flow": snap })))
-                }
-                Err(api_err) => {
-                    let snap = s
-                        .auth_flows
-                        .mark_failed(&flow_id, api_err.1, false, done_now)
-                        .unwrap_or(flow.snapshot);
-                    Ok(Json(json!({ "flow": snap })))
-                }
-            }
+async fn finish_device_poll(s: AppState, flow: PendingAuthFlow) -> ProviderAuthFlowSnapshot {
+    let id = &flow.flow_id;
+    let result = match (
+        s.oauth_configs.get(flow.snapshot.provider),
+        flow.device_code.as_deref(),
+        s.relay_client(),
+    ) {
+        (Some(cfg), Some(code), Ok(client)) => {
+            poll_device_code_token(client, cfg, code, flow.device_user_code.as_deref()).await
         }
+        (_, _, Err(err)) => Err(OAuthExchangeError::Failed(err.1)),
+        _ => Err(OAuthExchangeError::Failed(
+            "Device sign-in is missing its OAuth configuration or code".to_owned(),
+        )),
+    };
+
+    let now = now_epoch();
+    match result {
+        Ok(token) => match persist_completed_oauth(&s, &flow, token, now).await {
+            Ok(summary) => s.auth_flows.mark_completed(id, summary, now),
+            Err(err) => s.auth_flows.mark_failed(id, err.1, false, now),
+        },
         Err(OAuthExchangeError::Pending { slow_down }) => {
-            let snap = s
-                .auth_flows
-                .finish_device_pending(&flow_id, slow_down)
-                .unwrap_or(flow.snapshot);
-            Ok(Json(json!({ "flow": snap })))
+            s.auth_flows.finish_device_pending(id, slow_down)
         }
-        Err(OAuthExchangeError::Expired(msg)) => {
-            let snap = s
-                .auth_flows
-                .mark_failed(&flow_id, msg, true, now_epoch())
-                .unwrap_or(flow.snapshot);
-            Ok(Json(json!({ "flow": snap })))
-        }
+        Err(OAuthExchangeError::Expired(msg)) => s.auth_flows.mark_failed(id, msg, true, now),
         Err(
             OAuthExchangeError::Denied(msg)
             | OAuthExchangeError::Failed(msg)
             | OAuthExchangeError::Temporary(msg)
             | OAuthExchangeError::InvalidGrant(msg),
-        ) => {
-            let snap = s
-                .auth_flows
-                .mark_failed(&flow_id, msg, false, now_epoch())
-                .unwrap_or(flow.snapshot);
-            Ok(Json(json!({ "flow": snap })))
-        }
+        ) => s.auth_flows.mark_failed(id, msg, false, now),
     }
+    .unwrap_or(flow.snapshot)
 }
 
 pub(crate) async fn complete(

@@ -2699,6 +2699,7 @@ struct MockOAuthState {
     device_polls_before_ok: usize,
     device_poll_count: usize,
     device_fail_error: Option<String>,
+    exchange_gate: Option<Arc<tokio::sync::Barrier>>,
     refresh_count: usize,
     refresh_delay_ms: u64,
     fail_temporarily: bool,
@@ -2815,15 +2816,20 @@ async fn spawn_mock_oauth_server(
                 async move {
                     let params = parse_mock_token_params(&headers, &body);
                     let grant_type = params.get("grant_type").cloned().unwrap_or_default();
-                    let delay_ms = {
+                    let (delay_ms, exchange_gate) = {
                         let mut guard = state.lock().unwrap();
                         guard.token_requests.push(params.clone());
-                        if grant_type == "refresh_token" {
+                        let delay = if grant_type == "refresh_token" {
                             guard.refresh_delay_ms
                         } else {
                             0
-                        }
+                        };
+                        (delay, guard.exchange_gate.take())
                     };
+                    if let Some(gate) = exchange_gate {
+                        gate.wait().await;
+                        gate.wait().await;
+                    }
                     if delay_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
@@ -5314,19 +5320,8 @@ async fn codex_dynamic_agent_client_local_loopback_auto_detects_and_completes() 
     fx.stop().await;
 }
 
-#[tokio::test]
-async fn codex_device_code_flow_omits_resource_indicator_on_exchange_and_refresh() {
-    let mock_state = Arc::new(Mutex::new(MockOAuthState {
-        next_access_token: "oauth-dev-access-0001".to_owned(),
-        next_refresh_token: "oauth-dev-refresh-0001".to_owned(),
-        next_email: "device-chatgpt@example.com".to_owned(),
-        next_account_id: "acct_device_01".to_owned(),
-        device_polls_before_ok: 1,
-        ..Default::default()
-    }));
-    let (mock_url, mock_task) = spawn_mock_oauth_server(mock_state.clone()).await;
-
-    let mut oauth_configs = mock_oauth_configs(&mock_url);
+fn mock_codex_device_configs(mock_url: &str) -> OAuthConfigMap {
+    let mut oauth_configs = mock_oauth_configs(mock_url);
     oauth_configs.insert(
         AgentCli::Codex,
         OAuthProviderConfig {
@@ -5349,7 +5344,88 @@ async fn codex_device_code_flow_omits_resource_indicator_on_exchange_and_refresh
         },
     );
 
-    let fx = Fx::start_with_oauth(Some("coord-tok"), oauth_configs).await;
+    oauth_configs
+}
+
+#[tokio::test]
+async fn codex_device_code_finishes_once_when_status_request_is_cancelled() {
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let mock_state = Arc::new(Mutex::new(MockOAuthState {
+        exchange_gate: Some(gate.clone()),
+        next_access_token: "oauth-test-device-access".to_owned(),
+        next_refresh_token: "oauth-test-device-refresh".to_owned(),
+        next_email: "device@example.com".to_owned(),
+        next_account_id: "acct_device".to_owned(),
+        ..Default::default()
+    }));
+    let (url, mock_task) = spawn_mock_oauth_server(mock_state.clone()).await;
+    let fx = Fx::start_with_oauth(Some("coord-tok"), mock_codex_device_configs(&url)).await;
+    let (status, started) = fx
+        .post(
+            "/api/v1/providers/auth/start",
+            json!({ "provider": "codex", "method": "oauth_device_code" }),
+        )
+        .await;
+    assert_eq!(status, Status::CREATED);
+    let id = started["flow"]["flow_id"].as_str().unwrap().to_owned();
+    let path = format!("/api/v1/providers/auth/{id}");
+    let state = fx.handle.as_ref().unwrap().state.clone();
+    let request = tokio::spawn(oauth::status(
+        axum::extract::State(state),
+        axum::extract::Path(id),
+    ));
+
+    // Drop the HTTP handler after the provider has received the single-use code.
+    tokio::time::timeout(Duration::from_secs(3), gate.wait())
+        .await
+        .unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    let (_, concurrent) = fx.get(&path).await;
+    assert_eq!(concurrent["flow"]["status"], "pending_device_code");
+    tokio::time::timeout(Duration::from_secs(3), gate.wait())
+        .await
+        .expect("the coordinator dropped the token request");
+
+    let completed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (status, reply) = fx.get(&path).await;
+            assert_eq!(status, Status::OK);
+            if reply["flow"]["status"] != "pending_device_code" {
+                break reply;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("device approval stuck after a cancelled status request");
+    assert_eq!(completed["flow"]["status"], "completed");
+    assert_eq!(fx.get(&path).await.1, completed);
+    assert_eq!(
+        fx.get("/api/v1/providers").await.1["providers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(mock_state.lock().unwrap().token_requests.len(), 1);
+    fx.stop().await;
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn codex_device_code_flow_omits_resource_indicator_on_exchange_and_refresh() {
+    let mock_state = Arc::new(Mutex::new(MockOAuthState {
+        next_access_token: "oauth-dev-access-0001".to_owned(),
+        next_refresh_token: "oauth-dev-refresh-0001".to_owned(),
+        next_email: "device-chatgpt@example.com".to_owned(),
+        next_account_id: "acct_device_01".to_owned(),
+        device_polls_before_ok: 1,
+        ..Default::default()
+    }));
+    let (mock_url, mock_task) = spawn_mock_oauth_server(mock_state.clone()).await;
+
+    let fx = Fx::start_with_oauth(Some("coord-tok"), mock_codex_device_configs(&mock_url)).await;
     let (status, started) = fx
         .post(
             "/api/v1/providers/auth/start",
