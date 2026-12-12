@@ -86,6 +86,7 @@ pub struct UsageAccount {
 
 #[derive(Debug, Serialize)]
 pub struct UsageReport {
+    pub managed_only: bool,
     pub window: UsageWindow,
     pub start_at: Option<i64>,
     pub end_at: i64,
@@ -93,7 +94,7 @@ pub struct UsageReport {
     pub totals: UsageTotals,
     pub buckets: Vec<UsageBucket>,
     pub breakdowns: UsageBreakdown,
-    /// All choices in the window and provider selection, even with one account selected.
+    /// All choices in the window, providers and environments, even with one account selected.
     pub accounts: Vec<UsageAccount>,
 }
 
@@ -119,6 +120,17 @@ impl SqliteStore {
         providers: &[AgentCli],
         account: Option<&str>,
     ) -> Result<UsageReport> {
+        self.get_scoped_usage(window, providers, account, None)
+    }
+
+    /// Select managed turns by the worker that recorded each turn.
+    pub fn get_scoped_usage(
+        &self,
+        window: UsageWindow,
+        providers: &[AgentCli],
+        account: Option<&str>,
+        environments: Option<&[String]>,
+    ) -> Result<UsageReport> {
         let db = self.connection()?;
         let end_at: i64 = db.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
         let days = match window {
@@ -134,34 +146,22 @@ impl SqliteStore {
         } else {
             86_400
         };
-        // The transcript index owns the numbers. Join the immutable turn identity so
-        // rescans can never reassign spend to a worker's current login. Worker pool
-        // names are local, but managed instances and login hashes span workers.
+        // Use the original turn for attribution, even after a rescan on a different
+        // worker. Only include instances still configured for that turn's provider.
         // Dimension 7 always enumerates the full account menu for this window.
         let groups = list(
             &db,
             "WITH dimensions(kind) AS (VALUES (0), (1), (2), (3), (4), (5), (6), (7)),
-             indexed_turns AS (
-                SELECT u.*, a.account_id, coalesce(a.worker_id, u.worker_id) AS recorded_worker
-                FROM transcript_usage u
-                LEFT JOIN turns a ON a.turn_id=u.turn_id AND a.run_id=u.run_id AND a.cli=u.cli
-                WHERE u.created_at BETWEEN ?1 AND ?2 AND u.cli IN (SELECT value FROM json_each(?4))
-             ),
+             environments(id) AS (SELECT value FROM json_each(?6)),
              attributed AS (
-                SELECT t.*, t.cli || ':' || CASE
-                    WHEN t.account_id = 'default' OR t.account_id GLOB 'pool:*'
-                        THEN t.account_id || ':' || t.recorded_worker
-                    ELSE coalesce(t.account_id, 'unattributed')
-                END AS account_key,
-                CASE
-                    WHEN t.account_id GLOB 'coord:*' THEN coalesce(p.label, substr(t.account_id, 7))
-                    WHEN t.account_id GLOB 'pool:*' THEN substr(t.account_id, 6) || ' · ' || t.recorded_worker
-                    WHEN t.account_id = 'default' THEN 'Default · ' || t.recorded_worker
-                    WHEN t.account_id GLOB 'ambient:*' THEN substr(t.account_id, 9)
-                END AS account_label
-                FROM indexed_turns t
-                LEFT JOIN provider_instances p ON t.account_id GLOB 'coord:*'
-                    AND p.provider=t.cli AND p.id=substr(t.account_id, 7)
+                SELECT u.*, coalesce(a.worker_id, u.worker_id) AS recorded_worker,
+                    u.cli || ':' || a.account_id AS account_key, p.label AS account_label
+                FROM transcript_usage u
+                JOIN turns a ON a.turn_id=u.turn_id AND a.run_id=u.run_id AND a.cli=u.cli
+                JOIN provider_instances p ON a.account_id GLOB 'coord:*'
+                    AND p.provider=u.cli AND p.id=substr(a.account_id, 7)
+                WHERE u.created_at BETWEEN ?1 AND ?2 AND u.cli IN (SELECT value FROM json_each(?4))
+                    AND (?6 IS NULL OR coalesce(a.worker_id, u.worker_id) IN environments)
              ),
              grouped AS (
                 SELECT kind,
@@ -191,6 +191,7 @@ impl SqliteStore {
                 bucket_seconds,
                 serde_json::to_string(providers)?,
                 account,
+                environments.map(serde_json::to_string).transpose()?,
             ],
             |row| {
                 let input_tokens: u64 = row.get(7)?;
@@ -234,6 +235,7 @@ impl SqliteStore {
             },
         )?;
         let mut report = UsageReport {
+            managed_only: true,
             window,
             start_at,
             end_at,

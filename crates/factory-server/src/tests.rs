@@ -745,8 +745,14 @@ async fn fleet_worker_lifecycle_end_to_end() {
     assert_eq!(live["verify"]["mode"], "pending");
     assert_eq!(live["repro"]["required"], true);
 
+    let state = &fx.handle.as_ref().unwrap().state;
+    for (provider, id) in [(AgentCli::Codex, "b"), (AgentCli::Claude, "r")] {
+        let mut rec = oauth_record(id, providers::now_epoch(), None);
+        rec.provider = provider;
+        state.store.upsert_provider_instance(&rec).unwrap();
+    }
     let builder = Turn {
-        account_id: None,
+        account_id: Some("coord:b".into()),
         turn_id: Uuid::new_v4(),
         role: TurnRole::Builder,
         cli: AgentCli::Codex,
@@ -768,7 +774,7 @@ async fn fleet_worker_lifecycle_end_to_end() {
         detail: "use ?".into(),
     };
     let reviewer = Turn {
-        account_id: None,
+        account_id: Some("coord:r".into()),
         turn_id: Uuid::new_v4(),
         role: TurnRole::Reviewer(ReviewRole::Security),
         cli: AgentCli::Claude,
@@ -985,6 +991,8 @@ async fn fleet_worker_lifecycle_end_to_end() {
         "providers=bogus",
         "provider=claude&providers=codex",
         "account=bad/path",
+        "account=codex:pool:dev:w-tr",
+        "account=codex:ambient:acct_example",
     ] {
         assert_eq!(
             fx.get(&format!("/api/v1/usage?{invalid}")).await.0,
@@ -1291,6 +1299,13 @@ async fn evidence_upload_enforces_lease_digest_and_symlink_guards() {
 async fn transcript_upload_reconciles_unknown_model_and_rescan_scans_only_stored_transcripts() {
     let fx = Fx::start(Some("tok"), |_| {}).await;
     fx.register("w-tr", &["rust"]).await;
+    fx.handle
+        .as_ref()
+        .unwrap()
+        .state
+        .store
+        .upsert_provider_instance(&oauth_record("dev", providers::now_epoch(), None))
+        .unwrap();
     let run = fx
         .enqueue(json!({"repo":"factory","task":"transcript test"}))
         .await;
@@ -1310,7 +1325,7 @@ async fn transcript_upload_reconciles_unknown_model_and_rescan_scans_only_stored
                     "role": "builder",
                     "cli": "codex",
                     "model": "unknown",
-                    "account_id": "pool:dev",
+                    "account_id": "coord:dev",
                     "effort": null,
                     "verdict": null,
                     "usage": { "cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0 }
@@ -1377,7 +1392,7 @@ async fn transcript_upload_reconciles_unknown_model_and_rescan_scans_only_stored
     assert_eq!(usage["breakdowns"]["model"][0]["name"], "gpt-6.2-sol");
     assert_eq!(
         usage["breakdowns"]["account"][0]["account_id"],
-        "codex:pool:dev:w-tr"
+        "codex:coord:dev"
     );
     assert_eq!(usage["totals"]["input_tokens"], 1000);
     assert_eq!(usage["totals"]["cached_input_tokens"], 600);
@@ -1392,11 +1407,9 @@ async fn transcript_upload_reconciles_unknown_model_and_rescan_scans_only_stored
     assert_eq!(rescan["updated"], 0);
     let (st, _) = fx.post("/api/v1/usage/rescan?force=true", json!({})).await;
     assert_eq!(st, Status::OK);
-    let (_, selected) = fx
-        .get("/api/v1/usage?account=codex%3Apool%3Adev%3Aw-tr")
-        .await;
+    let (_, selected) = fx.get("/api/v1/usage?account=codex%3Acoord%3Adev").await;
     assert_eq!(selected["totals"], usage["totals"]);
-    let (_, other) = fx.get("/api/v1/usage?account=codex:pool:other:w-tr").await;
+    let (_, other) = fx.get("/api/v1/usage?account=codex:coord:other").await;
     assert_eq!(other["totals"]["turn_count"], 0);
     assert_eq!(other["accounts"], usage["accounts"]);
     fx.stop().await;

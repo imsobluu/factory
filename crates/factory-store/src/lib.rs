@@ -595,15 +595,12 @@ impl StateStore for SqliteStore {
 }
 
 fn validate_turn(turn: &Turn, findings: &[StructuredFinding]) -> Result<()> {
-    if let Some(id) = turn.account_id.as_deref() {
-        let valid = match id.split_once(':') {
-            Some(("coord" | "pool", key)) => valid_provider_instance_id(key),
-            Some(("ambient", hash)) => valid_ambient_account_id(hash),
-            _ => id == "default",
-        };
-        if !valid {
-            return Err(StoreError::Invalid("invalid turn account ID"));
-        }
+    if let Some(id) = turn.account_id.as_deref()
+        && !id
+            .strip_prefix("coord:")
+            .is_some_and(valid_provider_instance_id)
+    {
+        return Err(StoreError::Invalid("invalid turn account ID"));
     }
     let u = turn.usage;
     if !u.cost_usd.is_finite() || u.cost_usd < 0.0 {

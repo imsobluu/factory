@@ -1705,6 +1705,7 @@ pub(crate) struct UsageQuery {
     provider: Option<AgentCli>,
     providers: Option<String>,
     account: Option<String>,
+    environments: Option<String>,
 }
 
 pub(crate) async fn usage(
@@ -1724,18 +1725,37 @@ pub(crate) async fn usage(
             })
             .collect::<Result<Vec<_>, _>>()?,
     };
+    // An omitted filter includes every environment. @none cannot be a worker ID.
+    let environments = match query.environments.as_deref() {
+        None => None,
+        Some("@none") => Some(vec![]),
+        Some(list) => Some(
+            list.split(',')
+                .map(|id| {
+                    valid_id(id)?;
+                    Ok(id.to_owned())
+                })
+                .collect::<Result<Vec<_>, ApiError>>()?,
+        ),
+    };
     let account = non_empty(query.account);
     if let Some(id) = &account
-        && (id.len() > 224
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)))
+        && !id.split_once(":coord:").is_some_and(|(name, id)| {
+            parse_name::<AgentCli>(name).is_some() && valid_provider_instance_id(id)
+        })
     {
         return Err(ApiError::bad_request("invalid usage account"));
     }
     Ok(Json(
-        s.db(move |store| store.get_account_usage(query.window, &providers, account.as_deref()))
-            .await?,
+        s.db(move |store| {
+            store.get_scoped_usage(
+                query.window,
+                &providers,
+                account.as_deref(),
+                environments.as_deref(),
+            )
+        })
+        .await?,
     ))
 }
 

@@ -263,8 +263,13 @@ fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
 
     let store = SqliteStore::open(&f.path).unwrap();
     assert_eq!(store.turns(run.run_id).unwrap(), [legacy.clone()]);
+    for (id, cli) in [("primary", AgentCli::Claude), ("other", AgentCli::Codex)] {
+        store
+            .upsert_provider_instance(&provider_record(id, cli, AccountKind::OAuth, 1, 10))
+            .unwrap();
+    }
     let mut recent = turn(TurnRole::Builder);
-    recent.account_id = Some("pool:primary".into());
+    recent.account_id = Some("coord:primary".into());
     for _ in 0..2 {
         store.record_turn(&first, &recent, &[]).unwrap();
     }
@@ -280,7 +285,7 @@ fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
         .unwrap();
     let mut other = turn(TurnRole::Builder);
     other.cli = AgentCli::Codex;
-    other.account_id = Some("default".into());
+    other.account_id = Some("coord:other".into());
     store.record_turn(&second, &other, &[]).unwrap();
     store
         .connection()
@@ -344,7 +349,7 @@ fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
         (UsageWindow::Week, 1, 86400),
         (UsageWindow::Month, 2, 86400),
         (UsageWindow::Quarter, 2, 86400),
-        (UsageWindow::All, 3, 86400),
+        (UsageWindow::All, 2, 86400),
     ] {
         let usage = reopened.get_usage(window).unwrap();
         assert_eq!(usage.bucket_seconds, step);
@@ -370,11 +375,9 @@ fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
     );
     assert_eq!(daily.breakdowns.worker[0].name.as_deref(), Some("second"));
     let all = reopened.get_usage(UsageWindow::All).unwrap();
-    assert_eq!(all.breakdowns.account.len(), 3);
-    assert_eq!(all.accounts[0].account_id, "claude:pool:primary:first");
-    assert_eq!(all.accounts[1].account_id, "claude:unattributed");
-    assert_eq!(all.accounts[1].name, None);
-    assert_eq!(all.accounts[2].account_id, "codex:default:second");
+    assert_eq!(all.breakdowns.account.len(), 2);
+    assert_eq!(all.accounts[0].account_id, "claude:coord:primary");
+    assert_eq!(all.accounts[1].account_id, "codex:coord:other");
     let historical = reopened
         .get_account_usage(
             UsageWindow::All,
@@ -382,32 +385,85 @@ fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
             Some("claude:unattributed"),
         )
         .unwrap();
-    assert_eq!(historical.totals.turn_count, 1);
-    assert_eq!(historical.breakdowns.worker[0].name, None);
+    assert_eq!(historical.totals.turn_count, 0);
+    assert!(historical.breakdowns.worker.is_empty());
+    assert_eq!(reopened.turns(run.run_id).unwrap().len(), 3);
+    assert!(
+        reopened
+            .transcript_usage_sha(legacy.turn_id)
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(
         (
             all.totals.input_tokens,
             all.totals.cached_input_tokens,
             all.totals.output_tokens
         ),
-        (120, 60, 15)
+        (80, 60, 10)
     );
-    assert_eq!(all.totals.cache_hit_rate_pct, 50.0);
-    assert_eq!(all.totals.total_usd, 0.75);
+    assert_eq!(all.totals.cache_hit_rate_pct, 75.0);
+    assert_eq!(all.totals.total_usd, 0.5);
     let workers: Vec<_> = all
         .breakdowns
         .worker
         .iter()
         .map(|row| (row.name.as_deref(), row.totals.turn_count))
         .collect();
-    assert_eq!(
-        workers,
-        [(None, 1), (Some("first"), 1), (Some("second"), 1)]
-    );
+    assert_eq!(workers, [(Some("first"), 1), (Some("second"), 1)]);
     assert_eq!(
         all.breakdowns.model.len(),
         2,
         "same model name across providers"
+    );
+}
+
+#[test]
+fn legacy_account_sources_cannot_be_recorded_or_counted_as_managed_usage() {
+    let f = Fixture::new();
+    let (run, lease) = f.claimed();
+    f.store
+        .upsert_provider_instance(&provider_record(
+            "blue",
+            AgentCli::Claude,
+            AccountKind::OAuth,
+            1,
+            10,
+        ))
+        .unwrap();
+    let mut t = turn(TurnRole::Builder);
+    for id in ["pool:blue", "ambient:acct_0123456789abcdef", "default"] {
+        t.turn_id = Uuid::new_v4();
+        t.account_id = Some(id.into());
+        assert!(matches!(
+            f.store.record_turn(&lease, &t, &[]),
+            Err(StoreError::Invalid("invalid turn account ID"))
+        ));
+        // Simulate a row persisted by an older binary.
+        t.account_id = None;
+        f.store.record_turn(&lease, &t, &[]).unwrap();
+        f.store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE turns SET account_id=? WHERE turn_id=?",
+                [id, &t.turn_id.to_string()],
+            )
+            .unwrap();
+    }
+    f.store.connection().unwrap().execute(
+        "INSERT INTO transcript_usage(turn_id, run_id, repo, worker_id, cli, model, cost_usd, input_tokens, transcript_sha256)
+         SELECT turn_id, run_id, ?, worker_id, cli, model, cost_usd, input_tokens, 'old' FROM turns",
+        [&run.repo],
+    ).unwrap();
+    let report = f.store.get_usage(UsageWindow::All).unwrap();
+    assert!(report.accounts.is_empty());
+    assert!(report.buckets.is_empty());
+    assert_eq!(report.totals.turn_count, 0);
+    assert_eq!(f.store.turns(run.run_id).unwrap().len(), 3);
+    assert_eq!(
+        f.store.get_run(run.run_id).unwrap().unwrap().usage.cost_usd,
+        0.75
     );
 }
 
@@ -421,11 +477,20 @@ fn account_usage_preserves_credential_choice_through_retries_renames_and_rescans
     let mut other = record.clone();
     other.id = "green".into(); // Identical labels must not merge accounts.
     store.upsert_provider_instance(&other).unwrap();
+    store
+        .upsert_provider_instance(&provider_record(
+            "red",
+            AgentCli::Codex,
+            AccountKind::OAuth,
+            1,
+            10,
+        ))
+        .unwrap();
     for (id, n) in [
         ("coord:blue", 1),
         ("coord:green", 2),
         ("coord:blue", 3),
-        ("pool:blue", 4),
+        ("coord:red", 4), // Same ID, wrong provider.
     ] {
         let mut t = turn(TurnRole::Builder);
         t.account_id = Some(id.into());
@@ -434,7 +499,7 @@ fn account_usage_preserves_credential_choice_through_retries_renames_and_rescans
         store.record_turn(&lease, &t, &[]).unwrap();
         store.record_turn(&lease, &t, &[]).unwrap();
         let mut conflict = t.clone();
-        conflict.account_id = Some("default".into());
+        conflict.account_id = Some("coord:different".into());
         assert!(store.record_turn(&lease, &conflict, &[]).is_err());
         let mut usage = TranscriptUsageRecord {
             turn_id: t.turn_id,
@@ -462,15 +527,48 @@ fn account_usage_preserves_credential_choice_through_retries_renames_and_rescans
         assert!(!store.upsert_transcript_usage(&usage).unwrap());
     }
     let mut invalid = turn(TurnRole::Builder);
-    invalid.account_id = Some("pool:/home/user/key".into());
+    invalid.account_id = Some("coord:/home/user/key".into());
     assert!(store.record_turn(&lease, &invalid, &[]).is_err());
     let report = store.get_usage(UsageWindow::Day).unwrap();
     assert_eq!(report.totals.run_count, 1);
-    assert_eq!(report.totals.total_usd, 10.0);
-    assert_eq!(report.breakdowns.account.len(), 3);
+    assert_eq!(serde_json::to_value(&report).unwrap()["managed_only"], true);
+    assert_eq!(report.totals.total_usd, 6.0);
+    assert_eq!(report.breakdowns.account.len(), 2);
+    assert_eq!(report.accounts.len(), 2);
     assert_eq!(report.accounts[0].name, report.accounts[1].name);
-    assert_eq!(report.accounts[2].account_id, "claude:pool:blue:w");
     assert_eq!(report.breakdowns.worker[0].name.as_deref(), Some("w"));
+    // Match the original worker, even after a rescan on a different machine.
+    for (ids, usd, accounts) in [
+        (vec![], 0.0, 0),
+        (vec!["later-worker"], 0.0, 0),
+        (vec!["w"], 6.0, 2),
+    ] {
+        let environments = ids.into_iter().map(String::from).collect::<Vec<_>>();
+        let scoped = store
+            .get_scoped_usage(UsageWindow::Day, &AgentCli::ALL, None, Some(&environments))
+            .unwrap();
+        assert_eq!(scoped.totals.total_usd, usd);
+        assert_eq!(scoped.accounts.len(), accounts);
+        assert_eq!(scoped.breakdowns.account.len(), accounts);
+        assert_eq!(
+            scoped
+                .buckets
+                .iter()
+                .map(|b| b.totals.total_usd)
+                .sum::<f64>(),
+            usd
+        );
+    }
+    let excluded = store
+        .get_scoped_usage(
+            UsageWindow::Day,
+            &[AgentCli::Claude],
+            Some("claude:pool:blue:w"),
+            Some(&["w".into()]),
+        )
+        .unwrap();
+    assert_eq!(excluded.totals.turn_count, 0);
+    assert_eq!(excluded.accounts.len(), 2);
     record.label = "New label".into();
     store.upsert_provider_instance(&record).unwrap();
     let selected = store
@@ -480,7 +578,7 @@ fn account_usage_preserves_credential_choice_through_retries_renames_and_rescans
             Some("claude:coord:blue"),
         )
         .unwrap();
-    assert_eq!(selected.accounts.len(), 3);
+    assert_eq!(selected.accounts.len(), 2);
     assert_eq!(selected.breakdowns.account.len(), 1);
     assert_eq!(
         selected.breakdowns.account[0].name.as_deref(),
@@ -514,8 +612,14 @@ fn account_usage_preserves_credential_choice_through_retries_renames_and_rescans
     );
     store.delete_provider_instance("blue").unwrap();
     let deleted = store.get_usage(UsageWindow::Day).unwrap();
-    assert_eq!(deleted.accounts[0].name.as_deref(), Some("blue"));
-    assert_eq!(deleted.totals.total_usd, 10.0);
+    assert_eq!(deleted.accounts.len(), 1);
+    assert_eq!(deleted.accounts[0].account_id, "claude:coord:green");
+    assert_eq!(deleted.totals.total_usd, 2.0);
+    assert_eq!(store.turns(run.run_id).unwrap().len(), 4);
+    assert_eq!(
+        store.get_run(run.run_id).unwrap().unwrap().usage.cost_usd,
+        10.0
+    );
 }
 
 #[test]
