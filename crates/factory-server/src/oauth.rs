@@ -2711,6 +2711,12 @@ pub(super) fn codex_token_sharing(extra: &BTreeMap<String, String>) -> bool {
         .is_some_and(|cid| cid.starts_with("oaiapp_"))
 }
 
+/// Terminal rejection belongs to the credential. A later quota report may
+/// replace the public health message before the access token expires.
+pub(super) fn renewal_rejected(extra: &BTreeMap<String, String>) -> bool {
+    extra.contains_key(REFRESH_REJECTED)
+}
+
 pub(crate) fn managed_oauth_token_mode_and_id_token(
     provider: AgentCli,
     extra: &BTreeMap<String, String>,
@@ -2793,7 +2799,7 @@ pub(crate) async fn renew_due(s: &AppState) {
             let ProviderSecretPayload::OAuth { refresh_token: Some(token), extra, .. } = &payload else {
                 return;
             };
-            if token.trim().is_empty() || extra.contains_key(REFRESH_REJECTED) {
+            if token.trim().is_empty() || renewal_rejected(extra) {
                 return;
             }
             if refresh_locked(s, &rec, payload, now).await.is_err() {
@@ -2919,7 +2925,7 @@ pub(super) async fn refresh_locked(
     };
     let provider = rec.provider;
     let now = now_epoch().max(initial_now);
-    if extra.contains_key(REFRESH_REJECTED) {
+    if renewal_rejected(&extra) {
         return Err(RECONNECT_REQUIRED.to_owned());
     }
     let current = || {
@@ -3050,6 +3056,8 @@ pub(super) async fn refresh_locked(
                         extra,
                     };
                     save_rotation(s, rec, rejected).await?;
+                    // Detach any in-flight poll and remove cached reset actions.
+                    s.limits.forget(&rec.id);
                     RECONNECT_REQUIRED.to_owned()
                 }
                 _ => sanitize_oauth_error(err.message(), &redact),

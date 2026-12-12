@@ -1,9 +1,12 @@
 //! Subscription limits belong to a Settings connection, independent of worker availability.
+mod credits;
+pub(super) use credits::read_reset_credits;
+
 use crate::{ApiError, AppState, oauth, providers::now_epoch};
 use factory_core::{
     AccountKind, AgentCli, PlanUsageWindow, PlanWindowKind, ProviderInstanceRecord,
-    ProviderPlanLimits, ProviderSecretPayload, decode_jwt_claims_unverified, parse_claude_limits,
-    parse_codex_snapshot,
+    ProviderPlanLimits, ProviderResetCredits, ProviderSecretPayload, Uuid,
+    decode_jwt_claims_unverified, parse_claude_limits, parse_codex_snapshot,
 };
 use factory_store::LimitsReport;
 use futures_util::{StreamExt, stream};
@@ -20,10 +23,17 @@ const MAX_AGE: i64 = 600;
 const MAX_RESPONSE: usize = 1024 * 1024;
 const UNAVAILABLE: &str = "Usage is temporarily unavailable.";
 const NO_WINDOWS: &str = "The provider did not report any quota windows.";
+const CODEX_USAGE: &str = "https://chatgpt.com/backend-api/wham/usage";
+const CODEX_CREDITS: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
+const CLAUDE_USAGE: &str = "https://api.anthropic.com/api/oauth/usage";
+const CLAUDE_CREDITS: &str = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1";
 
 #[derive(Default)]
 struct Slot {
     plan: Option<ProviderPlanLimits>,
+    // A worker can observe newer windows, but only a coordinator read can
+    // update the credit balance or extend its lifetime.
+    credits: Option<(i64, ProviderResetCredits)>,
     polled: Option<Instant>,
 }
 
@@ -47,9 +57,13 @@ fn recent(plan: &ProviderPlanLimits, now: i64) -> bool {
 
 impl Cache {
     pub(super) fn forget(&self, id: &str) {
+        self.invalidate(id);
+        self.changed.notify_one();
+    }
+
+    pub(super) fn invalidate(&self, id: &str) {
         // Any in-flight request will finish into a detached slot.
         lock(&self.entries).remove(id);
-        self.changed.notify_one();
     }
 
     fn slot(&self, id: &str) -> Arc<Mutex<Slot>> {
@@ -65,7 +79,8 @@ impl Cache {
         records: &[ProviderInstanceRecord],
     ) {
         let now = now_epoch();
-        for plan in plans {
+        for mut plan in plans {
+            plan.reset_credits = None;
             let Some(id) = plan.instance_id.as_deref() else {
                 continue;
             };
@@ -103,13 +118,24 @@ impl Cache {
                 && instance.auth_kind == AccountKind::OAuth
                 && let Some(slot) = entries.get(&instance.id)
             {
-                row.plan_limits = lock(slot)
+                let slot = lock(slot);
+                row.plan_limits = slot
                     .plan
                     .as_ref()
                     .filter(|plan| {
                         plan.provider == instance.provider && recent(plan, report.sampled_at)
                     })
                     .cloned();
+                if let Some(plan) = row.plan_limits.as_mut()
+                    && plan.error.is_none()
+                    && let Some((at, credits)) = &slot.credits
+                    && report.sampled_at.saturating_sub(*at) <= MAX_AGE
+                    && credits
+                        .next_expires_at
+                        .is_none_or(|t| t > report.sampled_at)
+                {
+                    plan.reset_credits = Some(credits.clone());
+                }
             }
         }
     }
@@ -166,7 +192,10 @@ pub(super) async fn refresh(s: &AppState, force: bool) -> Result<usize, ApiError
             let mut slot = lock(&slot);
             slot.polled = Some(Instant::now());
             let plan = match result {
-                Ok(plan) => plan,
+                Ok(mut plan) => {
+                    slot.credits = plan.reset_credits.take().map(|credits| (now, credits));
+                    plan
+                }
                 Err(message) => {
                     // A transient outage should not wipe a newer successful managed observation.
                     if slot
@@ -182,6 +211,8 @@ pub(super) async fn refresh(s: &AppState, force: bool) -> Result<usize, ApiError
                         checked_at: now,
                         plan_type: None,
                         windows: vec![],
+                        monthly_zero_cap: false,
+                        reset_credits: None,
                         error: Some(message.into()),
                     }
                 }
@@ -200,6 +231,27 @@ pub(super) async fn refresh(s: &AppState, force: bool) -> Result<usize, ApiError
 
 type UsageResult<T> = Result<T, &'static str>;
 
+pub(super) fn credit_headers(
+    req: reqwest::RequestBuilder,
+    provider: AgentCli,
+    account: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match provider {
+        AgentCli::Codex => {
+            let req = req
+                .header("OpenAI-Beta", "codex-1")
+                .header("Originator", "Codex Desktop")
+                .header("Content-Type", "application/json");
+            match account {
+                Some(id) => req.header("ChatGPT-Account-Id", id),
+                None => req,
+            }
+        }
+        AgentCli::Claude => req.header("anthropic-beta", "oauth-2025-04-20"),
+        AgentCli::Antigravity => req,
+    }
+}
+
 async fn request(
     s: &AppState,
     url: &'static str,
@@ -208,27 +260,38 @@ async fn request(
 ) -> UsageResult<Value> {
     // Only call the fixed provider endpoints below, with redirects disabled. Never derive
     // an origin from a stored credential, worker report, or response body.
-    #[cfg(test)]
-    let url = format!(
-        "{}{}",
-        s.limits.origin.get().ok_or(UNAVAILABLE)?,
-        reqwest::Url::parse(url).map_err(|_| UNAVAILABLE)?.path()
-    );
-    #[cfg(test)]
-    let url = url.as_str();
     let client = s.relay_client().map_err(|_| UNAVAILABLE)?;
-    let mut req = client.get(url);
-    if let Some(account) = account {
-        req = req.header("ChatGPT-Account-Id", account);
-    }
-    if url.ends_with("/api/oauth/usage") {
-        req = req.header("anthropic-beta", "oauth-2025-04-20");
-    }
-    let mut response = req
+    #[cfg(test)]
+    let req = {
+        let suffix = url
+            .strip_prefix("https://chatgpt.com")
+            .or_else(|| url.strip_prefix("https://api.anthropic.com"))
+            .ok_or(UNAVAILABLE)?;
+        client.get(format!(
+            "{}{suffix}",
+            s.limits.origin.get().ok_or(UNAVAILABLE)?
+        ))
+    };
+    #[cfg(not(test))]
+    let req = client.get(url);
+    let req = match url {
+        CLAUDE_USAGE | CLAUDE_CREDITS => credit_headers(req, AgentCli::Claude, None),
+        CODEX_CREDITS => credit_headers(req, AgentCli::Codex, account),
+        CODEX_USAGE => match account {
+            Some(id) => req.header("ChatGPT-Account-Id", id),
+            None => req,
+        },
+        _ => return Err(UNAVAILABLE),
+    };
+    let response = req
         .bearer_auth(token)
         .header("Accept", "application/json")
         .header("User-Agent", concat!("factory/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(if url == CODEX_CREDITS {
+            2
+        } else {
+            8
+        }))
         .send()
         .await
         .map_err(|_| UNAVAILABLE)?;
@@ -238,6 +301,10 @@ async fn request(
         429 => return Err("Usage refresh is rate limited. Try again later."),
         _ => return Err(UNAVAILABLE),
     }
+    read_json_response(response).await
+}
+
+pub(super) async fn read_json_response(mut response: reqwest::Response) -> UsageResult<Value> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| UNAVAILABLE)? {
         if bytes.len() + chunk.len() > MAX_RESPONSE {
@@ -248,10 +315,14 @@ async fn request(
     serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)
 }
 
+pub(super) fn claude_organization(account_id: Option<&str>) -> Option<Uuid> {
+    Uuid::parse_str(account_id?).ok().filter(|id| !id.is_nil())
+}
+
 async fn fetch(s: &AppState, rec: &ProviderInstanceRecord) -> UsageResult<ProviderPlanLimits> {
     // Rotation is owned by the renewal loop. Sampling must never consume another
     // refresh token or race a reconnect while reading credentials.
-    let (token, account, expiry) = {
+    let (token, account, expiry, can_redeem) = {
         let _guard = s.oauth_refresh_locks.lock_for(&rec.id).lock_owned().await;
         let ProviderSecretPayload::OAuth {
             access_token,
@@ -266,9 +337,18 @@ async fn fetch(s: &AppState, rec: &ProviderInstanceRecord) -> UsageResult<Provid
         else {
             return Err(UNAVAILABLE);
         };
+        if oauth::renewal_rejected(&extra) {
+            return Err("Reconnect this account in Settings → Providers.");
+        }
         if expires_at.is_some_and(|t| t <= now_epoch()) || access_token.trim().is_empty() {
             return Err("Check this connection in Settings → Providers.");
         }
+        let can_redeem = rec
+            .account_fingerprint
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+            && (rec.provider != AgentCli::Claude
+                || claude_organization(account_id.as_deref()).is_some());
         // ChatGPT token sharing authorizes model calls, not the subscription dashboard.
         // Preserve any fresh quota reported by a managed turn without polling this endpoint.
         let account = if rec.provider == AgentCli::Codex {
@@ -281,35 +361,42 @@ async fn fetch(s: &AppState, rec: &ProviderInstanceRecord) -> UsageResult<Provid
         } else {
             None
         };
-        (access_token, account, expires_at)
+        (access_token, account, expires_at, can_redeem)
     };
-    let plan = match rec.provider {
-        AgentCli::Codex => {
-            let data = request(
-                s,
-                "https://chatgpt.com/backend-api/wham/usage",
-                &token,
-                account.as_deref(),
-            )
-            .await?;
-            let mut rates = data["rate_limit"].clone();
-            if !rates.is_object() {
-                return Err(NO_WINDOWS);
+    let mut plan = match rec.provider {
+        AgentCli::Codex | AgentCli::Claude => {
+            let codex = rec.provider == AgentCli::Codex;
+            let url = if codex { CODEX_USAGE } else { CLAUDE_USAGE };
+            let (usage, credits) = tokio::join!(
+                request(s, url, &token, account.as_deref()),
+                read_reset_credits(s, rec.provider, &token, account.as_deref())
+            );
+            let data = usage?;
+            let mut plan = if codex {
+                let mut rates = data["rate_limit"].clone();
+                if !rates.is_object() {
+                    return Err(NO_WINDOWS);
+                }
+                rates["plan_type"] = data["plan_type"].clone();
+                parse_codex_snapshot(&rates, now_epoch())
+            } else {
+                parse_claude_limits(&data, data.get("subscription_type"), now_epoch(), false)
             }
-            rates["plan_type"] = data["plan_type"].clone();
-            parse_codex_snapshot(&rates, now_epoch())
-        }
-        AgentCli::Claude => {
-            let data =
-                request(s, "https://api.anthropic.com/api/oauth/usage", &token, None).await?;
-            parse_claude_limits(&data, data.get("subscription_type"), now_epoch(), false)
+            .ok_or(NO_WINDOWS)?;
+            // The optional credits endpoint can be unavailable even for a valid plan.
+            plan.reset_credits = credits.ok().flatten();
+            if !can_redeem && let Some(balance) = &mut plan.reset_credits {
+                // A balance can still be shown without an actionable account identity.
+                balance.next_credit_id = None;
+                balance.options.clear();
+            }
+            plan
         }
         AgentCli::Antigravity => {
             let data = oauth::antigravity::usage(s, &token, expiry).await?;
-            Some(antigravity_plan(&data)?)
+            antigravity_plan(&data)?
         }
     };
-    let mut plan = plan.ok_or(NO_WINDOWS)?;
     plan.instance_id = Some(rec.id.clone());
     if plan
         .plan_type
@@ -330,7 +417,7 @@ async fn fetch(s: &AppState, rec: &ProviderInstanceRecord) -> UsageResult<Provid
 
 // The stored identity can be a generic OAuth subject or organization. Neither is a
 // ChatGPT workspace. Use the token's workspace claim when available.
-fn codex_account(
+pub(super) fn codex_account(
     access: &str,
     id_token: Option<&str>,
     mut stored: Option<String>,
@@ -407,6 +494,8 @@ fn antigravity_plan(data: &Value) -> UsageResult<ProviderPlanLimits> {
         plan_type: None,
         checked_at: now_epoch(),
         windows,
+        monthly_zero_cap: false,
+        reset_credits: None,
         error: None,
     })
 }

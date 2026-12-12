@@ -171,6 +171,8 @@ pub fn parse_codex_snapshot(snapshot: &Value, checked_at: i64) -> Option<Provide
         plan_type,
         checked_at,
         windows,
+        monthly_zero_cap: false,
+        reset_credits: None,
         error: None,
     })
 }
@@ -258,6 +260,7 @@ fn read_claude_spend_percent(rates: &Value, rpc: bool) -> Option<(f64, Option<i6
     }
     if let Some(extra) = rates.get("extra_usage").filter(|v| v.is_object())
         && extra.get("is_enabled").and_then(Value::as_bool) == Some(true)
+        && extra["monthly_limit"].as_f64() != Some(0.0)
         && let Some(pct) = claude_window_percent(extra, rpc)
     {
         return Some((pct, parse_reset_epoch(extra.get("resets_at"))));
@@ -397,6 +400,9 @@ pub fn parse_claude_limits(
         plan_type,
         checked_at,
         windows,
+        monthly_zero_cap: rates["extra_usage"]["is_enabled"] == true
+            && rates["extra_usage"]["monthly_limit"].as_f64() == Some(0.0),
+        reset_credits: None,
         error: None,
     })
 }
@@ -440,6 +446,38 @@ mod tests {
         assert_eq!(parsed.windows[0].label, "Weekly");
         assert!((parsed.windows[0].used_percent - 26.0).abs() < 0.01);
         assert_eq!(parsed.windows[0].resets_at, Some(1_796_888_292));
+    }
+
+    #[test]
+    fn claude_zero_spend_cap_is_explicit_and_has_no_percentage() {
+        for (extra, expected) in [
+            (
+                json!({"is_enabled":true, "monthly_limit":0, "utilization":0}),
+                true,
+            ),
+            (json!({"is_enabled":true, "monthly_limit":0.0}), true),
+            (json!({"is_enabled":false, "monthly_limit":0}), false),
+            (json!({"monthly_limit":0}), false),
+            (json!({"is_enabled":true, "monthly_limit":"0"}), false),
+            (json!({"is_enabled":true, "monthly_limit":100}), false),
+            (json!({"is_enabled":true}), false),
+            (json!(null), false),
+        ] {
+            let rates = json!({"extra_usage":extra, "five_hour":{"utilization":42}});
+            let plan = parse_claude_limits(&rates, None, 1_796_676_637, false).unwrap();
+            assert_eq!(plan.monthly_zero_cap, expected, "{extra}");
+            assert_eq!(plan.windows.len(), 1);
+            assert_eq!(plan.windows[0].used_percent, 42.0);
+            let wire = serde_json::to_value(&plan).unwrap();
+            assert_eq!(
+                wire.get("monthly_zero_cap"),
+                expected.then_some(&Value::Bool(true))
+            );
+            assert_eq!(
+                serde_json::from_value::<ProviderPlanLimits>(wire).unwrap(),
+                plan
+            );
+        }
     }
 
     #[test]

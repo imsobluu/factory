@@ -5623,9 +5623,33 @@ async fn idle_limits_poll_each_enabled_connection_and_keep_tokens_on_the_coordin
                         "secondary_window": {"used_percent": 42, "limit_window_seconds": 604800}
                     }})
                 }
+                "/backend-api/wham/rate-limit-reset-credits" => {
+                    let id = request.headers()["chatgpt-account-id"].to_str().unwrap();
+                    assert_eq!(auth, format!("Bearer fixture-{id}"));
+                    assert_eq!(request.headers()["openai-beta"], "codex-1");
+                    assert_eq!(request.headers()["originator"], "Codex Desktop");
+                    if id == "redirect" {
+                        return axum::response::Redirect::temporary("/unexpected").into_response();
+                    }
+                    if id != "a" {
+                        return (StatusCode::SERVICE_UNAVAILABLE, "secret upstream")
+                            .into_response();
+                    }
+                    json!({"credits":[{"id":"codex-credit", "status":"available",
+                        "reset_type":"codex_rate_limits", "expires_at":"2099-01-01T00:00:00Z"}]})
+                }
                 "/api/oauth/usage" => {
                     assert_eq!(auth, "Bearer fixture-claude");
                     assert_eq!(request.headers()["anthropic-beta"], "oauth-2025-04-20");
+                    if request.uri().query() == Some("cedar_ember=1&skip_spend=1") {
+                        return Json(json!({"cedar_ember":{
+                            "eligible":true,"next_grant_id":"claude_weekly","grants":[
+                                {"id":"claude_weekly","usable_now":true,"resets_left":2,
+                                 "type":"weekly"}
+                            ]
+                        }}))
+                        .into_response();
+                    }
                     json!({"five_hour":{"utilization":1, "resets_at":"2030-01-01T00:00:00Z"},
                         "seven_day":{"utilization":45}})
                 }
@@ -5650,6 +5674,7 @@ async fn idle_limits_poll_each_enabled_connection_and_keep_tokens_on_the_coordin
     ] {
         let mut rec = oauth_record(id, now, Some(now + 7200));
         rec.provider = provider;
+        rec.account_fingerprint = Some(providers::fingerprint_secret(id));
         rec.enabled = id != "disabled";
         let payload = if id == "key" {
             rec.auth_kind = AccountKind::ApiKey;
@@ -5662,7 +5687,11 @@ async fn idle_limits_poll_each_enabled_connection_and_keep_tokens_on_the_coordin
                 access_token: format!("fixture-{id}"),
                 refresh_token: Some("fixture-refresh".into()),
                 id_token: None,
-                account_id: Some(id.into()),
+                account_id: Some(if provider == AgentCli::Claude {
+                    Uuid::new_v4().to_string()
+                } else {
+                    id.into()
+                }),
                 expires_at: rec.expires_at,
                 extra: if id == "sharing" {
                     BTreeMap::from([("client_id".into(), "oaiapp_fixture".into())])
@@ -5695,7 +5724,7 @@ async fn idle_limits_poll_each_enabled_connection_and_keep_tokens_on_the_coordin
     })
     .await
     .unwrap();
-    assert_eq!(hits.load(Ordering::Relaxed), 5);
+    assert_eq!(hits.load(Ordering::Relaxed), 10);
     let rows = report["provider_instances"].as_array().unwrap();
     let plan = |id: &str| &rows.iter().find(|row| row["id"] == id).unwrap()["plan_limits"];
     for (id, used) in [("a", 20.0), ("b", 70.0), ("claude", 1.0)] {
@@ -5704,7 +5733,15 @@ async fn idle_limits_poll_each_enabled_connection_and_keep_tokens_on_the_coordin
         assert_eq!(plan(id)["windows"].as_array().unwrap().len(), 2);
     }
     assert_eq!(plan("a")["windows"][0]["resets_at"], 4102444800_i64);
+    assert_eq!(plan("a")["reset_credits"]["available_count"], 1);
+    assert_eq!(plan("a")["reset_credits"]["next_credit_id"], "codex-credit");
     assert_eq!(plan("b")["windows"][1]["kind"], "weekly");
+    assert!(plan("b").get("reset_credits").is_none());
+    assert_eq!(plan("claude")["reset_credits"]["available_count"], 2);
+    assert_eq!(
+        plan("claude")["reset_credits"]["options"][0]["credit_id"],
+        "claude_weekly"
+    );
     assert_eq!(plan("sharing")["windows"], json!([]));
     assert!(
         plan("sharing")["error"]
@@ -5720,13 +5757,31 @@ async fn idle_limits_poll_each_enabled_connection_and_keep_tokens_on_the_coordin
     let (status, result) = fx.post("/api/v1/limits/refresh", json!({})).await;
     assert_eq!(status, Status::OK);
     assert_eq!(result["queued"], 6);
-    assert_eq!(hits.load(Ordering::Relaxed), 10);
+    assert_eq!(hits.load(Ordering::Relaxed), 20);
     // A real observation from this managed session is still usable. The
     // unsupported background poll cannot erase or fabricate quota windows.
     let mut observed: ProviderPlanLimits = serde_json::from_value(plan("a").clone()).unwrap();
+    let mut newer = observed.clone();
+    newer.checked_at = providers::now_epoch() + 1;
+    newer.windows[0].used_percent = 21.0;
+    newer.reset_credits = None;
     observed.instance_id = Some("sharing".into());
-    s.limits
-        .observe(vec![observed], &s.store.list_provider_instances().unwrap());
+    s.limits.observe(
+        vec![newer, observed],
+        &s.store.list_provider_instances().unwrap(),
+    );
+    let (_, updated) = fx.get("/api/v1/limits").await;
+    let updated = updated["provider_instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "a")
+        .unwrap();
+    assert_eq!(updated["plan_limits"]["windows"][0]["used_percent"], 21.0);
+    assert_eq!(
+        updated["plan_limits"]["reset_credits"]["available_count"],
+        1
+    );
     limits::refresh(s, true).await.unwrap();
     let (_, fresh) = fx.get("/api/v1/limits").await;
     let sharing = fresh["provider_instances"]
@@ -5738,7 +5793,27 @@ async fn idle_limits_poll_each_enabled_connection_and_keep_tokens_on_the_coordin
     assert_eq!(sharing["status"], "connected");
     assert!(sharing["plan_limits"]["error"].is_null());
     assert_eq!(sharing["plan_limits"]["windows"][0]["used_percent"], 20.0);
-    assert_eq!(hits.load(Ordering::Relaxed), 15);
+    assert!(sharing["plan_limits"].get("reset_credits").is_none());
+    assert_eq!(hits.load(Ordering::Relaxed), 30);
+    // An older Claude sign-in may lack an organization. Show the balance but
+    // omit grant actions that cannot be redeemed from this connection.
+    let mut secret = s.secrets.get(AgentCli::Claude, "claude").unwrap().unwrap();
+    if let ProviderSecretPayload::OAuth { account_id, .. } = &mut secret {
+        *account_id = None;
+    }
+    s.secrets.put(AgentCli::Claude, "claude", &secret).unwrap();
+    limits::refresh(s, true).await.unwrap();
+    let (_, report) = fx.get("/api/v1/limits").await;
+    let claude = report["provider_instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "claude")
+        .unwrap();
+    assert_eq!(
+        claude["plan_limits"]["reset_credits"],
+        json!({"available_count":2})
+    );
     let deleted = fx
         .http
         .delete(format!("{}/api/v1/providers/a", fx.base))

@@ -213,6 +213,29 @@ pub struct PlanUsageWindow {
     pub resets_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderResetCreditOption {
+    pub credit_id: String,
+    pub label: String,
+    pub description: String,
+    pub available_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderResetCredits {
+    pub available_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_credit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ProviderResetCreditOption>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderPlanLimits {
@@ -223,6 +246,12 @@ pub struct ProviderPlanLimits {
     pub plan_type: Option<String>,
     pub checked_at: i64,
     pub windows: Vec<PlanUsageWindow>,
+    /// Claude explicitly reported a zero monthly spend cap. This is not a usage percentage.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub monthly_zero_cap: bool,
+    /// A balance reported by the coordinator for this connection. Absent if unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits: Option<ProviderResetCredits>,
     pub error: Option<String>,
 }
 

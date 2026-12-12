@@ -644,6 +644,8 @@ fn managed_plans_are_fresh_bounded_and_isolated_by_instance() {
         instance_id: None,
         plan_type: None,
         checked_at: now - age,
+        monthly_zero_cap: false,
+        reset_credits: None,
         windows: vec![PlanUsageWindow {
             id: "session".into(),
             kind: PlanWindowKind::Session,
