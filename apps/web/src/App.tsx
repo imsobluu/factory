@@ -30,6 +30,7 @@ import type { SettingsSectionId } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { SidebarChromeHeader, SidebarControl } from './components/sidebar/SidebarChrome';
 import { TopBar } from './components/TopBar';
+import { usagePreferences } from './lib/usagePreferences';
 import { UsageView, usageTabs } from './components/UsageView';
 import {
   clearSavedToken,
@@ -172,7 +173,7 @@ function WorkspaceShell({
   const isMobile = useIsMobileViewport();
   const isFullscreen = useIsFullscreen();
   const [activeView, setActiveView] = useState<ActiveView>('runs');
-  const [usageTab, setUsageTab] = useState<UsageTab>('limits');
+  const [usageTab, setUsageTab] = useState<UsageTab>(() => usagePreferences().tab);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => loadSidebarCollapsed());
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(() =>
@@ -483,7 +484,7 @@ function WorkspaceShell({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || document.querySelector('dialog[open]')) return;
       const mod = event.metaKey || event.ctrlKey;
       const key = event.key.toLowerCase();
 

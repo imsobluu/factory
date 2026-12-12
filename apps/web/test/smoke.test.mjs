@@ -2555,3 +2555,52 @@ test('Remote vs Local ChatGPT OAuth buttons, numbered 3-step remote paste UX, an
     assert.doesNotMatch(src, /\b(innerHTML|outerHTML|document\.write|eval)\b/, `${relPath} must not use unsafe DOM/eval APIs`);
   }
 });
+
+test('Usage persists the metric, time range and hidden providers only', async (t) => {
+  const { usagePreferences, saveUsagePreferences } = await vite.ssrLoadModule('/src/lib/usagePreferences.ts');
+  const values = new Map();
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: values });
+  t.after(() => {
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
+    else delete globalThis.localStorage;
+  });
+  values.getItem = values.get;
+  values.setItem = values.set;
+  const defaults = { tab: 'limits', window: '30d', hidden: new Set() };
+  assert.deepEqual(usagePreferences(), defaults);
+  saveUsagePreferences('tokens', '7d', new Set(['claude']));
+  assert.deepEqual(usagePreferences(), { tab: 'tokens', window: '7d', hidden: new Set(['claude']) });
+  values.set('factory_usage', '{"tab":"bad","window":"any","hidden":["other"]}');
+  assert.deepEqual(usagePreferences(), defaults);
+  values.set('factory_usage', '{');
+  assert.deepEqual(usagePreferences(), defaults);
+});
+
+test('model details chart follows the selected metric with empty buckets and no other models', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { ModelDetailDialog } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
+  const bucket = {
+    start_at: 3600, input_tokens: 42, output_tokens: 58, total_usd: 2, cached_input_tokens: 0,
+    cache_hit_rate_pct: 0, turn_count: 1, run_count: 1,
+  };
+  const report = {
+    bucket_seconds: 3600,
+    buckets: [{ ...bucket, start_at: 0, total_usd: 33 }, { ...bucket, total_usd: 50 }],
+    totals: { ...bucket, total_usd: 83 }, breakdowns: { provider: [{ name: 'codex', ...bucket }] },
+  };
+  const row = { ...bucket, name: 'One model', provider: 'codex', fast_usd: 1, buckets: [bucket] };
+  const render = (metric, changes) => renderToStaticMarkup(createElement(ModelDetailDialog, {
+    row: { ...row, ...changes }, report, metric, onClose() {},
+  }));
+  const cost = render('cost');
+  assert.match(cost, /aria-label="Hourly cost by provider"/);
+  assert.match(cost, /00:00:00 GMT, \$0\.00/);
+  assert.match(cost, /01:00:00 GMT, \$2\.00/);
+  assert.match(cost, /Cost by speed/);
+  assert.doesNotMatch(cost, /\$33|\$50|>Hourly cost/);
+  assert.match(render('tokens'), /01:00:00 GMT, 100 tokens/);
+  assert.match(render('cost', { total_usd: 0, fast_usd: 0 }), /Hourly processed tokens by provider/);
+  assert.doesNotMatch(render('cost', { buckets: undefined, fast_usd: 0 }), /Hourly cost|Cost by speed/);
+});

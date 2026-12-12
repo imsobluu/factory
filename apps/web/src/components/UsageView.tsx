@@ -10,6 +10,9 @@ import type {
   AgentCli, LimitsReport, ManagedLimits, UsageAccount,
   UsageGroup, UsageMetric, UsageProvider, UsageProviderFilter, UsageReport, UsageTab, UsageTotals, UsageWindow,
 } from '../types/factory';
+import { usagePreferences, saveUsagePreferences } from '../lib/usagePreferences';
+import { providerAccent } from '../lib/providerAppearance';
+import { ProviderAccountIcon } from './ProviderAccountIcon';
 import { ProviderIcon } from './ProviderIcon';
 import { SidebarTooltip } from './sidebar/SidebarTooltip';
 import { WorkspacePageHeader } from './WorkspacePageHeader';
@@ -260,11 +263,26 @@ function bucketProviderValue(
   return 0;
 }
 
-function UsageChart({ report, metric, provider }: { report: UsageReport; metric: UsageMetric; provider: UsageProvider }) {
+function UsageChart({ report, metric, provider, model }: {
+  report: UsageReport;
+  metric: UsageMetric;
+  provider: UsageProvider;
+  model?: UsageGroup;
+}) {
   const [pinned, setPinned] = useState<number>();
   const [hovered, setHovered] = useState<number>();
   const [focused, setFocused] = useState<number>();
-  const { buckets, bucket_seconds } = report;
+  const { bucket_seconds } = report;
+  // Use the same time axis as the dashboard, including periods when only
+  // other models were active. Never borrow the provider total for a gap.
+  const buckets = useMemo(() => {
+    if (!model) return report.buckets;
+    const byTime = new Map(model.buckets?.map((entry) => [entry.start_at, entry]));
+    return report.buckets.map(({ start_at }) => byTime.get(start_at) ?? {
+      start_at, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, total_usd: 0,
+      run_count: 0, turn_count: 0, cache_hit_rate_pct: 0,
+    });
+  }, [model, report.buckets]);
   const count = buckets.length;
   const hourly = bucket_seconds === 3600;
 
@@ -306,13 +324,11 @@ function UsageChart({ report, metric, provider }: { report: UsageReport; metric:
   const exact = metric === 'cost' ? exactUsd : fullNumber;
   const timestamp = (start: number) => new Date(start * 1000).toUTCString();
   const formatAxisPeriod = (start: number) => (hourly ? shortHour : shortDate).format(start * 1000);
-  const heading = hourly
-    ? (metric === 'tokens' ? 'Hourly processed tokens' : 'Hourly cost')
-    : (metric === 'tokens' ? 'Daily processed tokens' : 'Daily cost');
+  const heading = `${hourly ? 'Hourly' : 'Daily'} ${metric === 'tokens' ? 'processed tokens' : 'cost'} by provider`;
 
   return (
     <section aria-label={heading} className="flex min-w-0 flex-col gap-3">
-      <h2 className="text-sm font-medium text-fg">{heading}</h2>
+      {!model && <h2 className="text-sm font-medium text-fg">{heading}</h2>}
       <div className="flex flex-col gap-1">
         <div className="flex gap-2">
           <div aria-hidden="true" className="relative h-56 w-14 shrink-0">
@@ -466,7 +482,7 @@ export function UsageAccountFilter({ accounts, selected, onChange }: {
           >
             <span className="grid w-3.5 shrink-0 place-items-center">{checked && <Check size={13} />}</span>
             {item && <>
-              <ProviderIcon provider={item.provider} className="size-3.5" />
+              <ProviderAccountIcon provider={item.provider} name={name} accent={item.accent_color} className="size-3.5" />
               <span className="sr-only">{providers.find((p) => p.id === item.provider)?.label} · </span>
             </>}
             <span className="min-w-0 truncate" title={name}>{name}</span>
@@ -518,7 +534,7 @@ function BreakdownTable({
             const provider = providers.find(({ id }) => id === (row.provider ?? row.name));
             const rowLabel = (
               <>
-                {provider && <ProviderIcon provider={provider.id} className="size-3.5" />}
+                {provider && <ProviderAccountIcon provider={provider.id} name={row.name ?? provider.label} accent={row.accent_color} className="size-3.5" />}
                 <span className="break-all">
                   {row.account_id && provider && <span className="sr-only">{provider.label} · </span>}
                   {row.name ?? 'Unknown'}
@@ -555,7 +571,7 @@ function BreakdownTable({
                         className="h-full rounded-full"
                         style={{
                           width: `max(0.5rem, ${(value / peak) * 100}%)`,
-                          backgroundColor: provider?.color ?? 'var(--text-primary)',
+                          backgroundColor: providerAccent(row.accent_color) ?? provider?.color ?? 'var(--text-primary)',
                         }}
                       />
                     </div>
@@ -686,22 +702,19 @@ function speedCostSegments(totals: UsageTotals) {
 }
 
 // Adapted from pingdotgg/t3code (MIT) UsageModelDialog.tsx
-function ModelDetailDialog({
-  row,
-  totalCost,
-  onClose,
-}: {
+export function ModelDetailDialog({ row, report, metric, onClose }: {
   row: UsageGroup;
-  totalCost: number;
+  report: UsageReport;
+  metric: UsageMetric;
   onClose: () => void;
 }) {
+  const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+    const node = dialog.current!;
+    node.showModal();
+    return () => node.close();
+  }, []);
+  const totalCost = report.totals.total_usd;
 
   const meta = providers.find(({ id }) => id === row.provider);
   const totalTokens = metricValue(row, 'tokens');
@@ -715,16 +728,16 @@ function ModelDetailDialog({
   ].filter((item): item is { label: string; value: string } => item !== null);
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
+    <dialog
+      ref={dialog}
       aria-label={row.name ?? 'Unknown model'}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-overlay)] p-4 backdrop-blur-xs"
+      onCancel={onClose}
+      className="m-auto max-h-[calc(100dvh-2rem)] w-[calc(100vw-2rem)] max-w-3xl overflow-y-auto rounded-xl border border-line bg-surface p-0 text-fg shadow-[var(--shadow-pop)] backdrop:bg-black/45 backdrop:backdrop-blur-xs"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div className="animate-pop-in flex w-full max-w-2xl flex-col gap-6 rounded-xl border border-line bg-surface p-6 shadow-[var(--shadow-pop)]">
+      <div className="animate-pop-in flex flex-col gap-6 p-4 sm:p-6">
         <div className="flex items-start justify-between gap-4">
           <div className="flex min-w-0 flex-col gap-1">
             <div className="flex items-center gap-2 text-base font-semibold text-fg">
@@ -734,7 +747,6 @@ function ModelDetailDialog({
             <p className="tnum text-xs text-fg-secondary">
               {meta?.label ?? row.provider ?? 'Unknown provider'}
               {totalCost > 0 ? ` · ${costShare.toFixed(1)}% of cost` : ''}
-              {` · ${fullNumber.format(row.turn_count)} ${row.turn_count === 1 ? 'turn' : 'turns'}`}
             </p>
           </div>
           <button
@@ -756,14 +768,20 @@ function ModelDetailDialog({
           ))}
         </dl>
 
+        {row.provider && row.buckets?.length ? (
+          <UsageChart report={report} metric={row.total_usd > 0 ? metric : 'tokens'} provider={row.provider} model={row} />
+        ) : null}
         <div className="grid gap-x-10 gap-y-8 sm:grid-cols-2">
           {row.total_usd > 0 && (
             <ShareBar label="Cost by type" segments={costTypeSegments(row)} format={(v) => formatUsd(v)} />
           )}
           <ShareBar label="Tokens by type" segments={tokenTypeSegments(row)} format={(v) => formatTokens(v)} />
+          {((row.fast_usd ?? 0) + (row.ultrafast_usd ?? 0) > 0) && (
+            <ShareBar label="Cost by speed" segments={speedCostSegments(row)} format={formatUsd} />
+          )}
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }
 
@@ -774,7 +792,10 @@ export function UsageDashboard({ report, metric, provider = '', onSelectAccount 
   onSelectAccount?: (account: UsageAccount) => void;
 }) {
   const [breakdownTab, setBreakdownTab] = useState<BreakdownTab>('model');
-  const [selectedModel, setSelectedModel] = useState<UsageGroup | null>(null);
+  const [selected, setSelectedModel] = useState<Pick<UsageGroup, 'name' | 'provider'> | null>(null);
+  const selectedModel = selected && report.breakdowns.model.find(
+    (row) => row.name === selected.name && row.provider === selected.provider,
+  );
   const { totals, breakdowns } = report;
   const accounts = report.accounts ?? breakdowns.account ?? [];
   const totalTokens = metricValue(totals, 'tokens');
@@ -941,7 +962,8 @@ export function UsageDashboard({ report, metric, provider = '', onSelectAccount 
       {selectedModel && (
         <ModelDetailDialog
           row={selectedModel}
-          totalCost={totals.total_usd}
+          report={report}
+          metric={metric}
           onClose={() => setSelectedModel(null)}
         />
       )}
@@ -1558,23 +1580,38 @@ export function UsageView({
   sidebarCollapsed?: boolean;
 }) {
   const { loadUsage, loadLimits, refreshLimits, refresh, usageRevision, limitsRevision, workers, providers: managed } = useFactory();
-  const [window, setWindow] = useState<UsageWindow>('30d');
+  const [preferences] = useState(usagePreferences);
+  const [window, setWindow] = useState<UsageWindow>(preferences.window);
   const [refreshing, setRefreshing] = useState(false);
+  const [delayed, setDelayed] = useState(false);
   const [refreshError, setRefreshError] = useState(false);
-  const [hiddenProviders, setHiddenProviders] = useState<ReadonlySet<AgentCli>>(() => new Set());
+  const [hiddenProviders, setHiddenProviders] = useState<ReadonlySet<AgentCli>>(preferences.hidden);
   const [selectedEnvs, setSelectedEnvs] = useState<ReadonlySet<string> | null>(null);
   const [selectedAccounts, setSelectedAccounts] = useState<ReadonlySet<string> | null>(null);
   const [account, setAccount] = useState<UsageAccount>();
   const limits = tab === 'limits';
+  useEffect(() => saveUsagePreferences(tab, window, hiddenProviders), [tab, window, hiddenProviders]);
+  useEffect(() => {
+    if (limits) return;
+    function onKey(event: KeyboardEvent) {
+      if (event.defaultPrevented || !(event.metaKey || event.ctrlKey) || !event.shiftKey || event.altKey
+        || (event.target instanceof Element && event.target.closest('input,textarea,select,[contenteditable=true],[role=dialog]'))) return;
+      const option = windows.find((_, i) => event.code === `Digit${i + 1}`);
+      if (!option) return;
+      event.preventDefault();
+      setWindow(option.id);
+    }
+    globalThis.addEventListener('keydown', onKey);
+    return () => globalThis.removeEventListener('keydown', onKey);
+  }, [limits]);
   const visibleProviders = useMemo(() => providers.filter((p) => !hiddenProviders.has(p.id)), [hiddenProviders]);
   const singleProvider: UsageProvider = visibleProviders.length === 1 ? visibleProviders[0].id : '';
   const providerFilter = useMemo<UsageProviderFilter>(
     () => limits || visibleProviders.length === providers.length ? '' : singleProvider || visibleProviders.map((p) => p.id),
     [limits, singleProvider, visibleProviders],
   );
-  const activeAccount = !limits && account && managed.some((instance) =>
-    account.account_id === `${instance.provider}:coord:${instance.id}`) ? account : undefined;
-  const accountId = activeAccount?.account_id;
+  const accountId = !limits && account && managed.some((instance) =>
+    account.account_id === `${instance.provider}:coord:${instance.id}`) ? account.account_id : undefined;
   const environments = useMemo(() => limits || selectedEnvs === null ? undefined : [...selectedEnvs].sort(), [limits, selectedEnvs]);
   const changeProviders = (hidden: ReadonlySet<AgentCli>) => {
     setAccount(undefined);
@@ -1589,6 +1626,7 @@ export function UsageView({
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
+    const delay = setTimeout(() => setDelayed(true), 650);
     const request = limits
       ? loadLimits(signal).then((report) => ({ limits: report, receivedAt: Date.now() }))
       : loadUsage(window, providerFilter, signal, accountId, environments).then((report) => ({ usage: report }));
@@ -1596,17 +1634,21 @@ export function UsageView({
       if (!signal.aborted) setResult({ key, loader, ...data });
     }, (error: unknown) => {
       if (!signal.aborted) setResult({ key, loader, error: error instanceof Error ? error.message : String(error) });
+    }).finally(() => {
+      clearTimeout(delay);
+      if (!signal.aborted) setDelayed(false);
     });
-    return () => controller.abort();
+    return () => { clearTimeout(delay); controller.abort(); };
   }, [accountId, environments, key, limits, loadLimits, loader, loadUsage, providerFilter, revision, window]);
 
   const usage = current?.usage && managedUsage(current.usage, managed);
   const accounts = usage?.accounts ?? [];
+  const activeAccount = accountId ? accounts.find((item) => item.account_id === accountId) ?? account : undefined;
   const selected = limits ? selectedAccounts : selectedEnvs;
   const setSelected = limits ? setSelectedAccounts : setSelectedEnvs;
   const options = limits
-    ? providers.flatMap(({ id }) => current?.limits ? accountLimits(current.limits, id).map(({ key, name }) => ({
-      value: key, label: name, icon: <ProviderIcon provider={id} className="size-3.5" />,
+    ? providers.flatMap(({ id }) => current?.limits ? accountLimits(current.limits, id).map(({ key, name, instance }) => ({
+      value: key, label: name, icon: <ProviderAccountIcon provider={id} name={name} accent={instance.accent_color} className="size-3.5" />,
     })) : [])
     : workers.map((worker) => {
       const name = worker.label || worker.worker_id;
@@ -1648,8 +1690,11 @@ export function UsageView({
             <div className="hidden items-center gap-2 @4xl/usage-header:flex">
               {!limits && (
                 <div role="group" aria-label="Time window" className={segmentedGroup}>
-                  {windows.map(({ id, label }) => (
-                    <button key={id} type="button" className={choice} aria-pressed={window === id} onClick={() => setWindow(id)}>{label}</button>
+                  {windows.map(({ id, label }, i) => (
+                    <button key={id} type="button" className={choice}
+                      title={`${label} (Ctrl/⌘+Shift+${i + 1})`}
+                      aria-keyshortcuts={`Control+Shift+${i + 1} Meta+Shift+${i + 1}`}
+                      onClick={() => setWindow(id)} aria-pressed={window === id}>{label}</button>
                   ))}
                 </div>
               )}
@@ -1716,7 +1761,7 @@ export function UsageView({
             compactIcon={<Layers size={15} />}
             allLabel="All providers"
             label={activeAccount ? accountLabel(activeAccount, accounts) : selectedProviderLabel}
-            leading={selectedProviderMeta && <ProviderIcon provider={selectedProviderMeta.id} className="size-3.5" />}
+            leading={selectedProviderMeta && <ProviderAccountIcon provider={selectedProviderMeta.id} name={activeAccount?.name ?? selectedProviderMeta.label} accent={activeAccount?.accent_color} className="size-3.5" />}
             extra={!limits ? (close) => (
               <UsageAccountFilter
                 accounts={accounts}
@@ -1751,7 +1796,8 @@ export function UsageView({
         )}
       </WorkspacePageHeader>
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-5 pt-6 pb-12 sm:px-6">
+        <div aria-busy={!current || delayed || refreshing}
+          className={`mx-auto flex w-full max-w-5xl flex-col gap-6 px-5 pt-6 pb-12 transition-opacity sm:px-6 ${current && (delayed || refreshing) ? 'opacity-60' : ''}`}>
           {!current && <p role="status" className="text-sm text-fg-secondary">Loading {limits ? 'limits' : 'usage'}…</p>}
           {current?.error && <p role="alert" className="text-sm text-block">{current.error}</p>}
           {!limits && usage && (selectedEnvs?.size === 0
