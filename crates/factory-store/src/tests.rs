@@ -1642,6 +1642,8 @@ fn provider_record(
         id: id.into(),
         provider,
         label: format!("Label {id}"),
+        display_name: None,
+        accent_color: None,
         auth_kind,
         account_fingerprint: Some(format!("fp-{id}")),
         display_identity: Some(format!("{id}@example.com")),
@@ -1654,6 +1656,41 @@ fn provider_record(
         created_at,
         updated_at: created_at,
     }
+}
+
+#[test]
+fn provider_display_overrides_survive_migration_and_renewal() {
+    let f = Fixture::new();
+    let original = provider_record("work", AgentCli::Codex, AccountKind::OAuth, 10, 100);
+    f.store.upsert_provider_instance(&original).unwrap();
+    f.store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE provider_instances DROP COLUMN display_name;
+         ALTER TABLE provider_instances DROP COLUMN accent_color;",
+        )
+        .unwrap();
+    let migrated = SqliteStore::open(&f.path).unwrap();
+    assert_eq!(
+        migrated.get_provider_instance("work").unwrap(),
+        Some(original)
+    );
+    let patch = ProviderInstancePatch {
+        display_name: Some("My account".into()),
+        accent_color: Some("#abcdef".into()),
+        ..Default::default()
+    };
+    migrated.update_provider_instance("work", &patch).unwrap();
+    migrated
+        .record_oauth_renewal("work", Some(5000), 1500, None, Some("work@example.com"))
+        .unwrap();
+    drop(migrated);
+    let reopened = SqliteStore::open(&f.path).unwrap();
+    let saved = reopened.get_provider_instance("work").unwrap().unwrap();
+    assert_eq!(saved.display_name, patch.display_name);
+    assert_eq!(saved.accent_color, patch.accent_color);
+    assert_eq!(saved.display_identity.as_deref(), Some("work@example.com"));
 }
 
 #[test]
@@ -1720,19 +1757,22 @@ fn provider_instances_migrate_crud_ordering_and_health() {
     assert_eq!(fetched.updated_at, 400);
 
     // Partial update & validation.
+    let mut patch = ProviderInstancePatch {
+        label: Some("  ".into()),
+        ..Default::default()
+    };
+    assert!(store.update_provider_instance("codex-a", &patch).is_err());
+    patch.label = Some("Renamed".into());
+    patch.priority = Some(15);
+    patch.enabled = Some(false);
     assert!(
         store
-            .update_provider_instance("codex-a", Some("  "), None, None)
-            .is_err()
-    );
-    assert!(
-        store
-            .update_provider_instance("missing", Some("X"), None, None)
+            .update_provider_instance("missing", &patch)
             .unwrap()
             .is_none()
     );
     let patched = store
-        .update_provider_instance("codex-a", Some("Renamed"), Some(15), Some(false))
+        .update_provider_instance("codex-a", &patch)
         .unwrap()
         .unwrap();
     assert_eq!(patched.label, "Renamed");

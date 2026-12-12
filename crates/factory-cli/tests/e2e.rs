@@ -89,6 +89,8 @@ fn connect(
         id: id.clone(),
         provider,
         label: id,
+        display_name: None,
+        accent_color: None,
         auth_kind,
         account_fingerprint: None,
         display_identity: None,

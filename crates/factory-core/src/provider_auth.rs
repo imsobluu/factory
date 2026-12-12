@@ -53,6 +53,10 @@ pub struct ProviderInstanceSummary {
     pub id: String,
     pub provider: AgentCli,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
     pub auth_kind: AccountKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_fingerprint: Option<String>,
@@ -81,6 +85,10 @@ pub struct ProviderInstanceRecord {
     pub id: String,
     pub provider: AgentCli,
     pub label: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub accent_color: Option<String>,
     pub auth_kind: AccountKind,
     #[serde(default)]
     pub account_fingerprint: Option<String>,
@@ -129,6 +137,8 @@ impl ProviderInstanceRecord {
             id: self.id.clone(),
             provider: self.provider,
             label: self.label.clone(),
+            display_name: self.display_name.clone(),
+            accent_color: self.accent_color.clone(),
             auth_kind: self.auth_kind,
             account_fingerprint: self.account_fingerprint.clone(),
             display_identity: self.display_identity.clone(),
@@ -144,6 +154,18 @@ impl ProviderInstanceRecord {
             updated_at: self.updated_at,
         }
     }
+}
+
+/// A missing field preserves the current value. Empty display names and colors
+/// clear their overrides without changing the connection's original label.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderInstancePatch {
+    pub label: Option<String>,
+    pub priority: Option<i32>,
+    pub enabled: Option<bool>,
+    pub display_name: Option<String>,
+    pub accent_color: Option<String>,
 }
 
 /// Secret payload persisted exclusively in `ServerSecretStore` (`state/secrets/<sha256>.bin`),
@@ -785,6 +807,8 @@ mod tests {
             id: "codex-main".into(),
             provider: AgentCli::Codex,
             label: "Codex Main".into(),
+            display_name: None,
+            accent_color: None,
             auth_kind: AccountKind::OAuth,
             account_fingerprint: Some("acct_1234".into()),
             display_identity: Some("dev@example.com".into()),

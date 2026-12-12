@@ -1979,6 +1979,8 @@ async fn only_fresh_observations_for_matching_managed_instances_reach_limits() {
                 id: id.into(),
                 provider: AgentCli::Codex,
                 label: format!("Managed {id}"),
+                display_name: None,
+                accent_color: None,
                 auth_kind: AccountKind::OAuth,
                 account_fingerprint: None,
                 display_identity: None,
@@ -2132,6 +2134,73 @@ async fn spawn_mock_provider_upstream(
         let _ = axum::serve(listener, app).await;
     });
     (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn provider_display_overrides_are_validated_scoped_and_clearable() {
+    let fx = Fx::start(Some("coord-tok"), |_| {}).await;
+    let store = &fx.handle.as_ref().unwrap().state.store;
+    for id in ["blue", "green"] {
+        store
+            .upsert_provider_instance(&oauth_record(id, providers::now_epoch(), None))
+            .unwrap();
+    }
+    let patch = |body: Value| {
+        fx.req(reqwest::Method::PATCH, "/api/v1/providers/blue")
+            .json(&body)
+    };
+    let saved = patch(json!({"display_name":"  Work  ", "accent_color":"#F0Ab00"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), Status::OK);
+    let body: Value = saved.json().await.unwrap();
+    assert_eq!(body["provider"]["display_name"], "Work");
+    assert_eq!(body["provider"]["accent_color"], "#f0ab00");
+    assert_eq!(body["provider"]["label"], "blue");
+
+    for invalid in [
+        json!({"display_name":"x".repeat(129)}),
+        json!({"display_name":"a\nb"}),
+        json!({"accent_color":"#123"}),
+        json!({"accent_color":"#12345Z", "display_name":"Rejected"}),
+        json!({"accent_color":"rgb(0,0,0)"}),
+        json!({"accent_color":"#abcdef00"}),
+    ] {
+        assert_eq!(
+            patch(invalid).send().await.unwrap().status(),
+            Status::BAD_REQUEST
+        );
+    }
+    let (_, limits) = fx.get("/api/v1/limits").await;
+    let entries = &limits["provider_instances"];
+    assert_eq!(entries[0]["id"], "blue");
+    assert_eq!(entries[0]["display_name"], "Work");
+    assert_eq!(entries[0]["accent_color"], "#f0ab00");
+    assert!(entries[1].get("display_name").is_none());
+    assert!(entries[1].get("accent_color").is_none());
+
+    let cleared: Value = patch(json!({"display_name":"   "}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cleared["provider"].get("display_name").is_none());
+    assert_eq!(cleared["provider"]["accent_color"], "#f0ab00");
+    assert_eq!(
+        patch(json!({"accent_color":""}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        Status::OK
+    );
+    let (_, list) = fx.get("/api/v1/providers").await;
+    assert!(list["providers"][0].get("accent_color").is_none());
+    assert_eq!(list["providers"][0]["label"], "blue");
+    fx.stop().await;
 }
 
 #[tokio::test]
@@ -3309,6 +3378,17 @@ async fn oauth_code_paste_rejects_bad_state_completes_and_reconnects_in_place() 
         .1
         .into_owned();
 
+    // A reconnect must keep edits made while browser sign-in was in progress.
+    let edit = fx
+        .req(
+            reqwest::Method::PATCH,
+            &format!("/api/v1/providers/{instance_id}"),
+        )
+        .json(&json!({"display_name":"Work", "accent_color":"#2563eb"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edit.status(), Status::OK);
     let (status, re_done) = fx
         .post(
             &format!("/api/v1/providers/auth/{re_flow_id}/complete"),
@@ -3319,6 +3399,8 @@ async fn oauth_code_paste_rejects_bad_state_completes_and_reconnects_in_place() 
         .await;
     assert_eq!(status, Status::OK, "{re_done}");
     assert_eq!(re_done["flow"]["instance"]["id"], instance_id);
+    assert_eq!(re_done["flow"]["instance"]["display_name"], "Work");
+    assert_eq!(re_done["flow"]["instance"]["accent_color"], "#2563eb");
 
     // Provider list still has exactly 1 instance and secret was updated in place.
     let (status, list) = fx.get("/api/v1/providers").await;
@@ -3424,6 +3506,8 @@ fn oauth_record(id: &str, now: i64, expires_at: Option<i64>) -> ProviderInstance
     ProviderInstanceRecord {
         id: id.into(),
         label: id.into(),
+        display_name: None,
+        accent_color: None,
         provider: AgentCli::Codex,
         auth_kind: AccountKind::OAuth,
         enabled: true,
@@ -3802,6 +3886,8 @@ async fn lease_credentials_refreshes_expiring_oauth_once_under_lock_and_hides_re
             id: instance_id.clone(),
             provider: AgentCli::Codex,
             label: "Codex Managed OAuth".to_owned(),
+            display_name: None,
+            accent_color: None,
             auth_kind: AccountKind::OAuth,
             account_fingerprint: Some("acct_deadbeef0001".to_owned()),
             display_identity: Some("refreshed@example.com".to_owned()),
@@ -3901,6 +3987,8 @@ async fn lease_credentials_refreshes_expiring_oauth_once_under_lock_and_hides_re
             id: failing_id.clone(),
             provider: AgentCli::Codex,
             label: "Failing Primary OAuth".to_owned(),
+            display_name: None,
+            accent_color: None,
             auth_kind: AccountKind::OAuth,
             account_fingerprint: Some("acct_fail0001".to_owned()),
             display_identity: Some("broken@example.com".to_owned()),
@@ -5031,6 +5119,8 @@ async fn codex_lease_credentials_distinguishes_chatgpt_auth_json_and_openai_toke
             id: device_id.clone(),
             provider: AgentCli::Codex,
             label: "Codex Device".to_owned(),
+            display_name: None,
+            accent_color: None,
             auth_kind: AccountKind::OAuth,
             account_fingerprint: Some("acct_fp_dev01".to_owned()),
             display_identity: Some("device@example.com".to_owned()),
@@ -5070,6 +5160,8 @@ async fn codex_lease_credentials_distinguishes_chatgpt_auth_json_and_openai_toke
             id: dyn_id.clone(),
             provider: AgentCli::Codex,
             label: "Codex Dynamic".to_owned(),
+            display_name: None,
+            accent_color: None,
             auth_kind: AccountKind::OAuth,
             account_fingerprint: Some("acct_fp_dyn01".to_owned()),
             display_identity: Some("dynamic@example.com".to_owned()),
@@ -5107,6 +5199,8 @@ async fn codex_lease_credentials_distinguishes_chatgpt_auth_json_and_openai_toke
             id: claude_id.clone(),
             provider: AgentCli::Claude,
             label: "Claude OAuth".to_owned(),
+            display_name: None,
+            accent_color: None,
             auth_kind: AccountKind::OAuth,
             account_fingerprint: Some("acct_fp_claude01".to_owned()),
             display_identity: Some("claude@example.com".to_owned()),

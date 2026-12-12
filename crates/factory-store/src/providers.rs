@@ -1,15 +1,15 @@
 //! Metadata storage for Coordinator-managed provider instances (zero secrets in SQLite).
 use crate::{Result, SqliteStore, StoreError, db::*};
 use factory_core::{
-    AccountKind, AgentCli, ProviderInstanceRecord, ProviderModelCatalog, ProviderModelInfo,
-    valid_provider_instance_id,
+    AccountKind, AgentCli, ProviderInstancePatch, ProviderInstanceRecord, ProviderModelCatalog,
+    ProviderModelInfo, valid_provider_instance_id,
 };
 use rusqlite::{OptionalExtension, Row, params};
 use std::collections::{BTreeMap, HashMap};
 
 const PROVIDER_INSTANCE_COLUMNS: &str = "id, provider, label, auth_kind, account_fingerprint,
     display_identity, priority, enabled, expires_at, cooldown_until, last_error,
-    last_refreshed_at, created_at, updated_at";
+    last_refreshed_at, created_at, updated_at, display_name, accent_color";
 
 fn read_provider_instance(r: &Row) -> rusqlite::Result<ProviderInstanceRecord> {
     Ok(ProviderInstanceRecord {
@@ -27,6 +27,8 @@ fn read_provider_instance(r: &Row) -> rusqlite::Result<ProviderInstanceRecord> {
         last_refreshed_at: r.get(11)?,
         created_at: r.get(12)?,
         updated_at: r.get(13)?,
+        display_name: r.get(14)?,
+        accent_color: r.get(15)?,
     })
 }
 
@@ -70,17 +72,20 @@ impl SqliteStore {
                 "INSERT INTO provider_instances(
                     id, provider, label, auth_kind, account_fingerprint, display_identity,
                     priority, enabled, expires_at, cooldown_until, last_error, last_refreshed_at,
-                    created_at, updated_at
+                    created_at, updated_at, display_name, accent_color
                 )
                 VALUES(
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8, ?9, ?10, ?11, ?12,
                     CASE WHEN ?13 > 0 THEN ?13 ELSE unixepoch() END,
-                    CASE WHEN ?14 > 0 THEN ?14 ELSE unixepoch() END
+                    CASE WHEN ?14 > 0 THEN ?14 ELSE unixepoch() END,
+                    ?15, ?16
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     provider = excluded.provider,
                     label = excluded.label,
+                    display_name = excluded.display_name,
+                    accent_color = excluded.accent_color,
                     auth_kind = excluded.auth_kind,
                     account_fingerprint = excluded.account_fingerprint,
                     display_identity = excluded.display_identity,
@@ -106,6 +111,8 @@ impl SqliteStore {
                     rec.last_refreshed_at,
                     rec.created_at,
                     rec.updated_at,
+                    rec.display_name,
+                    rec.accent_color,
                 ],
             )?;
             Ok(())
@@ -115,11 +122,9 @@ impl SqliteStore {
     pub fn update_provider_instance(
         &self,
         id: &str,
-        label: Option<&str>,
-        priority: Option<i32>,
-        enabled: Option<bool>,
+        patch: &ProviderInstancePatch,
     ) -> Result<Option<ProviderInstanceRecord>> {
-        if let Some(label) = label
+        if let Some(label) = &patch.label
             && label.trim().is_empty()
         {
             return Err(StoreError::Invalid(
@@ -134,11 +139,20 @@ impl SqliteStore {
                         SET label = coalesce(?1, label),
                             priority = coalesce(?2, priority),
                             enabled = coalesce(?3, enabled),
+                            display_name = nullif(coalesce(?4, display_name), ''),
+                            accent_color = nullif(coalesce(?5, accent_color), ''),
                             updated_at = unixepoch()
-                        WHERE id = ?4
+                        WHERE id = ?6
                         RETURNING {PROVIDER_INSTANCE_COLUMNS}"
                     ),
-                    params![label, priority, enabled, id],
+                    params![
+                        patch.label,
+                        patch.priority,
+                        patch.enabled,
+                        patch.display_name,
+                        patch.accent_color,
+                        id
+                    ],
                     read_provider_instance,
                 )
                 .optional()?)

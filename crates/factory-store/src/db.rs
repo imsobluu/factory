@@ -42,39 +42,6 @@ impl SqliteStore {
             }
             1 if app_id == FACTORY_APP_ID => {
                 // Keep the schema version readable by older binaries during a rollback.
-                for (table, column, definition) in [
-                    ("workers", "build_id", "TEXT"),
-                    ("workers", "resources_json", "TEXT"),
-                    ("workers", "model_catalog_json", "TEXT"),
-                    ("workers", "model_catalog_sampled_at", "INTEGER"),
-                    ("workers", "claim_tags_json", "TEXT"),
-                    (
-                        "workers",
-                        "accepts_pull",
-                        "INTEGER NOT NULL DEFAULT 1 CHECK(accepts_pull IN (0, 1))",
-                    ),
-                    ("runs", "cached_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
-                    ("runs", "retry_after", "INTEGER"),
-                    (
-                        "turns",
-                        "cached_input_tokens",
-                        "INTEGER NOT NULL DEFAULT 0 CHECK(cached_input_tokens BETWEEN 0 AND input_tokens)",
-                    ),
-                    ("turns", "worker_id", "TEXT"),
-                    ("turns", "account_id", "TEXT"),
-                ] {
-                    let exists: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
-                        [table, column],
-                        |r| r.get(0),
-                    )?;
-                    if !exists {
-                        tx.execute(
-                            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
-                            [],
-                        )?;
-                    }
-                }
                 tx.execute_batch(
                     "CREATE TABLE IF NOT EXISTS transcript_usage (
                         turn_id TEXT PRIMARY KEY,
@@ -115,27 +82,52 @@ impl SqliteStore {
                     ) STRICT;
                     CREATE INDEX IF NOT EXISTS provider_instances_lookup ON provider_instances(provider, enabled, priority);",
                 )?;
-                for (column, definition) in [
-                    ("fast_usd", "REAL NOT NULL DEFAULT 0 CHECK(fast_usd>=0)"),
+                for (table, column, definition) in [
+                    ("workers", "build_id", "TEXT"),
+                    ("workers", "resources_json", "TEXT"),
+                    ("workers", "model_catalog_json", "TEXT"),
+                    ("workers", "model_catalog_sampled_at", "INTEGER"),
+                    ("workers", "claim_tags_json", "TEXT"),
                     (
+                        "workers",
+                        "accepts_pull",
+                        "INTEGER NOT NULL DEFAULT 1 CHECK(accepts_pull IN (0, 1))",
+                    ),
+                    ("runs", "cached_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                    ("runs", "retry_after", "INTEGER"),
+                    (
+                        "turns",
+                        "cached_input_tokens",
+                        "INTEGER NOT NULL DEFAULT 0 CHECK(cached_input_tokens BETWEEN 0 AND input_tokens)",
+                    ),
+                    ("turns", "worker_id", "TEXT"),
+                    ("turns", "account_id", "TEXT"),
+                    ("provider_instances", "display_name", "TEXT"),
+                    ("provider_instances", "accent_color", "TEXT"),
+                    (
+                        "transcript_usage",
+                        "fast_usd",
+                        "REAL NOT NULL DEFAULT 0 CHECK(fast_usd>=0)",
+                    ),
+                    (
+                        "transcript_usage",
                         "ultrafast_usd",
                         "REAL NOT NULL DEFAULT 0 CHECK(ultrafast_usd>=0)",
                     ),
                     (
+                        "transcript_usage",
                         "cache_write_tokens",
                         "INTEGER NOT NULL DEFAULT 0 CHECK(cache_write_tokens>=0)",
                     ),
                 ] {
                     let exists: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('transcript_usage') WHERE name=?)",
-                        [column],
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
+                        [table, column],
                         |r| r.get(0),
                     )?;
                     if !exists {
                         tx.execute(
-                            &format!(
-                                "ALTER TABLE transcript_usage ADD COLUMN {column} {definition}"
-                            ),
+                            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
                             [],
                         )?;
                     }

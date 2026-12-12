@@ -87,6 +87,8 @@ CREATE TABLE IF NOT EXISTS provider_instances (
     id TEXT PRIMARY KEY,
     provider TEXT NOT NULL,
     label TEXT NOT NULL,
+    display_name TEXT,
+    accent_color TEXT,
     auth_kind TEXT NOT NULL,
     account_fingerprint TEXT,
     display_identity TEXT,

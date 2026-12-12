@@ -13,9 +13,9 @@ use axum::{
 };
 use factory_core::{
     AccountKind, AgentCli, Lease, LeaseCredentialGrant, LeaseCredentialRequest,
-    LeaseQuotaDeferRequest, LeaseQuotaHitRequest, ProviderInstanceRecord, ProviderModelCatalog,
-    ProviderModelInfo, ProviderModelsResponse, ProviderSecretPayload, StateStore, Uuid, sha256,
-    valid_provider_instance_id, valid_worker_id,
+    LeaseQuotaDeferRequest, LeaseQuotaHitRequest, ProviderInstancePatch, ProviderInstanceRecord,
+    ProviderModelCatalog, ProviderModelInfo, ProviderModelsResponse, ProviderSecretPayload,
+    StateStore, Uuid, sha256, valid_provider_instance_id, valid_worker_id,
 };
 use factory_proxy::{
     RelayTarget, constant_time_eq, relay_provider_request, validate_provider_api_key,
@@ -326,6 +326,8 @@ pub(crate) async fn create(
         id: id.clone(),
         provider: req.provider,
         label,
+        display_name: None,
+        accent_color: None,
         auth_kind: AccountKind::ApiKey,
         account_fingerprint: Some(fingerprint_secret(api_key)),
         display_identity: Some(mask_api_key(api_key)),
@@ -359,31 +361,45 @@ pub(crate) async fn create(
     Ok((StatusCode::CREATED, Json(json!({ "provider": summary }))))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PatchProviderRequest {
-    #[serde(default)]
-    label: Option<String>,
-    #[serde(default)]
-    priority: Option<i32>,
-    #[serde(default)]
-    enabled: Option<bool>,
-}
-
 pub(crate) async fn patch(
     State(s): State<AppState>,
     Path(id): Path<String>,
-    Json(req): Json<PatchProviderRequest>,
+    Json(mut patch): Json<ProviderInstancePatch>,
 ) -> Result<Json<Value>, ApiError> {
     validate_instance_id(&id)?;
-    let label = req.label.as_deref().map(validate_label).transpose()?;
-    let priority = req.priority;
-    let enabled = req.enabled;
+    patch.label = patch.label.as_deref().map(validate_label).transpose()?;
+    if let Some(name) = &mut patch.display_name {
+        if name.trim().is_empty() {
+            name.clear();
+        } else {
+            *name = validate_label(name)?;
+        }
+    }
+    if let Some(color) = &mut patch.accent_color
+        && !color.is_empty()
+    {
+        if !color.starts_with('#')
+            || color.len() != 7
+            || !color[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(ApiError::bad_request(
+                "accent_color must be #RRGGBB or empty",
+            ));
+        }
+        color.make_ascii_lowercase();
+    }
+    // Reconnect reads and replaces a full record. Serialize changes with it
+    // so a concurrent display edit cannot be overwritten by an old snapshot.
+    let _guard = s.oauth_refresh_locks.lock_for(&id).lock_owned().await;
+    let enabled = patch.enabled;
     let lookup_id = id.clone();
-    let updated = s
-        .db(move |st| st.update_provider_instance(&lookup_id, label.as_deref(), priority, enabled))
+    let Some(updated) = s
+        .db(move |st| st.update_provider_instance(&lookup_id, &patch))
         .await?
-        .ok_or_else(|| ApiError::not_found("provider instance not found"))?;
+    else {
+        s.oauth_refresh_locks.remove(&id);
+        return Err(ApiError::not_found("provider instance not found"));
+    };
 
     if enabled == Some(false) {
         s.lease_tokens.revoke_instance(&updated.id);
