@@ -352,7 +352,6 @@ dependencies = [
  "chrono",
  "clap",
  "factory-core",
- "factory-proxy",
  "factory-sandbox",
  "factory-server",
  "factory-store",

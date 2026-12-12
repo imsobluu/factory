@@ -3,28 +3,17 @@ use crate::{
     args::{ReviewFlags, Target},
 };
 use factory_core::*;
+use factory_server::LocalProviders;
 use factory_store::SqliteStore;
 use factory_verify::*;
+use factory_worker::{HttpLeaseCredentialProvider, LeaseCredentialProvider, RunTaskOptions};
 use std::{
-    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
     time::Duration,
 };
-
-fn standalone_review_env(read: impl Fn(&str) -> Option<String>) -> BTreeMap<String, String> {
-    [
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "CODEX_HOME",
-        "CLAUDE_CONFIG_DIR",
-    ]
-    .into_iter()
-    .filter_map(|key| read(key).map(|value| (key.to_owned(), value)))
-    .collect()
-}
 
 pub struct Local {
     pub root: PathBuf,
@@ -56,6 +45,46 @@ impl Local {
         fs::create_dir_all(self.root.join("state"))?;
         Ok(Arc::new(SqliteStore::open(self.db_path(worker))?))
     }
+    async fn providers(
+        &self,
+        store: Arc<SqliteStore>,
+        worker_id: &str,
+        review_run: Option<Uuid>,
+    ) -> Result<(LocalProviders, Arc<dyn LeaseCredentialProvider>)> {
+        // The ephemeral listener and its bearer token live only for this command.
+        let token = Uuid::new_v4().to_string();
+        let server = factory_server::start_local_providers(
+            self.config.clone(),
+            store,
+            self.root.join("runs"),
+            token.clone(),
+            review_run.map(|run_id| (run_id, worker_id.to_owned())),
+        )
+        .await?;
+        let credentials = HttpLeaseCredentialProvider::new(
+            format!("http://{}", server.addr),
+            worker_id,
+            Some(token),
+        )?;
+        Ok((server, Arc::new(credentials)))
+    }
+
+    pub async fn task_options(
+        &self,
+        store: &Arc<SqliteStore>,
+        request: NewRun,
+        concurrency: Option<u32>,
+    ) -> Result<(RunTaskOptions, LocalProviders)> {
+        let mut config = self.config.clone();
+        if let Some(n) = concurrency {
+            config.factory.default_concurrency = n;
+        }
+        let mut opts = RunTaskOptions::new(self.root.clone(), Arc::new(config), request);
+        let (server, credentials) = self.providers(store.clone(), &opts.worker_id, None).await?;
+        opts.lease_credentials = Some(credentials);
+        Ok((opts, server))
+    }
+
     pub fn target(&self, name: Option<&str>, cwd: Option<&Path>) -> Result<RepoTarget<'_>> {
         let current = std::env::current_dir()?;
         let mut target = resolve_target(&self.config, name, cwd.unwrap_or(&current), &self.root)?;
@@ -234,8 +263,7 @@ impl Local {
         base: &str,
         timeout: Duration,
     ) -> Result<()> {
-        let mut spec = self.sandbox_spec(t, unsafe_no_sandbox)?;
-        factory_worker::mask_provider_profiles(&self.config, &mut spec)?;
+        let spec = self.sandbox_spec(t, unsafe_no_sandbox)?;
         let backend = factory_sandbox::default_backend(spec.policy.mode)?;
         let wt = &spec.worktree;
         let tamper = check_config_tamper(wt, base, false)?;
@@ -325,12 +353,11 @@ impl Local {
             &t.config.path,
         )
         .ok_or("external holdout unavailable")?;
-        let mut spec = holdout_sandbox_spec(
+        let spec = holdout_sandbox_spec(
             self.sandbox_spec(t, unsafe_no_sandbox)?,
             &self.config,
             t.name,
         )?;
-        factory_worker::mask_provider_profiles(&self.config, &mut spec)?;
         let backend = factory_sandbox::default_backend(spec.policy.mode)?;
         let r = run_holdout(&HoldoutRunOptions {
             sandbox: Some((backend.as_ref(), &spec)),
@@ -442,7 +469,7 @@ impl Local {
         if compute_worktree_tree_sha(&t.repo_dir)? != seal {
             return Err("tree changed during verification".into());
         }
-        let mut opts = ReviewGateOptions {
+        let opts = ReviewGateOptions {
             worktree_dir: &t.repo_dir,
             repo_config: t.config,
             review_config: &cfg,
@@ -456,71 +483,19 @@ impl Local {
             evidence_images: &images,
             env: Default::default(),
         };
-        let result = if !self.config.accounts.is_empty() {
-            let (result, cost) = factory_worker::run_account_review_gate(
-                &opts,
-                &self.config,
-                self.sandbox_spec(&t, unsafe_no_sandbox)?,
-            )
+        let run_id = Uuid::new_v4();
+        let (_server, credentials) = self
+            .providers(self.store(false)?, "local-review", Some(run_id))
             .await?;
-            println!("Review cost ${cost:.4}");
-            result
-        } else {
-            let proxy = if self.config.proxy.enabled {
-                if !self.config.proxy.bind.ip().is_loopback() {
-                    return Err("review proxy must bind loopback".into());
-                }
-                Some(
-                    factory_proxy::ProxyServer::start(
-                        factory_proxy::ProxyConfigRuntime::from_config(
-                            &self.config,
-                            Default::default(),
-                        ),
-                    )
-                    .await?,
-                )
-            } else {
-                None
-            };
-            let scratch = tempfile::tempdir()?;
-            opts.env = if let Some(proxy) = &proxy {
-                let mut env = proxy.sandbox_env_overrides();
-                for key in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
-                    env.insert(key.into(), scratch.path().display().to_string());
-                }
-                env
-            } else {
-                standalone_review_env(|key| std::env::var(key).ok())
-            };
-            let spec = self.sandbox_spec(&t, unsafe_no_sandbox)?;
-            let (result, telemetry) =
-                run_metered_review_gate_with_sandbox(&opts, Some(&spec)).await?;
-            let pricing = factory_proxy::PricingTable::from_config(&self.config.pricing);
-            let mut cost = 0.;
-            for reviewer in &result.results {
-                if reviewer.cli == AgentCli::Antigravity
-                    && let Some(entry) = telemetry.get(&reviewer.role)
-                    && let Some(tokens) = &entry.usage
-                {
-                    cost += pricing
-                        .cli_usage(entry.model.as_deref().unwrap_or("unknown"), tokens)
-                        .cost_usd;
-                }
-            }
-            if proxy.is_some()
-                || result
-                    .results
-                    .iter()
-                    .any(|r| r.cli == AgentCli::Antigravity)
-            {
-                cost += proxy.as_ref().map_or(0., |proxy| proxy.usage().cost_usd);
-                println!("Review cost ${cost:.4}");
-            }
-            if let Some(proxy) = proxy {
-                proxy.shutdown().await;
-            }
-            result
-        };
+        let (result, cost) = factory_worker::run_account_review_gate(
+            &opts,
+            &self.config,
+            self.sandbox_spec(&t, unsafe_no_sandbox)?,
+            credentials,
+            run_id,
+        )
+        .await?;
+        println!("Review cost ${cost:.4}");
         println!("{}", serde_json::to_string_pretty(&result)?);
         if compute_worktree_tree_sha(&t.repo_dir)? != seal {
             return Err("tree changed during review".into());
@@ -530,26 +505,5 @@ impl Local {
         }
         println!("Verified tree {seal}");
         Ok(())
-    }
-}
-
-#[test]
-fn standalone_review_env_keeps_only_reviewer_auth() {
-    let fixtures = BTreeMap::from([
-        ("OPENAI_API_KEY", "fixture-openai"),
-        ("ANTHROPIC_API_KEY", "fixture-anthropic"),
-        ("CODEX_HOME", "fixture-codex-profile"),
-        ("CLAUDE_CONFIG_DIR", "fixture-claude-profile"),
-        ("GITHUB_TOKEN", "fixture-unrelated"),
-    ]);
-    let env = standalone_review_env(|key| fixtures.get(key).map(|value| (*value).to_owned()));
-    assert_eq!(env.len(), 4);
-    for key in [
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "CODEX_HOME",
-        "CLAUDE_CONFIG_DIR",
-    ] {
-        assert_eq!(env[key], fixtures[key]);
     }
 }

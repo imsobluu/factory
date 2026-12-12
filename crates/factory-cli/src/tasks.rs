@@ -3,7 +3,7 @@ use factory_core::*;
 use factory_worker::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 
 impl Run {
     fn execution(&self) -> ExecutionOptions {
@@ -120,13 +120,8 @@ pub async fn dispatch(run: Run, local: Option<&Local>, api: Option<&Api>) -> Res
             return Ok(());
         }
         let store = local.store(false)?;
-        outcome(
-            run_factory_task(
-                RunTaskOptions::new(local.root.clone(), Arc::new(local.config.clone()), request),
-                store.as_ref(),
-            )
-            .await?,
-        )?;
+        let (opts, _providers) = local.task_options(&store, request, None).await?;
+        outcome(run_factory_task(opts, store.as_ref()).await?)?;
     }
     Ok(())
 }
@@ -173,12 +168,11 @@ pub async fn fleet(
     if dry {
         return Ok(());
     }
-    let mut config = local.config.clone();
-    if let Some(n) = concurrency {
-        config.factory.default_concurrency = n;
-    }
-    let template = RunTaskOptions::new(local.root.clone(), Arc::new(config), first.request.clone());
-    let results = run_factory_fleet(template, tasks, local.store(false)?).await?;
+    let store = local.store(false)?;
+    let (template, _providers) = local
+        .task_options(&store, first.request.clone(), concurrency)
+        .await?;
+    let results = run_factory_fleet(template, tasks, store).await?;
     let mut failed = 0;
     for result in results {
         if let Err(e) = result.map_err(Into::into).and_then(outcome) {

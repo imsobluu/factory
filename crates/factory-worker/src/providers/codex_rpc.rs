@@ -58,7 +58,7 @@ pub async fn run_turn(
         "-c".to_owned(),
         "thread_unload_delay_secs=0".to_owned(),
     ];
-    if req.pooled_file_auth && !req.managed_oauth {
+    if !req.managed_oauth {
         args.push("-c".to_owned());
         args.push("cli_auth_credentials_store=\"file\"".to_owned());
     }
@@ -1616,7 +1616,6 @@ sleep 5
             model: Some("gpt-5.3-codex"),
             effort: Some("high"),
             managed_oauth: false,
-            pooled_file_auth: true,
             timeout: Duration::from_secs(10),
             max_budget_usd: Some(2.0),
             mcp_url: None,
@@ -1764,7 +1763,6 @@ sleep 5
             model: None,
             effort: None,
             managed_oauth: false,
-            pooled_file_auth: false,
             timeout: Duration::from_secs(5),
             max_budget_usd: None,
             mcp_url: None,
@@ -1850,7 +1848,6 @@ echo '{"jsonrpc":"2.0","method":"turn/failed","params":{"threadId":"thr_quota","
             model: None,
             effort: None,
             managed_oauth: true,
-            pooled_file_auth: true,
             timeout: Duration::from_secs(5),
             max_budget_usd: None,
             mcp_url: None,
@@ -1909,7 +1906,6 @@ sleep 60
             model: None,
             effort: None,
             managed_oauth: false,
-            pooled_file_auth: false,
             timeout: Duration::from_secs(2),
             max_budget_usd: None,
             mcp_url: None,
@@ -1991,7 +1987,6 @@ echo '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"status":"completed
             model: None,
             effort: None,
             managed_oauth: true,
-            pooled_file_auth: true,
             timeout: Duration::from_secs(5),
             max_budget_usd: None,
             mcp_url: None,

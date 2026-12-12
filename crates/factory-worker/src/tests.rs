@@ -40,8 +40,8 @@ fn isolated(case: &str) {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("HOME", dir.path())
         .env("OPENAI_API_KEY_FIXTURE", "fixture-host-key")
-        .env_remove("ANTHROPIC_API_KEY")
-        .env_remove("OPENAI_API_KEY")
+        .env("ANTHROPIC_API_KEY", "unused-host-claude")
+        .env("OPENAI_API_KEY", "unused-host-codex")
         .env_remove("CODEX_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
         .output()
@@ -77,9 +77,10 @@ cases!(
     security,
     slow_scanner,
     claude,
-    oauth_telemetry,
+    managed_telemetry,
     builder_defaults,
-    account_failover_mock,
+    missing_grant,
+    missing_provider,
     tamper,
     compact,
     ignored_repro
@@ -148,44 +149,9 @@ async fn fixture_process() {
     cfg.factory.holdouts_dir = holdouts.clone();
     cfg.factory.hydrate_worktrees = case == "resume";
     cfg.factory.heartbeat_interval_sec = 1;
-    cfg.proxy.enabled = matches!(case.as_str(), "feature" | "zero_budget" | "invalid_budget");
-    let factory_root = if case.starts_with("account_failover") {
-        let factory_root = root.join("factory");
-        fs::create_dir(&factory_root).unwrap();
-        cfg.proxy.enabled = true;
-        cfg.accounts = FactoryConfig::parse_at(
-            &root,
-            include_str!("../../../factory.toml"),
-            Some(
-                r#"
-            [accounts.codex]
-            entries = [
-                { id = "pro", kind = "oauth", profile = "profiles/pro" },
-                { id = "host", kind = "api_key", key_env = "OPENAI_API_KEY_FIXTURE" },
-            ]
-            [accounts.claude]
-            entries = [
-                { id = "first", kind = "oauth", profile = "profiles/first" },
-                { id = "second", kind = "oauth", profile = "profiles/second" },
-            ]
-        "#,
-            ),
-        )
-        .unwrap()
-        .accounts;
-        for (account, file) in [
-            ("pro", "auth.json"),
-            ("first", ".credentials.json"),
-            ("second", ".credentials.json"),
-        ] {
-            let dir = root.join("profiles").join(account);
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join(file), "inert profile marker\n").unwrap();
-        }
-        factory_root
-    } else {
-        root.clone()
-    };
+    cfg.proxy.enabled = true;
+    cfg.proxy.bind = ([127, 0, 0, 1], 0).into();
+    let factory_root = root.clone();
     let holdout = match case.as_str() {
         "budget" => "exit 1",
         "infra" => "echo private-diagnostic; exit 3",
@@ -258,16 +224,24 @@ async fn fixture_process() {
         builder.push_str("\ncase \"$prompt\" in *'Write a minimal failing'*) ;; *) echo 'exit 0' > tests/value.sh ;; esac");
     }
     if case == "feature" {
-        builder.push_str("\n[ \"$OPENAI_API_KEY\" = \"$FACTORY_PROXY_NONCE\" ] && [ \"$ANTHROPIC_API_KEY\" = \"$FACTORY_PROXY_NONCE\" ] || exit 70");
+        builder.push_str(
+            r#"
+test "$OPENAI_API_KEY" = "$FACTORY_PROXY_NONCE"
+test -z "${ANTHROPIC_API_KEY-}"
+test "$CODEX_HOME" != "$HOME/.codex"
+"#,
+        );
     }
     if case == "budget" {
-        builder.push_str("\necho '{\"usage\":{\"input_tokens\":1,\"output_tokens\":1},\"total_cost_usd\":1}' >&2");
+        builder.push_str(
+            r#"
+echo '{"type":"turn.completed","model":"gpt-5","usage":{"input_tokens":0,"output_tokens":100000}}'
+"#,
+        );
     }
     script(&bin.join("codex"), &format!("prompt=$(cat)\n{builder}"));
     let pass = r#"echo '{"verdict":"PASS","summary":"ok","findings":[]}'"#;
-    let review = if case == "remote" {
-        format!("touch '{}'\n{pass}", bin.join("review-started").display())
-    } else if case == "review_fix" {
+    let review = if case == "review_fix" {
         format!(
             "if [ ! -f reviewed ]; then echo '{{\"verdict\":\"BLOCK\",\"summary\":\"issue\",\"findings\":[{{\"severity\":\"BLOCK\",\"file\":\"value\",\"line\":1,\"title\":\"missing\",\"detail\":\"add assertion\"}}]}}'; else {pass}; fi"
         )
@@ -289,7 +263,7 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}' > "$2"
 echo '{"type":"turn.completed","model":"gpt-5-mini-review","usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":20}}'"#,
         );
     }
-    if matches!(case.as_str(), "oauth_telemetry" | "builder_defaults") {
+    if matches!(case.as_str(), "managed_telemetry" | "builder_defaults") {
         fs::create_dir(root.join(".codex")).unwrap();
         fs::write(
             root.join(".codex/config.toml"),
@@ -311,7 +285,14 @@ echo '{"type":"turn.completed","model":"gpt-5-mini-review","usage":{"input_token
             );
             ("gpt-5-mini-fixture", "high", "unknown")
         } else {
-            ("gpt-configured-fixture", "xhigh", "gpt-5-mini-fixture")
+            cfg.builder.defaults.insert(
+                AgentCli::Codex,
+                BuilderDefaults {
+                    model: Some("gpt-selected-fixture".into()),
+                    effort: Some("xhigh".into()),
+                },
+            );
+            ("gpt-selected-fixture", "xhigh", "gpt-5-mini-fixture")
         };
         let implementation = r#"case " $* " in *' --json '*) ;; *) exit 24 ;; esac
 cat >/dev/null
@@ -333,25 +314,18 @@ echo '{{"type":"thread.started","model":"{reported_model}"}}'
 echo '{"type":"result","is_error":false,"structured_output":{"verdict":"PASS","summary":"ok","findings":[]},"effortLevel":"medium","total_cost_usd":0.125,"usage":{"input_tokens":20,"cache_read_input_tokens":40,"cache_creation_input_tokens":10,"output_tokens":10},"modelUsage":{"claude-sonnet-5-fixture":{"outputTokens":10}}}'"#,
         );
     }
-    if case.starts_with("account_failover") {
+    if case == "account_failover" {
         script(
             &bin.join("codex"),
             r#"
 cat >/dev/null
 test -z "${OPENAI_API_KEY_FIXTURE-}${ANTHROPIC_API_KEY-}"
-if cat "$HOME/profiles/first/.credentials.json" >/dev/null 2>&1; then exit 24; fi
-case "$CODEX_HOME" in
-    */profiles/pro)
-        test -z "${OPENAI_API_KEY-}"
-        grep -qx 'inert profile marker' "$CODEX_HOME/auth.json"
-        printf 'updated fixture marker\n' > "$CODEX_HOME/auth.json"
-        if ( : > "$CODEX_HOME/fixture-marker" ) 2>/dev/null; then exit 29; fi
-        echo '{"type":"turn.failed","error":{"code":"usage_limit_reached"}}'
-        exit 1 ;;
-esac
-test -n "$FACTORY_PROXY_NONCE"
+if [ -f "$CODEX_HOME/auth.json" ]; then
+    grep -q 'fixture-pro' "$CODEX_HOME/auth.json"
+    echo '{"type":"turn.failed","error":{"code":"usage_limit_reached"}}'
+    exit 1
+fi
 test "$OPENAI_API_KEY" = "$FACTORY_PROXY_NONCE"
-if cat "$HOME/profiles/pro/auth.json" >/dev/null 2>&1; then exit 25; fi
 echo patched > value
 "#,
         );
@@ -360,14 +334,11 @@ echo patched > value
             r#"
 cat >/dev/null
 case "$*" in *'--setting-sources user'*) ;; *) exit 26;; esac
-test -z "${OPENAI_API_KEY_FIXTURE-}${OPENAI_API_KEY-}${ANTHROPIC_API_KEY-}"
-grep -qx 'inert profile marker' "$CLAUDE_CONFIG_DIR/.credentials.json"
-case "$CLAUDE_CONFIG_DIR" in
-    */profiles/first)
-        if cat "$HOME/profiles/second/.credentials.json" >/dev/null 2>&1; then exit 27; fi
-        echo "{\"type\":\"result\",\"is_error\":true,\"result\":\"You've hit your limit\"}"; exit 0 ;;
-esac
-if cat "$HOME/profiles/first/.credentials.json" >/dev/null 2>&1; then exit 28; fi
+if grep -q 'fixture-first' "$CLAUDE_CONFIG_DIR/.credentials.json"; then
+    echo "{\"type\":\"result\",\"is_error\":true,\"result\":\"You've hit your limit\"}"
+    exit 0
+fi
+grep -q 'fixture-second' "$CLAUDE_CONFIG_DIR/.credentials.json"
 echo '{"verdict":"PASS","summary":"ok","findings":[]}'
 "#,
         );
@@ -402,7 +373,7 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
     }
     run.options.unsafe_no_sandbox = case != "remote"
         && (case != "feature" || !cfg!(target_os = "macos") || seatbelt::seatbelt_blocked());
-    if case.starts_with("account_failover") {
+    if case == "account_failover" {
         run.options.unsafe_no_sandbox = false;
         run.options.execution.skip_holdout = true;
     }
@@ -463,13 +434,9 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
     if case == "remote" {
         return remote_fixture(&root, cfg, run, store).await;
     }
-    let opts = RunTaskOptions::new(factory_root.clone(), cfg, run.clone());
-    if case == "account_failover_mock" {
-        let events = runner::exercise_account_failover(opts, store.as_ref())
-            .await
-            .unwrap();
-        assert_account_events(&events);
-        return;
+    let mut opts = RunTaskOptions::new(factory_root.clone(), cfg, run.clone());
+    if case != "missing_provider" {
+        opts.lease_credentials = Some(Arc::new(fixture_credentials(&case).await));
     }
     if case == "invalid_budget" {
         let err = run_factory_task(opts, store.as_ref()).await.unwrap_err();
@@ -544,7 +511,7 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
         assert_eq!((builders, turns.len()), (2, 4));
         assert_account_events(&p.account_events);
     }
-    if matches!(case.as_str(), "oauth_telemetry" | "builder_defaults") {
+    if matches!(case.as_str(), "managed_telemetry" | "builder_defaults") {
         assert_eq!(turns.len(), 2);
         let builder = turns.iter().find(|t| t.role == TurnRole::Builder).unwrap();
         let reviewer = turns
@@ -588,6 +555,12 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
         );
     }
     let expected = match case.as_str() {
+        "missing_grant" | "missing_provider" => {
+            assert!(turns.is_empty());
+            let report = fs::read_to_string(result.run_dir.join("report.md")).unwrap();
+            assert!(report.contains("Settings > Providers"), "{report}");
+            RunStatus::InfraError
+        }
         "zero_budget" => {
             assert!(turns.is_empty());
             RunStatus::BudgetExceeded
@@ -642,7 +615,7 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
             Some(runner::git(&wt, &["rev-parse", "HEAD"]).unwrap()),
             p.commit_sha
         );
-        if matches!(case.as_str(), "oauth_telemetry" | "builder_defaults") {
+        if matches!(case.as_str(), "managed_telemetry" | "builder_defaults") {
             assert_eq!(
                 runner::git(&wt, &["log", "-1", "--format=%B"]).unwrap(),
                 "fixture change\n\nCo-Authored-By: Codex (gpt-5-mini-fixture) <noreply@openai.com>\n\
@@ -727,16 +700,79 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
     );
 }
 
+fn oauth_grant(provider: AgentCli, instance_id: &str) -> LeaseCredentialGrant {
+    LeaseCredentialGrant::ManagedAccessToken {
+        provider,
+        instance_id: instance_id.into(),
+        access_token: format!("fixture-{instance_id}"),
+        id_token: None,
+        account_id: None,
+        email: None,
+        token_mode: Some("chatgpt_auth_json".into()),
+        expires_at: chrono::Utc::now().timestamp() + 3600,
+    }
+}
+
+fn relay_grant(provider: AgentCli, instance_id: &str) -> LeaseCredentialGrant {
+    LeaseCredentialGrant::CoordinatorProxy {
+        instance_id: instance_id.into(),
+        provider,
+        relay_path: "/relay".into(),
+        lease_token: "fixture-lease".into(),
+        expires_at: chrono::Utc::now().timestamp() + 3600,
+    }
+}
+
+/// Local fixtures exercise the same managed grants and scoped relay as a remote worker.
+async fn fixture_credentials(case: &str) -> HttpLeaseCredentialProvider {
+    use axum::{Json, Router, routing::post};
+    let missing = case == "missing_grant";
+    let rotate = case == "account_failover";
+    let app = Router::new()
+        .route(
+            "/api/v1/worker/leases/{run_id}/credentials",
+            post(move |Json(req): Json<LeaseCredentialRequest>| async move {
+                use axum::response::IntoResponse;
+                let provider = req.provider;
+                if missing || provider == AgentCli::Antigravity {
+                    return axum::http::StatusCode::NO_CONTENT.into_response();
+                }
+                let oauth = match (rotate, provider, req.tried_instance_ids.is_empty()) {
+                    (true, AgentCli::Codex, true) => Some("pro"),
+                    (true, AgentCli::Claude, true) => Some("first"),
+                    (true, AgentCli::Claude, false) => Some("second"),
+                    _ => None,
+                };
+                let grant = if let Some(id) = oauth {
+                    oauth_grant(provider, id)
+                } else {
+                    relay_grant(provider, "relay")
+                };
+                Json(grant).into_response()
+            }),
+        )
+        .route(
+            "/api/v1/worker/leases/{run_id}/quota-hit",
+            post(|| async {}),
+        );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    HttpLeaseCredentialProvider::new(base, "fixture-worker", None).unwrap()
+}
+
 fn assert_account_events(events: &[String]) {
     assert_eq!(
         events,
         [
-            "provider account Codex/pro active for builder",
-            "provider account Codex/pro cooldown for 300s (builder)",
-            "provider account Codex/host active for builder",
-            "provider account Claude/first active for reviewer Change",
-            "provider account Claude/first cooldown for 300s (reviewer Change)",
-            "provider account Claude/second active for reviewer Change",
+            "provider account Codex/coord:pro active for builder",
+            "provider account Codex/coord:pro cooldown for 300s (builder)",
+            "provider account Codex/coord:relay active for builder",
+            "provider account Claude/coord:first active for reviewer Change",
+            "provider account Claude/coord:first cooldown for 300s (reviewer Change)",
+            "provider account Claude/coord:second active for reviewer Change",
         ]
     );
 }
@@ -897,11 +933,6 @@ async fn remote_fixture(
                         )
                         .unwrap();
                     if retry_turn {
-                        assert!(
-                            !root_db_for_mock()
-                                .with_file_name("bin/review-started")
-                                .exists()
-                        );
                         retry_turn = false;
                         io.get_mut().write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
                         continue;
@@ -917,11 +948,14 @@ async fn remote_fixture(
                     json!({})
                 }
                 "credentials" => {
-                    io.get_mut()
-                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                        .await
-                        .unwrap();
-                    continue;
+                    let cli = serde_json::from_value(body["provider"].clone()).unwrap();
+                    if cli == AgentCli::Claude {
+                        assert!(
+                            !retry_turn,
+                            "review started before the builder turn was posted"
+                        );
+                    }
+                    json!(oauth_grant(cli, "fixture-remote"))
                 }
                 "complete" => {
                     assert_eq!(coordinator.turns(run.run_id).unwrap().len(), expected_turns);
@@ -1094,8 +1128,6 @@ async fn builder_records_incremental_proxy_usage() {
             output_per_mtok: 125000. / 3.,
         },
     );
-    runtime.openai_upstream = upstream;
-    runtime.openai_api_key = Some("fixture-upstream".into());
     let proxy = ProxyServer::start(runtime).await.unwrap();
     let spec = SandboxSpec {
         worktree: dir.path().into(),
@@ -1117,15 +1149,36 @@ async fn builder_records_incremental_proxy_usage() {
         effort: None,
         budget: BudgetPolicy::default(),
         spent_usd: 0.,
-        spec: &spec,
         proxy_server: Some(&proxy),
         pricing: &factory_proxy::PricingTable::default(),
         tool_env: &env,
         log_path: &log,
         timeout: Duration::from_secs(5),
     };
+    let grant = || {
+        crate::accounts::prepare_coordinator_proxy_turn_auth(
+            AgentCli::Codex,
+            crate::accounts::CoordinatorProxyGrant {
+                instance_id: "fixture".into(),
+                lease_token: "fixture-upstream".into(),
+                upstream: upstream.clone(),
+            },
+            &spec,
+            &proxy,
+            true,
+        )
+        .unwrap()
+    };
     for _ in 0..2 {
-        let turn = run_builder_turn(&opts, &MeteredBackend).await.unwrap();
+        let auth = grant();
+        let turn = crate::builder::run_builder_turn_with_auth(&opts, &MeteredBackend, &auth)
+            .await
+            .unwrap();
+        assert!(
+            !fs::read_to_string(&log)
+                .unwrap()
+                .contains(&auth.env["FACTORY_PROXY_NONCE"])
+        );
         assert_eq!(turn.status, RunStatus::Pass);
         assert_eq!(turn.model, "gpt-5-fixture");
         assert_eq!(turn.effort.as_deref(), Some("high"));
@@ -1136,25 +1189,23 @@ async fn builder_records_incremental_proxy_usage() {
         opts.spent_usd += turn.usage.cost_usd;
     }
     assert_eq!(0.75 + proxy.usage().cost_usd, 1.);
+    let auth = grant();
     let handle = proxy.handle();
     let denied = reqwest::Client::new()
         .post(format!("http://{}/openai/v1/responses", handle.listen_addr))
-        .bearer_auth(handle.nonce)
+        .bearer_auth(&auth.env["OPENAI_API_KEY"])
         .json(&serde_json::json!({"model":"gpt-5"}))
         .send()
         .await
         .unwrap();
     assert_eq!(denied.status(), reqwest::StatusCode::PAYMENT_REQUIRED);
     opts.budget.max_budget_usd = Some(opts.spent_usd);
-    let stopped = run_builder_turn(&opts, &MeteredBackend).await.unwrap();
+    let stopped = crate::builder::run_builder_turn_with_auth(&opts, &MeteredBackend, &auth)
+        .await
+        .unwrap();
     assert_eq!(stopped.status, RunStatus::BudgetExceeded);
     assert!(!stopped.launched);
     assert_eq!(proxy.usage().input_tokens, 24);
-    assert!(
-        !fs::read_to_string(log)
-            .unwrap()
-            .contains(&proxy.handle().nonce)
-    );
     proxy.shutdown().await;
     server.await.unwrap();
 }

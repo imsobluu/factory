@@ -9,7 +9,7 @@ use args::{Cli, Command};
 use clap::Parser;
 use client::Api;
 use factory_core::*;
-use factory_worker::{RemoteWorkerConfig, ResumeTaskOptions, RunTaskOptions};
+use factory_worker::{RemoteWorkerConfig, ResumeTaskOptions};
 use local::Local;
 use serde_json::Value;
 use std::{path::Path, process::ExitCode, sync::Arc, time::Duration};
@@ -257,15 +257,10 @@ async fn execute(cli: Cli) -> Result<()> {
             let l = local_ref()?;
             let db = l.store(false)?;
             let r = db.get_run(run_id)?.ok_or("unknown run")?;
+            let (options, _providers) = l.task_options(&db, r.request, None).await?;
             tasks::outcome(
                 Box::pin(factory_worker::resume_factory_task(
-                    ResumeTaskOptions {
-                        options: RunTaskOptions::new(
-                            l.root.clone(),
-                            Arc::new(l.config.clone()),
-                            r.request,
-                        ),
-                    },
+                    ResumeTaskOptions { options },
                     db.as_ref(),
                 ))
                 .await?,

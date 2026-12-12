@@ -1,8 +1,5 @@
 use crate::{
-    accounts::{
-        AccountAccess, AccountPolicy, AccountState, TurnAuth, resolve_coordinator_auth,
-        sanitize_quota_reason,
-    },
+    accounts::{AccountState, TurnAuth, resolve_coordinator_auth, sanitize_quota_reason},
     builder::{RpcRuntimeOptions, run_builder_turn_with_auth_and_rpc},
     coordinator_auth::{COORDINATOR_QUOTA_COOLDOWN_SEC, LeaseCredentialProvider},
     providers::{
@@ -41,21 +38,11 @@ struct RpcEventThrottle {
 }
 
 fn build_rpc_event_sink(
-    auth: Option<&TurnAuth<'_>>,
+    auth: &TurnAuth,
     proxy: Option<&ProxyServer>,
     accounts: &Arc<AccountState>,
 ) -> (RpcEventSink, tokio::sync::mpsc::Receiver<String>) {
-    let mut redactions = Vec::new();
-    if let Some(auth) = auth {
-        redactions.extend(auth.redactions.iter().filter(|s| !s.is_empty()).cloned());
-        for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "FACTORY_PROXY_NONCE"] {
-            if let Some(val) = auth.env.get(key)
-                && !val.is_empty()
-            {
-                redactions.push(val.clone());
-            }
-        }
-    }
+    let mut redactions = auth.redactions.clone();
     if let Some(proxy) = proxy {
         let nonce = proxy.handle().nonce;
         if !nonce.is_empty() {
@@ -68,8 +55,9 @@ fn build_rpc_event_sink(
         RPC_EVENT_MAX_PER_TURN,
     );
     let instance_id = auth
-        .filter(|a| a.managed_oauth)
-        .and_then(|a| a.id.strip_prefix("coord:"))
+        .managed_oauth
+        .then(|| auth.id.strip_prefix("coord:"))
+        .flatten()
         .map(str::to_owned);
     let accounts = accounts.clone();
     let sink = Arc::new(move |event| {
@@ -653,7 +641,7 @@ pub(crate) async fn execute(
         }
     };
     proof.status = status;
-    if !opts.config.accounts.is_empty() || opts.lease_credentials.is_some() {
+    if opts.lease_credentials.is_some() {
         proof.account_events = store
             .events(id)?
             .into_iter()
@@ -764,7 +752,7 @@ fn execute_future_fits_stack_budget() {
 // The stack-check API builds its own command environment. Apply the same slot settings
 // to checks, regression assertions and builders at the common sandbox boundary.
 struct BuildBackend {
-    inner: Box<dyn SandboxBackend>,
+    inner: Arc<dyn SandboxBackend>,
     env: BTreeMap<String, String>,
 }
 impl SandboxBackend for BuildBackend {
@@ -798,7 +786,6 @@ struct Task<'a> {
     backend: BuildBackend,
     spec: SandboxSpec,
     proxy: Option<Arc<ProxyServer>>,
-    accounts: Option<AccountPolicy>,
     routing: BuilderRouting,
     rpc_launcher: Option<Arc<dyn RpcProcessLauncher>>,
 }
@@ -854,6 +841,12 @@ fn spent_usd(store: &WorkerStore, id: Uuid, remote: Option<&RemoteAttempt>) -> R
         .get_run(id)?
         .ok_or_else(|| WorkerError::Invalid("run missing".into()))?;
     Ok(run.usage.cost_usd + remote.map_or(0., |r| r.spent_elsewhere))
+}
+
+fn missing_connection(cli: AgentCli, role: &str) -> String {
+    format!(
+        "{ACCOUNT_EVENT_PREFIX}{cli:?} {role} has no eligible managed connection. Connect or reconnect {cli:?} in Settings > Providers."
+    )
 }
 
 impl Task<'_> {
@@ -1008,9 +1001,7 @@ impl Task<'_> {
         let effort = self.routing.effort_for(phase);
         let pricing = PricingTable::from_config(&self.opts.config.pricing);
         let run_id_str = self.lease.run_id.to_string();
-        let mut tried = BTreeSet::new();
         let mut tried_coordinator_ids: Vec<String> = Vec::new();
-        let mut coordinator_exhausted = false;
         let mut latest_quota_reset_at: Option<i64> = None;
         let mut last_quota_reason: Option<String> = None;
         let mut had_quota_hit = false;
@@ -1027,89 +1018,22 @@ impl Task<'_> {
                 self.event(phase, "builder turn")?;
             }
             let capped = run.options.budget.max_budget_usd.is_some();
-            let mut coordinator_instance_id = None;
-            let mut auth = None;
-            if !coordinator_exhausted
-                && let Some(cred_provider) = self.opts.lease_credentials.as_deref()
-            {
-                if let Some((instance_id, turn_auth)) = resolve_coordinator_auth(
-                    cred_provider,
-                    &run_id_str,
-                    &self.opts.account_state,
-                    cli,
-                    &mut tried_coordinator_ids,
-                    &self.spec,
-                    self.proxy.as_deref(),
-                    capped,
-                    true,
-                )
-                .await
-                {
-                    self.account_event(
-                        phase,
-                        &format!(
-                            "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for builder",
-                            turn_auth.id
-                        ),
-                    )?;
-                    coordinator_instance_id = Some(instance_id);
-                    auth = Some(turn_auth);
-                } else {
-                    coordinator_exhausted = true;
-                }
-            }
-            if auth.is_none()
-                && let Some(accounts) = &self.accounts
-                && cli != AgentCli::Antigravity
-            {
-                let Some(turn_auth) = accounts.prepare(
-                    &self.opts.account_state,
-                    cli,
-                    &mut tried,
-                    &self.spec,
-                    self.proxy.as_deref(),
-                    AccountAccess {
-                        capped: run.options.budget.max_budget_usd.is_some(),
-                        allow_mcp: true,
-                    },
-                )?
-                else {
-                    if had_quota_hit
-                        && let Some(deferred) = self
-                            .try_defer_for_quota(
-                                &run_id_str,
-                                latest_quota_reset_at,
-                                last_quota_reason.as_deref(),
-                            )
-                            .await
-                    {
-                        return Err(deferred);
-                    }
-                    let message =
-                        format!("{ACCOUNT_EVENT_PREFIX}{cli:?} builder has no eligible account");
-                    self.account_event(phase, &message)?;
-                    return Err(WorkerError::Invalid(message));
-                };
-                self.account_event(
-                    phase,
-                    &format!(
-                        "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for builder",
-                        turn_auth.id
-                    ),
-                )?;
-                auth = Some(turn_auth);
-            }
-            if auth.is_none()
-                && coordinator_exhausted
-                && had_quota_hit
-                && !tried_coordinator_ids.is_empty()
-            {
-                let has_local_fallback = self.proxy.is_some()
-                    && cli
-                        .api_key_env()
-                        .and_then(|k| std::env::var(k).ok())
-                        .is_some_and(|v| !v.is_empty());
-                if !has_local_fallback {
+            let Some(cred_provider) = self.opts.lease_credentials.as_deref() else {
+                return Err(WorkerError::Invalid(missing_connection(cli, "builder")));
+            };
+            let Some((instance_id, auth)) = resolve_coordinator_auth(
+                cred_provider,
+                &run_id_str,
+                cli,
+                &mut tried_coordinator_ids,
+                &self.spec,
+                self.proxy.as_deref(),
+                capped,
+                true,
+            )
+            .await
+            else {
+                if had_quota_hit {
                     if let Some(deferred) = self
                         .try_defer_for_quota(
                             &run_id_str,
@@ -1122,13 +1046,17 @@ impl Task<'_> {
                     }
                     return Err(WorkerError::Stopped(RunStatus::Error));
                 }
-            }
-            let (account_id, _default_account) = self.opts.account_state.begin_turn(
-                &self.opts.config,
-                cli,
-                self.proxy.is_some(),
-                auth.as_ref(),
-            );
+                let message = missing_connection(cli, "builder");
+                self.account_event(phase, &message)?;
+                return Err(WorkerError::Invalid(message));
+            };
+            self.account_event(
+                phase,
+                &format!(
+                    "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for builder",
+                    auth.id
+                ),
+            )?;
             let id = Uuid::new_v4();
             let transport = resolve_transport_mode(self.opts.config.factory.provider_transport);
             let log_path = self.dir.join(format!("turn-{id}.log"));
@@ -1139,7 +1067,6 @@ impl Task<'_> {
                 effort,
                 budget: run.options.budget,
                 spent_usd: spent,
-                spec: &self.spec,
                 proxy_server: self.proxy.as_deref(),
                 pricing: &pricing,
                 tool_env: &self.backend.env,
@@ -1150,16 +1077,13 @@ impl Task<'_> {
                 run_builder_turn_with_auth_and_rpc(
                     &builder_opts,
                     self.backend.inner.as_ref(),
-                    auth.as_ref(),
+                    &auth,
                     None,
                 )
                 .await?
             } else {
-                let (sink, mut rx) = build_rpc_event_sink(
-                    auth.as_ref(),
-                    self.proxy.as_deref(),
-                    &self.opts.account_state,
-                );
+                let (sink, mut rx) =
+                    build_rpc_event_sink(&auth, self.proxy.as_deref(), &self.opts.account_state);
                 let default_launcher = SandboxProcessLauncher;
                 let launcher: &dyn RpcProcessLauncher =
                     self.rpc_launcher.as_deref().unwrap_or(&default_launcher);
@@ -1171,7 +1095,7 @@ impl Task<'_> {
                 let turn_fut = Box::pin(run_builder_turn_with_auth_and_rpc(
                     &builder_opts,
                     self.backend.inner.as_ref(),
-                    auth.as_ref(),
+                    &auth,
                     Some(rpc_opts),
                 ));
                 let drain_fut = async {
@@ -1188,7 +1112,7 @@ impl Task<'_> {
                         turn_id: id,
                         role: TurnRole::Builder,
                         cli,
-                        account_id: Some(account_id),
+                        account_id: Some(auth.id.clone()),
                         model: result.model,
                         effort: result.effort,
                         verdict: None,
@@ -1207,19 +1131,6 @@ impl Task<'_> {
                 if let Some(reason) = sanitize_quota_reason(&result.last_message) {
                     last_quota_reason = Some(reason);
                 }
-            }
-            if result.quota_limited && auth.is_none() {
-                self.opts
-                    .account_state
-                    .note_default_quota(cli, self.proxy.is_some());
-            }
-            if result.quota_limited
-                && let (Some(cred_provider), Some(instance_id)) = (
-                    self.opts.lease_credentials.as_deref(),
-                    coordinator_instance_id,
-                )
-            {
-                let now = now_epoch_sec();
                 let cooldown_sec = match result.quota_reset_at {
                     Some(ts) if ts > now => (ts - now).clamp(30, 86_400) as u64,
                     _ => COORDINATOR_QUOTA_COOLDOWN_SEC,
@@ -1243,33 +1154,7 @@ impl Task<'_> {
                 self.check_branch()?;
                 continue;
             }
-            if result.quota_limited
-                && let (Some(accounts), Some(auth)) = (&self.accounts, auth)
-            {
-                let seconds = accounts.cooldown(&auth);
-                self.account_event(
-                    phase,
-                    &format!(
-                        "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} cooldown for {seconds}s (builder)",
-                        auth.id
-                    ),
-                )?;
-                self.check_branch()?;
-                continue;
-            }
             if result.status != RunStatus::Pass {
-                if result.quota_limited
-                    && result.status != RunStatus::BudgetExceeded
-                    && let Some(deferred) = self
-                        .try_defer_for_quota(
-                            &run_id_str,
-                            latest_quota_reset_at,
-                            last_quota_reason.as_deref(),
-                        )
-                        .await
-                {
-                    return Err(deferred);
-                }
                 return Err(WorkerError::Stopped(result.status));
             }
             self.check_branch()?;
@@ -1412,27 +1297,10 @@ async fn pipeline(
         .map(|p| FeatureMap::load(&p))
         .transpose()
         .map_err(|e| WorkerError::Invalid(e.to_string()))?;
-    if opts.config.proxy.enabled && opts.config.accounts.is_empty() {
-        for root in std::env::home_dir()
-            .into_iter()
-            .flat_map(|p| [p.join(".codex"), p.join(".claude")])
-            .chain(
-                ["CODEX_HOME", "CLAUDE_CONFIG_DIR"]
-                    .into_iter()
-                    .filter_map(std::env::var_os)
-                    .map(PathBuf::from),
-            )
-        {
-            policy
-                .deny_read
-                .extend(["auth.json", ".credentials.json"].map(|f| root.join(f)));
-        }
-    }
-    let mut spec = SandboxSpec {
+    let spec = SandboxSpec {
         worktree: wt,
         policy,
     };
-    let accounts = AccountPolicy::new(&opts.config, &mut spec)?;
     let mut frozen = None;
     let proxy = if opts.config.proxy.enabled {
         if !opts.config.proxy.bind.ip().is_loopback() {
@@ -1443,10 +1311,6 @@ async fn pipeline(
             .budget
             .remaining(spent_usd(store, run.run_id, remote)?);
         let mut cfg = ProxyConfigRuntime::from_config(&opts.config, budget);
-        let accounts = opts.account_state.clone();
-        cfg.rate_limit_hook = Some(Arc::new(move |provider, id, limits, quota| {
-            accounts.record_proxy_limits(provider, id, limits, quota);
-        }));
         cfg.tool_scope = ToolScope::for_blueprint(run.blueprint, &opts.config.proxy)?;
         cfg.tools.push(Arc::new(RepoInfoTool::new(&run.repo, repo)));
         if let Some(map) = &map {
@@ -1468,12 +1332,11 @@ async fn pipeline(
         meta,
         remote,
         backend: BuildBackend {
-            inner: backend,
+            inner: backend.into(),
             env,
         },
         spec,
         proxy,
-        accounts,
         routing,
         rpc_launcher: None,
     };
@@ -1949,8 +1812,6 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
     let execution = &run.options.execution;
     let full = execution.full || run.blueprint == BlueprintKind::Security;
     let (ui, no_ui) = (execution.ui, execution.no_ui);
-    let plan = select_reviewers(t.repo, &diff.changed_files, full, ui, no_ui);
-    let mut jobs = JoinSet::new();
     let evidence = t.dir.join("evidence");
     let images = if evidence.is_dir() {
         fs::read_dir(&evidence)?
@@ -1961,144 +1822,201 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
     } else {
         vec![]
     };
-    if let Some(accounts) = &t.accounts {
-        let config = &t.opts.config;
-        return Box::pin(
-            PooledReview {
-                opts: &ReviewGateOptions {
-                    worktree_dir: &t.spec.worktree,
-                    repo_config: t.repo,
-                    review_config: &config.review,
-                    diff,
-                    builder_cli: Some(builder),
-                    override_cli: execution.reviewer_cli,
-                    full,
-                    ui,
-                    no_ui,
-                    evidence_root: evidence.is_dir().then_some(evidence.as_path()),
-                    evidence_images: &images,
-                    env: BTreeMap::new(),
-                },
-                accounts,
-                state: &t.opts.account_state,
-                spec: &t.spec,
-                backend: t.backend.inner.as_ref(),
-                proxy: t.proxy.as_deref(),
-                config,
-                task: Some(t),
-            }
-            .run(),
+    let credentials = t.opts.lease_credentials.clone().ok_or_else(|| {
+        WorkerError::Invalid(
+            "No managed reviewer connection. Connect a reviewer in Settings > Providers.".into(),
         )
+    })?;
+    let opts = ReviewGateOptions {
+        worktree_dir: &t.spec.worktree,
+        repo_config: t.repo,
+        review_config: &t.opts.config.review,
+        diff,
+        builder_cli: Some(builder),
+        override_cli: execution.reviewer_cli,
+        full,
+        ui,
+        no_ui,
+        evidence_root: evidence.is_dir().then_some(evidence.as_path()),
+        evidence_images: &images,
+        env: Default::default(),
+    };
+    let review = ManagedReview {
+        config: &t.opts.config,
+        spec: &t.spec,
+        backend: t.backend.inner.clone(),
+        proxy: t.proxy.clone(),
+        credentials,
+        run_id: t.lease.run_id,
+        task: Some(t),
+    };
+    Box::pin(review.run(&opts))
         .await
-        .map(|(summary, _)| summary);
-    }
-    let mut available = available_reviewer_clis();
-    let capped = run.options.budget.max_budget_usd.is_some();
-    if capped {
-        available.retain(|cli| *cli != AgentCli::Antigravity);
-    }
-    let config = &t.opts.config.review;
-    let reviewers = plan
-        .into_iter()
-        .map(|item| {
-            let cli = choose_reviewer_cli(
-                config.roles.get(&item.role),
+        .map(|(summary, _)| summary)
+}
+
+pub async fn run_account_review_gate(
+    opts: &ReviewGateOptions<'_>,
+    config: &FactoryConfig,
+    spec: SandboxSpec,
+    credentials: Arc<dyn LeaseCredentialProvider>,
+    run_id: Uuid,
+) -> Result<(ReviewSummary, f64)> {
+    let backend = default_backend(spec.policy.mode)?;
+    let proxy = if config.proxy.enabled {
+        if !config.proxy.bind.ip().is_loopback() {
+            return Err(WorkerError::Invalid(
+                "review proxy must bind loopback".into(),
+            ));
+        }
+        Some(Arc::new(
+            ProxyServer::start(ProxyConfigRuntime::from_config(
                 config,
-                execution.reviewer_cli,
-                Some(builder),
+                BudgetPolicy::default(),
+            ))
+            .await?,
+        ))
+    } else {
+        None
+    };
+    let result = ManagedReview {
+        config,
+        spec: &spec,
+        backend: backend.into(),
+        proxy: proxy.clone(),
+        credentials,
+        run_id,
+        task: None,
+    }
+    .run(opts)
+    .await;
+    if let Some(proxy) = proxy
+        && let Ok(proxy) = Arc::try_unwrap(proxy)
+    {
+        proxy.shutdown().await;
+    }
+    result
+}
+
+struct ManagedReview<'a> {
+    config: &'a FactoryConfig,
+    spec: &'a SandboxSpec,
+    backend: Arc<dyn SandboxBackend>,
+    proxy: Option<Arc<ProxyServer>>,
+    credentials: Arc<dyn LeaseCredentialProvider>,
+    run_id: Uuid,
+    task: Option<&'a Task<'a>>,
+}
+
+impl ManagedReview<'_> {
+    async fn run(&self, opts: &ReviewGateOptions<'_>) -> Result<(ReviewSummary, f64)> {
+        let task = self.task;
+        let builder = opts
+            .builder_cli
+            .unwrap_or(self.config.factory.default_builder);
+        let (full, ui, no_ui) = (opts.full, opts.ui, opts.no_ui);
+        let plan = select_reviewers(opts.repo_config, &opts.diff.changed_files, full, ui, no_ui);
+        let mut jobs = JoinSet::new();
+        let mut available = available_reviewer_clis();
+        let capped = task.is_some_and(|t| t.opts.request.options.budget.max_budget_usd.is_some());
+        if capped {
+            available.retain(|cli| *cli != AgentCli::Antigravity);
+        }
+        let config = opts.review_config;
+        let reviewers = plan
+            .into_iter()
+            .map(|item| {
+                let cli = choose_reviewer_cli(
+                    config.roles.get(&item.role),
+                    config,
+                    opts.override_cli,
+                    Some(builder),
+                    &available,
+                );
+                (item, cli)
+            })
+            .collect::<Vec<_>>();
+        if capped
+            && reviewers
+                .iter()
+                .any(|(_, cli)| *cli == AgentCli::Antigravity)
+        {
+            return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
+        }
+        if config.cross_model_diversity && reviewers.iter().any(|(_, cli)| *cli == builder) {
+            return Err(WorkerError::Invalid(
+                "no different reviewer CLI available".into(),
+            ));
+        }
+        for (item, primary_cli) in reviewers {
+            let role = item.role;
+            let candidates = reviewer_fallback_clis(
+                primary_cli,
+                builder,
+                opts.override_cli,
+                config.cross_model_diversity,
                 &available,
             );
-            (item, cli)
-        })
-        .collect::<Vec<_>>();
-    if capped
-        && reviewers
-            .iter()
-            .any(|(_, cli)| *cli == AgentCli::Antigravity)
-    {
-        return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
-    }
-    if config.cross_model_diversity && reviewers.iter().any(|(_, cli)| *cli == builder) {
-        return Err(WorkerError::Invalid(
-            "no different reviewer CLI available".into(),
-        ));
-    }
-    for (item, primary_cli) in reviewers {
-        let role = item.role;
-        let candidates = reviewer_fallback_clis(
-            primary_cli,
-            builder,
-            execution.reviewer_cli,
-            config.cross_model_diversity,
-            &available,
-        );
-        let mut role_review_cfg = config.clone();
-        role_review_cfg.roles.retain(|r, _| *r == role);
-        let repo = t.repo.clone();
-        let dir = t.meta.worktree_dir.clone();
-        let diff = diff.clone();
-        let images = images.clone();
-        let evidence = evidence.clone();
-        let proxy_server = t.proxy.clone();
-        let proxy_parent = t.proxy.as_deref().map(ProxyServer::handle);
-        let lease_credentials = t.opts.lease_credentials.clone();
-        let run_id_str = t.lease.run_id.to_string();
-        let spec = t.spec.clone();
-        let pricing = PricingTable::from_config(&t.opts.config.pricing);
-        let account_state = t.opts.account_state.clone();
-        jobs.spawn(async move {
-            let mut recorded_turns = Vec::new();
-            let mut failover_notes = Vec::new();
-            let mut final_result = None;
-            'candidates: for (idx, &cli) in candidates.iter().enumerate() {
-                let mut attempt_cfg = role_review_cfg.clone();
-                if idx > 0
-                    && let Some(rc) = attempt_cfg.roles.get_mut(&role)
-                {
-                    // Avoid forwarding a model ID pinned for a different provider CLI.
-                    rc.model = None;
-                }
-                let review_opts = ReviewGateOptions {
-                    worktree_dir: &dir,
-                    repo_config: &repo,
-                    review_config: &attempt_cfg,
-                    diff: &diff,
-                    builder_cli: Some(builder),
-                    override_cli: Some(cli),
-                    full,
-                    ui,
-                    no_ui,
-                    evidence_root: evidence.is_dir().then_some(evidence.as_path()),
-                    evidence_images: &images,
-                    env: BTreeMap::new(),
-                };
-                let rc = attempt_cfg.roles.get(&role);
-                let next_cli = candidates.get(idx + 1).copied();
-                let mut tried_coordinator_ids: Vec<String> = Vec::new();
-                if let Some(cred_provider) = lease_credentials.as_deref() {
-                    loop {
-                        let Some((instance_id, auth)) = resolve_coordinator_auth(
-                            cred_provider,
-                            &run_id_str,
-                            account_state.as_ref(),
-                            cli,
-                            &mut tried_coordinator_ids,
-                            &spec,
-                            proxy_server.as_deref(),
-                            capped,
-                            false,
-                        )
-                        .await
-                        else {
-                            break;
-                        };
+            let mut role_review_cfg = config.clone();
+            role_review_cfg.roles.retain(|r, _| *r == role);
+            let repo = opts.repo_config.clone();
+            let dir = opts.worktree_dir.to_owned();
+            let diff = opts.diff.clone();
+            let images = opts.evidence_images.to_vec();
+            let evidence = opts.evidence_root.map(Path::to_owned);
+            let proxy_server = self.proxy.clone();
+            let credentials = self.credentials.clone();
+            let backend = self.backend.clone();
+            let run_id_str = self.run_id.to_string();
+            let spec = self.spec.clone();
+            let pricing = PricingTable::from_config(&self.config.pricing);
+            jobs.spawn(async move {
+                let mut recorded_turns = Vec::new();
+                let mut failover_notes = Vec::new();
+                let mut final_result = None;
+                'candidates: for (idx, &cli) in candidates.iter().enumerate() {
+                    let mut attempt_cfg = role_review_cfg.clone();
+                    if idx > 0
+                        && let Some(rc) = attempt_cfg.roles.get_mut(&role)
+                    {
+                        // Avoid forwarding a model ID pinned for a different provider CLI.
+                        rc.model = None;
+                    }
+                    let review_opts = ReviewGateOptions {
+                        worktree_dir: &dir,
+                        repo_config: &repo,
+                        review_config: &attempt_cfg,
+                        diff: &diff,
+                        builder_cli: Some(builder),
+                        override_cli: Some(cli),
+                        full,
+                        ui,
+                        no_ui,
+                        evidence_root: evidence.as_deref(),
+                        evidence_images: &images,
+                        env: Default::default(),
+                    };
+                    let rc = attempt_cfg.roles.get(&role);
+                    let next_cli = candidates.get(idx + 1).copied();
+                    let mut tried_coordinator_ids: Vec<String> = Vec::new();
+                    while let Some((instance_id, auth)) = resolve_coordinator_auth(
+                        credentials.as_ref(),
+                        &run_id_str,
+                        cli,
+                        &mut tried_coordinator_ids,
+                        &spec,
+                        proxy_server.as_deref(),
+                        capped,
+                        false,
+                    )
+                    .await
+                    {
                         failover_notes.push(format!(
                             "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for reviewer {role:?}",
                             auth.id
                         ));
-                        let (mut result, mut telemetry, quota_limited) = if auth.managed_oauth {
-                            let backend = default_backend(auth.spec.policy.mode)?;
-                            factory_verify::run_sandboxed_review_role_with_options(
+                        let (mut result, mut telemetry, quota_limited) =
+                            run_sandboxed_review_role_with_options(
                                 &review_opts,
                                 &item,
                                 cli,
@@ -2108,17 +2026,7 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                                 auth.extra_cli_args.clone(),
                                 auth.managed_oauth,
                             )
-                            .await?
-                        } else {
-                            factory_verify::run_review_role_with_optional_sandbox(
-                                &review_opts,
-                                &item,
-                                cli,
-                                Some(&auth.spec),
-                                auth.env.clone(),
-                            )
-                            .await?
-                        };
+                            .await?;
                         auth.redact_review(&mut result, &mut telemetry);
                         let session = auth.session.as_ref();
                         let (model, effort) = session
@@ -2158,14 +2066,12 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                         };
                         recorded_turns.push((turn, findings, telemetry.transcript));
                         let quota_hit = result.review.is_none()
-                            && session.map_or(quota_limited, |p| {
-                                p.quota_limited() || quota_limited
-                            });
+                            && (quota_limited || session.is_some_and(|p| p.quota_limited()));
                         let error_detail = result.error.clone();
                         final_result = Some(result);
                         if quota_hit {
                             report_coordinator_quota_hit(
-                                cred_provider,
+                                credentials.as_ref(),
                                 &run_id_str,
                                 &instance_id,
                                 Some(COORDINATOR_QUOTA_COOLDOWN_SEC),
@@ -2181,579 +2087,67 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                         }
                         break 'candidates;
                     }
-                    let has_local_key = cli
-                        .api_key_env()
-                        .and_then(|k| std::env::var(k).ok())
-                        .is_some_and(|v| !v.is_empty());
-                    if !tried_coordinator_ids.is_empty() && !has_local_key {
-                        if let Some(fallback) = next_cli {
-                            failover_notes.push(format!(
-                                "Reviewer {role:?} exhausted coordinator instances on {cli:?}; failing over to {fallback:?}"
-                            ));
-                            continue 'candidates;
-                        }
-                        break 'candidates;
+                    if let Some(fallback) = next_cli {
+                        failover_notes.push(format!(
+                            "Reviewer {role:?} exhausted managed connections for {cli:?}. Trying {fallback:?}."
+                        ));
                     }
                 }
-                let upstream = proxy_parent
-                    .as_ref()
-                    .filter(|_| cli != AgentCli::Antigravity);
-                let (account_id, _account) = account_state.activate_default(cli, upstream.is_some());
-                // Per-role meters forward to the run-wide proxy so concurrent requests share its cap.
-                let meter = if let Some(parent) = upstream {
-                    let mut cfg =
-                        ProxyConfigRuntime::new((std::net::Ipv4Addr::LOCALHOST, 0).into());
-                    cfg.openai_upstream = format!("http://{}/openai", parent.listen_addr);
-                    cfg.anthropic_upstream = format!("http://{}/anthropic", parent.listen_addr);
-                    cfg.openai_api_key = Some(parent.nonce.clone());
-                    cfg.anthropic_api_key = Some(parent.nonce.clone());
-                    cfg.pricing = pricing.clone();
-                    Some(ProxyServer::start(cfg).await?)
-                } else {
-                    None
-                };
-                let scratch = tempfile::tempdir()?;
-                let (result, mut telemetry, quota_limited) =
-                    factory_verify::run_review_role_with_optional_sandbox(
-                        &review_opts,
-                        &item,
-                        cli,
-                        Some(&spec),
-                        crate::builder::cli_env(cli, meter.as_ref(), scratch.path()),
-                    )
-                    .await?;
-                let (model, effort) = meter
-                    .as_ref()
-                    .map(ProxyServer::last_settings)
-                    .unwrap_or_default();
-                telemetry.fill_settings(model.as_deref(), effort.as_deref());
-                telemetry.fill_settings(
-                    rc.and_then(|c| c.model.as_deref()),
-                    rc.and_then(|c| c.effort.as_deref()),
-                );
-                let model = telemetry
-                    .model
-                    .unwrap_or_else(|| "unknown".into());
-                let usage = meter.as_ref().map(ProxyServer::usage).unwrap_or_else(|| {
-                    telemetry
-                        .usage
-                        .as_ref()
-                        .map(|tokens| pricing.cli_usage(&model, tokens))
-                        .unwrap_or_default()
-                });
-                if let Some(meter) = meter {
-                    meter.shutdown().await;
-                }
-                let findings = result
-                    .review
-                    .as_ref()
-                    .map(|s| s.findings.clone())
-                    .unwrap_or_default();
-                let turn = Turn {
-                    turn_id: Uuid::new_v4(),
-                    role: TurnRole::Reviewer(role),
-                    cli,
-                    account_id: Some(account_id),
-                    model,
-                    effort: telemetry.effort,
-                    verdict: result.review.as_ref().map(|r| r.verdict),
-                    usage,
-                };
-                recorded_turns.push((turn, findings, telemetry.transcript));
-                final_result = Some(result);
-                if quota_limited && let Some(fallback) = next_cli {
-                    failover_notes.push(format!(
-                        "Reviewer {role:?} hit quota on {cli:?}; failing over to {fallback:?}"
-                    ));
-                    continue;
-                }
-                break;
-            }
-            let result =
-                final_result.ok_or_else(|| WorkerError::Invalid("missing review role".into()))?;
-            Ok::<_, WorkerError>((result, recorded_turns, failover_notes))
-        });
-    }
-    let mut results = vec![];
-    while let Some(job) = jobs.join_next().await {
-        let (r, turns, notes) = job??;
-        for note in notes {
-            t.event(RunPhase::Reviewing, &note)?;
-        }
-        for (turn, findings, transcript) in turns {
-            t.record_turn_with_transcript(
-                &turn,
-                &findings,
-                transcript.as_ref().map(|(e, s)| (*e, s.as_str())),
-            )
-            .await?;
-        }
-        results.push(r);
-    }
-    results.sort_by_key(|r| r.role);
-    Ok(ReviewSummary {
-        ok: !results.is_empty()
-            && results.iter().all(|r| {
-                r.review
-                    .as_ref()
-                    .is_some_and(|s| s.verdict == ReviewVerdict::Pass)
-            }),
-        results,
-    })
-}
-
-pub async fn run_account_review_gate(
-    opts: &ReviewGateOptions<'_>,
-    config: &FactoryConfig,
-    mut spec: SandboxSpec,
-) -> Result<(ReviewSummary, f64)> {
-    let accounts = AccountPolicy::new(config, &mut spec)?
-        .ok_or_else(|| WorkerError::Invalid("no account pools configured".into()))?;
-    let backend = default_backend(spec.policy.mode)?;
-    let proxy = if config.proxy.enabled {
-        if !config.proxy.bind.ip().is_loopback() {
-            return Err(WorkerError::Invalid(
-                "review proxy must bind loopback".into(),
-            ));
-        }
-        Some(
-            ProxyServer::start(ProxyConfigRuntime::from_config(
-                config,
-                BudgetPolicy::default(),
-            ))
-            .await?,
-        )
-    } else {
-        None
-    };
-    let result = PooledReview {
-        opts,
-        accounts: &accounts,
-        state: &AccountState::default(),
-        spec: &spec,
-        backend: backend.as_ref(),
-        proxy: proxy.as_ref(),
-        config,
-        task: None,
-    }
-    .run()
-    .await;
-    if let Some(proxy) = proxy {
-        proxy.shutdown().await;
-    }
-    result
-}
-
-struct PooledReview<'a> {
-    opts: &'a ReviewGateOptions<'a>,
-    accounts: &'a AccountPolicy,
-    state: &'a AccountState,
-    spec: &'a SandboxSpec,
-    backend: &'a dyn SandboxBackend,
-    proxy: Option<&'a ProxyServer>,
-    config: &'a FactoryConfig,
-    task: Option<&'a Task<'a>>,
-}
-
-impl PooledReview<'_> {
-    fn event(&self, message: &str) -> Result<()> {
-        if let Some(task) = self.task {
-            task.account_event(RunPhase::Reviewing, message)?;
-        } else {
-            tracing::info!("{message}");
-        }
-        Ok(())
-    }
-
-    async fn run(&self) -> Result<(ReviewSummary, f64)> {
-        let opts = self.opts;
-        let pricing = PricingTable::from_config(&self.config.pricing);
-        let capped = self
-            .task
-            .is_some_and(|t| t.opts.request.options.budget.max_budget_usd.is_some());
-        let mut available = vec![AgentCli::Codex, AgentCli::Claude];
-        if !capped && factory_sandbox::find_on_path(AgentCli::Antigravity.binary()).is_some() {
-            available.push(AgentCli::Antigravity);
-        }
-        let mut cost = 0.;
-        let mut results = Vec::new();
-        for item in select_reviewers(
-            opts.repo_config,
-            &opts.diff.changed_files,
-            opts.full,
-            opts.ui,
-            opts.no_ui,
-        ) {
-            let role = item.role;
-            let role_config = opts.review_config.roles.get(&role);
-            let cli = choose_reviewer_cli(
-                role_config,
-                opts.review_config,
-                opts.override_cli,
-                opts.builder_cli,
-                &available,
-            );
-            let mut tried = BTreeSet::new();
-            let mut tried_coordinator_ids: Vec<String> = Vec::new();
-            let mut coordinator_exhausted = false;
-            let run_id_str = self.task.map(|task| task.lease.run_id.to_string());
-            let context = format!("{cli:?} reviewer {role:?}");
-            loop {
-                if let Some(task) = self.task
-                    && !task.opts.request.options.budget.allows_turn(task.spent()?)
-                {
-                    return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
-                }
-                let mut coordinator_instance_id = None;
-                let mut auth = None;
-                if cli == AgentCli::Antigravity && capped {
-                    return Err(WorkerError::Stopped(RunStatus::BudgetExceeded));
-                }
-                if !coordinator_exhausted
-                    && let (Some(task), Some(run_id)) = (self.task, run_id_str.as_deref())
-                    && let Some(cred_provider) = task.opts.lease_credentials.as_deref()
-                {
-                    if let Some((instance_id, turn_auth)) = resolve_coordinator_auth(
-                        cred_provider,
-                        run_id,
-                        self.state,
-                        cli,
-                        &mut tried_coordinator_ids,
-                        self.spec,
-                        self.proxy,
-                        capped,
-                        false,
-                    )
-                    .await
-                    {
-                        self.event(&format!(
-                            "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for reviewer {role:?}",
-                            turn_auth.id
-                        ))?;
-                        coordinator_instance_id = Some(instance_id);
-                        auth = Some(turn_auth);
-                    } else {
-                        coordinator_exhausted = true;
+                let result = final_result.unwrap_or_else(|| {
+                    let message = missing_connection(primary_cli, &format!("reviewer {role:?}"));
+                    failover_notes.push(message.clone());
+                    ReviewerSummary {
+                        role,
+                        cli: primary_cli,
+                        review: None,
+                        error: Some(message),
                     }
-                }
-                if auth.is_none() && cli != AgentCli::Antigravity {
-                    let Some(turn_auth) = self.accounts.prepare(
-                        self.state,
-                        cli,
-                        &mut tried,
-                        self.spec,
-                        self.proxy,
-                        AccountAccess {
-                            capped,
-                            allow_mcp: false,
-                        },
-                    )?
-                    else {
-                        let message =
-                            format!("{ACCOUNT_EVENT_PREFIX}{context} has no eligible account");
-                        self.event(&message)?;
-                        results.push(ReviewerSummary {
-                            role,
-                            cli,
-                            review: None,
-                            error: Some(message),
-                        });
-                        break;
-                    };
-                    self.event(&format!(
-                        "{ACCOUNT_EVENT_PREFIX}{cli:?}/{} active for reviewer {role:?}",
-                        turn_auth.id
-                    ))?;
-                    auth = Some(turn_auth);
-                }
-                let (account_id, _default_account) =
-                    self.state
-                        .begin_turn(self.config, cli, self.proxy.is_some(), auth.as_ref());
-                let session = auth.as_ref().and_then(|auth| auth.session.as_ref());
-                let (mut result, mut telemetry, quota) = run_sandboxed_review_role_with_options(
-                    opts,
-                    &item,
-                    cli,
-                    self.backend,
-                    auth.as_ref().map_or(self.spec, |auth| &auth.spec),
-                    auth.as_ref()
-                        .map(|auth| auth.env.clone())
-                        .unwrap_or_default(),
-                    auth.as_ref()
-                        .map(|auth| auth.extra_cli_args.clone())
-                        .unwrap_or_default(),
-                    auth.as_ref().is_some_and(|auth| auth.managed_oauth),
-                )
-                .await?;
-                if let Some(auth) = auth.as_ref() {
-                    auth.redact_review(&mut result, &mut telemetry);
-                }
-                let (model, effort) = session.map(|p| p.last_settings()).unwrap_or_default();
-                telemetry.fill_settings(model.as_deref(), effort.as_deref());
-                telemetry.fill_settings(
-                    role_config.and_then(|c| c.model.as_deref()),
-                    role_config.and_then(|c| c.effort.as_deref()),
-                );
-                let model = telemetry.model.unwrap_or_else(|| "unknown".into());
-                let usage = session.map(|p| p.usage()).unwrap_or_else(|| {
-                    telemetry
-                        .usage
-                        .as_ref()
-                        .map(|tokens| pricing.cli_usage(&model, tokens))
-                        .unwrap_or_default()
                 });
-                cost += usage.cost_usd;
-                if let Some(task) = self.task {
-                    let turn = Turn {
-                        turn_id: Uuid::new_v4(),
-                        role: TurnRole::Reviewer(role),
-                        cli,
-                        account_id: Some(account_id),
-                        model,
-                        effort: telemetry.effort,
-                        verdict: result.review.as_ref().map(|review| review.verdict),
-                        usage,
-                    };
-                    let findings = result
-                        .review
-                        .as_ref()
-                        .map(|review| review.findings.as_slice())
-                        .unwrap_or_default();
-                    task.record_turn_with_transcript(
-                        &turn,
-                        findings,
-                        telemetry.transcript.as_ref().map(|(e, s)| (*e, s.as_str())),
-                    )
-                    .await?;
-                }
-                if auth.is_none() && quota {
-                    self.state.note_default_quota(cli, false);
-                }
-                let quota_hit =
-                    session.map_or(quota, |p| result.review.is_none() && p.quota_limited());
-                if quota_hit
-                    && let (Some(task), Some(run_id), Some(instance_id)) =
-                        (self.task, run_id_str.as_deref(), coordinator_instance_id)
-                    && let Some(cred_provider) = task.opts.lease_credentials.as_deref()
-                {
-                    report_coordinator_quota_hit(
-                        cred_provider,
-                        run_id,
-                        &instance_id,
-                        Some(COORDINATOR_QUOTA_COOLDOWN_SEC),
-                        None,
-                        result.error.as_deref(),
-                    )
-                    .await;
-                    self.event(&format!(
-                        "{ACCOUNT_EVENT_PREFIX}{cli:?}/coord:{instance_id} cooldown for {COORDINATOR_QUOTA_COOLDOWN_SEC}s (reviewer {role:?})"
-                    ))?;
-                    tried_coordinator_ids.push(instance_id);
-                    continue;
-                }
-                if let Some(auth) = auth.as_ref()
-                    && quota_hit
-                {
-                    let seconds = self.accounts.cooldown(auth);
-                    self.event(&format!("{ACCOUNT_EVENT_PREFIX}{cli:?}/{} cooldown for {seconds}s (reviewer {role:?})", auth.id))?;
-                    continue;
-                }
-                results.push(result);
-                break;
-            }
-        }
-        let ok = !results.is_empty()
-            && results.iter().all(|result| {
-                result
-                    .review
-                    .as_ref()
-                    .is_some_and(|r| r.verdict == ReviewVerdict::Pass)
+                Ok::<_, WorkerError>((result, recorded_turns, failover_notes))
             });
-        Ok((ReviewSummary { ok, results }, cost))
-    }
-}
-
-#[cfg(all(test, unix))]
-pub(crate) async fn exercise_account_failover(
-    opts: RunTaskOptions,
-    store: &WorkerStore,
-) -> Result<Vec<String>> {
-    use std::{
-        os::unix::process::ExitStatusExt,
-        process::{ExitStatus, Output},
-    };
-
-    struct FixtureBackend(PathBuf);
-
-    impl SandboxBackend for FixtureBackend {
-        fn platform(&self) -> SandboxPlatform {
-            SandboxPlatform::MacOsSeatbelt
         }
-
-        fn run<'a>(
-            &'a self,
-            spec: &'a SandboxSpec,
-            command: SandboxedCommand,
-        ) -> std::pin::Pin<
-            Box<dyn Future<Output = std::result::Result<Output, SandboxError>> + Send + 'a>,
-        > {
-            Box::pin(async move {
-                let env = &command.env;
-                assert!(!env.contains_key("OPENAI_API_KEY_FIXTURE"));
-                assert!(!env.contains_key("ANTHROPIC_API_KEY"));
-                let (profile, code, output) = if command.program == Path::new("codex") {
-                    if let Some(nonce) = env.get("OPENAI_API_KEY") {
-                        assert_eq!(nonce, &env["FACTORY_PROXY_NONCE"]);
-                        assert!(matches!(spec.policy.network, SandboxNetwork::ProxyOnly(_)));
-                        for file in ["auth.json", ".credentials.json"] {
-                            assert!(
-                                spec.policy
-                                    .deny_read
-                                    .contains(&Path::new(&env["CODEX_HOME"]).join(file))
-                            );
-                        }
-                        (None, 0, "done")
-                    } else {
-                        assert_eq!(Path::new(&env["CODEX_HOME"]), self.0.join("pro"));
-                        (
-                            Some("pro"),
-                            1,
-                            r#"{"type":"turn.failed","error":{"code":"usage_limit_reached"}}"#,
-                        )
-                    }
+        let mut results = vec![];
+        let mut cost = 0.;
+        while let Some(job) = jobs.join_next().await {
+            let (r, turns, notes) = job??;
+            for note in notes {
+                if let Some(t) = task {
+                    t.account_event(RunPhase::Reviewing, &note)?;
                 } else {
-                    assert!(spec.policy.deny_write.contains(&spec.worktree));
-                    match Path::new(&env["CLAUDE_CONFIG_DIR"])
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                    {
-                        Some("first") => (
-                            Some("first"),
-                            0,
-                            r#"{"type":"result","is_error":true,"result":"You've hit your limit"}"#,
-                        ),
-                        Some("second") => (
-                            Some("second"),
-                            0,
-                            r#"{"verdict":"PASS","summary":"ok","findings":[]}"#,
-                        ),
-                        other => panic!("unexpected fixture account {other:?}"),
-                    }
-                };
-                for account in ["pro", "first", "second"] {
-                    let path = self.0.join(account);
-                    let selected = Some(account) == profile;
-                    assert_eq!(spec.policy.readable.contains(&path), selected);
-                    assert_eq!(
-                        spec.policy.deny_write.contains(&path),
-                        selected && cfg!(target_os = "macos")
-                    );
-                    assert_eq!(spec.policy.deny_read.contains(&path), !selected);
-                    let credential = path.join(if account == "pro" {
-                        "auth.json"
-                    } else {
-                        ".credentials.json"
-                    });
-                    let writable = spec.policy.writable.iter().filter(|p| p.starts_with(&path));
-                    assert!(writable.eq(selected.then_some(&credential)));
-                    if selected {
-                        let mounts = factory_sandbox::bwrap_args(spec, &command)?;
-                        for (flag, source) in [("--ro-bind", path), ("--bind", credential)] {
-                            assert!(mounts.windows(3).any(|args| {
-                                args[0] == flag
-                                    && args[1] == source.as_os_str()
-                                    && args[2] == source.as_os_str()
-                            }));
-                        }
-                    }
+                    tracing::info!("{note}");
                 }
-                Ok(Output {
-                    status: ExitStatus::from_raw(code << 8),
-                    stdout: output.as_bytes().to_vec(),
-                    stderr: Vec::new(),
-                })
-            })
+            }
+            for (turn, findings, transcript) in turns {
+                cost += turn.usage.cost_usd;
+                if let Some(t) = task {
+                    t.record_turn_with_transcript(
+                        &turn,
+                        &findings,
+                        transcript.as_ref().map(|(e, s)| (*e, s.as_str())),
+                    )
+                    .await?;
+                }
+            }
+            results.push(r);
         }
+        results.sort_by_key(|r| r.role);
+        Ok((
+            ReviewSummary {
+                ok: !results.is_empty()
+                    && results.iter().all(|r| {
+                        r.review
+                            .as_ref()
+                            .is_some_and(|s| s.verdict == ReviewVerdict::Pass)
+                    }),
+                results,
+            },
+            cost,
+        ))
     }
-
-    let repo = lookup(&opts)?;
-    let run = &opts.request;
-    let worktree = repo.path.canonicalize()?;
-    let mut spec = SandboxSpec {
-        policy: build_default_policy(
-            &worktree,
-            &[],
-            Some(&opts.factory_root),
-            None,
-            &[],
-            SandboxMode::Strict,
-            SandboxNetwork::Denied,
-        ),
-        worktree: worktree.clone(),
-    };
-    let accounts = AccountPolicy::new(&opts.config, &mut spec)?;
-    let dir = &opts.factory_root;
-    let profiles = dir.join("../profiles").canonicalize()?;
-    store.register_local_worker(&crate::remote::registration(&opts.worker_id, &opts.config))?;
-    let lease = store.start_local_attempt(run, &opts.worker_id, 60, false)?;
-    let meta = WorktreeMeta {
-        run_id: run.run_id,
-        repo_name: run.repo.clone(),
-        repo_dir: worktree.clone(),
-        worktree_dir: worktree.clone(),
-        branch: git(&worktree, &["branch", "--show-current"])?,
-        base_sha: git(&worktree, &["rev-parse", "HEAD"])?,
-        meta_path: dir.join("fixture-meta"),
-    };
-    let task = Task {
-        opts: &opts,
-        store,
-        lease: &lease,
-        dir,
-        repo,
-        meta,
-        remote: None,
-        backend: BuildBackend {
-            inner: Box::new(FixtureBackend(profiles)),
-            env: BTreeMap::new(),
-        },
-        spec,
-        accounts,
-        proxy: Some(Arc::new(
-            ProxyServer::start(ProxyConfigRuntime::new(opts.config.proxy.bind)).await?,
-        )),
-        routing: opts.builder_routing(|_| true),
-        rpc_launcher: None,
-    };
-    assert_eq!(
-        task.turn(RunPhase::Building, "fixture".into()).await?,
-        "done"
-    );
-    let diff = collect_diff_context(&worktree, Some("HEAD"), "main", "origin")?;
-    assert!(reviewers(&task, &diff).await?.ok);
-    let turns = store.turns(run.run_id)?;
-    assert_eq!(
-        turns
-            .iter()
-            .map(|turn| turn.account_id.as_deref())
-            .collect::<Vec<_>>(),
-        ["pool:pro", "pool:host", "pool:first", "pool:second"].map(Some)
-    );
-    Ok(store
-        .events(run.run_id)?
-        .into_iter()
-        .filter_map(|event| {
-            event
-                .message
-                .starts_with(ACCOUNT_EVENT_PREFIX)
-                .then_some(event.message)
-        })
-        .collect())
 }
-
 #[cfg(all(test, unix))]
 #[tokio::test]
-async fn coordinator_proxy_builder_and_reviewer_rotate_on_quota_and_fallback_when_none() {
+async fn coordinator_proxy_builder_and_reviewer_rotate_on_quota_and_fail_closed_without_grants() {
     use axum::{
         Json, Router,
         extract::State,
@@ -2775,7 +2169,6 @@ async fn coordinator_proxy_builder_and_reviewer_rotate_on_quota_and_fallback_whe
     struct RelayLog {
         openai_auths: Mutex<Vec<Option<String>>>,
         anthropic_keys: Mutex<Vec<Option<String>>>,
-        fallback_auths: Mutex<Vec<Option<String>>>,
     }
 
     async fn relay_openai(State(log): State<Arc<RelayLog>>, headers: HeaderMap) -> Response {
@@ -2832,26 +2225,6 @@ async fn coordinator_proxy_builder_and_reviewer_rotate_on_quota_and_fallback_whe
         }
     }
 
-    async fn fallback_openai(State(log): State<Arc<RelayLog>>, headers: HeaderMap) -> Response {
-        let auth = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        log.fallback_auths.lock().unwrap().push(auth.clone());
-        match auth.as_deref() {
-            Some("Bearer host-fallback-key") => (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "id": "resp_fallback",
-                    "model": "gpt-fallback",
-                    "usage": {"input_tokens": 6, "output_tokens": 3}
-                })),
-            )
-                .into_response(),
-            _ => StatusCode::UNAUTHORIZED.into_response(),
-        }
-    }
-
     let relay_log = Arc::new(RelayLog::default());
     let app = Router::new()
         .route(
@@ -2862,7 +2235,6 @@ async fn coordinator_proxy_builder_and_reviewer_rotate_on_quota_and_fallback_whe
             "/api/v1/worker/proxy/anthropic/v1/messages",
             post(relay_anthropic),
         )
-        .route("/fallback/v1/responses", post(fallback_openai))
         .with_state(relay_log.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = listener.local_addr().unwrap();
@@ -2986,13 +2358,7 @@ async fn coordinator_proxy_builder_and_reviewer_rotate_on_quota_and_fallback_whe
                 assert!(matches!(spec.policy.network, SandboxNetwork::ProxyOnly(_)));
                 let nonce = cmd.env.get("FACTORY_PROXY_NONCE").cloned().unwrap();
                 assert!(nonce.starts_with("fpx_"));
-                for leaked in [
-                    "fpl_codex_1",
-                    "fpl_codex_2",
-                    "fpl_claude_1",
-                    "fpl_claude_2",
-                    "host-fallback-key",
-                ] {
+                for leaked in ["fpl_codex_1", "fpl_codex_2", "fpl_claude_1", "fpl_claude_2"] {
                     assert!(
                         cmd.env.values().all(|v| !v.contains(leaked)),
                         "lease or host secret leaked into sandbox env: {leaked}"
@@ -3087,13 +2453,14 @@ async fn coordinator_proxy_builder_and_reviewer_rotate_on_quota_and_fallback_whe
         .retain(|role, _| *role == ReviewRole::Change);
 
     let store = factory_store::SqliteStore::open(root.path().join("state.db")).unwrap();
-    let run = NewRun::new(
+    let mut run = NewRun::new(
         "factory",
         "test coordinator credentials",
         BlueprintKind::Feature,
         RiskTier::T0,
         AgentCli::Codex,
     );
+    run.options.execution.reviewer_cli = Some(AgentCli::Claude);
     let mock_creds = Arc::new(MockCoordCreds {
         base_url: coordinator_base.clone(),
         return_none: AtomicBool::new(false),
@@ -3131,9 +2498,7 @@ async fn coordinator_proxy_builder_and_reviewer_rotate_on_quota_and_fallback_whe
         base_sha: git(&worktree, &["rev-parse", "HEAD"]).unwrap(),
         meta_path: root.path().join("fixture-meta"),
     };
-    let mut proxy_cfg = ProxyConfigRuntime::new(([127, 0, 0, 1], 0).into());
-    proxy_cfg.openai_upstream = format!("{coordinator_base}/fallback");
-    proxy_cfg.openai_api_key = Some("host-fallback-key".into());
+    let proxy_cfg = ProxyConfigRuntime::new(([127, 0, 0, 1], 0).into());
     let proxy = Arc::new(ProxyServer::start(proxy_cfg).await.unwrap());
     let repo_cfg = lookup(&opts).unwrap();
     let task = Task {
@@ -3145,13 +2510,12 @@ async fn coordinator_proxy_builder_and_reviewer_rotate_on_quota_and_fallback_whe
         meta,
         remote: None,
         backend: BuildBackend {
-            inner: Box::new(ProxyCallingBackend {
+            inner: Arc::new(ProxyCallingBackend {
                 client: reqwest::Client::new(),
             }),
             env: BTreeMap::new(),
         },
         spec: spec.clone(),
-        accounts: None,
         proxy: Some(proxy.clone()),
         routing: opts.builder_routing(|_| true),
         rpc_launcher: None,
@@ -3191,59 +2555,37 @@ async fn coordinator_proxy_builder_and_reviewer_rotate_on_quota_and_fallback_whe
     assert_eq!(turns[1].usage.input_tokens, 10);
     assert_eq!(turns[1].usage.output_tokens, 5);
 
-    // 2. Fallback to local proxy env when Coordinator returns None
+    // No credentials means no builder or reviewer may launch.
     mock_creds.return_none.store(true, Ordering::Relaxed);
-    assert_eq!(
-        task.turn(RunPhase::Building, "fallback turn".into())
-            .await
-            .unwrap(),
-        "patched"
-    );
-    assert_eq!(
-        *relay_log.fallback_auths.lock().unwrap(),
-        vec![Some("Bearer host-fallback-key".into())]
-    );
+    let err = task
+        .turn(RunPhase::Building, "missing grant".into())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Settings > Providers"));
+    assert_eq!(relay_log.openai_auths.lock().unwrap().len(), 2);
 
-    // 3. Reviewer uses CoordinatorProxy with allow_mcp = false & rotates on quota hit
-    mock_creds.return_none.store(false, Ordering::Relaxed);
     let diff = collect_diff_context(&worktree, Some("HEAD"), "main", "origin").unwrap();
-    let review_opts = ReviewGateOptions {
-        worktree_dir: &worktree,
-        repo_config: repo_cfg,
-        review_config: &opts.config.review,
-        diff: &diff,
-        builder_cli: Some(AgentCli::Codex),
-        override_cli: Some(AgentCli::Claude),
-        full: false,
-        ui: false,
-        no_ui: false,
-        evidence_root: None,
-        evidence_images: &[],
-        env: BTreeMap::new(),
-    };
-    let empty_policy = AccountPolicy::empty_for_test();
-    let (summary, _cost) = PooledReview {
-        opts: &review_opts,
-        accounts: &empty_policy,
-        state: &opts.account_state,
-        spec: &spec,
-        backend: task.backend.inner.as_ref(),
-        proxy: task.proxy.as_deref(),
-        config: &opts.config,
-        task: Some(&task),
-    }
-    .run()
-    .await
-    .unwrap();
+    let missing = reviewers(&task, &diff).await.unwrap();
+    assert!(!missing.ok);
+    assert!(missing.results.iter().all(|r| {
+        r.error
+            .as_deref()
+            .is_some_and(|e| e.contains("Settings > Providers"))
+    }));
+    assert_eq!(store.turns(run.run_id).unwrap().len(), 2);
+    assert!(relay_log.anthropic_keys.lock().unwrap().is_empty());
+
+    // Reviewer uses a scoped proxy session without MCP and rotates on quota hit.
+    mock_creds.return_none.store(false, Ordering::Relaxed);
+    let summary = reviewers(&task, &diff).await.unwrap();
     assert!(summary.ok);
     assert_eq!(
         *relay_log.anthropic_keys.lock().unwrap(),
         vec![Some("fpl_claude_1".into()), Some("fpl_claude_2".into())]
     );
     let turns = store.turns(run.run_id).unwrap();
-    assert_eq!(turns[2].account_id.as_deref(), Some("default"));
-    assert_eq!(turns[3].account_id.as_deref(), Some("coord:coord-claude-1"));
-    assert_eq!(turns[4].account_id.as_deref(), Some("coord:coord-claude-2"));
+    assert_eq!(turns[2].account_id.as_deref(), Some("coord:coord-claude-1"));
+    assert_eq!(turns[3].account_id.as_deref(), Some("coord:coord-claude-2"));
     {
         let hits = mock_creds.quota_hits.lock().unwrap();
         assert_eq!(hits.len(), 2);
@@ -3499,13 +2841,12 @@ async fn managed_oauth_builder_rotates_on_quota_hit_without_local_proxy() {
             meta,
             remote: None,
             backend: BuildBackend {
-                inner: Box::new(ManagedBackend {
+                inner: Arc::new(ManagedBackend {
                     seen_tokens: seen_tokens.clone(),
                 }),
                 env: BTreeMap::new(),
             },
             spec: spec.clone(),
-            accounts: None,
             proxy: None,
             routing: opts.builder_routing(|_| true),
             rpc_launcher: None,
@@ -3831,11 +3172,10 @@ echo '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr_q",
         meta: meta.clone(),
         remote: None,
         backend: BuildBackend {
-            inner: Box::new(UnusedCliBackend),
+            inner: Arc::new(UnusedCliBackend),
             env: BTreeMap::new(),
         },
         spec: spec.clone(),
-        accounts: None,
         proxy: None,
         routing: opts.builder_routing(|_| true),
         rpc_launcher: Some(launcher),
@@ -3900,11 +3240,10 @@ echo '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr_q",
         meta: meta.clone(),
         remote: None,
         backend: BuildBackend {
-            inner: Box::new(UnusedCliBackend),
+            inner: Arc::new(UnusedCliBackend),
             env: BTreeMap::new(),
         },
         spec: spec.clone(),
-        accounts: None,
         proxy: None,
         routing: opts.builder_routing(|_| true),
         rpc_launcher: Some(launcher_404),
@@ -3938,11 +3277,10 @@ echo '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr_q",
         meta: meta.clone(),
         remote: None,
         backend: BuildBackend {
-            inner: Box::new(UnusedCliBackend),
+            inner: Arc::new(UnusedCliBackend),
             env: BTreeMap::new(),
         },
         spec: spec.clone(),
-        accounts: None,
         proxy: None,
         routing: opts_nr.builder_routing(|_| true),
         rpc_launcher: Some(launcher_nr),
@@ -3992,11 +3330,10 @@ echo '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr_q",
         meta,
         remote: None,
         backend: BuildBackend {
-            inner: Box::new(UnusedCliBackend),
+            inner: Arc::new(UnusedCliBackend),
             env: BTreeMap::new(),
         },
         spec,
-        accounts: None,
         proxy: None,
         routing: opts_budget.builder_routing(|_| true),
         rpc_launcher: None,

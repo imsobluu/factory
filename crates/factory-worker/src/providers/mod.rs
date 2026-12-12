@@ -85,7 +85,6 @@ pub struct RpcTurnRequest<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub managed_oauth: bool,
-    pub pooled_file_auth: bool,
     pub timeout: Duration,
     pub max_budget_usd: Option<f64>,
     pub mcp_url: Option<&'a str>,

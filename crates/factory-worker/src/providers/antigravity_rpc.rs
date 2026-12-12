@@ -62,7 +62,7 @@ pub async fn run_turn(
         .ok_or_else(|| RpcDriverError::StartupUnavailable("non-UTF-8 worktree path".into()))?;
 
     let secrets = collect_redaction_secrets(req);
-    let command = build_spawn_command(req);
+    let command = build_spawn_command(req)?;
 
     let mut child = launcher
         .spawn(req.spec, &command)
@@ -641,29 +641,34 @@ pub async fn run_turn(
     })
 }
 
-fn build_spawn_command(req: &RpcTurnRequest<'_>) -> SandboxedCommand {
+fn build_spawn_command(req: &RpcTurnRequest<'_>) -> Result<SandboxedCommand, RpcDriverError> {
     let program = factory_sandbox::find_on_path("agy").unwrap_or_else(|| PathBuf::from("agy"));
-    let mut args = vec!["acp".to_owned()];
-    if let Some(gemini_home) = req
+    let gemini_home = req
         .env
         .get("GEMINI_HOME")
-        .filter(|path| !path.trim().is_empty())
-    {
-        args.push("--gemini-dir".to_owned());
-        args.push(gemini_home.clone());
-        args.push("--app-data-dir".to_owned());
-        args.push("antigravity-acp".to_owned());
-    }
+        .filter(|path| req.managed_oauth && Path::new(path).is_absolute())
+        .ok_or_else(|| {
+            RpcDriverError::Sandbox(SandboxError::Policy(
+                "Antigravity requires an isolated managed profile from Settings > Providers".into(),
+            ))
+        })?;
+    let mut args = vec![
+        "acp".to_owned(),
+        "--gemini-dir".to_owned(),
+        gemini_home.clone(),
+        "--app-data-dir".to_owned(),
+        "antigravity-acp".to_owned(),
+    ];
     args.extend(req.extra_cli_args.iter().cloned());
 
-    SandboxedCommand {
+    Ok(SandboxedCommand {
         program,
         args,
         cwd: req.worktree.to_path_buf(),
         env: req.env.clone(),
         stdin: None,
         timeout: req.timeout,
-    }
+    })
 }
 
 fn collect_redaction_secrets<'a>(req: &'a RpcTurnRequest<'a>) -> Vec<&'a str> {
@@ -1640,6 +1645,13 @@ mod tests {
         }
     }
 
+    fn test_env(root: &Path) -> BTreeMap<String, String> {
+        BTreeMap::from([(
+            "GEMINI_HOME".into(),
+            root.join("ephemeral-gemini").display().to_string(),
+        )])
+    }
+
     fn test_spec(worktree: &Path) -> SandboxSpec {
         SandboxSpec {
             worktree: worktree.to_path_buf(),
@@ -1900,7 +1912,6 @@ send({
             model: Some("gemini-2.5-pro"),
             effort: Some("high"),
             managed_oauth: true,
-            pooled_file_auth: false,
             timeout: Duration::from_secs(10),
             max_budget_usd: None,
             mcp_url: Some("http://127.0.0.1:43210/mcp"),
@@ -1987,7 +1998,7 @@ sys.stdout.flush()
 "#,
         );
         let spec = test_spec(&worktree);
-        let env = BTreeMap::new();
+        let env = test_env(outer.path());
         let req = RpcTurnRequest {
             cli: AgentCli::Antigravity,
             prompt: "hello",
@@ -1997,8 +2008,7 @@ sys.stdout.flush()
             extra_cli_args: &[],
             model: None,
             effort: None,
-            managed_oauth: false,
-            pooled_file_auth: false,
+            managed_oauth: true,
             timeout: Duration::from_secs(5),
             max_budget_usd: None,
             mcp_url: None,
@@ -2054,7 +2064,7 @@ send({
         );
 
         let spec = test_spec(&worktree);
-        let env = BTreeMap::new();
+        let env = test_env(outer.path());
         let req = RpcTurnRequest {
             cli: AgentCli::Antigravity,
             prompt: "hello",
@@ -2064,8 +2074,7 @@ send({
             extra_cli_args: &[],
             model: None,
             effort: None,
-            managed_oauth: false,
-            pooled_file_auth: false,
+            managed_oauth: true,
             timeout: Duration::from_secs(5),
             max_budget_usd: None,
             mcp_url: None,
@@ -2112,7 +2121,7 @@ sleep 30
         );
 
         let spec = test_spec(&worktree);
-        let env = BTreeMap::new();
+        let env = test_env(outer.path());
         let req = RpcTurnRequest {
             cli: AgentCli::Antigravity,
             prompt: "hang forever",
@@ -2122,8 +2131,7 @@ sleep 30
             extra_cli_args: &[],
             model: None,
             effort: None,
-            managed_oauth: false,
-            pooled_file_auth: false,
+            managed_oauth: true,
             timeout: Duration::from_secs(2),
             max_budget_usd: None,
             mcp_url: None,
@@ -2170,7 +2178,7 @@ sleep 30
         let worktree = outer.path().join("wt");
         std::fs::create_dir_all(&worktree).unwrap();
         let spec = test_spec(&worktree);
-        let env = BTreeMap::new();
+        let env = test_env(outer.path());
         let req = RpcTurnRequest {
             cli: AgentCli::Antigravity,
             prompt: "hello",
@@ -2180,14 +2188,28 @@ sleep 30
             extra_cli_args: &[],
             model: None,
             effort: None,
-            managed_oauth: false,
-            pooled_file_auth: false,
+            managed_oauth: true,
             timeout: Duration::from_secs(5),
             max_budget_usd: None,
             mcp_url: None,
             mcp_nonce: None,
             event_sink: None,
         };
+
+        let empty = BTreeMap::new();
+        let missing = RpcTurnRequest {
+            env: &empty,
+            event_sink: None,
+            ..req
+        };
+        let err = run_turn(&missing, &FailingLauncher { kind: "io" })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RpcDriverError::Sandbox(SandboxError::Policy(_))
+        ));
+        assert!(!err.is_fallback_eligible());
 
         let io_err = run_turn(&req, &FailingLauncher { kind: "io" })
             .await
@@ -2220,7 +2242,7 @@ sleep 30
     }
 
     #[tokio::test]
-    async fn refusal_stop_reason_and_empty_mcp_without_gemini_home() {
+    async fn refusal_stop_reason_and_empty_mcp_with_managed_profile() {
         let outer = tempfile::tempdir().unwrap();
         let worktree = outer.path().join("wt");
         std::fs::create_dir_all(worktree.join("subdir")).unwrap();
@@ -2269,7 +2291,7 @@ send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "refusal"}})
 
         let launcher = ScriptLauncher::new(script);
         let spec = test_spec(&worktree);
-        let env = BTreeMap::new();
+        let env = test_env(outer.path());
         let req = RpcTurnRequest {
             cli: AgentCli::Antigravity,
             prompt: "refuse me",
@@ -2279,8 +2301,7 @@ send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "refusal"}})
             extra_cli_args: &[],
             model: None,
             effort: None,
-            managed_oauth: false,
-            pooled_file_auth: false,
+            managed_oauth: true,
             timeout: Duration::from_secs(5),
             max_budget_usd: None,
             mcp_url: None,
@@ -2294,6 +2315,7 @@ send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "refusal"}})
 
         let seen = launcher.seen_args.lock().unwrap();
         assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0], vec!["acp".to_owned()]);
+        assert_eq!(seen[0][2], env["GEMINI_HOME"]);
+        assert_eq!(seen[0][4], "antigravity-acp");
     }
 }

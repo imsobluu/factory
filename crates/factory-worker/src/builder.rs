@@ -31,7 +31,6 @@ pub struct BuilderTurnOptions<'a> {
     pub effort: Option<&'a str>,
     pub budget: BudgetPolicy,
     pub spent_usd: f64,
-    pub spec: &'a SandboxSpec,
     pub proxy_server: Option<&'a ProxyServer>,
     pub pricing: &'a PricingTable,
     pub tool_env: &'a BTreeMap<String, String>,
@@ -69,24 +68,6 @@ pub(crate) fn base_env() -> BTreeMap<String, String> {
     .into_iter()
     .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
     .collect()
-}
-
-pub(crate) fn cli_env(
-    cli: AgentCli,
-    proxy: Option<&ProxyServer>,
-    scratch: &Path,
-) -> BTreeMap<String, String> {
-    let mut env = base_env();
-    let Some(profile) = cli.profile_env() else {
-        return env;
-    };
-    if let Some(proxy) = proxy {
-        env.extend(proxy.sandbox_env_overrides());
-        env.insert(profile.into(), scratch.to_string_lossy().into_owned());
-    } else if let Ok(path) = std::env::var(profile) {
-        env.insert(profile.into(), path);
-    }
-    env
 }
 
 fn claude_output(stdout: &str) -> (String, CliTelemetry, bool) {
@@ -155,15 +136,13 @@ fn resolve_rpc_mcp_credentials(
 
 fn collect_turn_secrets<'a>(
     env: &'a BTreeMap<String, String>,
-    auth: Option<&'a TurnAuth<'_>>,
+    auth: &'a TurnAuth,
     extra_secret: Option<&'a str>,
 ) -> Vec<&'a str> {
     let env_secrets = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "FACTORY_PROXY_NONCE"]
         .into_iter()
         .filter_map(|k| env.get(k).map(String::as_str));
-    let auth_secrets = auth
-        .into_iter()
-        .flat_map(|a| a.redactions.iter().map(String::as_str));
+    let auth_secrets = auth.redactions.iter().map(String::as_str);
     env_secrets
         .chain(auth_secrets)
         .chain(extra_secret)
@@ -194,24 +173,20 @@ fn price_rpc_usage(pricing: &PricingTable, model: &str, usage: UsageMetrics) -> 
     pricing.cli_usage(model, &tokens)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn try_run_rpc_turn(
     opts: &BuilderTurnOptions<'_>,
-    auth: Option<&TurnAuth<'_>>,
-    proxy: Option<&ProxyServer>,
-    is_antigravity: bool,
-    managed_oauth: bool,
-    spec: &SandboxSpec,
+    auth: &TurnAuth,
     env: &BTreeMap<String, String>,
-    model: Option<&str>,
-    effort: Option<&str>,
     rpc_opts: RpcRuntimeOptions<'_>,
 ) -> Result<Option<BuilderTurnResult>> {
+    let spec = &auth.spec;
+    let is_antigravity = opts.cli == AgentCli::Antigravity;
+    let model = opts.model;
+    let effort = opts.effort;
     let (mcp_url, mcp_nonce) =
         resolve_rpc_mcp_credentials(is_antigravity, spec, env, opts.proxy_server);
     let secrets = collect_turn_secrets(env, auth, mcp_nonce.as_deref());
-    let before = proxy.map(ProxyServer::usage).unwrap_or_default();
-    let extra_cli_args = auth.map_or(&[][..], |a| a.extra_cli_args.as_slice());
+    let extra_cli_args = &auth.extra_cli_args;
     let observed_rate_limit_reset = Arc::new(AtomicI64::new(0));
     let observed_for_sink = observed_rate_limit_reset.clone();
     let inner_sink = rpc_opts.event_sink.clone();
@@ -237,8 +212,7 @@ async fn try_run_rpc_turn(
         extra_cli_args,
         model,
         effort,
-        managed_oauth,
-        pooled_file_auth: auth.is_some() && !managed_oauth,
+        managed_oauth: auth.managed_oauth,
         timeout: opts.timeout,
         max_budget_usd: opts.budget.remaining(opts.spent_usd).max_budget_usd,
         mcp_url: mcp_url.as_deref(),
@@ -251,33 +225,15 @@ async fn try_run_rpc_turn(
         _ => None,
     };
 
-    let proxy_usage = if let Some(auth) = auth {
-        auth.session.as_ref().map(|session| session.usage())
-    } else {
-        proxy.map(|p| {
-            let after = p.usage();
-            UsageMetrics {
-                cost_usd: after.cost_usd - before.cost_usd,
-                input_tokens: after.input_tokens.saturating_sub(before.input_tokens),
-                cached_input_tokens: after
-                    .cached_input_tokens
-                    .saturating_sub(before.cached_input_tokens),
-                output_tokens: after.output_tokens.saturating_sub(before.output_tokens),
-            }
-        })
-    };
-    let (proxy_model, proxy_effort) = if let Some(auth) = auth {
-        auth.session
-            .as_ref()
-            .map(|p| p.last_settings())
-            .unwrap_or_default()
-    } else if proxy_usage.is_some_and(|u| u.input_tokens > 0 || u.output_tokens > 0) {
-        proxy.map(ProxyServer::last_settings).unwrap_or_default()
-    } else {
-        (None, None)
-    };
+    let proxy_usage = auth.session.as_ref().map(|session| session.usage());
+    let (proxy_model, proxy_effort) = auth
+        .session
+        .as_ref()
+        .map(|p| p.last_settings())
+        .unwrap_or_default();
     let proxy_quota = auth
-        .and_then(|auth| auth.session.as_ref())
+        .session
+        .as_ref()
         .is_some_and(|session| session.quota_limited());
     let resolve_settings = |outcome_model: Option<String>, outcome_effort: Option<String>| {
         let mut settings = CliTelemetry {
@@ -401,17 +357,11 @@ async fn try_run_rpc_turn(
     }
 }
 
-pub async fn run_builder_turn(
-    opts: &BuilderTurnOptions<'_>,
-    backend: &dyn SandboxBackend,
-) -> Result<BuilderTurnResult> {
-    run_builder_turn_with_auth(opts, backend, None).await
-}
-
+#[cfg(all(test, unix))]
 pub(crate) async fn run_builder_turn_with_auth(
     opts: &BuilderTurnOptions<'_>,
     backend: &dyn SandboxBackend,
-    auth: Option<&TurnAuth<'_>>,
+    auth: &TurnAuth,
 ) -> Result<BuilderTurnResult> {
     run_builder_turn_with_auth_and_rpc(opts, backend, auth, None).await
 }
@@ -419,17 +369,15 @@ pub(crate) async fn run_builder_turn_with_auth(
 pub(crate) async fn run_builder_turn_with_auth_and_rpc(
     opts: &BuilderTurnOptions<'_>,
     backend: &dyn SandboxBackend,
-    auth: Option<&TurnAuth<'_>>,
+    auth: &TurnAuth,
     rpc: Option<RpcRuntimeOptions<'_>>,
 ) -> Result<BuilderTurnResult> {
     let is_antigravity = opts.cli == AgentCli::Antigravity;
-    let ambient_antigravity = is_antigravity && auth.is_none();
-    let managed_oauth = auth.is_some_and(|a| a.managed_oauth);
-    let unmetered_direct = ambient_antigravity || managed_oauth;
+    let managed_oauth = auth.managed_oauth;
     let proxy = opts
         .proxy_server
         .filter(|_| !is_antigravity && !managed_oauth);
-    if (unmetered_direct && opts.budget.max_budget_usd.is_some())
+    if (managed_oauth && opts.budget.max_budget_usd.is_some())
         || !opts.budget.allows_turn(opts.spent_usd)
         || proxy.is_some_and(|p| !opts.budget.allows_turn(p.usage().cost_usd))
     {
@@ -445,19 +393,15 @@ pub(crate) async fn run_builder_turn_with_auth_and_rpc(
             transcript: None,
         });
     }
-    if (is_antigravity || managed_oauth || opts.spec.policy.mode == SandboxMode::Strict)
+    if (is_antigravity || managed_oauth || auth.spec.policy.mode == SandboxMode::Strict)
         && backend.platform() == SandboxPlatform::Disabled
     {
         return Err(
             SandboxError::Policy("strict builder requires an isolated backend".into()).into(),
         );
     }
-    let scratch = tempfile::tempdir()?;
-    let mut env = auth.map_or_else(
-        || cli_env(opts.cli, proxy, scratch.path()),
-        |auth| auth.env.clone(),
-    );
-    // Only build settings cross this boundary. Credentials always come from cli_env.
+    let mut env = auth.env.clone();
+    // Only build settings cross this boundary. Credentials come from the managed grant.
     for key in [
         "CARGO_TERM_COLOR",
         "CARGO_BUILD_JOBS",
@@ -468,51 +412,16 @@ pub(crate) async fn run_builder_turn_with_auth_and_rpc(
             env.insert(key.into(), v.clone());
         }
     }
-    let defaults = if opts.model.is_none() || opts.effort.is_none() {
-        factory_verify::cli_profile_settings(opts.cli, &env)
-    } else {
-        CliTelemetry::default()
-    };
-    let model = opts.model.or(defaults.model.as_deref());
-    let effort = opts.effort.or(defaults.effort.as_deref());
-    let mut spec = auth.map_or(opts.spec, |auth| &auth.spec).clone();
-    if auth.is_none() {
-        spec.policy.network = proxy
-            .map(ProxyServer::sandbox_network)
-            .unwrap_or(SandboxNetwork::AllowOutbound);
-    }
-    if ambient_antigravity {
-        factory_sandbox::configure_antigravity(&mut spec, &mut env)?;
-    }
+    let model = opts.model;
+    let effort = opts.effort;
+    let spec = &auth.spec;
     if let Some(rpc_opts) = rpc
         && rpc_opts.transport != ProviderTransportMode::Cli
-        && let Some(result) = try_run_rpc_turn(
-            opts,
-            auth,
-            proxy,
-            is_antigravity,
-            managed_oauth,
-            &spec,
-            &env,
-            model,
-            effort,
-            rpc_opts,
-        )
-        .await?
+        && let Some(result) = try_run_rpc_turn(opts, auth, &env, rpc_opts).await?
     {
         return Ok(result);
     }
-    let mut last = match auth {
-        Some(auth) => {
-            let scratch_dir = auth
-                .scratch
-                .path()
-                .canonicalize()
-                .unwrap_or_else(|_| auth.scratch.path().to_path_buf());
-            tempfile::NamedTempFile::new_in(scratch_dir)?
-        }
-        None => tempfile::NamedTempFile::new()?,
-    };
+    let mut last = tempfile::NamedTempFile::new_in(auth.scratch.path().canonicalize()?)?;
     let wt = &spec.worktree;
     let (program, mut args) = match opts.cli {
         AgentCli::Codex => {
@@ -527,9 +436,6 @@ pub(crate) async fn run_builder_turn_with_auth_and_rpc(
                     "--dangerously-bypass-approvals-and-sandbox"
                 },
             ];
-            if auth.is_none() {
-                codex_args.push("--ephemeral");
-            }
             codex_args.extend(["--json", "--color", "never"]);
             ("codex", codex_args)
         }
@@ -560,12 +466,10 @@ pub(crate) async fn run_builder_turn_with_auth_and_rpc(
             ],
         ),
     };
-    if auth.is_some_and(|a| !a.managed_oauth) && opts.cli == AgentCli::Codex {
+    if !managed_oauth && opts.cli == AgentCli::Codex {
         args.extend(["-c", "cli_auth_credentials_store=\"file\""]);
     }
-    if let Some(auth) = auth {
-        args.extend(auth.extra_cli_args.iter().map(String::as_str));
-    }
+    args.extend(auth.extra_cli_args.iter().map(String::as_str));
     if let Some(model) = model {
         args.extend([
             if opts.cli == AgentCli::Codex {
@@ -603,10 +507,9 @@ pub(crate) async fn run_builder_turn_with_auth_and_rpc(
     } else {
         format!("{program} {args:?}\n")
     };
-    let before = proxy.map(ProxyServer::usage).unwrap_or_default();
     let output = backend
         .run(
-            &spec,
+            spec,
             SandboxedCommand {
                 program: program.into(),
                 args: args.into_iter().map(str::to_owned).collect(),
@@ -617,31 +520,12 @@ pub(crate) async fn run_builder_turn_with_auth_and_rpc(
             },
         )
         .await;
-    let usage = if let Some(auth) = auth {
-        auth.session.as_ref().map(|session| session.usage())
-    } else {
-        proxy.map(|p| {
-            let after = p.usage();
-            UsageMetrics {
-                cost_usd: after.cost_usd - before.cost_usd,
-                input_tokens: after.input_tokens.saturating_sub(before.input_tokens),
-                cached_input_tokens: after
-                    .cached_input_tokens
-                    .saturating_sub(before.cached_input_tokens),
-                output_tokens: after.output_tokens.saturating_sub(before.output_tokens),
-            }
-        })
-    };
-    let (proxy_model, proxy_effort) = if let Some(auth) = auth {
-        auth.session
-            .as_ref()
-            .map(|p| p.last_settings())
-            .unwrap_or_default()
-    } else if usage.is_some_and(|u| u.input_tokens > 0 || u.output_tokens > 0) {
-        proxy.map(ProxyServer::last_settings).unwrap_or_default()
-    } else {
-        (None, None)
-    };
+    let usage = auth.session.as_ref().map(|session| session.usage());
+    let (proxy_model, proxy_effort) = auth
+        .session
+        .as_ref()
+        .map(|p| p.last_settings())
+        .unwrap_or_default();
     let mut message = String::new();
     let mut settings = CliTelemetry::default();
     let resolve = |settings: &mut CliTelemetry| {
@@ -653,7 +537,8 @@ pub(crate) async fn run_builder_turn_with_auth_and_rpc(
     };
     let quota_limited;
     let proxy_quota = || {
-        auth.and_then(|auth| auth.session.as_ref())
+        auth.session
+            .as_ref()
             .is_some_and(|session| session.quota_limited())
     };
     let (status, usage) = match output {
@@ -679,8 +564,8 @@ pub(crate) async fn run_builder_turn_with_auth_and_rpc(
                     {
                         message.push_str(&stdout);
                     }
-                    let captured = auth
-                        .and_then(|_| env.get("CODEX_HOME"))
+                    let captured = env
+                        .get("CODEX_HOME")
                         .and_then(|home| {
                             factory_verify::read_codex_session_transcript(Path::new(home))
                         })
@@ -732,19 +617,21 @@ pub(crate) async fn run_builder_turn_with_auth_and_rpc(
                 }
             };
             quota_limited = (!out.status.success() || !valid)
-                && (is_antigravity || auth.is_some())
-                && if auth.is_some_and(|auth| auth.session.is_some()) {
+                && if auth.session.is_some() {
                     proxy_quota()
                 } else {
                     cli_quota_error(opts.cli, &stdout, &stderr)
                 };
-            if auth.is_some() || is_antigravity {
-                log.push_str(&format!(
-                    "exit={:?} quota_limited={quota_limited}\n",
-                    out.status.code()
-                ));
-            } else {
-                log.push_str(&format!("stdout:\n{message}\nstderr:\n{stderr}\n"));
+            log.push_str(&format!(
+                "exit={:?} quota_limited={quota_limited}\n",
+                out.status.code()
+            ));
+            if let Some(diagnostic) = stderr
+                .lines()
+                .find(|line| line.starts_with("sandbox-exec: sandbox_apply: "))
+            {
+                log.extend(diagnostic.chars().take(256));
+                log.push('\n');
             }
             settings = telemetry;
             resolve(&mut settings);
@@ -774,13 +661,7 @@ pub(crate) async fn run_builder_turn_with_auth_and_rpc(
     let mut model = settings.model.unwrap_or_else(|| "unknown".into());
     let mut effort = settings.effort;
     let mut transcript = settings.transcript;
-    let env_secrets = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "FACTORY_PROXY_NONCE"]
-        .into_iter()
-        .filter_map(|k| env.get(k).map(String::as_str));
-    let auth_secrets = auth
-        .into_iter()
-        .flat_map(|a| a.redactions.iter().map(String::as_str));
-    for secret in env_secrets.chain(auth_secrets).filter(|s| !s.is_empty()) {
+    for secret in collect_turn_secrets(&env, auth, None) {
         log = log.replace(secret, "[redacted]");
         message = message.replace(secret, "[redacted]");
         model = model.replace(secret, "[redacted]");
@@ -803,6 +684,24 @@ pub(crate) async fn run_builder_turn_with_auth_and_rpc(
         quota_reset_at: None,
         transcript,
     })
+}
+
+#[cfg(all(test, unix))]
+fn test_managed_auth(cli: AgentCli, spec: &SandboxSpec) -> TurnAuth {
+    crate::accounts::prepare_managed_oauth_turn_auth(
+        cli,
+        crate::accounts::ManagedAccessTokenGrant {
+            instance_id: "test-provider".into(),
+            access_token: "fixture-managed-token".into(),
+            id_token: None,
+            account_id: None,
+            email: None,
+            token_mode: Some("chatgpt_auth_json".into()),
+            expires_at: chrono::Utc::now().timestamp() + 3600,
+        },
+        spec,
+    )
+    .unwrap()
 }
 
 #[cfg(unix)]
@@ -896,17 +795,19 @@ async fn antigravity_builder_uses_the_strict_backend_and_prices_its_own_usage() 
         effort: Some("high"),
         budget: BudgetPolicy::default(),
         spent_usd: 0.,
-        spec: &spec,
         proxy_server: Some(&proxy),
         pricing: &pricing,
         tool_env: &BTreeMap::from([("GEMINI_API_KEY".into(), "fixture".into())]),
         log_path: &log,
         timeout: Duration::from_secs(1),
     };
+    let auth = test_managed_auth(AgentCli::Antigravity, &spec);
     let fixture = Fixture(
         r#"{"status":"SUCCESS","response":"done","usage":{"input_tokens":12,"output_tokens":5,"thinking_tokens":3,"cache_read_tokens":8,"total_tokens":17}}"#,
     );
-    let result = run_builder_turn(&opts, &fixture).await.unwrap();
+    let result = run_builder_turn_with_auth(&opts, &fixture, &auth)
+        .await
+        .unwrap();
     assert_eq!(result.status, RunStatus::Pass);
     assert_eq!(result.last_message, "done");
     assert_eq!(
@@ -921,30 +822,37 @@ async fn antigravity_builder_uses_the_strict_backend_and_prices_its_own_usage() 
     assert_eq!(proxy.usage(), UsageMetrics::default());
     assert!(!std::fs::read_to_string(&log).unwrap().contains(opts.prompt));
     let failure = Fixture(r#"{"status":"ERROR","response":"","error":"fixture error"}"#);
-    let result = run_builder_turn(&opts, &failure).await.unwrap();
+    let result = run_builder_turn_with_auth(&opts, &failure, &auth)
+        .await
+        .unwrap();
     assert_eq!(result.status, RunStatus::Error);
     assert_eq!(result.last_message, "fixture error");
     assert!(
-        run_builder_turn(&opts, &factory_sandbox::DisabledBackend)
+        run_builder_turn_with_auth(&opts, &factory_sandbox::DisabledBackend, &auth)
             .await
             .is_err()
     );
     opts.budget.max_budget_usd = Some(1.);
-    let capped = run_builder_turn(&opts, &factory_sandbox::DisabledBackend)
+    let capped = run_builder_turn_with_auth(&opts, &factory_sandbox::DisabledBackend, &auth)
         .await
         .unwrap();
     assert_eq!(capped.status, RunStatus::BudgetExceeded);
     assert!(!capped.launched);
-    let disabled = SandboxSpec {
+    let mut disabled = SandboxSpec {
         policy: SandboxPolicy {
             mode: SandboxMode::Disabled,
             ..spec.policy.clone()
         },
         worktree: spec.worktree.clone(),
     };
-    opts.spec = &disabled;
-    opts.budget = BudgetPolicy::default();
-    assert!(run_builder_turn(&opts, &fixture).await.is_err());
+    assert!(
+        factory_sandbox::configure_managed_antigravity(
+            &mut disabled,
+            &mut BTreeMap::new(),
+            dir.path()
+        )
+        .is_err()
+    );
     proxy.shutdown().await;
 }
 
@@ -1033,9 +941,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn managed_codex_and_antigravity_builder_turns_wire_args_env_and_redact_secrets() {
-        use crate::accounts::{
-            AccountState, ManagedAccessTokenGrant, prepare_managed_oauth_turn_auth,
-        };
+        use crate::accounts::{ManagedAccessTokenGrant, prepare_managed_oauth_turn_auth};
         use std::{os::unix::process::ExitStatusExt, process::Output};
 
         struct InspectBackend {
@@ -1117,13 +1023,11 @@ mod tests {
                 SandboxNetwork::Denied,
             ),
         };
-        let state = AccountState::default();
         let pricing = PricingTable::default();
 
         // 1. Managed Codex turn
         let codex_token = "oauth-test-access-0010";
         let codex_auth = prepare_managed_oauth_turn_auth(
-            &state,
             AgentCli::Codex,
             ManagedAccessTokenGrant {
                 instance_id: "inst-c1".into(),
@@ -1146,7 +1050,6 @@ mod tests {
             effort: Some("medium"),
             budget: BudgetPolicy::default(),
             spent_usd: 0.,
-            spec: &spec,
             proxy_server: None,
             pricing: &pricing,
             tool_env: &BTreeMap::new(),
@@ -1158,7 +1061,7 @@ mod tests {
             expected_gemini_home: None,
             stdout: format!("ok leaked={codex_token} nonce={codex_nonce}"),
         };
-        let res = run_builder_turn_with_auth(&codex_opts, &codex_backend, Some(&codex_auth))
+        let res = run_builder_turn_with_auth(&codex_opts, &codex_backend, &codex_auth)
             .await
             .unwrap();
         assert_eq!(res.status, RunStatus::Pass);
@@ -1171,7 +1074,6 @@ mod tests {
         // 2. Managed Antigravity turn
         let agy_token = "oauth-test-access-0011";
         let agy_auth = prepare_managed_oauth_turn_auth(
-            &state,
             AgentCli::Antigravity,
             ManagedAccessTokenGrant {
                 instance_id: "inst-a1".into(),
@@ -1193,7 +1095,6 @@ mod tests {
             effort: Some("low"),
             budget: BudgetPolicy::default(),
             spent_usd: 0.,
-            spec: &spec,
             proxy_server: None,
             pricing: &pricing,
             tool_env: &BTreeMap::new(),
@@ -1207,7 +1108,7 @@ mod tests {
                 r#"{{"status":"SUCCESS","response":"done {agy_token}","usage":{{"input_tokens":5,"output_tokens":2,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":7}}}}"#
             ),
         };
-        let res = run_builder_turn_with_auth(&agy_opts, &agy_backend, Some(&agy_auth))
+        let res = run_builder_turn_with_auth(&agy_opts, &agy_backend, &agy_auth)
             .await
             .unwrap();
         assert_eq!(res.status, RunStatus::Pass);
@@ -1220,7 +1121,7 @@ mod tests {
 
         // 3. Budget cap rejects unmetered managed OAuth fail-closed.
         agy_opts.budget.max_budget_usd = Some(1.0);
-        let capped = run_builder_turn_with_auth(&agy_opts, &agy_backend, Some(&agy_auth))
+        let capped = run_builder_turn_with_auth(&agy_opts, &agy_backend, &agy_auth)
             .await
             .unwrap();
         assert_eq!(capped.status, RunStatus::BudgetExceeded);
@@ -1231,9 +1132,7 @@ mod tests {
     #[tokio::test]
     async fn managed_codex_chatgpt_auth_json_builder_turn_passes_file_store_once_and_redacts_tokens()
      {
-        use crate::accounts::{
-            AccountState, ManagedAccessTokenGrant, prepare_managed_oauth_turn_auth,
-        };
+        use crate::accounts::{ManagedAccessTokenGrant, prepare_managed_oauth_turn_auth};
         use std::{os::unix::process::ExitStatusExt, process::Output};
 
         struct ChatGptInspectBackend {
@@ -1291,12 +1190,10 @@ mod tests {
                 SandboxNetwork::Denied,
             ),
         };
-        let state = AccountState::default();
         let pricing = PricingTable::default();
         let access_token = "oauth-test-chatgpt-builder-access-01";
         let id_token = "oauth-test-chatgpt-builder-id-01";
         let auth = prepare_managed_oauth_turn_auth(
-            &state,
             AgentCli::Codex,
             ManagedAccessTokenGrant {
                 instance_id: "inst-chatgpt-1".into(),
@@ -1318,7 +1215,6 @@ mod tests {
             effort: Some("medium"),
             budget: BudgetPolicy::default(),
             spent_usd: 0.,
-            spec: &spec,
             proxy_server: None,
             pricing: &pricing,
             tool_env: &BTreeMap::new(),
@@ -1328,7 +1224,7 @@ mod tests {
         let backend = ChatGptInspectBackend {
             stdout: format!("done access={access_token} id={id_token}"),
         };
-        let res = run_builder_turn_with_auth(&opts, &backend, Some(&auth))
+        let res = run_builder_turn_with_auth(&opts, &backend, &auth)
             .await
             .unwrap();
         assert_eq!(res.status, RunStatus::Pass);
@@ -1516,6 +1412,10 @@ read -r _thread
 echo '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"thr_wire_1","model":"gpt-5-fixture"}}}}}}'
 read -r _turn
 echo '{{"jsonrpc":"2.0","id":3,"result":{{"turn":{{"id":"turn_wire_1","status":"inProgress"}}}}}}'
+read -r _limits
+read -r models
+case "$models" in *model/list*) ;; *) exit 1 ;; esac
+echo '{{"jsonrpc":"2.0","id":5,"result":{{"data":[{{"model":"gpt-catalog-fixture","isDefault":true}}]}}}}'
 echo '{{"jsonrpc":"2.0","method":"item/started","params":{{"item":{{"type":"commandExecution","command":"cargo test"}}}}}}'
 echo '{{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"delta":"{message_text}"}}}}'
 echo '{{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{{"tokenUsage":{{"total":{{"inputTokens":1000,"cachedInputTokens":200,"outputTokens":250,"reasoningOutputTokens":0,"totalTokens":1250}}}}}}}}'
@@ -1557,7 +1457,6 @@ echo '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr_wir
                 effort: Some("high"),
                 budget: BudgetPolicy::default(),
                 spent_usd: 0.0,
-                spec: &spec,
                 proxy_server: None,
                 pricing: &pricing,
                 tool_env: &BTreeMap::new(),
@@ -1567,7 +1466,7 @@ echo '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr_wir
             let res = run_builder_turn_with_auth_and_rpc(
                 &opts,
                 &cli_backend,
-                None,
+                &test_managed_auth(AgentCli::Codex, &spec),
                 Some(RpcRuntimeOptions {
                     transport: ProviderTransportMode::Rpc,
                     launcher: &launcher,
@@ -1603,6 +1502,11 @@ echo '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr_wir
             assert_eq!(cli_calls.load(Ordering::SeqCst), 0);
             assert_eq!(launcher.spawn_count.load(Ordering::SeqCst), 1);
             let recorded_events = events.lock().unwrap();
+            assert!(recorded_events.iter().any(|event| matches!(
+                event,
+                RpcTurnEvent::ModelCatalog(catalog) if catalog.models[0].id == "gpt-catalog-fixture"
+            )));
+            assert!(!res.transcript.unwrap().1.contains("gpt-catalog-fixture"));
             assert!(
                 recorded_events
                     .iter()
@@ -1637,7 +1541,6 @@ echo '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr_wir
                 effort: Some("medium"),
                 budget: BudgetPolicy::default(),
                 spent_usd: 0.0,
-                spec: &spec,
                 proxy_server: None,
                 pricing: &pricing,
                 tool_env: &BTreeMap::new(),
@@ -1647,7 +1550,7 @@ echo '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr_wir
             let res = run_builder_turn_with_auth_and_rpc(
                 &opts,
                 &cli_backend,
-                None,
+                &test_managed_auth(AgentCli::Codex, &spec),
                 Some(RpcRuntimeOptions {
                     transport: ProviderTransportMode::RpcWithFallback,
                     launcher: &launcher,
@@ -1706,7 +1609,6 @@ sleep 5
                 effort: None,
                 budget: BudgetPolicy::default(),
                 spent_usd: 0.0,
-                spec: &spec,
                 proxy_server: None,
                 pricing: &pricing,
                 tool_env: &BTreeMap::new(),
@@ -1716,7 +1618,7 @@ sleep 5
             let res = run_builder_turn_with_auth_and_rpc(
                 &timeout_opts,
                 &cli_backend,
-                None,
+                &test_managed_auth(AgentCli::Codex, &spec),
                 Some(RpcRuntimeOptions {
                     transport: ProviderTransportMode::RpcWithFallback,
                     launcher: &timeout_launcher,
@@ -1746,7 +1648,7 @@ sleep 5
             let err = run_builder_turn_with_auth_and_rpc(
                 &policy_opts,
                 &cli_backend,
-                None,
+                &test_managed_auth(AgentCli::Codex, &spec),
                 Some(RpcRuntimeOptions {
                     transport: ProviderTransportMode::RpcWithFallback,
                     launcher: &policy_launcher,
@@ -1786,7 +1688,6 @@ sleep 5
                 effort: None,
                 budget: BudgetPolicy::default(),
                 spent_usd: 0.0,
-                spec: &spec,
                 proxy_server: None,
                 pricing: &pricing,
                 tool_env: &BTreeMap::new(),
@@ -1796,7 +1697,7 @@ sleep 5
             let res = run_builder_turn_with_auth_and_rpc(
                 &opts,
                 &cli_backend,
-                None,
+                &test_managed_auth(AgentCli::Codex, &spec),
                 Some(RpcRuntimeOptions {
                     transport: ProviderTransportMode::Rpc,
                     launcher: &launcher,
@@ -1817,18 +1718,14 @@ sleep 5
 
         #[tokio::test]
         async fn rpc_mode_redacts_managed_oauth_token_and_broker_nonce_across_outputs() {
-            use crate::accounts::{
-                AccountState, ManagedAccessTokenGrant, prepare_managed_oauth_turn_auth,
-            };
+            use crate::accounts::{ManagedAccessTokenGrant, prepare_managed_oauth_turn_auth};
 
             let dir = tempfile::tempdir().unwrap();
             let spec = strict_spec(dir.path());
             let log = dir.path().join("rpc-redacted.log");
-            let state = AccountState::default();
             let pricing = PricingTable::default();
             let oauth_token = "oauth-test-access-0042";
             let auth = prepare_managed_oauth_turn_auth(
-                &state,
                 AgentCli::Codex,
                 ManagedAccessTokenGrant {
                     instance_id: "inst-rpc-1".into(),
@@ -1871,7 +1768,6 @@ echo '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr_red
                 effort: Some("medium"),
                 budget: BudgetPolicy::default(),
                 spent_usd: 0.0,
-                spec: &spec,
                 proxy_server: None,
                 pricing: &pricing,
                 tool_env: &BTreeMap::new(),
@@ -1881,7 +1777,7 @@ echo '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr_red
             let res = run_builder_turn_with_auth_and_rpc(
                 &opts,
                 &cli_backend,
-                Some(&auth),
+                &auth,
                 Some(RpcRuntimeOptions {
                     transport: ProviderTransportMode::Rpc,
                     launcher: &launcher,
@@ -1939,7 +1835,6 @@ echo '{{"type":"result","subtype":"error_during_execution","is_error":true,"resu
                 effort: Some("high"),
                 budget: BudgetPolicy::default(),
                 spent_usd: 0.0,
-                spec: &spec,
                 proxy_server: None,
                 pricing: &pricing,
                 tool_env: &BTreeMap::new(),
@@ -1949,7 +1844,7 @@ echo '{{"type":"result","subtype":"error_during_execution","is_error":true,"resu
             let res = run_builder_turn_with_auth_and_rpc(
                 &opts,
                 &cli_backend,
-                None,
+                &test_managed_auth(AgentCli::Codex, &spec),
                 Some(RpcRuntimeOptions {
                     transport: ProviderTransportMode::Rpc,
                     launcher: &launcher,
@@ -1988,7 +1883,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"All good"
             let ok_res = run_builder_turn_with_auth_and_rpc(
                 &opts,
                 &cli_backend,
-                None,
+                &test_managed_auth(AgentCli::Codex, &spec),
                 Some(RpcRuntimeOptions {
                     transport: ProviderTransportMode::Rpc,
                     launcher: &ok_launcher,

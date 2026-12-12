@@ -9,7 +9,7 @@ mod health;
 mod holdouts;
 mod issues;
 mod plan_limits;
-pub mod providers;
+mod providers;
 pub mod remote;
 pub mod repro;
 mod resources;
@@ -17,7 +17,6 @@ pub mod runner;
 pub mod token_broker;
 mod upgrade;
 
-pub use accounts::mask_provider_profiles;
 pub use builder::*;
 pub use coordinator_auth::{
     COORDINATOR_QUOTA_COOLDOWN_SEC, HttpLeaseCredentialProvider, LeaseCredentialProvider,

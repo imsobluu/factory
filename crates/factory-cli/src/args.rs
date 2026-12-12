@@ -40,6 +40,7 @@ pub struct Cli {
     /// Coordinator URL. Omit for embedded execution.
     #[arg(long, global = true, env = "FACTORY_SERVER")]
     pub server: Option<String>,
+    /// Bearer token for the coordinator API.
     #[arg(
         long,
         global = true,
@@ -58,6 +59,7 @@ pub struct Target {
 }
 #[derive(Args, Default)]
 pub struct ReviewFlags {
+    /// Choose a reviewer CLI with a connection in Settings > Providers.
     #[arg(long, value_parser=agent())]
     pub reviewer_cli: Option<AgentCli>,
     #[arg(long)]
@@ -84,6 +86,7 @@ pub struct Run {
     pub issue: Option<u64>,
     #[arg(long,value_parser=names::<RiskTier>(&["t0","t1","t2"]))]
     pub risk_tier: Option<RiskTier>,
+    /// Choose a builder CLI with a connection in Settings > Providers.
     #[arg(long,value_parser=agent())]
     pub builder: Option<AgentCli>,
     #[arg(long)]
@@ -112,6 +115,7 @@ pub struct Run {
     pub no_commit: bool,
     #[arg(long)]
     pub no_hydrate: bool,
+    /// Disable the API key relay. Requires managed OAuth and strict sandboxing.
     #[arg(long)]
     pub no_proxy: bool,
     /// Explicitly opt out of the native sandbox for this local run.

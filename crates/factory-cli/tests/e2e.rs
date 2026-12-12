@@ -2,9 +2,12 @@
 #[path = "../../test_support/seatbelt.rs"]
 mod seatbelt;
 
-use factory_core::{FactoryConfig, RunPhase, RunStatus, StateStore, Uuid};
+use factory_core::{
+    AccountKind, AgentCli, FactoryConfig, ProviderInstanceRecord, ProviderSecretPayload, RunPhase,
+    RunStatus, StateStore, Uuid,
+};
 use factory_server::{ServerOptions, start_server};
-use factory_store::SqliteStore;
+use factory_store::{ServerSecretStore, SqliteStore};
 use reqwest::{Client, StatusCode};
 use seatbelt::{SEATBELT_REJECTION, seatbelt_blocked};
 use serde_json::{Value, json};
@@ -45,6 +48,62 @@ fn git(repo: &Path, args: &[&str]) -> String {
     .trim()
     .into()
 }
+
+// Managed OAuth for strict runs, or a coordinator-proxied fixture key when a
+// budget cap or an explicit sandbox override precludes OAuth.
+fn connect(
+    db: &SqliteStore,
+    secrets: &ServerSecretStore,
+    provider: AgentCli,
+    proxy_upstream: Option<&str>,
+) {
+    let id = format!("{}_fixture", provider.binary());
+    let now = chrono::Utc::now().timestamp();
+    let (auth_kind, expires_at, payload) = match proxy_upstream {
+        Some(base_url) => (
+            AccountKind::ApiKey,
+            None,
+            ProviderSecretPayload::ApiKey {
+                api_key: "fixture-provider-key".into(),
+                base_url: Some(base_url.into()),
+            },
+        ),
+        None => {
+            let expiry = Some(now + 3600);
+            (
+                AccountKind::OAuth,
+                expiry,
+                ProviderSecretPayload::OAuth {
+                    access_token: "fixture-access".into(),
+                    refresh_token: None,
+                    id_token: None,
+                    account_id: None,
+                    expires_at: expiry,
+                    extra: Default::default(),
+                },
+            )
+        }
+    };
+    secrets.put(provider, &id, &payload).unwrap();
+    db.upsert_provider_instance(&ProviderInstanceRecord {
+        id: id.clone(),
+        provider,
+        label: id,
+        auth_kind,
+        account_fingerprint: None,
+        display_identity: None,
+        priority: 1,
+        enabled: true,
+        expires_at,
+        cooldown_until: None,
+        last_error: None,
+        last_refreshed_at: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .unwrap();
+}
+
 struct Fixture {
     _temp: TempDir,
     root: PathBuf,
@@ -110,7 +169,7 @@ printf '%s\n' verified > "$FACTORY_EVIDENCE_DIR/result.txt""#,
         // Let these tests exercise dispatch regardless of the host's resource usage.
         config.factory.scheduling.max_mem_usage_pct = 100;
         config.factory.scheduling.min_free_disk_pct = 0;
-        config.proxy.enabled = false;
+        config.proxy.enabled = true;
         config.factory.hydrate_worktrees = false;
         fs::write(root.join("factory.toml"), toml::to_string(&config).unwrap()).unwrap();
         let mut paths = vec![bin];
@@ -123,6 +182,15 @@ printf '%s\n' verified > "$FACTORY_EVIDENCE_DIR/result.txt""#,
             path: std::env::join_paths(paths).unwrap(),
             config,
         }
+    }
+    fn connect_local(&self, provider: AgentCli) {
+        fs::create_dir_all(self.root.join("state")).unwrap();
+        connect(
+            &SqliteStore::open(self.root.join("state/factory.db")).unwrap(),
+            &ServerSecretStore::new(self.root.join("state/secrets")),
+            provider,
+            seatbelt_blocked().then_some("http://127.0.0.1:1"),
+        );
     }
     fn cli(&self, args: &[&str]) -> Command {
         let mut c = Command::new(&self.executable);
@@ -207,6 +275,35 @@ fn local_intake_deduplicates_and_proof_reports_pending() {
     assert_eq!(p["finalized"], false);
     assert_eq!(p["status"], "queued");
 }
+
+#[test]
+fn local_run_does_not_use_ambient_credentials_without_a_connection() {
+    let f = Fixture::new();
+    let output = f
+        .cli(&[
+            "run",
+            "factory",
+            "write the feature",
+            "--base",
+            "HEAD",
+            "--no-gate",
+            "--no-commit",
+        ])
+        .env("OPENAI_API_KEY", "fixture-ambient")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let db = SqliteStore::open(f.root.join("state/factory.db")).unwrap();
+    let runs = db.list_runs(None, None, 10, 0).unwrap();
+    let id = runs[0].request.run_id;
+    assert!(db.turns(id).unwrap().is_empty());
+    assert!(
+        db.events(id)
+            .unwrap()
+            .iter()
+            .any(|event| event.message.contains("Settings > Providers"))
+    );
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn real_coordinator_worker_feature() {
     let f = Fixture::new();
@@ -262,6 +359,9 @@ printf '%s\n' '{"type":"thread.started","model":"gpt-fixture","reasoning_effort"
     .unwrap();
     opts.config_root = Some(catalog_root);
     let handle = start_server(opts).await.unwrap();
+    for provider in [AgentCli::Codex, AgentCli::Claude] {
+        connect(&db, &handle.state.secrets, provider, None);
+    }
     let mut updates = handle.state.events.subscribe();
     let url = format!("http://{}", handle.addr);
     let client = Client::new();
@@ -490,7 +590,12 @@ printf '%s\n' '{"type":"thread.started","model":"gpt-fixture","reasoning_effort"
         beats >= 2,
         "expected registration heartbeat and an active lease renewal"
     );
-    assert!(db.turns(id).unwrap().len() >= 2);
+    let turns = db.turns(id).unwrap();
+    assert!(turns.len() >= 2);
+    for turn in turns {
+        let expected = format!("coord:{}_fixture", turn.cli.binary());
+        assert_eq!(turn.account_id.as_deref(), Some(expected.as_str()));
+    }
     assert_eq!(db.get_run(id).unwrap().unwrap().status, RunStatus::Pass);
     let human = checked(
         f.cli(&["proof", &id.to_string(), "--server", &url])
@@ -530,6 +635,7 @@ printf '%s\n' '{"type":"thread.started","model":"gpt-fixture","reasoning_effort"
 #[test]
 fn failed_run_resumes_on_same_branch_and_clean_preserves_dirty_work() {
     let f = Fixture::new();
+    f.connect_local(AgentCli::Codex);
     let holdout = f.config.factory.holdouts_dir.join("factory/run.sh");
     script(
         &holdout,
@@ -557,6 +663,10 @@ fn failed_run_resumes_on_same_branch_and_clean_preserves_dirty_work() {
     assert_eq!(runs.len(), 1);
     let id = runs[0].request.run_id;
     assert_eq!(runs[0].status, RunStatus::FailVerify);
+    assert_eq!(
+        db.turns(id).unwrap()[0].account_id.as_deref(),
+        Some("coord:codex_fixture")
+    );
     let wt = f.root.join("worktrees/factory").join(id.to_string());
     script(&holdout, "grep -qx feature value");
     f.run(&["resume", &id.to_string()]);
@@ -591,6 +701,33 @@ fn failed_run_resumes_on_same_branch_and_clean_preserves_dirty_work() {
 }
 
 #[test]
+fn fleet_keeps_the_managed_connection_for_each_local_lease() {
+    if seatbelt_blocked() {
+        return;
+    }
+    let f = Fixture::new();
+    f.connect_local(AgentCli::Codex);
+    script(
+        &f.executable.with_file_name("codex"),
+        r#"cat >/dev/null
+grep -Fq fixture-access "$CODEX_HOME/auth.json"
+printf '%s\n' '{"type":"thread.started","model":"gpt-fixture"}'"#,
+    );
+    let tasks = f.root.join("tasks.json");
+    fs::write(
+        &tasks,
+        r#"[{"repo":"factory","task":"first"},{"repo":"factory","task":"second"}]"#,
+    )
+    .unwrap();
+    f.run(&["fleet", tasks.to_str().unwrap(), "--concurrency", "1"]);
+    let db = SqliteStore::open(f.root.join("state/factory.db")).unwrap();
+    let usage = db.get_usage(factory_store::UsageWindow::All).unwrap();
+    assert_eq!(usage.totals.run_count, 2);
+    assert_eq!(usage.accounts.len(), 1);
+    assert_eq!(usage.accounts[0].account_id, "codex:coord:codex_fixture");
+}
+
+#[test]
 fn standalone_gate_uses_checkout_root_and_can_skip_holdout() {
     let f = Fixture::new();
     fs::write(f.repo.join("value"), "feature\n").unwrap();
@@ -607,15 +744,22 @@ fn standalone_gate_uses_checkout_root_and_can_skip_holdout() {
         "HEAD",
         "--skip-holdout",
     ];
-    let strict = f.cli(&args).output().unwrap();
-    let text = if seatbelt_blocked() {
+    if seatbelt_blocked() {
+        let strict = f.cli(&args).output().unwrap();
         assert!(!strict.status.success());
         assert!(String::from_utf8_lossy(&strict.stderr).contains(SEATBELT_REJECTION));
         args.push("--unsafe-no-sandbox");
-        f.run(&args)
-    } else {
-        checked(strict)
-    };
+    }
+    let unconnected = f
+        .cli(&args)
+        .env("ANTHROPIC_API_KEY", "fixture-ambient")
+        .output()
+        .unwrap();
+    assert!(!unconnected.status.success());
+    assert!(String::from_utf8_lossy(&unconnected.stdout).contains("Settings > Providers"));
+
+    f.connect_local(AgentCli::Claude);
+    let text = f.run(&args);
     assert!(text.contains("Verified tree"));
     assert!(text.contains("Fixture change verified"));
 }
@@ -627,6 +771,7 @@ fn standalone_gate_runs_antigravity_in_the_native_sandbox() {
         return;
     }
     let f = Fixture::new();
+    f.connect_local(AgentCli::Antigravity);
     fs::write(f.repo.join("value"), "feature\n").unwrap();
     let settings_dir = f._temp.path().join(".gemini/antigravity-cli");
     fs::create_dir_all(&settings_dir).unwrap();
@@ -641,7 +786,9 @@ test "$5" = --json-schema
 test "$7" = --disable-slash-commands
 test -z "${GEMINI_API_KEY-}${OPENAI_API_KEY-}${ANTHROPIC_API_KEY-}${FACTORY_PROXY_NONCE-}"
 grep -qx feature value
-grep -Fxq '{}' "$HOME/.gemini/antigravity-cli/settings.json"
+test "$AGY_ACP_FORCE_FILE_STORAGE" = 1
+grep -Fq fixture-access "$GEMINI_HOME/antigravity-acp/antigravity-oauth-token"
+test ! -r "$HOME/.gemini/antigravity-cli/settings.json"
 if ( : > forbidden-write ) 2>/dev/null; then exit 23; fi
 printf '%s\n' '{"status":"SUCCESS","response":"","structured_output":{"verdict":"PASS","summary":"Native Antigravity fixture verified","findings":[]}}'
 "#,
@@ -822,13 +969,34 @@ async fn status_displays_worker_rollout_resources_and_host_pressure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn reassigned_worker_inherits_acknowledged_turn_spend() {
     use factory_core::{
-        AgentCli, BlueprintKind, NewRun, RiskTier, Turn, TurnRole, UsageMetrics, WorkerRegistration,
+        BlueprintKind, NewRun, RiskTier, Turn, TurnRole, UsageMetrics, WorkerRegistration,
     };
     let f = Fixture::new();
     let db = Arc::new(SqliteStore::open(f.root.join("coordinator.db")).unwrap());
     let mut options = ServerOptions::new(f.config.clone(), db.clone(), f.root.join("runs"));
     options.bind = ([127, 0, 0, 1], 0).into();
     let handle = start_server(options).await.unwrap();
+    // The capped worker must bill the coordinator relay, even when the CLI
+    // exits unsuccessfully. 50,000 input tokens at $5 per million cost $0.25.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().route(
+        "/v1/messages",
+        axum::routing::post(|headers: axum::http::HeaderMap| async move {
+            assert_eq!(headers["x-api-key"], "fixture-provider-key");
+            axum::Json(json!({
+                "model": "claude-opus-5",
+                "usage": { "input_tokens": 50_000, "output_tokens": 0 }
+            }))
+        }),
+    );
+    let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    connect(
+        &db,
+        &handle.state.secrets,
+        AgentCli::Claude,
+        Some(&upstream),
+    );
     let url = format!("http://{}", handle.addr);
     let client = Client::new();
     db.register_worker(&WorkerRegistration {
@@ -910,7 +1078,9 @@ async fn reassigned_worker_inherits_acknowledged_turn_spend() {
         &f._temp.path().join("bin/claude"),
         r#"case " $* " in *' --max-budget-usd 0.25 '*) ;; *) exit 22 ;; esac
 cat >/dev/null
-echo '{"usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.25}' >&2
+test "$ANTHROPIC_API_KEY" = "$FACTORY_PROXY_NONCE"
+curl -fsS --noproxy '*' -H "x-api-key: $ANTHROPIC_API_KEY" -H 'Content-Type: application/json' \
+    -d '{"model":"claude-opus-5","messages":[]}' "$ANTHROPIC_BASE_URL/v1/messages" >/dev/null
 exit 1"#,
     );
     let mut worker = tokio::process::Command::from(f.cli(&[
@@ -930,20 +1100,28 @@ exit 1"#,
             loop {
                 let record = db.get_run(id).unwrap().unwrap();
                 if record.status.is_terminal() {
-                    assert_eq!(record.status, RunStatus::BudgetExceeded);
                     assert_eq!(record.attempts, 2);
                     let turns = db.turns(id).unwrap();
                     assert_eq!(turns.len(), count);
-                    if count == 2 && seatbelt_blocked() {
+                    if count == 2 && (cfg!(target_os = "linux") || seatbelt_blocked()) {
+                        // A capped run requires proxy-only egress. Both sandbox denials
+                        // must leave the previous worker's spend intact.
                         let builder = turns.iter().find(|t| t.role == TurnRole::Builder).unwrap();
                         let log = f
                             .root
                             .join(format!("runs/factory-{id}/turn-{}.log", builder.turn_id));
                         let log = fs::read_to_string(log).unwrap();
                         assert!(log.contains("\"--max-budget-usd\", \"0.25\""), "{log}");
-                        assert!(log.contains(SEATBELT_REJECTION), "{log}");
+                        if cfg!(target_os = "linux") {
+                            assert_eq!(record.status, RunStatus::InfraError);
+                            assert!(log.contains("proxy-only egress"), "{log}");
+                        } else {
+                            assert_eq!(record.status, RunStatus::Error);
+                            assert!(log.contains(SEATBELT_REJECTION), "{log}");
+                        }
                         assert_eq!(record.usage.cost_usd, 0.75);
                     } else {
+                        assert_eq!(record.status, RunStatus::BudgetExceeded);
                         assert_eq!(record.usage.cost_usd, 1.);
                     }
                     break;
@@ -956,4 +1134,5 @@ exit 1"#,
     .unwrap();
     worker.kill().await.unwrap();
     handle.shutdown().await.unwrap();
+    mock.abort();
 }

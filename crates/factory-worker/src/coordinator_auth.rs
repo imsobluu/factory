@@ -1,4 +1,4 @@
-//! Coordinator-first lease-scoped credential resolution for remote workers.
+//! Managed provider credential resolution for local and remote runs.
 use crate::{Result, WorkerError, upgrade};
 use factory_core::{
     AgentCli, LeaseCredentialGrant, LeaseCredentialRequest, LeaseQuotaDeferRequest,
@@ -381,7 +381,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_lease_credential_provider_handles_grants_fallbacks_redirects_and_quota_hits() {
+    async fn lease_provider_handles_grants_missing_credentials_redirects_and_quota_hits() {
         let state = Arc::new(MockState::default());
         let app = Router::new()
             .route(
