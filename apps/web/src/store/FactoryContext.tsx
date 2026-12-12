@@ -124,7 +124,7 @@ export function FactoryProvider({
   const loadLimits = useCallback(async (signal: AbortSignal) =>
     client.limits(signal), [client]);
   const refreshLimits = useCallback(async () => {
-    await client.refreshLimits();
+    await client.refreshLimits(AbortSignal.timeout(40_000));
     setFleetRevision((n) => n + 1);
   }, [client]);
   const triggerUpdate = useCallback(async () => {

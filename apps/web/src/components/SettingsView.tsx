@@ -10,6 +10,7 @@ import {
   Monitor,
   Moon,
   Plug,
+  RotateCcw,
   RotateCw,
   Server,
   SlidersHorizontal,
@@ -20,6 +21,7 @@ import type { ComponentType, FormEvent, ReactNode } from 'react';
 import { DEFAULT_COORDINATOR_URL, getDesktopEnv, isMacPlatform, normalizeCoordinatorUrl } from '../lib/desktop';
 import type { DesktopEnv } from '../lib/desktop';
 import type { ThemePreference } from '../lib/theme';
+import { setUsageLimitsShowUsed, useUsageLimitsShowUsed } from '../lib/usageDisplay';
 import { useFactory } from '../store/FactoryContext';
 import { ProvidersSettingsSection, providerHealthSeverity } from './settings/ProvidersSettingsSection';
 import type { ProviderHealthSeverity } from './settings/ProvidersSettingsSection';
@@ -156,6 +158,7 @@ export function SettingsView({
     onChangeSection?.(next);
   };
   const titleId = useId();
+  const showUsed = useUsageLimitsShowUsed();
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateNotice, setUpdateNotice] = useState<string | null>(null);
   const updateTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -322,6 +325,43 @@ export function SettingsView({
                           </button>
                         );
                       })}
+                    </div>
+                  </div>
+                </SettingsCard>
+
+                <SettingsCard title="Display">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <label htmlFor="usage-limits-show-used" className="cursor-pointer text-[13px] font-medium text-fg">
+                        Show usage consumed
+                      </label>
+                      <p id="usage-limits-description" className="text-xs text-fg-muted">
+                        Fill usage limit bars from 0% to 100% as you use your allowance.
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {showUsed && (
+                        <button
+                          type="button"
+                          aria-label="Reset usage limit bar direction to default"
+                          title="Reset to default"
+                          onClick={() => setUsageLimitsShowUsed(false)}
+                          className="grid size-6 cursor-pointer place-items-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
+                        >
+                          <RotateCcw size={13} aria-hidden="true" />
+                        </button>
+                      )}
+                      <button
+                        id="usage-limits-show-used"
+                        type="button"
+                        role="switch"
+                        aria-checked={showUsed}
+                        aria-describedby="usage-limits-description"
+                        onClick={() => setUsageLimitsShowUsed(!showUsed)}
+                        className="group inline-flex h-5.5 w-9.5 cursor-pointer items-center rounded-full bg-line-strong p-0.5 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] aria-checked:bg-accent sm:h-4.5 sm:w-7.5"
+                      >
+                        <span className="size-4.5 rounded-full bg-canvas shadow-xs transition-transform group-aria-checked:translate-x-4 sm:size-3.5 sm:group-aria-checked:translate-x-3 dark:bg-fg-secondary dark:group-aria-checked:bg-accent-fg" />
+                      </button>
                     </div>
                   </div>
                 </SettingsCard>

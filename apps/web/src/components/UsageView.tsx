@@ -1,17 +1,18 @@
-import { Check, ChevronDown, Ellipsis, ExternalLink, Gauge, Layers, Monitor, RefreshCw, TrendingDown, TrendingUp, Users, X } from 'lucide-react';
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { Check, ChevronDown, Ellipsis, ExternalLink, Gauge, Info, Layers, Monitor, RefreshCw, Ticket, TrendingDown, TrendingUp, Users, X } from 'lucide-react';
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { formatTokens, formatUsd } from '../lib/format';
 import { accountLimits, compactName, managedUsage, type AccountLimits } from '../lib/usageAccounts';
-import { quotaPools, windowTimeLeft, type QuotaSegment } from '../lib/usagePools';
+import { usagePreferences, saveUsagePreferences } from '../lib/usagePreferences';
+import { useUsageLimitsShowUsed } from '../lib/usageDisplay';
+import { quotaBar, quotaPercent, quotaPools, type QuotaSegment } from '../lib/usagePools';
 import { useFactory } from '../store/FactoryContext';
 import type {
-  AgentCli, LimitsReport, ManagedLimits, UsageAccount,
+  AgentCli, LimitsReport, UsageAccount,
   UsageGroup, UsageMetric, UsageProvider, UsageProviderFilter, UsageReport, UsageTab, UsageTotals, UsageWindow,
 } from '../types/factory';
-import { usagePreferences, saveUsagePreferences } from '../lib/usagePreferences';
 import { providerAccent } from '../lib/providerAppearance';
+import { availableCredits, creditLabel, ResetCreditDialog, ResetOptions, type ResetChoice } from './UsageResetCredits';
 import { ProviderAccountIcon } from './ProviderAccountIcon';
 import { ProviderIcon } from './ProviderIcon';
 import { SidebarTooltip } from './sidebar/SidebarTooltip';
@@ -971,15 +972,6 @@ export function UsageDashboard({ report, metric, provider = '', onSelectAccount 
   );
 }
 
-function countdown(seconds: number) {
-  if (seconds <= 0) return '0m 00s';
-  const days = Math.floor(seconds / 86400);
-  const hours = Math.floor((seconds % 86400) / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  if (days > 0) return `${days}d ${hours}h`;
-  return `${hours ? `${hours}h ` : ''}${minutes}m ${String(seconds % 60).padStart(2, '0')}s`;
-}
-
 // Pace & remaining-bar helpers adapted from pingdotgg/t3code (MIT) UsageLimits.tsx & usageLimits.ts.
 type LimitPace = 'ahead' | 'on' | 'under';
 
@@ -1044,87 +1036,142 @@ function PopoverRow({ label, children }: { label: string; children: ReactNode })
 
 function resetTime(seconds: number) {
   if (seconds < 60) return 'Resets momentarily';
-  if (seconds >= 86400) return countdown(seconds);
+  if (seconds >= 86400) return `${Math.floor(seconds / 86400)}d ${Math.floor(seconds / 3600 % 24)}h`;
   const hours = Math.floor(seconds / 3600);
   return `${hours ? `${hours}h ` : ''}${Math.floor(seconds % 3600 / 60)}m`;
 }
 
-function AccountBadge({ name }: { name: string }) {
-  const parts = name.split(/[ ._-]+/).filter(Boolean);
-  const initials = (parts.length > 1 ? parts[0][0] + parts[1][0] : name.slice(0, 2)).toUpperCase();
-  let hash = 0;
-  for (const char of name) hash = (hash * 31 + char.charCodeAt(0)) | 0;
-  const hue = Math.abs(hash) % 360;
+const WEEKLY_LIMIT_REACHED = 'Weekly limit reached';
+
+function PrivateIdentity({ identity }: { identity: string }) {
+  const [visible, setVisible] = useState(false);
   return (
-    <span
-      className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold"
-      style={{ backgroundColor: `oklch(0.85 0.08 ${hue})`, color: `oklch(0.35 0.1 ${hue})` }}
-    >
-      {initials}
-    </span>
+    <button type="button" aria-label={visible ? 'Hide account identity' : 'Reveal account identity'}
+      title={visible ? 'Click to hide email' : 'Click to reveal email'}
+      className="break-all text-left text-fg-secondary hover:underline" onClick={() => setVisible(!visible)}>
+      {visible ? identity : identity.includes('@') ? `${identity[0]}••••@••••` : '••••••'}
+    </button>
   );
 }
 
 function PlanWindowBar({
-  provider, segment, nowSec, index, count,
+  provider, segment, nowSec, index, count, showUsed, onReset,
 }: {
   provider: typeof providers[number];
   segment: QuotaSegment;
   nowSec: number;
   index: number;
   count: number;
+  showUsed: boolean;
+  onReset: (choice: ResetChoice) => void;
 }) {
-  const { account, win, refill } = segment;
-  const { color } = provider;
+  const { account, win, poolRefill, weeklyBlocked } = segment;
+  const credits = availableCredits(account.plan.reset_credits, nowSec);
+  const fingerprint = account.instance.account_fingerprint;
+  const unit = showUsed ? 'used' : 'left';
+  const accent = providerAccent(account.instance.accent_color);
+  const color = accent ?? provider.color;
   const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
   const [pinned, setPinned] = useState(false);
-  const close = () => { setPinned(false); setAnchor(null); };
-  useEffect(() => {
-    if (!anchor) return;
+  const panel = useRef<HTMLDivElement>(null);
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const hold = () => clearTimeout(timer.current);
+  const close = () => { hold(); setPinned(false); setAnchor(null); };
+  const leave = () => {
+    if (!pinned && !panel.current?.contains(document.activeElement)) {
+      hold();
+      timer.current = setTimeout(close, 160);
+    }
+  };
+  useLayoutEffect(() => {
+    const popup = panel.current;
+    if (!anchor || !popup) return;
+    // Keep the panel next to its trigger in tab order. The browser puts it in
+    // the top layer and dismisses any previous account's popover.
+    popup.showPopover();
     const dismiss = (event: Event) => {
-      if (!anchor.contains(event.target as Node)) close();
+      if (event.target instanceof Node && !anchor.contains(event.target) && !popup.contains(event.target)) close();
     };
     const escape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') close();
+      if (event.key !== 'Escape') return;
+      if (panel.current?.contains(document.activeElement)) anchor.focus({ preventScroll: true });
+      close();
     };
-    window.addEventListener('pointerdown', dismiss);
+    window.addEventListener('focusin', dismiss);
     window.addEventListener('keydown', escape);
-    window.addEventListener('scroll', close, true);
+    document.addEventListener('scroll', dismiss, true);
     window.addEventListener('resize', close);
     return () => {
-      window.removeEventListener('pointerdown', dismiss);
+      hold();
+      window.removeEventListener('focusin', dismiss);
       window.removeEventListener('keydown', escape);
-      window.removeEventListener('scroll', close, true);
+      document.removeEventListener('scroll', dismiss, true);
       window.removeEventListener('resize', close);
     };
   }, [anchor]);
   const name = account.name;
-  const remaining = Math.round(100 - win.used_percent);
-  const timeLeft = windowTimeLeft(win, nowSec);
-  const paceMark = paceMarkStyles(timeLeft);
+  const { percent, marker, stripeWidth } = quotaBar(segment, nowSec, showUsed);
+  const paceMark = paceMarkStyles(marker);
+  const stripes = stripeWidth > 0 && (
+    <span className="absolute inset-y-0 right-0 opacity-20"
+      style={{
+        width: `${stripeWidth}%`,
+        backgroundImage: `repeating-linear-gradient(135deg, transparent 0 1px, ${color} 1px 2px, transparent 2px 50%)`,
+        backgroundSize: '7px 7px',
+      }}
+    />
+  );
   const reset = win.resets_at == null ? null : win.resets_at - nowSec;
   const refillPill = reset == null ? null : reset < 60 ? resetTime(reset) : `↻ ${resetTime(reset)}`;
+  const indicators = (refillPill || credits) && (
+    <>
+      {refillPill && <span className="truncate">{refillPill}</span>}
+      {refillPill && credits && <span className="text-fg-muted">·</span>}
+      {credits && (
+        <span aria-label={creditLabel(credits.available_count)} className="inline-flex shrink-0 items-center gap-0.5 font-semibold">
+          <Ticket className="size-3" aria-hidden="true" />{credits.available_count}
+        </span>
+      )}
+    </>
+  );
+  const weeklyNotice = weeklyBlocked && (
+    <span className="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-1.5 text-left leading-[14px]">
+      <span className="flex min-w-0 items-center gap-1">
+        <span aria-hidden="true" className="hidden size-1.5 shrink-0 rounded-full @2xl/pool:block" style={{ backgroundColor: color }} />
+        <span className="truncate font-medium text-fg">{name}</span>
+      </span>
+      {refillPill && <span className="tnum text-[11px] text-fg">{refillPill}</span>}
+      <span className="col-span-2 text-[11px] text-fg-secondary">{WEEKLY_LIMIT_REACHED}</span>
+    </span>
+  );
   const summary = [
-    provider.label, name, `${win.label}: ${remaining}% left`,
+    provider.label, name, `${win.label}: ${weeklyBlocked ? WEEKLY_LIMIT_REACHED : `${percent}% ${unit}`}`,
     reset != null && (reset < 60 ? 'Resets momentarily' : `resets in ${resetTime(reset)}`),
-    timeLeft != null && `${Math.round(timeLeft)}% of window left`,
+    marker != null && `${marker}% of window ${showUsed ? 'elapsed' : 'left'}`,
+    credits && creditLabel(credits.available_count),
   ].filter(Boolean).join(' · ');
   const trigger = {
     'aria-label': summary,
     'aria-expanded': !!anchor,
+    'aria-haspopup': 'dialog' as const,
     onPointerEnter: (event: React.PointerEvent<HTMLButtonElement>) => {
-      if (event.pointerType === 'mouse') setAnchor(event.currentTarget);
+      if (event.pointerType === 'mouse') { hold(); setAnchor(event.currentTarget); }
     },
-    onPointerLeave: () => { if (!pinned) setAnchor(null); },
-    onFocus: (event: React.FocusEvent<HTMLButtonElement>) => setAnchor(event.currentTarget),
-    onBlur: close,
+    onPointerLeave: leave,
+    onFocus: (event: React.FocusEvent<HTMLButtonElement>) => { hold(); setAnchor(event.currentTarget); },
+    onKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>) => {
+      if (event.key === 'Tab' && !event.shiftKey && panel.current?.querySelector('button')) {
+        event.preventDefault();
+        panel.current.querySelector('button')?.focus();
+      }
+    },
     onClick: (event: React.MouseEvent<HTMLButtonElement>) => {
       if (pinned) close();
-      else { setPinned(true); setAnchor(event.currentTarget); }
+      else { hold(); setPinned(true); setAnchor(event.currentTarget); }
     },
   };
   const rect = anchor?.getBoundingClientRect();
-  const flipUp = rect && window.innerHeight - rect.bottom < 240 && rect.top > window.innerHeight - rect.bottom;
+  const flipUp = rect && window.innerHeight - rect.bottom < 365 && rect.top > window.innerHeight - rect.bottom;
 
   return (
     <>
@@ -1136,20 +1183,12 @@ function PlanWindowBar({
       >
         <span aria-hidden="true" className="absolute inset-0 overflow-hidden rounded-md">
           <span className="absolute inset-0" style={paceMark?.gap}>
-            <span
-              className="absolute inset-y-0 left-0 rounded-md opacity-35 transition-[width] duration-300"
-              style={{ width: `${remaining}%`, backgroundColor: color }}
-            />
-            {remaining < 100 && reset != null && refill > 0 && (
-              <span
-                className="absolute inset-y-0 right-0 opacity-20"
-                style={{
-                  width: `${Math.min(100 - remaining, refill)}%`,
-                  backgroundImage: `repeating-linear-gradient(135deg, transparent 0 1px, ${color} 1px 2px, transparent 2px 50%)`,
-                  backgroundSize: '7px 7px',
-                }}
-              />
-            )}
+            <span className="absolute inset-y-0 left-0 overflow-hidden rounded-md transition-[width] duration-300"
+              style={{ width: `${percent}%` }}>
+              <span className="absolute inset-0 opacity-35" style={{ backgroundColor: color }} />
+              {showUsed && stripes}
+            </span>
+            {!showUsed && stripes}
           </span>
         </span>
         {paceMark && (
@@ -1163,20 +1202,19 @@ function PlanWindowBar({
           />
         )}
         <span aria-hidden="true" className="tnum absolute inset-0 flex items-center justify-center text-[10px] font-semibold text-fg/80 @2xl/pool:hidden">
-          <span className={timeLeft !== null && Math.abs(50 - timeLeft) <= 6 ? 'rounded-sm bg-canvas/85 px-1' : undefined}>{index}</span>
+          <span className={marker !== null && Math.abs(50 - marker) <= 6 ? 'rounded-sm bg-canvas/85 px-1' : undefined}>{index}</span>
         </span>
         <span className="relative hidden h-full min-w-0 items-center gap-1.5 overflow-hidden rounded-md px-2 text-xs @2xl/pool:flex">
-          {count > 1 && (
+          {weeklyNotice}
+          {!weeklyBlocked && count > 1 && (
             <>
-              {count >= 4
-                ? <AccountBadge name={name} />
-                : <span className="min-w-0 truncate font-medium text-fg">{name}</span>}
-              <span className="tnum shrink-0 font-semibold text-fg">{remaining}%</span>
+              <span className="min-w-0 truncate font-medium text-fg">{name}</span>
+              <span className="tnum shrink-0 font-semibold text-fg">{percent}%</span>
             </>
           )}
-          {refillPill && (
-            <span className="tnum ml-auto min-w-0 truncate rounded-sm bg-canvas/85 px-1.5 py-0.5 text-[11px] text-fg">
-              {refillPill}
+          {!weeklyBlocked && indicators && (
+            <span className="tnum ml-auto inline-flex min-w-0 items-center gap-1 rounded-sm bg-canvas/85 px-1.5 py-0.5 text-[11px] text-fg">
+              {indicators}
             </span>
           )}
         </span>
@@ -1190,76 +1228,111 @@ function PlanWindowBar({
         <span className="relative inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-[10px] font-semibold">
           <span className="absolute inset-0 rounded-sm opacity-35" style={{ backgroundColor: color }} />{index}
         </span>
-        <span className="min-w-0 truncate font-medium text-fg">{name}</span>
-        <span className="tnum shrink-0 font-semibold text-fg">{remaining}%</span>
-        <span className="tnum ml-auto shrink-0 text-[11px] text-fg-secondary">{refillPill}</span>
+        {weeklyNotice || (
+          <>
+            <span className="min-w-0 truncate font-medium text-fg">{name}</span>
+            <span className="tnum shrink-0 font-semibold text-fg">{percent}%</span>
+            <span className="tnum ml-auto inline-flex shrink-0 items-center gap-1 text-[11px] text-fg-secondary">{indicators}</span>
+          </>
+        )}
       </button>
-      {rect && createPortal(
+      {rect && (
         <div
-          role="tooltip"
+          ref={panel}
+          popover="auto"
+          onToggle={(event) => { if (event.newState === 'closed') close(); }}
+          role="dialog"
+          aria-label={`${name} · ${win.label}`}
+          onPointerEnter={hold}
+          onPointerLeave={leave}
+          onFocus={hold}
+          onKeyDown={(event) => {
+            if (event.key === 'Tab' && event.shiftKey && event.target === panel.current?.querySelector('button')) {
+              event.preventDefault();
+              anchor?.focus({ preventScroll: true });
+            }
+          }}
           style={{
             left: `clamp(0.75rem, calc(${rect.left + rect.width / 2}px - 9rem), 100vw - 18.75rem)`,
+            maxHeight: Math.max(100, (flipUp ? rect.top : window.innerHeight - rect.bottom) - 18),
             ...(flipUp ? { bottom: window.innerHeight - rect.top + 6 } : { top: rect.bottom + 6 }),
           }}
-          className="pointer-events-none fixed z-50 flex w-72 max-w-[calc(100vw-1.5rem)] flex-col gap-2.5 rounded-lg border border-line bg-surface p-3 text-xs shadow-[var(--shadow-pop)]"
+          className="fixed inset-auto z-50 m-0 [&:popover-open]:flex w-72 overflow-y-auto max-w-[calc(100vw-1.5rem)] flex-col gap-2.5 rounded-lg border border-line bg-surface p-3 text-xs shadow-[var(--shadow-pop)]"
         >
-          <div className="flex min-w-0 items-center gap-2 text-sm font-medium text-fg">
-            <ProviderIcon provider={provider.id} className="size-4" />
-            <span className="truncate">{provider.label} · {name}</span>
+          <div className="flex min-w-0 flex-col gap-1">
+            <div className="flex min-w-0 items-center gap-2 text-sm font-medium text-fg">
+              <ProviderAccountIcon provider={provider.id} name={name} accent={accent} />
+              <span className="truncate">{name}</span>
+            </div>
+            {account.instance.display_identity && <PrivateIdentity identity={account.instance.display_identity} />}
           </div>
           <div className="flex flex-col gap-1 border-t border-line-subtle pt-2.5">
-            {account.plan?.plan_type && <PopoverRow label="Plan"><span className="capitalize">{account.plan.plan_type}</span></PopoverRow>}
-            <PopoverRow label="Status"><span className="capitalize">{account.instance.status}</span></PopoverRow>
+            {account.plan.plan_type && <PopoverRow label="Plan"><span className="capitalize">{account.plan.plan_type}</span></PopoverRow>}
+            <PopoverRow label="Via">OAuth</PopoverRow>
           </div>
           <div className="flex flex-col gap-1 border-t border-line-subtle pt-2.5">
-            <PopoverRow label="Left">{remaining}%</PopoverRow>
+            {weeklyBlocked
+              ? <PopoverRow label="Session">{WEEKLY_LIMIT_REACHED}</PopoverRow>
+              : <PopoverRow label={showUsed ? 'Used' : 'Left'}>{percent}%</PopoverRow>}
             {win.resets_at != null && (
               <PopoverRow label="Resets">
                 {new Date(win.resets_at * 1000).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+                <span className="text-fg-secondary"> · {reset != null && (reset < 60 ? 'Resets momentarily' : `in ${resetTime(reset)}`)}</span>
               </PopoverRow>
             )}
-            {timeLeft !== null && <PopoverRow label="Even pace">{Math.round(timeLeft)}% left by now</PopoverRow>}
-            {reset != null && refill > 0 && <PopoverRow label="Restores">+{Math.round(refill)}%</PopoverRow>}
+            {marker !== null && <PopoverRow label="Even pace">{marker}% {unit} by now</PopoverRow>}
+            {poolRefill > 0 && <PopoverRow label="Restores">+{poolRefill}% of pool</PopoverRow>}
           </div>
-        </div>, document.body,
+          {credits && <ResetOptions credits={fingerprint ? credits : { available_count: credits.available_count, next_expires_at: credits.next_expires_at }} now={nowSec} onChoose={(creditId, description) => {
+            if (!fingerprint) return;
+            anchor?.focus({ preventScroll: true });
+            close();
+            onReset({ instanceId: account.key, fingerprint, account: `${provider.label} · ${name}`, creditId, description });
+          }} />}
+        </div>
       )}
     </>
   );
 }
 
-function AccountStatus({ source, elapsed, nowSec }: { source: ManagedLimits; elapsed: number; nowSec: number }) {
-  const status = source.enabled ? source.status : 'disabled';
-  const rates = source.auth_kind === 'api_key' ? source.rate_limits : null;
-  const cooldown = (source.cooldown_remaining_sec ?? 0) - elapsed;
-  const cooling = status === 'cooldown' && cooldown > 0;
-  const statusLabel = status === 'cooldown'
-    ? (cooling ? `Cooldown · ${countdown(cooldown)}` : 'Cooldown ended')
-    : status;
-  const tone = cooling || status === 'expired' ? 'text-queued'
-    : status === 'error' ? 'text-block'
-      : status === 'connected' ? 'text-pass' : 'text-fg-secondary';
-  return (
-    <>
-      <span className="badge badge-neutral">{source.auth_kind === 'oauth' ? 'OAuth' : 'API key'}</span>
-      {statusLabel && <span className={`tnum first-letter:uppercase ${tone}`}>{statusLabel}</span>}
-      {rates && nowSec - rates.observed_at <= 600 && (['requests', 'tokens'] as const).map((dimension) => {
-        const limit = rates[dimension];
-        if (!limit || (limit.reset_at != null && limit.reset_at <= nowSec)) return null;
-        return (
-          <span key={dimension} className="tnum" title={`Observed ${new Date(rates.observed_at * 1000).toLocaleString()}`}>
-            <span className="text-fg">{fullNumber.format(limit.remaining)}</span>
-            {limit.limit != null && ` of ${fullNumber.format(limit.limit)}`} {dimension} left
-            {limit.reset_at != null && ` · resets in ${countdown(limit.reset_at - nowSec)}`}
-          </span>
-        );
-      })}
-    </>
-  );
+function quotaNotice({ instance, plan }: AccountLimits, now: number) {
+  if (!instance.enabled || instance.status === 'disabled' || instance.auth_kind !== 'oauth') return;
+  if (instance.status === 'expired') return 'Reconnect in Settings → Providers.';
+  if (plan?.error) return plan.error;
+  if (!plan) return 'No quota data yet.';
+  if (!plan.windows.some((w) => w.resets_at == null || w.resets_at > now)) return 'No active quota window reported.';
 }
 
-function externalCodexUsage({ instance, plan }: AccountLimits) {
-  return instance.provider === 'codex' && instance.status === 'connected' && !plan?.windows.length
-    ? plan?.error : undefined;
+function ChatGPTNotice({ names, message, compact }: { names: string[]; message: string; compact: boolean }) {
+  const [open, setOpen] = useState(false);
+  const control = useRef<HTMLButtonElement>(null);
+  const content = (
+    <div className={`flex flex-wrap items-center gap-3 rounded-lg border text-xs font-normal text-fg-secondary ${compact
+      ? 'dropdown-glass w-72 max-w-[calc(100vw-2rem)] border-line p-3 shadow-[var(--shadow-pop)]'
+      : 'border-line-subtle p-4'}`}>
+      <div className="flex min-w-44 flex-1 flex-col gap-1">
+        <strong className="font-medium text-fg">ChatGPT shared usage</strong>
+        <span className="break-words"><span className="font-medium text-fg">{names.join(', ')}</span> · {message}</span>
+      </div>
+      <a href="https://chatgpt.com/#settings/Usage" target="_blank" rel="noopener noreferrer"
+        className="inline-flex h-7 items-center gap-1 rounded-md border border-line px-2 font-medium text-fg hover:bg-hover">
+        Manage usage <ExternalLink size={12} aria-hidden="true" />
+      </a>
+    </div>
+  );
+  if (!compact) return content;
+  return (
+    <div className="group relative flex" onBlur={(event) => {
+      if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+    }} onKeyDown={(event) => {
+      if (event.key === 'Escape') { setOpen(false); control.current?.focus(); }
+    }}>
+      <button ref={control} type="button" aria-label="ChatGPT shared usage" aria-expanded={open}
+        onClick={() => { control.current?.focus(); setOpen(!open); }}
+        className="text-fg-secondary hover:text-fg"><Info size={14} /></button>
+      <div className={`absolute -left-16 top-full z-30 pt-1 group-hover:block ${open ? '' : 'hidden'}`}>{content}</div>
+    </div>
+  );
 }
 
 function ConnectedPlans({ report, elapsed, hiddenProviders, selectedAccounts }: {
@@ -1269,20 +1342,23 @@ function ConnectedPlans({ report, elapsed, hiddenProviders, selectedAccounts }: 
   selectedAccounts: ReadonlySet<string> | null;
 }) {
   const nowSec = report.sampled_at + elapsed;
+  const showUsed = useUsageLimitsShowUsed();
+  const [choice, setChoice] = useState<ResetChoice>();
   const groups = providers.filter((p) => !hiddenProviders.has(p.id)).map((provider) => {
     const entries = accountLimits(report, provider.id)
       .filter(({ key }) => selectedAccounts === null || selectedAccounts.has(key));
-    // Show shared guidance once, next to the affected accounts, even when details are collapsed.
     const notices = new Map<string, string[]>();
     for (const entry of entries) {
-      const error = externalCodexUsage(entry);
+      const error = quotaNotice(entry, nowSec);
       if (error) notices.set(error, [...(notices.get(error) ?? []), entry.name]);
     }
-    return { provider, entries, notices, pools: quotaPools(provider.id, entries, nowSec) };
+    const shared = provider.id === 'codex'
+      ? [...notices].find(([message]) => message.startsWith('ChatGPT token sharing')) : undefined;
+    if (shared) notices.delete(shared[0]);
+    return { provider, entries, notices, shared, pools: quotaPools(provider.id, entries, nowSec) };
   });
-  const hasWindows = groups.some(({ pools }) => pools.length > 0);
   const hasAccounts = groups.some(({ entries }) => entries.length > 0);
-  const visible = groups.filter(({ pools, notices }) => pools.length || notices.size);
+  const visible = groups.filter(({ pools, notices, shared }) => pools.length || notices.size || shared);
   return (
     <section aria-label="Connected plan limits" className="flex flex-col gap-8">
       {!visible.length && (
@@ -1292,42 +1368,40 @@ function ConnectedPlans({ report, elapsed, hiddenProviders, selectedAccounts }: 
               : 'No active subscription limits for these accounts.'}
         </p>
       )}
-      {visible.map(({ provider, pools, notices }) => (
+      {visible.map(({ provider, pools, notices, shared }) => (
         <section key={provider.id} className="flex min-w-0 flex-col gap-3">
-          <h2 className="flex items-center gap-2 text-sm font-medium text-fg">
-            <span className="grid size-5 place-items-center"><ProviderIcon provider={provider.id} className="size-4" /></span>
-            {provider.label}
-            {notices.size > 0 && (
-              <a
-                href="https://chatgpt.com/#settings/Usage"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 text-xs font-normal text-fg-secondary hover:text-fg hover:underline"
-              >
-                View in ChatGPT <ExternalLink size={12} aria-hidden="true" />
-              </a>
-            )}
-          </h2>
+          <div className="flex items-center gap-2">
+            <h2 className="flex items-center gap-2 text-sm font-medium text-fg">
+              <span className="grid size-5 place-items-center"><ProviderIcon provider={provider.id} className="size-4" /></span>
+              {provider.label}
+            </h2>
+            {shared && pools.length > 0 && <ChatGPTNotice message={shared[0]} names={shared[1]} compact />}
+          </div>
+          {shared && !pools.length && <ChatGPTNotice message={shared[0]} names={shared[1]} compact={false} />}
           {Array.from(notices, ([error, names]) => (
             <p key={error} className="break-words text-xs text-fg-secondary">
               <span className="font-medium text-fg">{names.join(', ')}</span>
               {' · '}{error}
             </p>
           ))}
-          {pools.map(({ key, label, remaining, reset, pace, columns }) => (
+          {pools.map(({ key, label, remaining, reset, pace, columns, zeroCaps }) => (
             <div
               key={key}
               className="grid items-center gap-x-6 gap-y-3 rounded-lg border border-line-subtle p-4 md:grid-cols-[11rem_minmax(0,1fr)]"
             >
               <div className="flex min-w-0 flex-col gap-1">
                 <span className="text-sm font-medium text-fg">{label}</span>
-                <span className="flex items-baseline gap-2">
-                  <span className="tnum text-3xl font-semibold text-fg">{remaining}%</span>
-                  <span className="inline-flex items-center gap-2 text-sm text-fg-secondary">
-                    <span>left</span>
-                    {pace && <PaceBadge pace={pace} />}
+                {remaining == null ? (
+                  <span className="text-sm text-fg-secondary">{WEEKLY_LIMIT_REACHED}</span>
+                ) : (
+                  <span className="flex items-baseline gap-2">
+                    <span className="tnum text-3xl font-semibold text-fg">{quotaPercent(remaining, showUsed)}%</span>
+                    <span className="inline-flex items-center gap-2 text-sm text-fg-secondary">
+                      <span>{showUsed ? 'used' : 'left'}</span>
+                      {pace && <PaceBadge pace={pace} />}
+                    </span>
                   </span>
-                </span>
+                )}
                 {columns.length > 1 && reset && reset.percent > 0 && (
                   <span className="tnum text-xs text-fg-secondary">
                     <span className="font-medium text-fg">↻ +{reset.percent}%</span>
@@ -1335,10 +1409,26 @@ function ConnectedPlans({ report, elapsed, hiddenProviders, selectedAccounts }: 
                   </span>
                 )}
               </div>
-              <div className={columns.length > 4 ? 'min-w-0' : '@container/pool min-w-0'}>
+              <div className="@container/pool min-w-0">
                 <div className="grid gap-1" style={{ gridTemplateColumns: `repeat(${columns.length}, minmax(0, 1fr))` }}>
+                  {zeroCaps?.map((account, i) => account && (
+                    <Fragment key={account.key}>
+                      <span style={{ gridColumn: i + 1, gridRow: 1 }}
+                        className="flex h-5 min-w-0 items-center justify-center gap-1.5 rounded-md border border-dashed border-line px-2 text-xs text-fg-secondary @2xl/pool:h-8">
+                        <span className="text-[10px] @2xl/pool:hidden">{i + 1}</span>
+                        <span className="hidden min-w-0 truncate @2xl/pool:block">{account.name}</span>
+                        <span className="hidden shrink-0 font-medium @2xl/pool:block">$0 cap</span>
+                      </span>
+                      <span style={{ gridColumn: '1 / -1', gridRow: i + 2 }}
+                        className="flex min-w-0 items-center gap-2 px-1 py-1 text-xs text-fg-secondary @2xl/pool:hidden">
+                        <span className="w-4 text-center text-[10px]">{i + 1}</span>
+                        <span className="truncate">{account.name}</span> $0 cap
+                      </span>
+                    </Fragment>
+                  ))}
                   {columns.map((segment, i) => segment && (
-                    <PlanWindowBar key={segment.account.key} provider={provider} segment={segment} nowSec={nowSec} index={i + 1} count={columns.length} />
+                    <PlanWindowBar key={segment.account.key} provider={provider} segment={segment}
+                      nowSec={nowSec} index={i + 1} count={columns.length} showUsed={showUsed} onReset={setChoice} />
                   ))}
                 </div>
               </div>
@@ -1346,38 +1436,7 @@ function ConnectedPlans({ report, elapsed, hiddenProviders, selectedAccounts }: 
           ))}
         </section>
       ))}
-      {hasAccounts && (
-        <details open={!hasWindows} className="min-w-0 text-xs text-fg-secondary">
-          <summary className="w-fit cursor-pointer font-medium hover:text-fg">Account details</summary>
-          <div className="mt-3 divide-y divide-line-subtle">
-            {groups.map(({ provider, entries }) => entries.map((entry) => {
-              const { key, name, instance, plan } = entry;
-              const active = plan?.windows.some((w) => w.resets_at == null || w.resets_at > nowSec);
-              const showQuota = instance.enabled && instance.status !== 'disabled' && instance.auth_kind === 'oauth';
-              const message = !showQuota || externalCodexUsage(entry) ? null
-                : instance.status === 'expired' ? 'Reconnect in Settings → Providers.'
-                  : plan?.error || (active ? null : plan ? 'No active quota window reported.' : 'No quota data yet.');
-              return (
-                <div key={key} className="flex min-w-0 flex-col gap-1.5 py-2.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <ProviderIcon provider={provider.id} className="size-3.5" />
-                    <span className="font-medium text-fg">{provider.label}</span>
-                    {plan?.plan_type && <span className="capitalize">{plan.plan_type}</span>}
-                    {message && <span>{message}</span>}
-                  </div>
-                  <div className="flex min-w-0 flex-wrap items-center gap-2 pl-5">
-                    <span className="break-all text-fg">{name}</span>
-                    {instance.display_identity && instance.display_identity !== name && (
-                      <span className="break-all">{instance.display_identity}</span>
-                    )}
-                    <AccountStatus source={instance} elapsed={elapsed} nowSec={nowSec} />
-                  </div>
-                </div>
-              );
-            }))}
-          </div>
-        </details>
-      )}
+      {choice && <ResetCreditDialog choice={choice} onClose={() => setChoice(undefined)} />}
     </section>
   );
 }

@@ -6,10 +6,16 @@ type QuotaAccount = AccountLimits & { plan: ProviderPlanLimits };
 type Kind = PlanUsageWindow['kind'];
 const order = { session: 0, weekly: 1, monthly: 2, other: 3 };
 
-export interface QuotaSegment {
+interface AccountWindow {
   account: QuotaAccount;
   win: PlanUsageWindow;
   refill: number;
+  weeklyBlocked?: boolean;
+}
+
+export interface QuotaSegment extends AccountWindow {
+  /** Percentage of the entire pool restored by this account's next reset. */
+  poolRefill: number;
 }
 
 function modelFamily(win: PlanUsageWindow) {
@@ -42,7 +48,25 @@ export function windowTimeLeft(win: PlanUsageWindow, now: number) {
   return Math.max(0, Math.min(100, (win.resets_at - now) * 100 / (win.window_duration_mins * 60)));
 }
 
-function segmentFor(account: QuotaAccount, win: PlanUsageWindow): QuotaSegment {
+export function quotaPercent(remaining: number, showUsed: boolean) {
+  const left = Math.round(Math.max(0, Math.min(100, remaining)));
+  return showUsed ? 100 - left : left;
+}
+
+export function quotaBar(segment: QuotaSegment, now: number, showUsed: boolean) {
+  const { win, refill, weeklyBlocked } = segment;
+  if (weeklyBlocked) return { percent: 0, marker: null, stripeWidth: 0 };
+  const percent = quotaPercent(100 - win.used_percent, showUsed);
+  const timeLeft = windowTimeLeft(win, now);
+  const marker = timeLeft === null ? null : quotaPercent(timeLeft, showUsed);
+  const used = showUsed ? percent : 100 - percent;
+  const restores = win.resets_at == null ? 0 : Math.min(used, Math.max(0, refill));
+  // In consumed mode stripes sit inside the fill, so size them relative to it.
+  const stripeWidth = showUsed && percent > 0 ? restores / percent * 100 : restores;
+  return { percent, marker, stripeWidth };
+}
+
+function segmentFor(account: QuotaAccount, win: PlanUsageWindow): AccountWindow {
   // A full weekly quota blocks the session, even if its own limit has room.
   const plan = account.plan;
   const blocked = win.kind === 'session' && plan.windows.find((w) =>
@@ -59,35 +83,61 @@ function segmentFor(account: QuotaAccount, win: PlanUsageWindow): QuotaSegment {
   return { account, win: { ...win, used_percent: 100, window_duration_mins: null, resets_at }, refill };
 }
 
-function summarize(members: QuotaSegment[], now: number) {
-  const weights = members.map(({ account, win }) => capacity(account.plan.provider, win.kind, account.plan.plan_type));
-  // Use equal shares for the entire row when any plan's relative capacity is unknown.
-  const known = weights.every((weight) => weight !== undefined);
-  let total = 0, used = 0, timed = 0, paceDelta = 0;
-  let next: { at: number; refill: number } | undefined;
-  members.forEach(({ win, refill }, i) => {
-    const weight = known ? weights[i] : 1;
-    total += weight;
+function accountSegments(account: QuotaAccount): AccountWindow[] {
+  const { provider, windows } = account.plan;
+  const segments = windows.map((win) => segmentFor(account, win));
+  if (provider !== 'antigravity') return segments;
+
+  // Antigravity disables the five-hour bucket when its model family's weekly
+  // allowance runs out. Only the weekly reset is known for that account.
+  for (const [family, name] of [['gemini', 'Gemini'], ['3p', 'Claude & GPT']]) {
+    const weekly = windows.find((w) => w.id === `${family}-weekly` && w.kind === 'weekly');
+    const id = `${family}-5h`;
+    if (!weekly || weekly.used_percent < 100 || windows.some((w) => w.id === id)) continue;
+    segments.push({
+      account, weeklyBlocked: true, refill: 0,
+      win: { ...weekly, id, kind: 'session', label: `Session · ${name}`, window_duration_mins: null },
+    });
+  }
+  return segments;
+}
+
+function summarize(segments: AccountWindow[], now: number) {
+  const capacities = segments.map(({ account, win, weeklyBlocked }) =>
+    weeklyBlocked ? 0 : capacity(account.plan.provider, win.kind, account.plan.plan_type));
+  // All active accounts get equal shares if any plan's capacity is unknown.
+  const weights: number[] = capacities.every((weight) => weight !== undefined)
+    ? capacities : segments.map(({ weeklyBlocked }) => weeklyBlocked ? 0 : 1);
+  const total = weights.reduce((sum, weight) => sum + weight, 0);
+  const members = new Map<string, QuotaSegment>();
+  let used = 0, timed = 0, paceDelta = 0;
+  let reset: { at: number; percent: number } | undefined;
+  segments.forEach((segment, i) => {
+    const { account, win, refill } = segment;
+    const weight = weights[i];
+    const poolRefill = total && win.resets_at != null ? Math.round(weight * refill / total) : 0;
+    members.set(account.key, { ...segment, poolRefill });
     used += weight * win.used_percent;
     const timeLeft = windowTimeLeft(win, now);
     if (timeLeft !== null) {
       timed += weight;
       paceDelta += weight * (win.used_percent + timeLeft - 100);
     }
-    if (win.resets_at != null && refill > 0 && (!next || win.resets_at < next.at)) {
-      next = { at: win.resets_at, refill: weight * refill };
+    if (win.resets_at != null && poolRefill > 0 && (!reset || win.resets_at < reset.at)) {
+      reset = { at: win.resets_at, percent: poolRefill };
     }
   });
   const pace = !timed ? null : paceDelta > 5 * timed ? 'ahead' : paceDelta < -5 * timed ? 'under' : 'on';
   return {
-    remaining: Math.round(100 - used / total),
+    remaining: total ? Math.round(100 - used / total) : null,
     pace,
-    reset: next && { at: next.at, percent: Math.round(next.refill / total) },
+    reset,
+    members,
   } as const;
 }
 
 export function quotaPools(provider: AgentCli, entries: AccountLimits[], now: number) {
-  const pools = new Map<string, Map<string, QuotaSegment>>();
+  const pools = new Map<string, Map<string, AccountWindow>>();
   const accounts: AccountLimits[] = [];
   for (const entry of entries) {
     if (!entry.plan || entry.plan.error) continue;
@@ -95,19 +145,20 @@ export function quotaPools(provider: AgentCli, entries: AccountLimits[], now: nu
     if (!windows.length) continue;
     const account = { ...entry, plan: { ...entry.plan, windows } };
     accounts.push(account);
-    for (const win of windows) {
+    for (const segment of accountSegments(account)) {
+      const { win } = segment;
       // Codex can report the same weekly window as primary or secondary.
       // Its individual monthly credit limit is separate from a monthly plan.
       const key = provider === 'codex' && win.id !== 'individual' && !pools.get(win.kind)?.has(account.key)
         ? win.kind : `${win.kind}:${win.id}`;
-      const members = pools.get(key) ?? new Map<string, QuotaSegment>();
-      members.set(account.key, segmentFor(account, win));
+      const members = pools.get(key) ?? new Map<string, AccountWindow>();
+      members.set(account.key, segment);
       pools.set(key, members);
     }
   }
   const rows = [...pools].map(([key, members]) => {
     const segments = [...members.values()];
-    return { key, members, win: segments[0].win, ...summarize(segments, now) };
+    return { key, win: segments[0].win, ...summarize(segments, now) };
   }).sort(({ win: a }, { win: b }) =>
     (provider === 'antigravity' ? modelFamily(a).localeCompare(modelFamily(b)) : 0)
       || order[a.kind] - order[b.kind] || a.id.localeCompare(b.id));
@@ -118,5 +169,10 @@ export function quotaPools(provider: AgentCli, entries: AccountLimits[], now: nu
     || a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
   return rows.map(({ key, win, members, ...summary }) => ({
     key, label: win.label, columns: accounts.map((a) => members.get(a.key)), ...summary,
+    // Only fill an existing spend row. A zero-dollar cap has no percentage
+    // and cannot contribute to the pool or create its own row.
+    zeroCaps: provider === 'claude' && win.id === 'monthly_spend'
+      ? accounts.map((a) => a.plan?.monthly_zero_cap && !members.has(a.key) ? a : undefined)
+      : undefined,
   }));
 }

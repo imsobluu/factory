@@ -3,7 +3,7 @@ import type {
   ConnectApiKeyPayload, EditableConfig, EnqueuePayload, FindingsQuery, FindingsResponse, Health,
   IssueDetail, IssueListSort, IssueListState, IssuesResponse, LimitsReport, PlanResponse,
   ProofPacket, ProviderAuthFlowSnapshot, ProviderInstanceSummary, ProviderModelCatalog,
-  ProviderModelsResponse, ProviderTestResponse, RunDetail,
+  ProviderModelsResponse, ProviderTestResponse, ResetResult, RunDetail,
   RunsQuery, RunSummary, StartProviderAuthRequest, Stats, StatsQuery, Status, UpdateProviderPayload,
   UsageProviderFilter, UsageReport, UsageWindow, Worker,
 } from '../types/factory';
@@ -192,6 +192,11 @@ export function createFactoryClient({ baseUrl = '', token }: FactoryClientOption
         method: 'PATCH',
         body: JSON.stringify(payload),
         signal,
+      }),
+    consumeResetCredit: (id: string, account_fingerprint: string, credit_id: string, request_id: string, signal?: AbortSignal) =>
+      json<{ code: ResetResult }>(`${providerPath(id)}/reset-credits/consume`, {
+        method: 'POST',
+        body: JSON.stringify({ account_fingerprint, credit_id, request_id }), signal,
       }),
     testProvider: (id: string, signal?: AbortSignal) =>
       json<ProviderTestResponse>(`${providerPath(id)}/test`, { method: 'POST', signal }),

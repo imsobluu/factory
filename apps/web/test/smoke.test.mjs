@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
+import './usageDisplay.mjs';
 
 const vite = await createServer({
   configFile: false,
@@ -557,7 +558,7 @@ test('limits use only Settings connections, keep matching names separate and fil
   const report = { sampled_at: now, provider_instances, workers };
   const render = (props) => renderToStaticMarkup(createElement(LimitsDashboard, { report, ...props }));
   const all = render();
-  const [cards, details] = all.split('<details');
+  const cards = all;
   assert.match(cards, /aria-label="Connected plan limits"/);
   assert.equal(cards.match(/>Weekly</g)?.length, 3);
   assert.match(cards, /repeat\(2, minmax\(0, 1fr\)\)/);
@@ -566,9 +567,7 @@ test('limits use only Settings connections, keep matching names separate and fil
   assert.match(cards, /Work · Weekly: 52% left/);
   assert.match(cards, /Personal · Weekly: 40% left/);
   assert.doesNotMatch(cards, /operator@example|prolite|enterprise|Cooldown/);
-  assert.match(details, /prolite.*Team · 2.*operator@example.test/);
-  assert.match(details, /Team · 1.*Cooldown · 1m 30s/);
-  assert.match(details, /enterprise/);
+  assert.doesNotMatch(all, /<details|Account details/);
   assert.doesNotMatch(all, /Legacy|old-worker|old-profile|worker-report|acct_same|standby/);
   assert.equal(render({ report: { sampled_at: now, provider_instances, managed_only: true } }), all);
   const one = render({ selectedAccounts: new Set(['m2']) });
@@ -608,9 +607,7 @@ test('limits explain missing or failed quotas and exclude disabled, mismatched a
     report: { managed_only: true, sampled_at, provider_instances: instances },
   }));
   const all = render(now);
-  assert.match(all, /<details open/);
-  assert.match(all, /Service.*API key.*22<\/span> of 50 requests left/);
-  assert.match(all, /Off.*disabled/);
+  assert.doesNotMatch(all, /<details|Account details|Service|Off|API key|requests left/);
   assert.match(all, /Reconnect in Settings/);
   assert.match(all, /No quota data yet/);
   assert.match(all, /Quota unavailable/);
@@ -639,17 +636,22 @@ test('Codex limits show one safe ChatGPT link and group affected accounts even w
   }));
   const accounts = [account('Team'), account('Personal'), claude];
   const html = render(accounts);
-  const [cards, details] = html.split('<details');
-  assert.match(cards, /href="https:\/\/chatgpt\.com\/#settings\/Usage" target="_blank" rel="noopener noreferrer"[^>]*>View in ChatGPT/);
-  assert.equal(html.match(/View in ChatGPT/g)?.length, 1);
+  const cards = html;
+  assert.match(cards, /href="https:\/\/chatgpt\.com\/#settings\/Usage" target="_blank" rel="noopener noreferrer"[^>]*>Manage usage/);
+  assert.equal(html.match(/Manage usage/g)?.length, 1);
   assert.ok(cards.includes('Team, Personal</span> · ' + guidance));
   assert.equal(html.split(guidance).length, 2);
   assert.match(cards, /Work · Weekly: 80% left/);
-  assert.doesNotMatch(details, /open=""|token sharing/);
+  assert.doesNotMatch(html, /Account details|<details/);
   assert.doesNotMatch(render(accounts, { hiddenProviders: new Set(['codex']) }), /ChatGPT|Team|Personal/);
   const selected = render(accounts, { selectedAccounts: new Set(['Team']) });
-  assert.match(selected, /View in ChatGPT/);
+  assert.match(selected, /Manage usage/);
   assert.doesNotMatch(selected, /No active subscription limits|Personal|Work/);
+  const mixed = render([...accounts, { ...account('Second'), plan_limits: {
+    ...claude.plan_limits, provider: 'codex', instance_id: 'Second',
+  } }]);
+  assert.match(mixed, /aria-label="ChatGPT shared usage"/);
+  assert.match(mixed, /Second · Weekly: 80% left/);
   const other = account('Other');
   other.plan_limits.error = 'Unavailable. https://example.test';
   assert.doesNotMatch(render([other]), /href="https:\/\/example\.test/);
@@ -659,7 +661,7 @@ test('Codex limits show one safe ChatGPT link and group affected accounts even w
     { ...account('Expired'), status: 'expired' },
     { ...account('Mismatch'), id: 'different' },
     account('Other', 'antigravity'),
-  ]), /View in ChatGPT/);
+  ]), /Manage usage/);
 });
 
 test('pooled limits weight known capacities, align segments and keep monthly credits separate', async () => {
@@ -2556,6 +2558,180 @@ test('Remote vs Local ChatGPT OAuth buttons, numbered 3-step remote paste UX, an
   }
 });
 
+test('Antigravity keeps weekly-blocked sessions visible without counting them as available quota', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { LimitsDashboard } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
+  const { quotaPools } = await vite.ssrLoadModule('/src/lib/usagePools.ts');
+  const { accountLimits } = await vite.ssrLoadModule('/src/lib/usageAccounts.ts');
+  const now = 1_796_700_000;
+  const weekly = { id: 'gemini-weekly', label: 'Weekly · Gemini', kind: 'weekly', used_percent: 100,
+    window_duration_mins: 10080, resets_at: now + 22 * 3600 + 24 * 60 };
+  const session = { id: 'gemini-5h', label: 'Session · Gemini', kind: 'session', used_percent: 1,
+    window_duration_mins: 300, resets_at: now + 4 * 3600 + 44 * 60 };
+  const connection = (id, windows) => ({
+    id, label: id, provider: 'antigravity', enabled: true, auth_kind: 'oauth', status: 'connected',
+    plan_limits: { provider: 'antigravity', instance_id: id, checked_at: now, windows },
+  });
+  const report = { sampled_at: now, provider_instances: [
+    connection('AG', [weekly, { ...session, id: '3p-5h', label: 'Session · Claude & GPT', used_percent: 0 }]),
+    connection('SG', [{ ...weekly, used_percent: 27 }, session]),
+    connection('NG', [{ ...weekly, resets_at: weekly.resets_at + 26 * 60 }]),
+  ] };
+  const pools = (data) => quotaPools('antigravity', accountLimits(data, 'antigravity'), data.sampled_at);
+  const [sessions, weeks, otherModel] = pools(report);
+  assert.deepEqual(sessions.columns.map((segment) => segment.account.name), ['SG', 'AG', 'NG']);
+  assert.equal(sessions.remaining, 99);
+  assert.deepEqual(sessions.reset, { at: session.resets_at, percent: 1 });
+  assert.equal(weeks.remaining, 24);
+  assert.equal(otherModel.remaining, 100);
+  assert.equal(otherModel.columns.filter(Boolean).length, 1);
+  const render = (props) => renderToStaticMarkup(createElement(LimitsDashboard, { report, ...props }));
+  const html = render();
+  assert.match(html, /SG · Session · Gemini: 99% left · resets in 4h 44m/);
+  assert.match(html, /AG · Session · Gemini: Weekly limit reached · resets in 22h 24m/);
+  assert.match(html, /NG · Session · Gemini: Weekly limit reached · resets in 22h 50m/);
+  assert.match(html, /AG · Session · Claude &amp; GPT: 100% left/);
+  assert.doesNotMatch(html, /(?:AG|NG) · Session · Gemini: \d+%/);
+
+  const onlyBlocked = render({ selectedAccounts: new Set(['AG', 'NG']) }).replace(/<[^>]+>/g, '').split('Weekly · Gemini')[0];
+  assert.match(onlyBlocked, /Weekly limit reached/);
+  assert.doesNotMatch(onlyBlocked, /% left|\d+%|NaN/);
+  assert.doesNotMatch(render({ report: { ...report, sampled_at: weekly.resets_at + 26 * 60 } }), /Weekly limit reached/);
+  const thirdParty = connection('Work', [
+    { ...weekly, used_percent: 99.9 },
+    { ...weekly, id: '3p-weekly', label: 'Weekly · Claude & GPT', resets_at: null },
+  ]);
+  const rows = pools({ sampled_at: now, provider_instances: [thirdParty] });
+  assert.equal(rows.some((row) => row.key === 'session:gemini-5h'), false);
+  const blocked = rows.find((row) => row.key === 'session:3p-5h');
+  assert.equal(blocked.remaining, null);
+  assert.equal(blocked.pace, null);
+  assert.equal(blocked.reset, undefined);
+  assert.equal(blocked.columns[0].win.resets_at, null);
+});
+
+test('provider appearance is connection-specific, validated and reflected in Settings and Usage', async (t) => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { ProviderAppearance } = await vite.ssrLoadModule('/src/components/settings/ProviderAppearance.tsx');
+  const { LimitsDashboard } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
+  const { badgeText, hexToHsv, hsvToHex, providerAccent, providerInitials, providerName } =
+    await vite.ssrLoadModule('/src/lib/providerAppearance.ts');
+  const { createFactoryClient } = await vite.ssrLoadModule('/src/api/client.ts');
+  const client = createFactoryClient();
+  const instance = {
+    id: 'a', provider: 'codex', label: 'Original', display_name: 'Team Green', accent_color: '#00AA00',
+    enabled: true, auth_kind: 'oauth', status: 'connected',
+    plan_limits: { provider: 'codex', instance_id: 'a', windows: [
+      { id: 'week', kind: 'weekly', label: 'Weekly', used_percent: 30, resets_at: 1400 },
+    ] },
+  };
+  assert.equal(providerName(instance), 'Team Green');
+  assert.equal(providerName({ ...instance, display_name: ' ' }), 'Original');
+  assert.equal(providerInitials('Team Green'), 'TG');
+  assert.equal(providerInitials('teamGreen'), 'TG');
+  assert.equal(badgeText('#ffffff'), '#000');
+  assert.equal(badgeText('#123456'), '#fff');
+  for (const color of ['#2563eb', '#113355', '#ccddee', '#999999', '#000000', '#ffffff', '#ff0077']) {
+    assert.equal(hsvToHex(hexToHsv(color)), color);
+  }
+  const injection = '#123123),url(bad)';
+  assert.equal(providerAccent(injection), undefined);
+  const other = { ...instance, id: 'b', display_name: null, accent_color: injection,
+    plan_limits: { ...instance.plan_limits, instance_id: 'b' } };
+  const render = (instance) => renderToStaticMarkup(createElement(ProviderAppearance, {
+    instance, client, placeholder: 'Codex', disabled: false, onSaved() {},
+  }));
+  assert.match(render(instance), /Display name.*Change accent color for Team Green.*background-color:#00aa00.*placeholder="Codex".*value="Team Green"/);
+  assert.match(render(other), /Add accent color for Original/);
+  const html = renderToStaticMarkup(createElement(LimitsDashboard, {
+    report: { sampled_at: 1000, provider_instances: [instance, other] },
+  }));
+  assert.match(html, /Team Green · Weekly: 70% left.*background-color:#00aa00/);
+  assert.match(html, /Original · Weekly: 70% left/);
+  assert.doesNotMatch(html, /url\(bad\)|Account details/);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ provider: instance }));
+  for (const patch of [{ display_name: 'Team Green', accent_color: '#00aa00' }, { display_name: '', accent_color: '' }]) {
+    await client.updateProvider('a', patch);
+    const [url, request] = fetch.mock.calls.at(-1).arguments;
+    assert.equal(url, '/api/v1/providers/a');
+    assert.equal(request.method, 'PATCH');
+    assert.deepEqual(JSON.parse(request.body), patch);
+  }
+});
+
+test('banked reset indicators and expiry choices are scoped to each managed plan', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { LimitsDashboard } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
+  const { availableCredits, ResetOptions } = await vite.ssrLoadModule('/src/components/UsageResetCredits.tsx');
+  const now = 1000;
+  const credits = { available_count: 2, next_credit_id: 'credit-a', next_expires_at: now + 90000 };
+  const instance = (id, reset_credits) => ({
+    id, label: id, provider: 'codex', enabled: true, auth_kind: 'oauth', status: 'connected',
+    plan_limits: { provider: 'codex', instance_id: id, reset_credits, windows: [
+      { id: 'session', label: 'Session', kind: 'session', used_percent: 5, resets_at: null },
+      { id: 'week', label: 'Weekly', kind: 'weekly', used_percent: 25, resets_at: now + 4500 },
+    ] },
+  });
+  const render = (provider_instances) => renderToStaticMarkup(createElement(LimitsDashboard, {
+    report: { sampled_at: now, provider_instances },
+  }));
+  const html = render([instance('Team', credits), instance('Other')]);
+  assert.match(html, /Team · Session: 95% left · 2 reset credits banked/);
+  assert.match(html, /Team · Weekly: 75% left · resets in 1h 15m · 2 reset credits banked/);
+  assert.doesNotMatch(html, /Other · [^"]*banked|credit-a|Use reset|Account details/);
+  assert.doesNotMatch(render([
+    instance('Empty', { available_count: 0 }),
+    instance('Expired', { ...credits, next_expires_at: now }),
+    { ...instance('Wrong', credits), id: 'unrelated' },
+  ]), /banked|ticket/);
+  const options = (credits) => renderToStaticMarkup(createElement(ResetOptions, {
+    credits, now, onChoose: () => assert.fail('render must never consume a reset'),
+  }));
+  assert.match(options(credits), /2 banked · expires in 1d 1h.*Use reset/);
+  assert.doesNotMatch(options({ available_count: 1 }), /Use reset|expires/);
+  const claude = { available_count: 3, options: [
+    { credit_id: 'one', label: '5-hour reset', available_count: 1, expires_at: now + 3600 },
+    { credit_id: 'two', label: 'Weekly reset', available_count: 2, expires_at: now - 1 },
+  ] };
+  const valid = availableCredits(claude, now);
+  assert.equal(valid.available_count, 1);
+  assert.match(options(valid), /5-hour reset · 1 left · expires in 1h 0m.*>Use</);
+  assert.doesNotMatch(options(valid), /Weekly reset/);
+  assert.equal(availableCredits(claude, now + 3600), undefined);
+});
+
+test('a reset is sent once per confirmation and an uncertain retry reuses its request ID', async (t) => {
+  const { createFactoryClient } = await vite.ssrLoadModule('/src/api/client.ts');
+  const { redeemCredit } = await vite.ssrLoadModule('/src/components/UsageResetCredits.tsx');
+  const client = createFactoryClient();
+  const choice = { instanceId: 'work/1', fingerprint: 'account-a', creditId: 'grant-2' };
+  let attempts = 0;
+  const fetch = t.mock.method(globalThis, 'fetch', async () => {
+    if (!attempts++) throw Error('network');
+    return Response.json({ code: attempts === 2 ? 'cooldown' : 'reset' });
+  });
+  await assert.rejects(redeemCredit(client, choice), /network/);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.match(await redeemCredit(client, choice), /cooldown/);
+  assert.match(await redeemCredit(client, choice), /Reset applied/);
+  await redeemCredit(client, choice);
+  const ids = fetch.mock.calls.map(({ arguments: [url, req] }) => {
+    assert.equal(url, '/api/v1/providers/work%2F1/reset-credits/consume');
+    assert.equal(req.method, 'POST');
+    const body = JSON.parse(req.body);
+    assert.equal(body.credit_id, choice.creditId);
+    assert.equal(body.account_fingerprint, choice.fingerprint);
+    assert.match(body.request_id, /^[0-9a-f-]{36}$/);
+    return body.request_id;
+  });
+  assert.equal(ids[0], ids[1]);
+  assert.equal(ids[1], ids[2]);
+  assert.notEqual(ids[2], ids[3]);
+});
+
 test('Usage persists the metric, time range and hidden providers only', async (t) => {
   const { usagePreferences, saveUsagePreferences } = await vite.ssrLoadModule('/src/lib/usagePreferences.ts');
   const values = new Map();
@@ -2603,4 +2779,27 @@ test('model details chart follows the selected metric with empty buckets and no 
   assert.match(render('tokens'), /01:00:00 GMT, 100 tokens/);
   assert.match(render('cost', { total_usd: 0, fast_usd: 0 }), /Hourly processed tokens by provider/);
   assert.doesNotMatch(render('cost', { buckets: undefined, fast_usd: 0 }), /Hourly cost|Cost by speed/);
+});
+
+test('an explicit zero Claude cap fills a missing monthly column without changing the pool', async () => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { LimitsDashboard } = await vite.ssrLoadModule('/src/components/UsageView.tsx');
+  const { accountLimits } = await vite.ssrLoadModule('/src/lib/usageAccounts.ts');
+  const { quotaPools } = await vite.ssrLoadModule('/src/lib/usagePools.ts');
+  const session = { id: 'five_hour', kind: 'session', label: 'Session', used_percent: 10 };
+  const monthly = { id: 'monthly_spend', kind: 'monthly', label: 'Monthly spend', used_percent: 40 };
+  const entry = (id, windows, monthly_zero_cap) => ({
+    id, label: id, enabled: true, status: 'connected', auth_kind: 'oauth', provider: 'claude',
+    plan_limits: { provider: 'claude', instance_id: id, windows, monthly_zero_cap },
+  });
+  const report = { sampled_at: 1000, provider_instances: [
+    entry('A', [session], true), entry('B', [session, monthly]), entry('C', [session]),
+  ] };
+  const [, spend] = quotaPools('claude', accountLimits(report, 'claude'), report.sampled_at);
+  assert.equal(spend.remaining, 60);
+  assert.deepEqual(spend.zeroCaps.map((a) => a?.name), ['A', undefined, undefined]);
+  const format = (selectedAccounts) => renderToStaticMarkup(createElement(LimitsDashboard, { report, selectedAccounts }));
+  assert.match(format(), /Monthly spend.*\$0 cap/);
+  assert.doesNotMatch(format(new Set(['A', 'C'])), /Monthly spend|\$0 cap/);
 });

@@ -258,7 +258,24 @@ export interface PlanUsageWindow {
   resets_at: number | null;
 }
 
+export interface ResetCredits {
+  available_count: number;
+  next_credit_id?: string;
+  next_expires_at?: number;
+  options?: {
+    credit_id: string;
+    label: string;
+    description: string;
+    available_count: number;
+    expires_at?: number;
+  }[];
+}
+
+export type ResetResult = 'reset' | 'nothing_to_reset' | 'no_credit' | 'already_redeemed' | 'cooldown' | 'unavailable';
+
 export interface ProviderPlanLimits {
+  reset_credits?: ResetCredits | null;
+  monthly_zero_cap?: boolean;
   provider: AgentCli;
   instance_id: string;
   plan_type: string | null;
