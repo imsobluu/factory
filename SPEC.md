@@ -26,10 +26,7 @@ crates/
   factory-worker/   # Blueprint DAG executor (bugfix repro-first, feature, security, gc, compact) + local/remote worker loop
   factory-server/   # Coordinator Axum server: job queue, capability router, lease reaper, intake webhooks, hunt/compact triggers, embedded Proof UI
   factory-cli/      # Unified clap CLI binary (`factory`) — embedded local mode + remote server/worker mode
-ui/
-  index.html        # Self-contained Proof-Packet Operator Dashboard (embedded into factory-server via include_str!)
-  styles.css
-  app.js
+apps/web/           # Operator Console (React + Vite, built assets embedded into factory-server)
 config/
   gitleaks-public.toml
   gitleaks-private.toml
@@ -43,7 +40,7 @@ config/
 - `factory-verify` depends on `factory-core` + `factory-store` + `factory-sandbox` + `tokio`.
 - `factory-worker` depends on `factory-core` + `factory-store` + `factory-sandbox` + `factory-proxy` + `factory-verify` + `reqwest` + `tokio`.
 - `factory-server` depends on `factory-core` + `factory-store` + `factory-proxy` + `axum` + `tokio`.
-- `factory-cli` depends on all workspace crates + `clap`.
+- `factory-cli` composes the server, worker, verification, sandbox, store and core crates with `clap`.
 
 ## 3. Core Domain Contracts (`factory-core`)
 
@@ -77,8 +74,8 @@ Serialized as `proof-packet.json` and served by `/api/v1/runs/:run_id/proof`:
 
 1. **Non-destructive by default:** Never push or open PR/MR unless `--draft-pr` is explicitly set. Never auto-merge during `run`/`fleet`/`gate`/`watch`/`hunt`; landing happens only via explicit `factory land`. Never invoke `gh` on repos with `host = "gitlab"`.
 2. **Fail-closed sandboxing:** On macOS use deny-default-write Seatbelt (`sandbox-exec`), on Linux use `bwrap` (`bubblewrap`), on Windows enforce restricted Job Object / explicit policy. NEVER silently fall back to unsandboxed execution when `sandbox_mode = "strict"` (error out unless `--unsafe-no-sandbox` is passed).
-3. **Zero ambient secrets in sandboxes:** Strip host tokens (`GH_TOKEN`, `GITLAB_TOKEN`, `SSH_AUTH_SOCK`, `*_SECRET*`, `*_TOKEN`, `*_API_KEY`, `*_PASSWORD`, `*_PRIVATE_KEY`). Deny reads on `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/{gh,glab-cli,gcloud}`, `~/.kube`, holdouts, `factory/{state,runs}`, and sibling repo `.env*`/`.secrets*`/`credentials/`. Deny writes on `.git`, `gitCommonDir`, live factory root, and CLI persistence dirs (`~/.codex/{config.toml,rules,hooks}`, `~/.claude/{settings.json,settings.local.json,hooks,commands}`).
-4. **Host-side Proxy:** When `proxy.enabled = true`, bind a local `axum` proxy on `127.0.0.1:<ephemeral>`, give the sandbox only a per-run nonce token + `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL`, inject real upstream keys *only* in the host proxy, record exact usage/USD to SQLite for *every* builder and reviewer turn, enforce `max_budget_usd` across both Codex and Claude, and restrict sandbox network egress when proxy mode is active.
+3. **Zero ambient secrets in sandboxes:** Strip host tokens (`GH_TOKEN`, `GITLAB_TOKEN`, `SSH_AUTH_SOCK`, `*_SECRET*`, `*_TOKEN`, `*_API_KEY`, `*_PASSWORD`, `*_PRIVATE_KEY`). Deny reads on `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/{gh,glab-cli,gcloud}`, `~/.kube`, holdouts, `factory/{state,runs}`, and sibling repo `.env*`/`.secrets*`/`credentials/`. Deny reads on host provider profiles and writes on `.git`, `gitCommonDir` and the live factory root.
+4. **Host-side Proxy:** When `proxy.enabled = true`, bind a local `axum` proxy on `127.0.0.1:<ephemeral>`, give the sandbox only a per-run nonce token + `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL`, inject real upstream keys *only* at the coordinator relay, record exact usage/USD to SQLite for *every* builder and reviewer turn, enforce `max_budget_usd` across both Codex and Claude, and restrict sandbox network egress when proxy mode is active.
 5. **Expanded anti-tamper + tree sealing:** Before verify, check `scripts/verify.sh` AND protected repo check configs (`tsconfig.json`, `ruff.toml`, `clippy.toml`, `.gitleaks.toml`, `.gitleaksignore`, `package.json` verify/test/lint/typecheck scripts) against `base_sha` unless `--allow-config-edit` is explicitly set. Seal git tree SHA via temporary `GIT_INDEX_FILE` + `git write-tree` before verify, confirm unchanged after verify+holdout, before commit, after `git add -A`, and at `HEAD^{tree}` after commit.
 6. **Secret scanning:** Always run `gitleaks` with `--redact --no-banner --no-color --ignore-gitleaks-allow --gitleaks-ignore-path /dev/null` using trusted repo/global policies, cache clean commit history scans in SQLite `check_cache`, and block forbidden extensions (`.db`, `.sqlite*`, `.log`, `.pem`, `.p12`, `.pfx`, `.key`, `.mobileprovision`, `.env.*` except `.env.{example,sample,template}`).
 7. **External holdouts + sanitized symptoms:** External holdouts live outside target repos and are read-denied to builders. The holdout sandbox can read its own repository’s fixtures and write the candidate, its evidence and temporary files, with networking denied. Exit codes: `0` = PASS, `77` = SKIPPED stub, `3` = INFRA_ERROR, other non-zero = FAIL. Pass `FACTORY_REPO_NAME`, `FACTORY_REPO_DIR`, `FACTORY_ROOT`, `FACTORY_EVIDENCE_DIR`, `FACTORY_SYMPTOM_FILE`, and `FACTORY_PORT_BASE`. If `FACTORY_SYMPTOM_FILE` exists on failure, feed *only* that sanitized file (not raw holdout stdout/internals) into repair prompts.
@@ -86,15 +83,19 @@ Serialized as `proof-packet.json` and served by `/api/v1/runs/:run_id/proof`:
 9. **Process-group safety & hydration:** Spawn subprocesses in detached process groups and reap the full group (`SIGTERM -> SIGKILL`) on timeout/cancel. Never APFS-clone Python `.venv` (recreate via `uv sync --frozen --offline`). Use `cp -cR` on macOS APFS and `cp --reflink=auto` on Linux.
 10. **Safe landing:** `factory land` pins exact remote head SHA (`--match-head-commit` / `--sha`), verifies remote `MERGED` confirmation before deleting clean local worktrees/branches, and fast-forwards the local default branch.
 
-## 5. Coordinator HTTP / SSE API Contract (`factory-server` <-> `ui/` & `factory-worker`)
+## 5. Coordinator HTTP / SSE API Contract (`factory-server` <-> `apps/web/` & `factory-worker`)
 
 All `/api/v1/*` routes return JSON. Optional bearer auth (`FACTORY_SERVER_TOKEN`) protects mutating/worker endpoints when bound non-locally.
 
-- `GET  /` — Embedded `ui/index.html`
-- `GET  /assets/styles.css` — Embedded `ui/styles.css`
-- `GET  /assets/app.js` — Embedded `ui/app.js`
+- `GET  /` — Embedded `apps/web/dist/index.html`
+- `GET  /assets/styles.css` — Embedded `apps/web/dist/assets/styles.css`
+- `GET  /assets/app.js` — Embedded `apps/web/dist/assets/app.js`
 - `GET  /api/v1/health` — `{ ok, version, mode, uptime_sec, db_backend }`
 - `GET  /api/v1/status` — `{ repos: [...], active_runs: N, queued_runs: N, workers_online: N }`
+- `GET  /api/v1/providers` — List connection summaries from Settings without credentials.
+- `GET  /api/v1/limits` — Return `provider_instances` with optional subscription windows or relay rates, plus active budgets and recent spend.
+- `POST /api/v1/limits/refresh` — Refresh enabled OAuth connections directly on the coordinator.
+- `GET  /api/v1/usage` — Report transcript usage for current connections. The optional `account` filter uses `<provider>:coord:<instance-id>`.
 - `GET  /api/v1/workers` — List registered fleet devices & live worker heartbeats (`worker_id`, `label`, `os`, `arch`, `tags`, `status`: `online|stale|offline`, `active_run_id`, `last_heartbeat_at`, `t3_environment_id`)
 - `POST /api/v1/workers/register` — Register/update worker capabilities
 - `POST /api/v1/workers/:worker_id/heartbeat` — Renew worker presence + active run TTL lease

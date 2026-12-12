@@ -10,7 +10,7 @@ For detailed schemas, endpoint specifications, and configuration contracts, see 
 flowchart TD
     subgraph Intake["1. Intake & Control"]
         CLI["factory CLI (Local or --server)"]
-        UI["Embedded Proof-Packet UI (ui/)"]
+        UI["Embedded Proof-Packet UI (apps/web/)"]
         Hooks["Webhooks (Sentry / Coolify / GitHub / GitLab)"]
     end
 
@@ -61,12 +61,11 @@ flowchart LR
     Sandbox["factory-sandbox"]
     Store["factory-store"]
     Core["factory-core"]
-    UI["ui/ (include_str!)"]
+    UI["apps/web (embedded bundle)"]
 
     CLI --> Server
     CLI --> Worker
     CLI --> Verify
-    CLI --> Proxy
     CLI --> Sandbox
     CLI --> Store
     CLI --> Core
@@ -101,14 +100,14 @@ flowchart LR
 - Performs job claiming (`claim_next_run`) and run completion (`complete_run_with_turns`) atomically inside `BEGIN IMMEDIATE` transactions with lease fencing so stale or reaped workers cannot mutate completed runs.
 
 ### 3. Fail-Closed Isolation & Hydration (`crates/factory-sandbox`)
-- **macOS (`MacOsSeatbeltBackend`):** Deny-default-write Seatbelt profile with path-depth rule sorting, `.env*` secret masking (including `.envrc`, allowing only `.env.{example,sample,template}`), Cargo credential/config protection, CLI hook/config write denies, and `ProxyOnly` loopback-only network egress.
+- **macOS (`MacOsSeatbeltBackend`):** Deny-default-write Seatbelt profile with path-depth rule sorting, `.env*` secret masking (including `.envrc`, allowing only `.env.{example,sample,template}`), Cargo credential/config protection, host provider profile isolation, and `ProxyOnly` loopback-only network egress.
 - **Linux (`LinuxBwrapBackend`):** Starts from an empty root (no `--ro-bind / /`), mounts only minimal OS/toolchain directories and the active worktree, masks secrets, and fails closed if `bwrap` or requested network policy is unsupported.
 - **Windows (`WindowsRestrictedBackend`):** Fails closed in `strict` mode (`SandboxError::Unavailable`) until a native restricted/AppContainer backend is wired.
 - **Hydration & Process Control:** Clones `target/` and `node_modules/` via CoW (`cp -cR` on APFS, `cp --reflink=auto` on Linux), runs `uv sync --frozen --offline` and `pnpm install --frozen-lockfile --prefer-offline --ignore-scripts` strictly inside the sandbox with `SandboxNetwork::Denied` (never cloning Python `.venv`), throttles heavy/light builds with `BuildSemaphore`, and reaps process groups plus `setsid` descendants on timeout or cancellation.
 
 ### 4. Host-Side Zero-Secret Gateway (`crates/factory-proxy`)
 - Binds `127.0.0.1:<ephemeral>` outside the sandbox and issues a per-run nonce token (`constant_time_eq` auth).
-- Strips client auth, disables HTTP redirects (`redirect::Policy::none()`), enforces a strict inference method/path allowlist (`403` on `/v1/files`, `DELETE`, etc.), injects host provider credentials, forces OpenAI streaming usage reporting (`stream_options.include_usage = true`), atomically reserves in-flight budget slices before forwarding, and meters exact token/USD usage for both OpenAI and Anthropic (including SSE streams).
+- Strips client auth, disables HTTP redirects (`redirect::Policy::none()`), enforces a strict inference method/path allowlist (`403` on `/v1/files`, `DELETE`, etc.), relays scoped requests to the coordinator for provider key injection, forces OpenAI streaming usage reporting (`stream_options.include_usage = true`), atomically reserves in-flight budget slices before forwarding, and meters exact token/USD usage for both OpenAI and Anthropic (including SSE streams).
 - Serves a Blueprint-scoped JSON-RPC 2.0 MCP endpoint (`POST /mcp`) capped at `max_mcp_tools` (`<= 15`), rejecting disallowed tools with `-32003`.
 
 ### 5. Verification, Holdouts, Review & Landing (`crates/factory-verify`)
@@ -117,6 +116,11 @@ flowchart LR
 - **Sandboxed External Holdouts:** Resolves `<holdouts_dir>/<repo>/run.sh` (rejecting in-repo scripts), executes inside `SandboxBackend` with network denied, handles `0` (PASS) / `77` (SKIP) / `3` (INFRA_ERROR) exit codes, collects non-symlink evidence, and feeds only sanitized `FACTORY_SYMPTOM_FILE` summaries into repair prompts.
 - **Cross-Model Review & Landing:** Runs parallel read-only reviewers (with `--setting-sources user` for Claude) routing opposite CLIs (`codex` <-> `claude`), and lands PRs/MRs via explicit `factory land` pinned to the exact remote head SHA (`gh` on GitHub, `glab` on GitLab).
 
-### 6. Blueprint Execution & Coordinator Server (`crates/factory-worker`, `crates/factory-server`, `ui/`)
+### 6. Blueprint Execution & Coordinator Server (`crates/factory-worker`, `crates/factory-server`, `apps/web/`)
 - `factory-worker` drives fresh-context Blueprint phases (including mandatory base-fail repro verification for `bugfix` and `security`), skips hydration on resumed or modified worktrees, flushes turns incrementally to `POST /api/v1/runs/:id/turns`, and inherits prior acknowledged spend across lease reassignments.
-- `factory-server` exposes `/api/v1/*` and `/api/v1/events/stream` SSE with bearer auth, security headers (`CSP`, `X-Frame-Options: DENY`, `nosniff`), symlink/inode-verified evidence streaming, deduped webhook intake (`POST /api/v1/intake/:source`), a background TTL lease reaper, and the zero-build `ui/` Proof-Packet Console embedded via `include_str!`.
+- `factory-server` exposes `/api/v1/*` and `/api/v1/events/stream` SSE with bearer auth, security headers (`CSP`, `X-Frame-Options: DENY`, `nosniff`), symlink/inode-verified evidence streaming, deduped webhook intake (`POST /api/v1/intake/:source`), a background TTL lease reaper, and the web console built from `apps/web/`.
+
+### 7. Managed provider connections
+- **Settings → Providers** owns account selection, OAuth renewal and API keys. Each builder and reviewer uses an isolated OAuth session or a scoped relay grant. Local commands use a temporary loopback listener backed by the same connection store. A standalone review grant expires when its command ends.
+- The coordinator polls enabled OAuth connections every five minutes, including idle accounts. Managed turns can supply newer quota windows. API key limits come from relay response headers.
+- Usage joins transcript metrics to the recorded turn and its current provider connection. Removing a connection removes it from Usage while retaining run history and budget accounting.

@@ -39,7 +39,7 @@ Runs zero-daemon locally, serves a live Coordinator HTTP/SSE API with an embedde
 
 - **Typed Blueprints with repro-first enforcement**: `bugfix` and `security` Blueprints verify a regression assertion **fails** on the pinned `base_sha` before dispatching a fresh-context fix turn; `feature`, `gc`, and `compact` follow dedicated DAG steps with bounded repair and review-fix retries.
 - **Fail-closed OS sandboxing** uses macOS Seatbelt, Linux bubblewrap, or Windows AppContainer with Job Object process-tree cleanup. Strict mode requires native isolation and a policy the platform can enforce.
-- **Host-side zero-secret LLM & MCP proxy**: Strips provider API keys from sandboxes, injects credentials only on the host, allowlists exact inference endpoints with redirects disabled, enforces atomic in-flight `max_budget_usd` reservations across Codex and Claude, and scopes MCP tools per Blueprint (default `<= 15`).
+- **Host-side zero-secret LLM & MCP proxy**: Strips provider API keys from sandboxes, injects provider keys only at the coordinator, allowlists exact inference endpoints with redirects disabled, enforces atomic in-flight `max_budget_usd` reservations across Codex and Claude, and scopes MCP tools per Blueprint (default `<= 15`).
 - **Sealed trees & expanded anti-tamper guard**: Seals the verified Git tree SHA across verify, holdout, review, staging, and commit (`commit-tree` + `HEAD^{tree}` check), while protecting `scripts/verify.sh`, `.gitleaks.*`, `.claude/**`, `.codex/**`, `.mcp.json`, linter/compiler configs, and `package.json` test/lifecycle scripts from builder weakening.
 - **External holdouts & cross-model review**: Runs read-denied external holdouts (`0`/`77`/`3` exit protocol) with sanitized `FACTORY_SYMPTOM_FILE` repair feedback and safe evidence streaming, followed by stateless parallel cross-model JSON-Schema reviewers (`codex` <-> `claude`).
 - **Pull-based multi-machine fleet**: Coordinator HTTP/SSE server + pull workers with SQLite WAL TTL heartbeat leases (`worker_id` + `expires_at`), capability-tag matching (`os:*`, `arch:*`, `rust`, `node`, `python`, `playwright`, `docker`), cross-attempt budget continuity, and webhook intake deduplication (`sentry`, `coolify`, `github`, `gitlab`, `generic`).
@@ -69,6 +69,8 @@ factory run factory "Add a smoke check for config parsing" --blueprint feature -
 ```
 
 Repository config and defaults live in [`factory.toml`](factory.toml); put machine-specific paths and overrides in gitignored `factory.local.toml`. External holdouts live outside target repositories under `[factory].holdouts_dir` (default `~/.local/share/factory/holdouts`).
+
+Before running a builder or reviewer, start `factory server` and open **Settings → Providers** in its console. Connect each account there. Local commands use the connections saved under the same `FACTORY_ROOT`. Fleet workers request credentials from their coordinator. Budget-capped runs require managed API key connections with the proxy enabled. Install the provider binaries on workers for execution. Host CLI logins and environment API keys are ignored.
 
 ```sh
 # Scaffold verify.sh, external holdout stub (exit 77), and feature-map.json
@@ -134,7 +136,6 @@ or when the last successful heartbeat expires.
 | `FACTORY_ROOT` | Override factory workspace root containing `factory.toml` |
 | `FACTORY_SERVER` | Default Coordinator base URL for remote CLI commands |
 | `FACTORY_SERVER_TOKEN` | Bearer token protecting Coordinator `/api/v1/*` routes and worker RPCs |
-| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | Host-side provider keys injected by `factory-proxy` (never exposed inside sandboxes) |
 | `FACTORY_HOLDOUTS_DIR` | Override external holdouts directory |
 
 ## Use it with your agent
@@ -153,8 +154,11 @@ Runtime state is kept gitignored under the factory root:
 - `worktrees/<repo>/<run-id>/` — Ephemeral isolated Git worktrees
 
 ```sh
+pnpm --dir apps/web typecheck
+pnpm --dir apps/web build
+node --check apps/web/dist/assets/app.js
+node --test apps/web/test/smoke.test.mjs
 ./scripts/verify.sh
-node --check ui/app.js
 ```
 
 ## Documentation
