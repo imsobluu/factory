@@ -415,6 +415,29 @@ fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
         2,
         "same model name across providers"
     );
+    // Unknown models also need separate series for each provider.
+    reopened.connection().unwrap().execute(
+        "UPDATE transcript_usage SET model = CASE cli WHEN 'claude' THEN ' UnKnOwN ' ELSE '' END",
+        [],
+    ).unwrap();
+    let unknown = reopened.get_usage(UsageWindow::All).unwrap();
+    let series: Vec<_> = unknown
+        .breakdowns
+        .model
+        .iter()
+        .map(|model| {
+            assert!(model.name.is_none());
+            assert_eq!(model.buckets.len(), 1);
+            (model.provider.as_deref(), model.buckets[0].start_at)
+        })
+        .collect();
+    assert_eq!(
+        series,
+        [
+            (Some("claude"), all.buckets[0].start_at),
+            (Some("codex"), all.buckets[1].start_at),
+        ]
+    );
 }
 
 #[test]
@@ -471,6 +494,11 @@ fn account_usage_preserves_credential_choice_through_retries_renames_and_rescans
     let f = Fixture::new();
     let (run, lease) = f.claimed();
     let store = &f.store;
+    let hour: i64 = store
+        .connection()
+        .unwrap()
+        .query_row("SELECT unixepoch() / 3600 * 3600", [], |r| r.get(0))
+        .unwrap();
     let mut record = provider_record("blue", AgentCli::Claude, AccountKind::OAuth, 1, 10);
     store.upsert_provider_instance(&record).unwrap();
     let mut other = record.clone();
@@ -517,13 +545,21 @@ fn account_usage_preserves_credential_choice_through_retries_renames_and_rescans
             fast_usd: 0.0,
             ultrafast_usd: 0.0,
             transcript_sha256: "a".repeat(64),
-            created_at: None,
+            created_at: Some(hour - if n == 1 { 3 * 3600 } else { 3600 }),
         };
         assert!(store.upsert_transcript_usage(&usage).unwrap());
         usage.transcript_sha256 = "b".repeat(64);
         usage.worker_id = "later-worker".into();
         assert!(store.upsert_transcript_usage(&usage).unwrap());
         assert!(!store.upsert_transcript_usage(&usage).unwrap());
+        if n == 3 {
+            // Repricing a speed tier alone must refresh the cached transcript.
+            usage.fast_usd = 0.75;
+            assert!(store.upsert_transcript_usage(&usage).unwrap());
+            usage.ultrafast_usd = 1.25;
+            assert!(store.upsert_transcript_usage(&usage).unwrap());
+            assert!(!store.upsert_transcript_usage(&usage).unwrap());
+        }
     }
     let mut invalid = turn(TurnRole::Builder);
     invalid.account_id = Some("coord:/home/user/key".into());
@@ -536,6 +572,18 @@ fn account_usage_preserves_credential_choice_through_retries_renames_and_rescans
     assert_eq!(report.accounts.len(), 2);
     assert_eq!(report.accounts[0].name, report.accounts[1].name);
     assert_eq!(report.breakdowns.worker[0].name.as_deref(), Some("w"));
+    let models = &report.breakdowns.model;
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].totals.run_count, 1); // One run spans both occupied hours.
+    assert_eq!(models[0].buckets.len(), 2);
+    assert_eq!(models[0].buckets[1].totals.turn_count, 2);
+    assert_eq!(models[0].buckets[1].totals.total_usd, 5.0);
+    let wire = serde_json::to_value(&report.breakdowns).unwrap();
+    for dimension in ["provider", "worker", "repo", "account"] {
+        assert!(wire[dimension][0].get("buckets").is_none());
+    }
+    assert_eq!(wire["model"][0]["buckets"][1]["fast_usd"], 0.75);
+    assert_eq!(wire["model"][0]["buckets"][1]["ultrafast_usd"], 1.25);
     // Match the original worker, even after a rescan on a different machine.
     for (ids, usd, accounts) in [
         (vec![], 0.0, 0),
@@ -549,6 +597,16 @@ fn account_usage_preserves_credential_choice_through_retries_renames_and_rescans
         assert_eq!(scoped.totals.total_usd, usd);
         assert_eq!(scoped.accounts.len(), accounts);
         assert_eq!(scoped.breakdowns.account.len(), accounts);
+        assert_eq!(
+            scoped
+                .breakdowns
+                .model
+                .iter()
+                .flat_map(|m| &m.buckets)
+                .map(|b| b.totals.total_usd)
+                .sum::<f64>(),
+            usd
+        );
         assert_eq!(
             scoped
                 .buckets
@@ -589,6 +647,16 @@ fn account_usage_preserves_credential_choice_through_retries_renames_and_rescans
     assert_eq!(selected.totals.output_tokens, 10);
     assert_eq!(selected.totals.cache_savings_usd, 1.0);
     assert_eq!(selected.breakdowns.model[0].totals.total_usd, 4.0);
+    let series = &selected.breakdowns.model[0].buckets;
+    assert_eq!(series.len(), 2);
+    assert_eq!(series[0].start_at, hour - 3 * 3600);
+    assert_eq!(series[1].start_at, hour - 3600);
+    assert_eq!(series[1].totals.input_tokens, 300);
+    assert_eq!(series[1].totals.output_tokens, 5);
+    assert_eq!(series[1].totals.cache_hit_rate_pct, 10.0);
+    assert_eq!(series[1].totals.total_usd, 3.0);
+    assert_eq!(selected.totals.fast_usd, 0.75);
+    assert_eq!(selected.totals.ultrafast_usd, 1.25);
     assert_eq!(
         selected
             .buckets
@@ -609,6 +677,25 @@ fn account_usage_preserves_credential_choice_through_retries_renames_and_rescans
             .sum::<f64>(),
         4.0
     );
+    let patch = ProviderInstancePatch {
+        display_name: Some("Work".into()),
+        accent_color: Some("#2563eb".into()),
+        ..Default::default()
+    };
+    store.update_provider_instance("blue", &patch).unwrap();
+    let renamed = store.get_usage(UsageWindow::Day).unwrap();
+    assert_eq!(renamed.accounts[0].name.as_deref(), Some("Work"));
+    assert_eq!(renamed.accounts[1].name, report.accounts[1].name);
+    assert_eq!(renamed.breakdowns.account[0].name.as_deref(), Some("Work"));
+    assert_eq!(renamed.accounts[0].accent_color, patch.accent_color);
+    assert_eq!(
+        renamed.breakdowns.account[0].accent_color,
+        patch.accent_color
+    );
+    assert!(renamed.accounts[1].accent_color.is_none());
+    assert!(renamed.breakdowns.provider[0].accent_color.is_none());
+    assert_eq!(renamed.accounts[0].account_id, "claude:coord:blue");
+    assert_eq!(renamed.totals.total_usd, report.totals.total_usd);
     store.delete_provider_instance("blue").unwrap();
     let deleted = store.get_usage(UsageWindow::Day).unwrap();
     assert_eq!(deleted.accounts.len(), 1);

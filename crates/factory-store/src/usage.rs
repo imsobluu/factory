@@ -58,12 +58,24 @@ pub struct UsageBucket {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ModelUsageBucket {
+    pub start_at: i64,
+    #[serde(flatten)]
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Serialize)]
 pub struct UsageGroup {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
+    /// Only model groups have a series, with one entry per occupied report bucket.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub buckets: Vec<ModelUsageBucket>,
     #[serde(flatten)]
     pub totals: UsageTotals,
 }
@@ -82,6 +94,8 @@ pub struct UsageAccount {
     pub account_id: String,
     pub provider: String,
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -148,14 +162,18 @@ impl SqliteStore {
         };
         // Use the original turn for attribution, even after a rescan on a different
         // worker. Only include instances still configured for that turn's provider.
-        // Dimension 7 always enumerates the full account menu for this window.
+        // Dimension 3 includes both a summary (distinct runs over the entire window)
+        // and sparse time buckets. Dimension 7 always enumerates the full account menu.
         let groups = list(
             &db,
-            "WITH dimensions(kind) AS (VALUES (0), (1), (2), (3), (4), (5), (6), (7)),
+            "WITH dimensions(kind, bucketed) AS (
+                VALUES (0,0), (1,1), (2,0), (3,0), (3,1), (4,0), (5,0), (6,1), (7,0)
+             ),
              environments(id) AS (SELECT value FROM json_each(?6)),
              attributed AS (
                 SELECT u.*, coalesce(a.worker_id, u.worker_id) AS recorded_worker,
-                    u.cli || ':' || a.account_id AS account_key, p.label AS account_label
+                    u.cli || ':' || a.account_id AS account_key,
+                    coalesce(p.display_name, p.label) AS account_label, p.accent_color
                 FROM transcript_usage u
                 JOIN turns a ON a.turn_id=u.turn_id AND a.run_id=u.run_id AND a.cli=u.cli
                 JOIN provider_instances p ON a.account_id GLOB 'coord:*'
@@ -166,15 +184,14 @@ impl SqliteStore {
              grouped AS (
                 SELECT kind,
                     CASE kind
-                        WHEN 1 THEN t.created_at / ?3 * ?3
                         WHEN 2 THEN t.cli
                         WHEN 3 THEN CASE WHEN lower(trim(t.model)) IN ('', 'unknown') THEN NULL ELSE trim(t.model) END
                         WHEN 4 THEN t.repo
                         WHEN 5 THEN nullif(trim(t.recorded_worker), '')
-                        WHEN 6 THEN t.created_at / ?3 * ?3
                         WHEN 7 THEN t.account_key
                     END AS key,
                     CASE WHEN kind IN (3, 6, 7) THEN t.cli END AS provider,
+                    CASE WHEN bucketed THEN t.created_at / ?3 * ?3 END AS bucket_at,
                     t.*
                 FROM attributed t CROSS JOIN dimensions
                 WHERE kind=7 OR ?5 IS NULL OR t.account_key=?5
@@ -182,9 +199,10 @@ impl SqliteStore {
              SELECT kind, key, provider, sum(cost_usd), sum(cache_savings_usd),
                 sum(fast_usd), sum(ultrafast_usd), sum(input_tokens),
                 sum(cached_input_tokens), sum(cache_write_tokens), sum(output_tokens),
-                count(DISTINCT run_id), count(*), max(CASE WHEN kind=7 THEN account_label END)
-             FROM grouped GROUP BY kind, key, provider
-             ORDER BY kind, key, provider",
+                count(DISTINCT run_id), count(*), max(CASE WHEN kind=7 THEN account_label END),
+                max(CASE WHEN kind=7 THEN accent_color END), bucket_at
+             FROM grouped GROUP BY kind, key, provider, bucket_at
+             ORDER BY kind, key, provider, bucket_at NULLS FIRST",
             params![
                 start_at.unwrap_or(i64::MIN),
                 end_at,
@@ -216,19 +234,13 @@ impl SqliteStore {
                 let kind: i64 = row.get(0)?;
                 Ok((
                     kind,
-                    if matches!(kind, 1 | 6) {
-                        row.get(1)?
-                    } else {
-                        0
-                    },
+                    row.get::<_, Option<i64>>(15)?,
                     UsageGroup {
-                        name: match kind {
-                            1 | 6 => None,
-                            7 => row.get(13)?,
-                            _ => row.get(1)?,
-                        },
+                        name: if kind == 7 { row.get(13)? } else { row.get(1)? },
                         provider: row.get(2)?,
                         account_id: if kind == 7 { row.get(1)? } else { None },
+                        accent_color: row.get(14)?,
+                        buckets: Vec::new(),
                         totals,
                     },
                 ))
@@ -248,19 +260,32 @@ impl SqliteStore {
         let mut provider_costs = BTreeMap::<i64, BTreeMap<String, f64>>::new();
         let mut provider_tokens = BTreeMap::<i64, BTreeMap<String, u64>>::new();
         for (kind, start_at, group) in groups {
-            match kind {
-                0 => report.totals = group.totals,
-                1 => report.buckets.push(UsageBucket {
+            match (kind, start_at) {
+                (0, None) => report.totals = group.totals,
+                (1, Some(start_at)) => report.buckets.push(UsageBucket {
                     start_at,
                     cost_by_provider: BTreeMap::new(),
                     tokens_by_provider: BTreeMap::new(),
                     totals: group.totals,
                 }),
-                2 => report.breakdowns.provider.push(group),
-                3 => report.breakdowns.model.push(group),
-                4 => report.breakdowns.repo.push(group),
-                5 => report.breakdowns.worker.push(group),
-                6 => {
+                (2, None) => report.breakdowns.provider.push(group),
+                (3, None) => report.breakdowns.model.push(group),
+                (3, Some(start_at)) => {
+                    // NULLS FIRST places the model summary immediately before its series.
+                    let model = report
+                        .breakdowns
+                        .model
+                        .last_mut()
+                        .filter(|m| m.name == group.name && m.provider == group.provider)
+                        .ok_or(crate::StoreError::Invalid("missing model usage summary"))?;
+                    model.buckets.push(ModelUsageBucket {
+                        start_at,
+                        totals: group.totals,
+                    });
+                }
+                (4, None) => report.breakdowns.repo.push(group),
+                (5, None) => report.breakdowns.worker.push(group),
+                (6, Some(start_at)) => {
                     if let Some(provider) = group.provider {
                         let total_tokens = group
                             .totals
@@ -276,12 +301,13 @@ impl SqliteStore {
                             .insert(provider, total_tokens);
                     }
                 }
-                7 => {
+                (7, None) => {
                     if let (Some(id), Some(provider)) = (&group.account_id, &group.provider) {
                         report.accounts.push(UsageAccount {
                             account_id: id.clone(),
                             provider: provider.clone(),
                             name: group.name.clone(),
+                            accent_color: group.accent_color.clone(),
                         });
                         if account.is_none_or(|selected| selected == id) {
                             report.breakdowns.account.push(group);
@@ -386,6 +412,8 @@ impl SqliteStore {
             effort: Option<String>,
             cost: f64,
             savings: f64,
+            fast: f64,
+            ultrafast: f64,
             inp: u64,
             cached: u64,
             cache_write: u64,
@@ -423,7 +451,8 @@ impl SqliteStore {
         let existing = tx
             .query_row(
                 "SELECT transcript_sha256, model, effort, cost_usd, cache_savings_usd,
-                        input_tokens, cached_input_tokens, cache_write_tokens, output_tokens
+                        input_tokens, cached_input_tokens, cache_write_tokens, output_tokens,
+                        fast_usd, ultrafast_usd
                  FROM transcript_usage WHERE turn_id=?",
                 [&turn_key],
                 |row| {
@@ -437,6 +466,8 @@ impl SqliteStore {
                         cached: row.get(6)?,
                         cache_write: row.get(7)?,
                         out: row.get(8)?,
+                        fast: row.get(9)?,
+                        ultrafast: row.get(10)?,
                     })
                 },
             )
@@ -447,6 +478,8 @@ impl SqliteStore {
             && prev.effort == record.effort
             && (prev.cost - cost_usd).abs() < 1e-12
             && (prev.savings - cache_savings_usd).abs() < 1e-12
+            && (prev.fast - fast_usd).abs() < 1e-12
+            && (prev.ultrafast - ultrafast_usd).abs() < 1e-12
             && prev.inp == record.input_tokens
             && prev.cached == cached_input
             && prev.cache_write == cache_write
