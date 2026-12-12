@@ -5515,3 +5515,47 @@ async fn codex_device_code_flow_omits_resource_indicator_on_exchange_and_refresh
     mock_task.abort();
     fx.stop().await;
 }
+
+#[tokio::test]
+async fn standalone_review_grant_is_bound_to_its_command_and_cannot_manage_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SqliteStore::open(dir.path().join("state.db")).unwrap());
+    let config = FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap();
+    let id = Uuid::new_v4();
+    let local = start_local_providers(
+        config,
+        store,
+        dir.path().join("runs"),
+        "local-fixture".into(),
+        Some((id, "review".into())),
+    )
+    .await
+    .unwrap();
+    let base = format!("http://{}/api/v1", local.addr);
+    let client = Client::new();
+    for (run, worker, token, status) in [
+        (id, "review", "wrong", Status::UNAUTHORIZED),
+        (id, "other", "local-fixture", Status::FORBIDDEN),
+        (Uuid::new_v4(), "review", "local-fixture", Status::FORBIDDEN),
+        (id, "review", "local-fixture", Status::NO_CONTENT),
+    ] {
+        let resp = client
+            .post(format!("{base}/worker/leases/{run}/credentials"))
+            .bearer_auth(token)
+            .json(&json!({"worker_id":worker, "provider":"codex", "tried_instance_ids":[]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status);
+    }
+    assert_eq!(
+        client
+            .get(format!("{base}/providers"))
+            .bearer_auth("local-fixture")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        Status::NOT_FOUND
+    );
+}

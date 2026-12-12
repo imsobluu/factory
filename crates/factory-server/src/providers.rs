@@ -549,6 +549,20 @@ pub(crate) async fn delete(
 
 // ---------------------------------------------------------------- worker lease credentials & relay
 
+fn authorized_run(
+    store: &factory_store::SqliteStore,
+    review: Option<&std::sync::Weak<(String, String)>>,
+    run_id: &str,
+    worker_id: &str,
+) -> Result<bool, factory_store::StoreError> {
+    match review {
+        Some(scope) => Ok(scope
+            .upgrade()
+            .is_some_and(|s| s.0 == run_id && s.1 == worker_id)),
+        None => store.has_active_lease_for_run(run_id, worker_id),
+    }
+}
+
 pub(crate) async fn lease_credentials(
     State(s): State<AppState>,
     Path(run_id): Path<Uuid>,
@@ -568,9 +582,10 @@ pub(crate) async fn lease_credentials(
         let check_worker = req.worker_id.clone();
         let provider = req.provider;
         let tried_snapshot = tried.clone();
+        let review = s.local_review.clone();
         let (has_lease, selected) = s
             .db(move |st| {
-                let active = st.has_active_lease_for_run(&check_run, &check_worker)?;
+                let active = authorized_run(st, review.as_ref(), &check_run, &check_worker)?;
                 if !active {
                     return Ok((false, None));
                 }
@@ -752,9 +767,10 @@ pub(crate) async fn lease_quota_hit(
     let instance_id = req.instance_id;
     let instance_for_db = instance_id.clone();
 
+    let review = s.local_review.clone();
     let (has_lease, updated) = s
         .db(move |st| {
-            let active = st.has_active_lease_for_run(&run_id_str, &worker_id)?;
+            let active = authorized_run(st, review.as_ref(), &run_id_str, &worker_id)?;
             if !active {
                 return Ok((false, false));
             }
@@ -911,9 +927,10 @@ pub(crate) async fn proxy_relay(
     let check_run = active.run_id.clone();
     let check_worker = active.worker_id.clone();
     let check_instance = active.instance_id.clone();
+    let review = s.local_review.clone();
     let lease_and_instance = match s
         .db(move |st| {
-            let has_lease = st.has_active_lease_for_run(&check_run, &check_worker)?;
+            let has_lease = authorized_run(st, review.as_ref(), &check_run, &check_worker)?;
             if !has_lease {
                 return Ok((false, None));
             }

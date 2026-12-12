@@ -179,6 +179,7 @@ pub struct AppState {
     update_trigger_last: Arc<Mutex<Option<Instant>>>,
     claim_gate: Arc<RwLock<()>>,
     plan_limits_clock: Arc<Mutex<PlanLimitsClock>>,
+    local_review: Option<std::sync::Weak<(String, String)>>,
     relay_rates: Arc<Mutex<BTreeMap<String, factory_core::RateLimitSnapshot>>>,
     issues_store: Arc<Mutex<issues::IssuesStore>>,
     pub secrets: Arc<ServerSecretStore>,
@@ -236,6 +237,7 @@ impl AppState {
             update_trigger_last: Arc::default(),
             claim_gate: Arc::default(),
             plan_limits_clock: Arc::default(),
+            local_review: None,
             relay_rates: Arc::default(),
             issues_store: Arc::default(),
             secrets: Arc::new(ServerSecretStore::new(secrets_dir)),
@@ -329,6 +331,70 @@ impl AppState {
     }
 }
 
+fn provider_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/v1/worker/leases/{run_id}/credentials",
+            post(providers::lease_credentials),
+        )
+        .route(
+            "/api/v1/worker/leases/{run_id}/quota-hit",
+            post(providers::lease_quota_hit),
+        )
+        .route(
+            "/api/v1/worker/leases/{run_id}/defer-quota",
+            post(providers::lease_defer_quota),
+        )
+        .route(
+            "/api/v1/worker/proxy/{provider}/{*path}",
+            any(providers::proxy_relay)
+                .layer(DefaultBodyLimit::max(providers::MAX_RELAY_REQUEST_BYTES)),
+        )
+}
+
+/// A local command shares the coordinator's managed connections and lease checks.
+/// Only credential and relay endpoints are exposed, on an ephemeral loopback port.
+pub struct LocalProviders {
+    pub addr: SocketAddr,
+    server: JoinHandle<io::Result<()>>,
+    // A standalone gate has no queued run. Scope its authorization to this handle.
+    _review: Option<Arc<(String, String)>>,
+}
+
+impl Drop for LocalProviders {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+pub async fn start_local_providers(
+    config: FactoryConfig,
+    store: Arc<SqliteStore>,
+    runs_dir: PathBuf,
+    server_token: String,
+    review: Option<(factory_core::Uuid, String)>,
+) -> Result<LocalProviders, ServerError> {
+    if server_token.trim().is_empty() {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidInput, "missing local provider token").into(),
+        );
+    }
+    let mut state = AppState::new(store, config, runs_dir, Some(server_token), "local");
+    let review = review.map(|(id, worker)| Arc::new((id.to_string(), worker)));
+    state.local_review = review.as_ref().map(Arc::downgrade);
+    let router = provider_routes()
+        .layer(middleware::from_fn_with_state(state.clone(), auth::guard))
+        .with_state(state);
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    Ok(LocalProviders {
+        addr,
+        server,
+        _review: review,
+    })
+}
+
 pub fn build_router(state: AppState) -> Router {
     use routes::*;
     Router::new()
@@ -367,18 +433,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/providers/{id}/test",
             post(providers::test_provider),
         )
-        .route(
-            "/api/v1/worker/leases/{run_id}/credentials",
-            post(providers::lease_credentials),
-        )
-        .route(
-            "/api/v1/worker/leases/{run_id}/quota-hit",
-            post(providers::lease_quota_hit),
-        )
-        .route(
-            "/api/v1/worker/leases/{run_id}/defer-quota",
-            post(providers::lease_defer_quota),
-        )
+        .merge(provider_routes())
         .route(
             "/api/v1/worker/auth-jobs/claim",
             post(oauth::worker_claim_auth_job),
@@ -394,11 +449,6 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/worker/auth-jobs/{flow_id}/result",
             post(oauth::worker_report_auth_result),
-        )
-        .route(
-            "/api/v1/worker/proxy/{provider}/{*path}",
-            any(providers::proxy_relay)
-                .layer(DefaultBodyLimit::max(providers::MAX_RELAY_REQUEST_BYTES)),
         )
         .route("/api/v1/workers", get(workers))
         .route("/api/v1/workers/register", post(register_worker))
