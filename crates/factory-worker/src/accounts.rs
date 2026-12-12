@@ -154,7 +154,7 @@ pub(crate) fn prepare_coordinator_proxy_turn_auth(
         provider,
         id.clone(),
         grant.lease_token,
-        Some(grant.upstream),
+        grant.upstream,
         allow_mcp,
     )?;
     let mut spec = base.clone();

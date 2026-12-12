@@ -12,8 +12,8 @@ use axum::{
     routing::{any, post},
 };
 use factory_core::{
-    AgentCli, BudgetPolicy, CliTokenUsage, FactoryConfig, ProxyHandle, RateLimitSnapshot,
-    SandboxNetwork, UsageMetrics, Uuid, cli_reasoning_effort, provider_quota_error,
+    BudgetPolicy, CliTokenUsage, FactoryConfig, ProxyHandle, RateLimitSnapshot, SandboxNetwork,
+    UsageMetrics, Uuid, cli_reasoning_effort, provider_quota_error,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -47,17 +47,15 @@ pub enum ProxyError {
     Client(#[from] reqwest::Error),
     #[error("invalid upstream URL: {0}")]
     InvalidUpstream(String),
+    #[error("a managed provider connection and relay lease are required")]
+    InvalidGrant,
     #[error(transparent)]
     Scope(#[from] crate::mcp::ScopeError),
 }
 
-/// Runtime proxy settings. Real upstream keys live only here, on the host.
+/// Run-wide budget and MCP scope. Only a managed session can relay inference.
 pub struct ProxyConfigRuntime {
     pub bind_addr: SocketAddr,
-    pub openai_upstream: String,
-    pub anthropic_upstream: String,
-    pub openai_api_key: Option<String>,
-    pub anthropic_api_key: Option<String>,
     pub budget: BudgetPolicy,
     /// Conservative spend reserved per in-flight request under a budget cap (capped by what
     /// remains). Kept as spend when a stream ends without reporting usage.
@@ -74,10 +72,6 @@ impl ProxyConfigRuntime {
     pub fn new(bind_addr: SocketAddr) -> Self {
         Self {
             bind_addr,
-            openai_upstream: DEFAULT_OPENAI_UPSTREAM.into(),
-            anthropic_upstream: DEFAULT_ANTHROPIC_UPSTREAM.into(),
-            openai_api_key: None,
-            anthropic_api_key: None,
             budget: BudgetPolicy::default(),
             min_request_reserve_usd: DEFAULT_MIN_REQUEST_RESERVE_USD,
             pricing: PricingTable::default(),
@@ -88,18 +82,9 @@ impl ProxyConfigRuntime {
         }
     }
 
-    /// From `[proxy]` config plus the host's `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`.
+    /// Managed credentials are supplied separately for each scoped relay session.
     pub fn from_config(config: &FactoryConfig, budget: BudgetPolicy) -> Self {
-        let key = |k: &str| {
-            if config.accounts.is_empty() {
-                std::env::var(k).ok().filter(|v| !v.is_empty())
-            } else {
-                None
-            }
-        };
         Self {
-            openai_api_key: key("OPENAI_API_KEY"),
-            anthropic_api_key: key("ANTHROPIC_API_KEY"),
             budget,
             pricing: PricingTable::from_config(&config.pricing),
             ..Self::new(config.proxy.bind)
@@ -110,10 +95,6 @@ impl ProxyConfigRuntime {
 struct ProxyState {
     nonce: String,
     client: reqwest::Client,
-    openai_upstream: String,
-    anthropic_upstream: String,
-    openai_api_key: Option<String>,
-    anthropic_api_key: Option<String>,
     budget: BudgetPolicy,
     min_reserve_usd: f64,
     pricing: PricingTable,
@@ -125,12 +106,17 @@ struct ProxyState {
     sessions: Mutex<BTreeMap<String, Arc<SessionState>>>,
 }
 
+enum Access {
+    Mcp,
+    Session(Arc<SessionState>),
+}
+
 struct SessionState {
-    account_id: Option<String>,
+    account_id: String,
     provider: Provider,
     allow_mcp: bool,
-    api_key: String,
-    upstream_override: Option<String>,
+    lease_token: String,
+    relay_url: String,
     meter: Mutex<Ledger>,
     quota_limited: AtomicBool,
 }
@@ -161,10 +147,9 @@ impl Ledger {
 /// spend, so an unmetered response (dropped stream, missing usage) cannot bypass the cap.
 struct Reservation {
     state: Arc<ProxyState>,
-    provider: Provider,
     amount: f64,
     done: bool,
-    session: Option<Arc<SessionState>>,
+    session: Arc<SessionState>,
 }
 
 impl Reservation {
@@ -185,15 +170,13 @@ impl Reservation {
         self.apply(model, resolved_model.unwrap_or(model), effort, usage);
     }
     fn apply(&self, model: &str, resolved_model: &str, effort: Option<&str>, usage: UsageMetrics) {
-        if let Some(session) = &self.session {
-            session
-                .meter
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record(resolved_model, effort, usage);
-        }
+        self.session
+            .meter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(resolved_model, effort, usage);
         self.state.apply(
-            self.provider,
+            self.session.provider,
             model,
             resolved_model,
             effort,
@@ -202,9 +185,7 @@ impl Reservation {
         );
     }
     fn mark_quota_limit(&self) {
-        if let Some(session) = &self.session {
-            session.quota_limited.store(true, Ordering::Relaxed);
-        }
+        self.session.quota_limited.store(true, Ordering::Relaxed);
     }
     /// Nothing billable happened (transport error, non-metered response).
     fn release(mut self) {
@@ -247,9 +228,8 @@ impl ProxyState {
     /// never collectively pass the cap.
     fn reserve(
         self: &Arc<Self>,
-        provider: Provider,
         inference: bool,
-        session: Option<Arc<SessionState>>,
+        session: Arc<SessionState>,
     ) -> Option<Reservation> {
         let mut l = self.ledger();
         let committed = l.settled.cost_usd + l.reserved;
@@ -263,7 +243,6 @@ impl ProxyState {
         l.reserved += amount;
         Some(Reservation {
             state: self.clone(),
-            provider,
             amount,
             done: false,
             session,
@@ -302,7 +281,7 @@ impl ProxyState {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn authorize(&self, headers: &HeaderMap) -> Option<Option<Arc<SessionState>>> {
+    fn authorize(&self, headers: &HeaderMap) -> Option<Access> {
         let bearer = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -310,12 +289,12 @@ impl ProxyState {
         let api_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
         let tokens = || [bearer, api_key].into_iter().flatten();
         if tokens().any(|t| constant_time_eq(t.as_bytes(), self.nonce.as_bytes())) {
-            return Some(None);
+            return Some(Access::Mcp);
         }
         self.sessions().iter().find_map(|(nonce, session)| {
             tokens()
                 .any(|t| constant_time_eq(t.as_bytes(), nonce.as_bytes()))
-                .then(|| Some(session.clone()))
+                .then(|| Access::Session(session.clone()))
         })
     }
 }
@@ -493,38 +472,23 @@ async fn forward(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(session) = state.authorize(&headers) else {
+    let Some(Access::Session(session)) = state.authorize(&headers) else {
         return error(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
-            "invalid proxy nonce",
+            "a scoped provider session is required",
         );
     };
-    let (prefix, upstream, key) = match provider {
-        Provider::OpenAi => ("/openai/", &state.openai_upstream, &state.openai_api_key),
-        Provider::Anthropic => (
-            "/anthropic/",
-            &state.anthropic_upstream,
-            &state.anthropic_api_key,
-        ),
-    };
-    let (upstream, key) = match &session {
-        Some(session) if session.provider == provider => (
-            session
-                .upstream_override
-                .as_deref()
-                .unwrap_or(upstream.as_str()),
-            Some(&session.api_key),
-        ),
-        Some(_) => (upstream.as_str(), None),
-        None => (upstream.as_str(), key.as_ref()),
-    };
-    let Some(key) = key else {
+    if session.provider != provider {
         return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "proxy_error",
-            "upstream key not configured on host",
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "provider not allowed for this session",
         );
+    }
+    let prefix = match provider {
+        Provider::OpenAi => "/openai/",
+        Provider::Anthropic => "/anthropic/",
     };
     let path = uri.path().strip_prefix(prefix).unwrap_or_default();
     let lower = path.to_ascii_lowercase();
@@ -542,7 +506,7 @@ async fn forward(
             "endpoint not allowed through the factory proxy",
         );
     }
-    let Some(reservation) = state.reserve(provider, method == Method::POST, session.clone()) else {
+    let Some(reservation) = state.reserve(method == Method::POST, session.clone()) else {
         return error(
             StatusCode::PAYMENT_REQUIRED,
             "budget_exceeded",
@@ -554,7 +518,7 @@ async fn forward(
     } else {
         body
     };
-    let mut url = format!("{}/{path}", upstream.trim_end_matches('/'));
+    let mut url = format!("{}/{path}", session.relay_url);
     if let Some(q) = uri.query() {
         url.push('?');
         url.push_str(q);
@@ -573,14 +537,20 @@ async fn forward(
         }
     }
     let auth = match provider {
-        Provider::OpenAi => (header::AUTHORIZATION, format!("Bearer {key}")),
-        Provider::Anthropic => (HeaderName::from_static("x-api-key"), key.clone()),
+        Provider::OpenAi => (
+            header::AUTHORIZATION,
+            format!("Bearer {}", session.lease_token),
+        ),
+        Provider::Anthropic => (
+            HeaderName::from_static("x-api-key"),
+            session.lease_token.clone(),
+        ),
     };
     let Ok(mut auth_value) = HeaderValue::from_str(&auth.1) else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "proxy_error",
-            "upstream key is not a valid header",
+            "relay lease is not a valid header",
         );
     };
     auth_value.set_sensitive(true);
@@ -614,12 +584,7 @@ async fn forward(
     if let Some(hook) = &state.rate_limit_hook {
         let limits = crate::rate_limits::snapshot(provider, upstream_resp.headers());
         if limits.is_some() || quota_limited {
-            hook(
-                provider,
-                session.as_ref().and_then(|s| s.account_id.as_deref()),
-                limits,
-                quota_limited,
-            );
+            hook(provider, Some(&session.account_id), limits, quota_limited);
         }
     }
     if quota_limited {
@@ -729,7 +694,7 @@ async fn mcp(State(s): State<Arc<ProxyState>>, headers: HeaderMap, body: Bytes) 
             "invalid proxy nonce",
         );
     };
-    if session.is_some_and(|session| !session.allow_mcp) {
+    if matches!(session, Access::Session(session) if !session.allow_mcp) {
         return error(
             StatusCode::FORBIDDEN,
             "permission_error",
@@ -759,25 +724,20 @@ pub struct ProxySession {
 
 impl ProxySession {
     pub fn sandbox_env_overrides(&self) -> BTreeMap<String, String> {
-        let mut env = proxy_env(&self.handle);
+        let mut env = mcp_env(&self.handle);
         if !self.state.allow_mcp {
             env.remove("FACTORY_MCP_URL");
         }
-        match self.state.provider {
-            Provider::OpenAi => {
-                env.remove("ANTHROPIC_BASE_URL");
-                env.remove("ANTHROPIC_API_KEY");
-            }
-            Provider::Anthropic => {
-                env.remove("OPENAI_BASE_URL");
-                env.remove("OPENAI_API_KEY");
-            }
-        }
+        let (key, base, path) = match self.state.provider {
+            Provider::OpenAi => ("OPENAI_API_KEY", "OPENAI_BASE_URL", "openai/v1"),
+            Provider::Anthropic => ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "anthropic"),
+        };
+        env.insert(key.into(), self.handle.nonce.clone());
+        env.insert(
+            base.into(),
+            format!("http://{}/{path}", self.handle.listen_addr),
+        );
         env
-    }
-
-    pub fn upstream_override(&self) -> Option<&str> {
-        self.state.upstream_override.as_deref()
     }
 
     pub fn quota_limited(&self) -> bool {
@@ -828,10 +788,6 @@ impl ProxyServer {
         let state = Arc::new(ProxyState {
             nonce: nonce.clone(),
             client,
-            openai_upstream: config.openai_upstream,
-            anthropic_upstream: config.anthropic_upstream,
-            openai_api_key: config.openai_api_key,
-            anthropic_api_key: config.anthropic_api_key,
             budget: config.budget,
             min_reserve_usd: if config.min_request_reserve_usd.is_finite() {
                 config.min_request_reserve_usd
@@ -888,77 +844,24 @@ impl ProxyServer {
         (ledger.last_model.clone(), ledger.last_effort.clone())
     }
 
-    pub fn open_session(
-        &self,
-        cli: AgentCli,
-        key_env: Option<&str>,
-        allow_mcp: bool,
-    ) -> Option<ProxySession> {
-        self.open_account_session(cli, key_env, allow_mcp, None)
-    }
-
-    pub fn open_account_session(
-        &self,
-        cli: AgentCli,
-        key_env: Option<&str>,
-        allow_mcp: bool,
-        account_id: Option<String>,
-    ) -> Option<ProxySession> {
-        let prefix = cli.api_key_env()?;
-        let key = key_env.unwrap_or(prefix);
-        if key != prefix && !key.strip_prefix(prefix).is_some_and(|s| s.starts_with('_')) {
-            return None;
-        }
-        let provider = match cli {
-            AgentCli::Codex => Provider::OpenAi,
-            AgentCli::Claude => Provider::Anthropic,
-            AgentCli::Antigravity => return None,
-        };
-        Some(self.session(
-            provider,
-            std::env::var(key).ok().filter(|s| !s.is_empty())?,
-            allow_mcp,
-            account_id,
-        ))
-    }
-
-    /// Open a session backed by explicit credentials and an optional validated upstream base URL
-    /// override (e.g. a Coordinator relay URL with a short-lived `fpl_<uuid>` lease token).
+    /// Bind a single turn to its managed connection and Coordinator relay lease.
     pub fn open_session_with_upstream(
         &self,
         provider: Provider,
-        account_id: impl Into<String>,
-        api_key: String,
-        upstream_override: Option<String>,
+        account_id: String,
+        lease_token: String,
+        upstream: String,
         allow_mcp: bool,
     ) -> Result<ProxySession, ProxyError> {
-        let upstream_override = match upstream_override {
-            Some(url) => Some(crate::relay::validate_upstream_url(&url)?),
-            None => None,
-        };
-        let account_id = account_id.into();
-        let account_id = (!account_id.is_empty()).then_some(account_id);
-        Ok(self.session_with_upstream(provider, api_key, allow_mcp, account_id, upstream_override))
-    }
-
-    pub(crate) fn session(
-        &self,
-        provider: Provider,
-        api_key: String,
-        allow_mcp: bool,
-        account_id: Option<String>,
-    ) -> ProxySession {
-        self.session_with_upstream(provider, api_key, allow_mcp, account_id, None)
-    }
-
-    fn session_with_upstream(
-        &self,
-        provider: Provider,
-        api_key: String,
-        allow_mcp: bool,
-        account_id: Option<String>,
-        upstream_override: Option<String>,
-    ) -> ProxySession {
+        let relay_url = crate::relay::validate_upstream_url(&upstream)?;
+        if !account_id
+            .strip_prefix("coord:")
+            .is_some_and(factory_core::valid_provider_instance_id)
+            || lease_token.trim().is_empty()
+            || lease_token.chars().any(char::is_control)
+        {
+            return Err(ProxyError::InvalidGrant);
+        }
         let handle = ProxyHandle {
             listen_addr: self.handle.listen_addr,
             nonce: new_nonce(),
@@ -967,19 +870,19 @@ impl ProxyServer {
             account_id,
             provider,
             allow_mcp,
-            api_key,
-            upstream_override,
+            lease_token,
+            relay_url,
             meter: Mutex::default(),
             quota_limited: AtomicBool::new(false),
         });
         self.state
             .sessions()
             .insert(handle.nonce.clone(), state.clone());
-        ProxySession {
+        Ok(ProxySession {
             handle,
             proxy: self.state.clone(),
             state,
-        }
+        })
     }
 
     /// Network policy restricting a sandbox to this proxy.
@@ -987,9 +890,9 @@ impl ProxyServer {
         SandboxNetwork::ProxyOnly(self.handle.listen_addr)
     }
 
-    /// Env for the sandbox: base URLs and the nonce only. Never contains real upstream keys.
+    /// The run-wide nonce authorizes MCP only. Inference requires a turn session.
     pub fn sandbox_env_overrides(&self) -> BTreeMap<String, String> {
-        proxy_env(&self.handle)
+        mcp_env(&self.handle)
     }
 
     pub async fn shutdown(mut self) {
@@ -1002,14 +905,10 @@ impl ProxyServer {
     }
 }
 
-fn proxy_env(handle: &ProxyHandle) -> BTreeMap<String, String> {
+fn mcp_env(handle: &ProxyHandle) -> BTreeMap<String, String> {
     let base = format!("http://{}", handle.listen_addr);
     let nonce = &handle.nonce;
     BTreeMap::from([
-        ("OPENAI_BASE_URL".into(), format!("{base}/openai/v1")),
-        ("OPENAI_API_KEY".into(), nonce.clone()),
-        ("ANTHROPIC_BASE_URL".into(), format!("{base}/anthropic")),
-        ("ANTHROPIC_API_KEY".into(), nonce.clone()),
         ("FACTORY_MCP_URL".into(), format!("{base}/mcp")),
         ("FACTORY_PROXY_NONCE".into(), nonce.clone()),
     ])

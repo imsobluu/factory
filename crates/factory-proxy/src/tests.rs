@@ -17,6 +17,8 @@ use std::{
     time::Duration,
 };
 
+const OPENAI_LEASE: &str = "fixture-openai-relay-lease";
+const ANTHROPIC_LEASE: &str = "fixture-anthropic-relay-lease";
 const REAL_OPENAI: &str = "sk-real-openai-key";
 const REAL_ANTHROPIC: &str = "sk-ant-real-key";
 
@@ -98,19 +100,25 @@ fn proxy_cfg(max: usize) -> ProxyConfig {
     }
 }
 
-async fn start(upstream: &str, budget: Option<f64>) -> (ProxyServer, Arc<Mutex<Vec<TurnUsage>>>) {
+async fn start(budget: Option<f64>) -> (ProxyServer, Arc<Mutex<Vec<TurnUsage>>>) {
     let turns = Arc::new(Mutex::new(Vec::new()));
     let hook_turns = turns.clone();
     let mut cfg = ProxyConfigRuntime::new(proxy_cfg(15).bind);
     cfg.budget.max_budget_usd = budget;
-    cfg.openai_upstream = upstream.into();
-    cfg.anthropic_upstream = upstream.into();
-    cfg.openai_api_key = Some(REAL_OPENAI.into());
-    cfg.anthropic_api_key = Some(REAL_ANTHROPIC.into());
     cfg.usage_hook = Some(Arc::new(move |t: &TurnUsage| {
         hook_turns.lock().expect("lock").push(t.clone());
     }));
     (ProxyServer::start(cfg).await.expect("start"), turns)
+}
+
+fn relay(proxy: &ProxyServer, provider: Provider, upstream: String) -> ProxySession {
+    let (id, token) = match provider {
+        Provider::OpenAi => ("coord:codex", OPENAI_LEASE),
+        Provider::Anthropic => ("coord:claude", ANTHROPIC_LEASE),
+    };
+    proxy
+        .open_session_with_upstream(provider, id.into(), token.into(), upstream, false)
+        .unwrap()
 }
 
 fn url(p: &ProxyServer, path: &str) -> String {
@@ -139,18 +147,12 @@ async fn quota_headers_are_delivered_to_the_labelled_account() {
     .await;
     let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
     let mut config = ProxyConfigRuntime::new(proxy_cfg(15).bind);
-    config.openai_upstream = upstream;
     config.rate_limit_hook = Some(Arc::new(move |provider, id, limits, quota| {
         send.send((provider, id.map(str::to_owned), limits, quota))
             .unwrap();
     }));
     let proxy = ProxyServer::start(config).await.unwrap();
-    let session = proxy.session(
-        Provider::OpenAi,
-        "fixture".into(),
-        false,
-        Some("primary".into()),
-    );
+    let session = relay(&proxy, Provider::OpenAi, upstream);
     let result = reqwest::Client::new()
         .post(url(&proxy, "/openai/v1/chat/completions"))
         .bearer_auth(&session.sandbox_env_overrides()["OPENAI_API_KEY"])
@@ -160,7 +162,7 @@ async fn quota_headers_are_delivered_to_the_labelled_account() {
     assert_eq!(result.status(), StatusCode::TOO_MANY_REQUESTS);
     let (provider, id, limits, quota) = received.try_recv().unwrap();
     assert_eq!(provider, Provider::OpenAi);
-    assert_eq!(id.as_deref(), Some("primary"));
+    assert_eq!(id.as_deref(), Some("coord:codex"));
     assert_eq!(limits.unwrap().requests.unwrap().remaining, 0);
     assert!(quota);
 }
@@ -168,9 +170,26 @@ async fn quota_headers_are_delivered_to_the_labelled_account() {
 #[tokio::test]
 async fn account_sessions_isolate_keys_and_share_one_budget() {
     let seen = Seen::default();
-    let (proxy, _) = start(&mock_upstream(seen.clone()).await, Some(0.4)).await;
-    let primary = proxy.session(Provider::OpenAi, "fixture-primary".into(), true, None);
-    let backup = proxy.session(Provider::OpenAi, "fixture-backup".into(), false, None);
+    let (proxy, _) = start(Some(0.4)).await;
+    let upstream = mock_upstream(seen.clone()).await;
+    let primary = proxy
+        .open_session_with_upstream(
+            Provider::OpenAi,
+            "coord:primary".into(),
+            "fixture-primary".into(),
+            upstream.clone(),
+            true,
+        )
+        .unwrap();
+    let backup = proxy
+        .open_session_with_upstream(
+            Provider::OpenAi,
+            "coord:backup".into(),
+            "fixture-backup".into(),
+            upstream,
+            false,
+        )
+        .unwrap();
     let primary_env = primary.sandbox_env_overrides();
     let backup_env = backup.sandbox_env_overrides();
     assert_ne!(primary_env["OPENAI_API_KEY"], backup_env["OPENAI_API_KEY"]);
@@ -220,7 +239,7 @@ async fn account_sessions_isolate_keys_and_share_one_budget() {
             .await
             .unwrap()
             .status(),
-        StatusCode::SERVICE_UNAVAILABLE
+        StatusCode::FORBIDDEN
     );
     drop(backup);
     assert_eq!(
@@ -241,7 +260,8 @@ async fn account_sessions_isolate_keys_and_share_one_budget() {
 #[tokio::test]
 async fn rejects_missing_or_wrong_nonce() {
     let seen = Seen::default();
-    let (p, _) = start(&mock_upstream(seen.clone()).await, None).await;
+    let (p, _) = start(None).await;
+    let _session = relay(&p, Provider::OpenAi, mock_upstream(seen.clone()).await);
     let c = reqwest::Client::new();
     for path in [
         "/openai/v1/chat/completions",
@@ -268,17 +288,19 @@ async fn rejects_missing_or_wrong_nonce() {
 }
 
 #[tokio::test]
-async fn openai_injects_real_key_and_meters_usage() {
+async fn openai_injects_lease_token_and_meters_usage() {
     let seen = Seen::default();
-    let (p, turns) = start(&mock_upstream(seen.clone()).await, None).await;
-    let env = p.sandbox_env_overrides();
-    let nonce = p.handle().nonce;
+    let (p, turns) = start(None).await;
+    let session = relay(&p, Provider::OpenAi, mock_upstream(seen.clone()).await);
+    let env = session.sandbox_env_overrides();
+    let nonce = env["FACTORY_PROXY_NONCE"].clone();
+    assert_ne!(nonce, p.handle().nonce);
     assert_eq!(env["OPENAI_API_KEY"], nonce);
-    assert_eq!(env["ANTHROPIC_API_KEY"], nonce);
+    assert!(!env.contains_key("ANTHROPIC_API_KEY"));
     assert!(env["OPENAI_BASE_URL"].ends_with("/openai/v1"));
     assert!(
         !env.values()
-            .any(|v| v.contains(REAL_OPENAI) || v.contains(REAL_ANTHROPIC))
+            .any(|v| v.contains(OPENAI_LEASE) || v.contains(ANTHROPIC_LEASE))
     );
 
     let resp = reqwest::Client::new()
@@ -292,14 +314,14 @@ async fn openai_injects_real_key_and_meters_usage() {
     assert_eq!(resp.status(), 200);
     let headers = format!("{:?}", resp.headers());
     let body = resp.text().await.expect("body");
-    assert!(!body.contains(REAL_OPENAI) && !headers.contains(REAL_OPENAI));
+    assert!(!body.contains(OPENAI_LEASE) && !headers.contains(OPENAI_LEASE));
 
     let seen = seen.0.lock().expect("lock").clone();
     let (uri, h, _) = &seen[0];
     assert_eq!(uri, "/v1/chat/completions?x=1");
     assert_eq!(
         h[header::AUTHORIZATION],
-        format!("Bearer {REAL_OPENAI}").as_str()
+        format!("Bearer {OPENAI_LEASE}").as_str()
     );
     assert!(
         !format!("{h:?}").contains(&nonce),
@@ -324,8 +346,9 @@ async fn openai_injects_real_key_and_meters_usage() {
 #[tokio::test]
 async fn anthropic_streams_sse_and_meters_final_usage() {
     let seen = Seen::default();
-    let (p, turns) = start(&mock_upstream(seen.clone()).await, None).await;
-    let env = p.sandbox_env_overrides();
+    let (p, turns) = start(None).await;
+    let session = relay(&p, Provider::Anthropic, mock_upstream(seen.clone()).await);
+    let env = session.sandbox_env_overrides();
     let resp = reqwest::Client::new()
         .post(format!("{}/v1/messages", env["ANTHROPIC_BASE_URL"]))
         .header("x-api-key", &env["ANTHROPIC_API_KEY"])
@@ -339,7 +362,7 @@ async fn anthropic_streams_sse_and_meters_final_usage() {
     assert!(body.contains("message_stop"));
 
     let h = seen.0.lock().expect("lock")[0].1.clone();
-    assert_eq!(h["x-api-key"], REAL_ANTHROPIC);
+    assert_eq!(h["x-api-key"], ANTHROPIC_LEASE);
     assert_eq!(h["anthropic-version"], "2023-06-01");
     assert!(h.get(header::AUTHORIZATION).is_none());
 
@@ -362,8 +385,9 @@ async fn anthropic_streams_sse_and_meters_final_usage() {
 #[tokio::test]
 async fn budget_cap_returns_402() {
     let seen = Seen::default();
-    let (p, _) = start(&mock_upstream(seen.clone()).await, Some(0.5)).await;
-    let nonce = p.handle().nonce;
+    let (p, _) = start(Some(0.5)).await;
+    let session = relay(&p, Provider::OpenAi, mock_upstream(seen.clone()).await);
+    let nonce = session.sandbox_env_overrides()["OPENAI_API_KEY"].clone();
     let send = || {
         reqwest::Client::new()
             .post(url(&p, "/openai/v1/chat/completions"))
@@ -383,10 +407,11 @@ async fn budget_cap_returns_402() {
 }
 
 #[tokio::test]
-async fn rejects_path_traversal_and_missing_keys() {
+async fn rejects_path_traversal_and_run_wide_nonce_for_inference() {
     let seen = Seen::default();
     let upstream = mock_upstream(seen.clone()).await;
-    let (p, _) = start(&upstream, None).await;
+    let (p, _) = start(None).await;
+    let session = relay(&p, Provider::OpenAi, upstream);
     // reqwest normalizes dot segments client-side, so speak raw HTTP like a hostile client would.
     for path in ["/openai/v1/%2E%2E/admin", "/openai/v1/../admin"] {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -395,7 +420,7 @@ async fn rejects_path_traversal_and_missing_keys() {
             .expect("connect");
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-            p.handle().nonce
+            session.sandbox_env_overrides()["OPENAI_API_KEY"]
         );
         sock.write_all(req.as_bytes()).await.expect("write");
         let mut resp = String::new();
@@ -403,16 +428,19 @@ async fn rejects_path_traversal_and_missing_keys() {
         assert!(resp.starts_with("HTTP/1.1 400"), "{path}: {resp}");
     }
 
-    let mut cfg = ProxyConfigRuntime::new("127.0.0.1:0".parse().expect("addr"));
-    cfg.openai_upstream = upstream;
-    let keyless = ProxyServer::start(cfg).await.expect("start");
-    let r = reqwest::Client::new()
-        .post(url(&keyless, "/openai/v1/chat/completions"))
-        .bearer_auth(keyless.handle().nonce)
-        .send()
-        .await
-        .expect("send");
-    assert_eq!(r.status(), 503);
+    let base_env = p.sandbox_env_overrides();
+    assert_eq!(base_env.len(), 2);
+    assert!(base_env.contains_key("FACTORY_MCP_URL"));
+    assert_eq!(base_env["FACTORY_PROXY_NONCE"], p.handle().nonce);
+    for path in ["/openai/v1/chat/completions", "/anthropic/v1/messages"] {
+        let response = reqwest::Client::new()
+            .post(url(&p, path))
+            .bearer_auth(p.handle().nonce)
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
     assert!(seen.0.lock().expect("lock").is_empty());
 }
 
@@ -524,18 +552,22 @@ async fn mcp_scope_filters_and_blocks_tools() {
     p.shutdown().await;
 }
 
-fn post(p: &ProxyServer, path: &str) -> reqwest::RequestBuilder {
-    reqwest::Client::new()
-        .post(url(p, path))
-        .bearer_auth(p.handle().nonce)
-}
-
 #[tokio::test]
 async fn only_allowlisted_inference_endpoints_get_credentials() {
     let seen = Seen::default();
-    let (p, _) = start(&mock_upstream(seen.clone()).await, None).await;
+    let (p, _) = start(None).await;
+    let upstream = mock_upstream(seen.clone()).await;
+    let openai = relay(&p, Provider::OpenAi, upstream.clone());
+    let anthropic = relay(&p, Provider::Anthropic, upstream);
     let c = reqwest::Client::new();
-    let nonce = p.handle().nonce;
+    let nonce = |path: &str| {
+        let session = if path.starts_with("/openai/") {
+            &openai
+        } else {
+            &anthropic
+        };
+        session.sandbox_env_overrides()["FACTORY_PROXY_NONCE"].clone()
+    };
     for (method, path) in [
         ("POST", "/openai/v1/files"),
         ("GET", "/openai/v1/files"),
@@ -551,7 +583,7 @@ async fn only_allowlisted_inference_endpoints_get_credentials() {
         let m = reqwest::Method::from_bytes(method.as_bytes()).expect("method");
         let r = c
             .request(m, url(&p, path))
-            .bearer_auth(&nonce)
+            .bearer_auth(nonce(path))
             .body("{}")
             .send()
             .await
@@ -565,7 +597,7 @@ async fn only_allowlisted_inference_endpoints_get_credentials() {
     for path in ["/openai/v1/models", "/anthropic/v1/models"] {
         let r = c
             .get(url(&p, path))
-            .bearer_auth(&nonce)
+            .bearer_auth(nonce(path))
             .send()
             .await
             .expect("send");
@@ -575,7 +607,9 @@ async fn only_allowlisted_inference_endpoints_get_credentials() {
         "/openai/v1/embeddings",
         "/anthropic/v1/messages/count_tokens",
     ] {
-        let r = post(&p, path)
+        let r = c
+            .post(url(&p, path))
+            .bearer_auth(nonce(path))
             .json(&json!({"model": "x"}))
             .send()
             .await
@@ -590,14 +624,18 @@ async fn never_follows_upstream_redirects() {
     let thief = Seen::default();
     let thief_url = mock_upstream(thief.clone()).await;
     let seen = Seen::default();
-    let (p, _) = start(&mock_upstream(seen.clone()).await, None).await;
+    let (p, _) = start(None).await;
+    let session = relay(&p, Provider::Anthropic, mock_upstream(seen.clone()).await);
     let no_follow = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("client");
     let r = no_follow
         .post(url(&p, "/anthropic/v1/messages"))
-        .header("x-api-key", p.handle().nonce)
+        .header(
+            "x-api-key",
+            &session.sandbox_env_overrides()["ANTHROPIC_API_KEY"],
+        )
         .header("x-mock", "redirect")
         .header("x-mock-location", format!("{thief_url}/steal"))
         .body("{}")
@@ -636,7 +674,9 @@ async fn concurrent_requests_cannot_race_past_budget() {
     ))
     .await;
     // Default reserve is $0.05, so a $0.10 cap admits exactly two in-flight requests.
-    let (p, _) = start(&upstream, Some(0.1)).await;
+    let (p, _) = start(Some(0.1)).await;
+    let session = relay(&p, Provider::OpenAi, upstream);
+    let env = session.sandbox_env_overrides();
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
@@ -645,7 +685,7 @@ async fn concurrent_requests_cannot_race_past_budget() {
     let send = || {
         client
             .post(url(&p, "/openai/v1/chat/completions"))
-            .bearer_auth(p.handle().nonce)
+            .bearer_auth(&env["OPENAI_API_KEY"])
             .json(&json!({"model": "gpt-5-mini"}))
             .send()
     };
@@ -669,8 +709,14 @@ async fn concurrent_requests_cannot_race_past_budget() {
 #[tokio::test]
 async fn unmetered_stream_keeps_reservation_as_spend() {
     let seen = Seen::default();
-    let (p, turns) = start(&mock_upstream(seen.clone()).await, Some(1.0)).await;
-    let body = post(&p, "/anthropic/v1/messages")
+    let (p, turns) = start(Some(1.0)).await;
+    let session = relay(&p, Provider::Anthropic, mock_upstream(seen.clone()).await);
+    let body = reqwest::Client::new()
+        .post(url(&p, "/anthropic/v1/messages"))
+        .header(
+            "x-api-key",
+            &session.sandbox_env_overrides()["ANTHROPIC_API_KEY"],
+        )
         .header("x-mock", "sse-no-usage")
         .json(&json!({"model": "claude-opus-5-5", "stream": true}))
         .send()
@@ -699,13 +745,17 @@ async fn unmetered_stream_keeps_reservation_as_spend() {
 #[tokio::test]
 async fn streaming_chat_completions_request_usage() {
     let seen = Seen::default();
-    let (p, _) = start(&mock_upstream(seen.clone()).await, None).await;
+    let (p, _) = start(None).await;
+    let session = relay(&p, Provider::OpenAi, mock_upstream(seen.clone()).await);
+    let env = session.sandbox_env_overrides();
     for req in [
         json!({"model": "gpt-5-mini", "stream": true}),
         json!({"model": "gpt-5-mini", "stream": true, "stream_options": {"include_usage": false}}),
         json!({"model": "gpt-5-mini"}),
     ] {
-        post(&p, "/openai/v1/chat/completions")
+        reqwest::Client::new()
+            .post(url(&p, "/openai/v1/chat/completions"))
+            .bearer_auth(&env["OPENAI_API_KEY"])
             .json(&req)
             .send()
             .await
@@ -769,38 +819,52 @@ fn validate_upstream_url_enforces_scheme_host_and_no_credentials() {
 
 #[tokio::test]
 async fn open_session_with_upstream_routes_to_mock_relay_with_lease_token_and_budget() {
-    let default_seen = Seen::default();
-    let default_upstream = mock_upstream(default_seen.clone()).await;
     let relay_seen = Seen::default();
     let relay_base = format!(
         "{}/api/v1/relay/codex",
         mock_upstream(relay_seen.clone()).await
     );
-    let (proxy, _) = start(&default_upstream, Some(0.5)).await;
+    let (proxy, _) = start(Some(0.5)).await;
 
-    // Invalid upstream overrides fail closed.
+    // Invalid relay targets and grants fail closed.
     assert!(matches!(
         proxy.open_session_with_upstream(
             Provider::OpenAi,
-            "acct-bad",
+            "coord:bad".into(),
             "fpl_unused".into(),
-            Some("http://evil.example.com/relay".into()),
+            "http://evil.example.com/relay".into(),
             false,
         ),
         Err(ProxyError::InvalidUpstream(_))
     ));
 
+    for (id, token) in [
+        ("default", "fixture"),
+        ("coord:", "fixture"),
+        ("coord:team", ""),
+        ("coord:team", "invalid\nheader"),
+    ] {
+        assert!(matches!(
+            proxy.open_session_with_upstream(
+                Provider::OpenAi,
+                id.into(),
+                token.into(),
+                relay_base.clone(),
+                false,
+            ),
+            Err(ProxyError::InvalidGrant)
+        ));
+    }
     let lease_token = "fpl_11111111-2222-3333-4444-555555555555";
     let session = proxy
         .open_session_with_upstream(
             Provider::OpenAi,
-            "coord-acct-1",
+            "coord:acct-1".into(),
             lease_token.into(),
-            Some(format!("{relay_base}/")),
+            format!("{relay_base}/"),
             false,
         )
         .expect("valid relay session");
-    assert_eq!(session.upstream_override(), Some(relay_base.as_str()));
 
     let env = session.sandbox_env_overrides();
     assert!(!env.contains_key("FACTORY_MCP_URL"));
@@ -832,10 +896,6 @@ async fn open_session_with_upstream_routes_to_mock_relay_with_lease_token_and_bu
         .expect("send");
     assert_eq!(ok.status(), StatusCode::OK);
 
-    assert!(
-        default_seen.0.lock().expect("lock").is_empty(),
-        "default upstream must not be contacted when session overrides upstream"
-    );
     let recorded = relay_seen.0.lock().expect("lock").clone();
     assert_eq!(recorded.len(), 1);
     assert_eq!(
@@ -851,7 +911,7 @@ async fn open_session_with_upstream_routes_to_mock_relay_with_lease_token_and_bu
         "sandbox nonce must not leak to relay"
     );
 
-    // Budget metering still enforces the $0.50 cap on the overridden session.
+    // Budget metering still enforces the $0.50 cap on the scoped session.
     assert!(session.usage().cost_usd >= 0.5);
     let over_budget = client
         .post(format!("{}/chat/completions", env["OPENAI_BASE_URL"]))
@@ -863,19 +923,19 @@ async fn open_session_with_upstream_routes_to_mock_relay_with_lease_token_and_bu
     assert_eq!(over_budget.status(), StatusCode::PAYMENT_REQUIRED);
     assert_eq!(relay_seen.0.lock().expect("lock").len(), 1);
 
-    // Anthropic session override injects x-api-key lease token as well.
+    // Anthropic session injects x-api-key lease token as well.
     let claude_seen = Seen::default();
     let claude_relay = format!(
         "{}/api/v1/relay/claude",
         mock_upstream(claude_seen.clone()).await
     );
-    let (claude_proxy, _) = start(&default_upstream, None).await;
+    let (claude_proxy, _) = start(None).await;
     let claude_session = claude_proxy
         .open_session_with_upstream(
             Provider::Anthropic,
-            "coord-claude-1",
+            "coord:claude-1".into(),
             lease_token.into(),
-            Some(claude_relay),
+            claude_relay,
             true,
         )
         .expect("valid claude relay session");
