@@ -28,6 +28,7 @@ pub enum RpcTurnEvent {
     Usage(UsageMetrics),
     /// Numeric quota observations from the current managed CLI session.
     PlanLimits(factory_core::ProviderPlanLimits),
+    ModelCatalog(factory_core::ProviderModelCatalog),
     RateLimit {
         summary: String,
         resets_at: Option<i64>,
@@ -62,7 +63,10 @@ impl RpcTurnEvent {
                     None => Some(format!("[rpc] rate limit: {clean}")),
                 }
             }
-            Self::AssistantDelta(_) | Self::Usage(_) | Self::PlanLimits(_) => None,
+            Self::AssistantDelta(_)
+            | Self::Usage(_)
+            | Self::PlanLimits(_)
+            | Self::ModelCatalog(_) => None,
         }
     }
 }

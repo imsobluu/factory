@@ -87,6 +87,7 @@ impl AccountState {
 
     /// Replace the ambient identities from the worker's complete plan cache. A
     /// pooled login must never identify an unrelated default CLI invocation.
+    #[cfg(test)]
     pub(crate) fn update_ambient_plans(&self, plans: &[ProviderPlanLimits]) {
         let mut state = self.selections();
         for selection in state.values_mut() {
@@ -225,6 +226,7 @@ impl AccountState {
         );
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot(
         &self,
         config: &FactoryConfig,

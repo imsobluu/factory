@@ -241,6 +241,11 @@ pub async fn run_turn(
         )));
     };
 
+    if let Some(catalog) = session_result.and_then(|result| {
+        crate::plan_limits::parse_antigravity_model_catalog(result, chrono::Utc::now().timestamp())
+    }) {
+        emit_event(req, RpcTurnEvent::ModelCatalog(catalog));
+    }
     let mut observed_model = session_result.and_then(extract_model_setting);
     let mut observed_effort = session_result.and_then(extract_effort_setting);
 

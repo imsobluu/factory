@@ -67,16 +67,27 @@ fn build_rpc_event_sink(
         RPC_EVENT_THROTTLE,
         RPC_EVENT_MAX_PER_TURN,
     );
-    let Some(instance_id) = auth
+    let instance_id = auth
         .filter(|a| a.managed_oauth)
         .and_then(|a| a.id.strip_prefix("coord:"))
-        .map(str::to_owned)
-    else {
-        return (log, rx);
-    };
+        .map(str::to_owned);
     let accounts = accounts.clone();
     let sink = Arc::new(move |event| {
-        if let RpcTurnEvent::PlanLimits(plan) = event {
+        if let RpcTurnEvent::ModelCatalog(catalog) = event {
+            // Do not forward any credential-bearing CLI metadata to the coordinator.
+            if !catalog.models.iter().any(|model| {
+                std::iter::once(&model.id)
+                    .chain(&model.display_name)
+                    .chain(&model.supported_efforts)
+                    .chain(&model.default_effort)
+                    .any(|value| redactions.iter().any(|secret| value.contains(secret)))
+            }) {
+                crate::plan_limits::record_model_catalog(catalog);
+            }
+        } else if let RpcTurnEvent::PlanLimits(plan) = event {
+            let Some(instance_id) = &instance_id else {
+                return;
+            };
             // The driver only parses structured quota fields. Drop any sample
             // containing credential material before it can reach a heartbeat.
             if !redactions.iter().any(|secret| {
@@ -86,7 +97,7 @@ fn build_rpc_event_sink(
                         .iter()
                         .any(|w| w.label.contains(secret) || w.id.contains(secret))
             }) {
-                accounts.record_managed_plan(&instance_id, plan);
+                accounts.record_managed_plan(instance_id, plan);
             }
         } else {
             log(event);
@@ -2120,7 +2131,6 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                         );
                         let model = telemetry
                             .model
-                            .or_else(|| crate::plan_limits::cached_default_model(cli))
                             .unwrap_or_else(|| "unknown".into());
                         let usage = session
                             .map(factory_proxy::ProxySession::usage)
@@ -2223,7 +2233,6 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
                 );
                 let model = telemetry
                     .model
-                    .or_else(|| crate::plan_limits::cached_default_model(cli))
                     .unwrap_or_else(|| "unknown".into());
                 let usage = meter.as_ref().map(ProxyServer::usage).unwrap_or_else(|| {
                     telemetry
@@ -2485,10 +2494,7 @@ impl PooledReview<'_> {
                     role_config.and_then(|c| c.model.as_deref()),
                     role_config.and_then(|c| c.effort.as_deref()),
                 );
-                let model = telemetry
-                    .model
-                    .or_else(|| crate::plan_limits::cached_default_model(cli))
-                    .unwrap_or_else(|| "unknown".into());
+                let model = telemetry.model.unwrap_or_else(|| "unknown".into());
                 let usage = session.map(|p| p.usage()).unwrap_or_else(|| {
                     telemetry
                         .usage

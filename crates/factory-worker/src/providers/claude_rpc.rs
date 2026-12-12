@@ -223,6 +223,12 @@ pub async fn run_turn(
                         &stderr_text,
                     )));
                 }
+                if let Some(catalog) = crate::plan_limits::parse_claude_model_catalog(
+                    &value,
+                    chrono::Utc::now().timestamp(),
+                ) {
+                    emit_event(req, RpcTurnEvent::ModelCatalog(catalog));
+                }
                 if let Some(m) = extract_init_model(&value) {
                     active_model = Some(m);
                 }
@@ -1313,6 +1319,11 @@ echo "diagnostic stderr line" >&2
 
         // Verify emitted RpcTurnEvents.
         let recorded_events = events.lock().expect("lock events").clone();
+        assert!(recorded_events.iter().any(|event| matches!(
+            event,
+            RpcTurnEvent::ModelCatalog(catalog)
+                if catalog.models[0].id == "claude-sonnet-4-5-init"
+        )));
         assert!(recorded_events.contains(&RpcTurnEvent::Status(
             "claude stream-json session initialized".into()
         )));

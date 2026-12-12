@@ -33,6 +33,7 @@ const INITIALIZE_ID: i64 = 1;
 const THREAD_START_ID: i64 = 2;
 const TURN_START_ID: i64 = 3;
 const PLAN_LIMITS_ID: i64 = 4;
+const MODEL_LIST_ID: i64 = 5;
 const TURN_INTERRUPT_ID: i64 = 99;
 
 const APPROVAL_METHODS: &[&str] = &[
@@ -275,6 +276,11 @@ pub async fn run_turn(
             "method": "account/rateLimits/read", "params": {}
         });
         let _ = write_json_line(&mut stdin, &probe, turn_deadline).await;
+        let models = json!({
+            "jsonrpc": "2.0", "id": MODEL_LIST_ID,
+            "method": "model/list", "params": {}
+        });
+        let _ = write_json_line(&mut stdin, &models, turn_deadline).await;
     }
 
     // 5. Bidirectional event loop until turn completes, fails, EOF, or timeout
@@ -295,6 +301,15 @@ pub async fn run_turn(
                     state.note_non_json_line(trimmed);
                     continue;
                 };
+                if req.managed_oauth && matches_response_id(&msg, MODEL_LIST_ID) {
+                    if let Some(catalog) = crate::plan_limits::parse_codex_model_catalog(
+                        &msg,
+                        chrono::Utc::now().timestamp(),
+                    ) {
+                        emit_event(req, RpcTurnEvent::ModelCatalog(catalog));
+                    }
+                    continue;
+                }
                 if req.managed_oauth && matches_response_id(&msg, PLAN_LIMITS_ID) {
                     if let Some(plan) = crate::plan_limits::parse_codex_rate_limits(
                         &msg,

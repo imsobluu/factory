@@ -230,13 +230,7 @@ struct Heartbeat {
     lease_ttl_sec: u32,
     config_sha256: Option<String>,
     #[serde(default)]
-    account_telemetry: bool,
-    #[serde(default)]
-    plan_limits_telemetry: bool,
-    #[serde(default)]
-    model_catalog_telemetry: bool,
-    #[serde(default)]
-    probe_plan_limits: Option<Vec<AgentCli>>,
+    managed_telemetry: bool,
     #[serde(default)]
     sync_issues_repos: Vec<String>,
     #[serde(default)]
@@ -312,13 +306,12 @@ impl Coordinator {
         if applied.is_some_and(|(sha, previous)| sha == digest && *previous == local) {
             return Ok(None);
         }
-        let mut config = shared_config(
+        let config = shared_config(
             &self.cfg.factory_root,
             base.clone(),
             &self.cfg.config,
             local.as_deref(),
         )?;
-        config.accounts.clone_from(&self.cfg.config.accounts);
         let registration = worker_registration(&self.cfg, &config);
         if !valid_capability_tags(&registration.tags) {
             return Err(WorkerError::Invalid("invalid catalog worker tags".into()));
@@ -338,7 +331,6 @@ impl Coordinator {
         &self,
         lease: Option<&Lease>,
         resources: Option<WorkerResources>,
-        accounts: Option<Vec<AccountTelemetry>>,
         plan_limits: Option<Vec<ProviderPlanLimits>>,
         model_catalogs: Option<Vec<ProviderModelCatalog>>,
     ) -> Result<Heartbeat> {
@@ -347,8 +339,6 @@ impl Coordinator {
             leases: &'a [&'a Lease],
             #[serde(skip_serializing_if = "Option::is_none")]
             resources: Option<WorkerResources>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            accounts: Option<Vec<AccountTelemetry>>,
             #[serde(skip_serializing_if = "Option::is_none")]
             plan_limits: Option<Vec<ProviderPlanLimits>>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -360,7 +350,6 @@ impl Coordinator {
                 &Body {
                     leases: lease.as_slice(),
                     resources,
-                    accounts,
                     plan_limits,
                     model_catalogs,
                 },
@@ -863,7 +852,7 @@ async fn handle_claim(
     // Renew before starting local work. The coordinator's TTL avoids client wall-clock skew.
     let start = tokio::time::Instant::now();
     let ttl = Duration::from_secs(
-        c.beat(Some(lease), None, None, None, None)
+        c.beat(Some(lease), None, None, None)
             .await?
             .lease_ttl_sec
             .into(),
@@ -901,7 +890,7 @@ async fn handle_claim(
         let renew = async {
             tokio::time::sleep(delay).await;
             let sent = tokio::time::Instant::now();
-            c.beat(Some(lease), None, None, None, None)
+            c.beat(Some(lease), None, None, None)
                 .await
                 .map(|reply| (sent, Duration::from_secs(reply.lease_ttl_sec.into())))
         };
@@ -1014,18 +1003,6 @@ async fn run_worker(
     }
 }
 
-/// A refresh covers every local login of the requested providers. Replacing the
-/// whole set also evicts a former login's fingerprint after a sign-out or switch.
-fn replace_plan_limits(
-    cache: &mut Vec<ProviderPlanLimits>,
-    providers: &[AgentCli],
-    fresh: Vec<ProviderPlanLimits>,
-) {
-    cache.retain(|entry| !providers.contains(&entry.provider));
-    cache.extend(fresh);
-    cache.sort_by(|a, b| (a.provider, &a.pool_account_id).cmp(&(b.provider, &b.pool_account_id)));
-}
-
 async fn run_daemon(
     cfg: &RemoteWorkerConfig,
     store: Arc<SqliteStore>,
@@ -1067,11 +1044,6 @@ async fn run_daemon(
     };
     let mut config = cfg.config.clone();
     let mut reg = worker_registration(cfg, &config);
-    let installed = AgentCli::ALL
-        .map(|cli| (cli, find_on_path(cli.binary()).is_some()))
-        .into_iter()
-        .filter_map(|(cli, found)| found.then_some(cli))
-        .collect::<Vec<_>>();
     let cli_auth_providers = crate::cli_auth_worker::detect_cli_auth_providers();
     let shutdown_rx = shutdown_tx.subscribe();
     let slots = Arc::new(BuildSemaphore::from_defaults(&config.factory));
@@ -1084,18 +1056,9 @@ async fn run_daemon(
         let mut registered = false;
         let mut auth_jobs_supported = !cli_auth_providers.is_empty();
         let mut next_auth_job_poll = tokio::time::Instant::now();
-        let mut account_telemetry = false;
-        let mut plan_limits_telemetry = false;
-        let mut model_catalog_telemetry = false;
-        let mut coordinator_plan_limits_clock = false;
-        let mut pending_plan_limits_probe: Vec<AgentCli> = Vec::new();
+        let mut managed_telemetry = false;
         let mut pending_issues_repos: Vec<String> = Vec::new();
         let mut issues_sync_job: Option<tokio::task::JoinHandle<()>> = None;
-        let mut cached_plan_limits: Option<Vec<ProviderPlanLimits>> = None;
-        // Dropping the set cancels an in-flight batch, including queued profile probes.
-        let mut plan_limits_job =
-            tokio::task::JoinSet::<(Vec<AgentCli>, Vec<ProviderPlanLimits>)>::new();
-        let mut next_plan_limits_probe = tokio::time::Instant::now();
         let mut fetched = None;
         let mut applied = None;
         let mut catalog_seen = false;
@@ -1115,53 +1078,6 @@ async fn run_daemon(
                 // Use the daemon heartbeat to track worker registration and connectivity.
                 // Per-run renewals can fail independently when the coordinator revokes a lease.
                 let now = tokio::time::Instant::now();
-                if let Some(result) = plan_limits_job.try_join_next() {
-                    if let Ok((providers, probed)) = result {
-                        let cache = cached_plan_limits.get_or_insert_with(Vec::new);
-                        replace_plan_limits(cache, &providers, probed);
-                        c.account_state.update_ambient_plans(cache);
-                    }
-                    next_plan_limits_probe = now + Duration::from_secs(300);
-                }
-                if (plan_limits_telemetry || model_catalog_telemetry)
-                    && plan_limits_job.is_empty()
-                    && !installed.is_empty()
-                {
-                    let to_probe = if cached_plan_limits.is_none() {
-                        // Startup probe so the Coordinator learns installed providers & account IDs.
-                        installed.clone()
-                    } else if !pending_plan_limits_probe.is_empty() {
-                        std::mem::take(&mut pending_plan_limits_probe)
-                    } else if !coordinator_plan_limits_clock && now >= next_plan_limits_probe {
-                        // Fallback for older Coordinators without single-clock election.
-                        installed.clone()
-                    } else {
-                        // Another worker may keep winning the election for a shared login.
-                        // Re-check this host before its cached identity expires at 10 min.
-                        let epoch = chrono::Utc::now().timestamp();
-                        let mut overdue = Vec::new();
-                        for plan in cached_plan_limits.iter().flatten() {
-                            if epoch.saturating_sub(plan.checked_at) >= 540
-                                && !overdue.contains(&plan.provider)
-                            {
-                                overdue.push(plan.provider);
-                            }
-                        }
-                        overdue
-                    };
-                    if !to_probe.is_empty() {
-                        // Catalog refresh preserves local profile paths and updates protected repositories.
-                        let effective = config.clone();
-                        let root = cfg.factory_root.clone();
-                        plan_limits_job.spawn(async move {
-                            let limits = crate::plan_limits::probe_installed_plan_limits(
-                                &to_probe, effective, root,
-                            )
-                            .await;
-                            (to_probe, limits)
-                        });
-                    }
-                }
                 if issues_sync_job.as_ref().is_some_and(|j| j.is_finished())
                     && let Some(job) = issues_sync_job.take()
                 {
@@ -1199,47 +1115,27 @@ async fn run_daemon(
                 } else {
                     None
                 };
-                let accounts =
-                    account_telemetry.then(|| c.account_state.snapshot(&config, &installed));
-                let plan_limits = plan_limits_telemetry.then(|| {
-                    let mut plans = cached_plan_limits.clone().unwrap_or_default();
-                    plans.extend(c.account_state.managed_plans());
-                    plans
-                });
-                let model_catalogs = model_catalog_telemetry
+                let plan_limits = managed_telemetry
+                    .then(|| c.account_state.managed_plans())
+                    .filter(|plans| !plans.is_empty());
+                let model_catalogs = managed_telemetry
                     .then(crate::plan_limits::cached_model_catalogs)
                     .filter(|catalogs| !catalogs.is_empty());
                 let mut beat = c
-                    .beat(
-                        None,
-                        resources.clone(),
-                        accounts,
-                        plan_limits,
-                        model_catalogs,
-                    )
+                    .beat(None, resources.clone(), plan_limits, model_catalogs)
                     .await;
-                if (account_telemetry || plan_limits_telemetry || model_catalog_telemetry)
+                if managed_telemetry
                     && matches!(&beat, Err(WorkerError::Http(e)) if e.status() == Some(StatusCode::BAD_REQUEST))
                 {
                     // A Coordinator rollback can restore the strict legacy heartbeat body.
-                    beat = c.beat(None, resources, None, None, None).await;
+                    beat = c.beat(None, resources, None, None).await;
                 }
                 health_tx.send_modify(|health| match &beat {
                     Ok(reply) => health.record_heartbeat(reply.lease_ttl_sec),
                     Err(_) => health.disconnect(),
                 });
                 let beat = beat?;
-                account_telemetry = beat.account_telemetry;
-                plan_limits_telemetry = beat.plan_limits_telemetry;
-                model_catalog_telemetry = beat.model_catalog_telemetry;
-                if let Some(requested) = beat.probe_plan_limits {
-                    coordinator_plan_limits_clock = true;
-                    for cli in requested {
-                        if installed.contains(&cli) && !pending_plan_limits_probe.contains(&cli) {
-                            pending_plan_limits_probe.push(cli);
-                        }
-                    }
-                }
+                managed_telemetry = beat.managed_telemetry;
                 for repo_name in beat.sync_issues_repos {
                     if config.repos.contains_key(&repo_name)
                         && !pending_issues_repos.contains(&repo_name)
@@ -1487,97 +1383,6 @@ mod health_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::{net::TcpListener, sync::oneshot};
 
-    #[test]
-    fn refresh_replaces_all_logins_of_only_the_requested_provider() {
-        let plan = |provider: AgentCli, profile: Option<&str>, id: &str| {
-            serde_json::from_value::<ProviderPlanLimits>(json!({
-                "provider": provider, "pool_account_id": profile, "account_id": id,
-                "checked_at": 100, "windows": []
-            }))
-            .unwrap()
-        };
-        let claude = plan(AgentCli::Claude, None, "shared");
-        let mut cache = vec![claude.clone(), plan(AgentCli::Codex, None, "previous")];
-        let one = plan(AgentCli::Codex, Some("one"), "new");
-        let two = plan(AgentCli::Codex, Some("two"), "other");
-        replace_plan_limits(
-            &mut cache,
-            &[AgentCli::Codex],
-            vec![two.clone(), one.clone()],
-        );
-        assert_eq!(cache.len(), 3);
-        assert!(cache.contains(&one) && cache.contains(&two) && cache.contains(&claude));
-        replace_plan_limits(&mut cache, &[AgentCli::Codex], vec![]);
-        assert_eq!(cache, vec![claude]);
-    }
-
-    #[tokio::test]
-    async fn daemon_reports_accounts_after_coordinator_advertises_telemetry() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut config = FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap();
-        config.factory.worktree_gc_enabled = false;
-        config.accounts.insert(
-            AgentCli::Codex,
-            AccountPoolConfig {
-                strategy: AccountStrategy::Priority,
-                cooldown_sec: 30,
-                entries: vec![ProviderAccount::OAuth {
-                    id: "fixture".into(),
-                    profile: temp.path().join("fixture-profile"),
-                }],
-            },
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server = format!("http://{}", listener.local_addr().unwrap());
-        let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
-        let routes = Router::new()
-            .route("/api/v1/workers/register", post(|| async { StatusCode::OK }))
-            .route("/api/v1/workers/fixture/claim", post(|| async { StatusCode::NO_CONTENT }))
-            .route("/api/v1/workers/fixture/heartbeat", post(move |Json(body): Json<Value>| {
-                let send = send.clone();
-                async move {
-                    send.send(body).unwrap();
-                    Json(json!({"leases":[],"lost_run_ids":[],"lease_ttl_sec":90,"account_telemetry":true}))
-                }
-            }));
-        let server_task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-        let (stop, stopped) = oneshot::channel();
-        let worker = tokio::spawn(run_remote_worker(
-            RemoteWorkerConfig {
-                server,
-                token: None,
-                worker_id: "fixture".into(),
-                factory_root: temp.path().to_owned(),
-                config: Arc::new(config),
-                poll_interval: Duration::from_millis(20),
-                upgrade_executable: None,
-                extra_tags: vec![],
-                health_bind: None,
-            },
-            Arc::new(SqliteStore::open(temp.path().join("state.sqlite")).unwrap()),
-            async {
-                let _ = stopped.await;
-            },
-        ));
-        let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
-            (
-                received.recv().await.unwrap(),
-                received.recv().await.unwrap(),
-            )
-        })
-        .await
-        .unwrap();
-        assert!(first.get("accounts").is_none());
-        let account = &second["accounts"][0];
-        assert_eq!(account["account_id"], "fixture");
-        assert_eq!(account["kind"], "oauth");
-        assert_eq!(account["status"], "standby");
-        assert!(!second["accounts"].to_string().contains("fixture-profile"));
-        stop.send(()).unwrap();
-        worker.await.unwrap().unwrap();
-        server_task.abort();
-    }
-
     #[tokio::test]
     async fn heartbeat_includes_model_catalogs_only_when_telemetry_enabled() {
         use axum::{Json, Router, routing::post};
@@ -1620,7 +1425,7 @@ mod health_tests {
                             "leases": [],
                             "lost_run_ids": [],
                             "lease_ttl_sec": 90,
-                            "model_catalog_telemetry": true
+                            "managed_telemetry": true
                         }))
                     }
                 }),

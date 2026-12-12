@@ -279,7 +279,6 @@ async fn try_run_rpc_turn(
     let proxy_quota = auth
         .and_then(|auth| auth.session.as_ref())
         .is_some_and(|session| session.quota_limited());
-    let cached_default = crate::plan_limits::cached_default_model(opts.cli);
     let resolve_settings = |outcome_model: Option<String>, outcome_effort: Option<String>| {
         let mut settings = CliTelemetry {
             model: outcome_model,
@@ -291,7 +290,6 @@ async fn try_run_rpc_turn(
         }
         settings.fill_settings(proxy_model.as_deref(), proxy_effort.as_deref());
         settings.fill_settings(model, effort);
-        settings.fill_settings(cached_default.as_deref(), None);
         let resolved_model = settings.model.unwrap_or_else(|| "unknown".into());
         (resolved_model, settings.effort)
     };
@@ -646,14 +644,12 @@ pub(crate) async fn run_builder_turn_with_auth_and_rpc(
     };
     let mut message = String::new();
     let mut settings = CliTelemetry::default();
-    let cached_default = crate::plan_limits::cached_default_model(opts.cli);
     let resolve = |settings: &mut CliTelemetry| {
         if settings.model.as_deref() == Some("unknown") {
             settings.model = None;
         }
         settings.fill_settings(proxy_model.as_deref(), proxy_effort.as_deref());
         settings.fill_settings(model, effort);
-        settings.fill_settings(cached_default.as_deref(), None);
     };
     let quota_limited;
     let proxy_quota = || {
