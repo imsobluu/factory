@@ -106,6 +106,17 @@ impl SqliteStore {
                     ("provider_instances", "accent_color", "TEXT"),
                     (
                         "transcript_usage",
+                        "reported_cost_usd",
+                        "REAL CHECK(reported_cost_usd>=0)",
+                    ),
+                    (
+                        "transcript_usage",
+                        "cache_creation_1h_tokens",
+                        "INTEGER NOT NULL DEFAULT 0 CHECK(cache_creation_1h_tokens>=0)",
+                    ),
+                    ("transcript_usage", "speed", "TEXT"),
+                    (
+                        "transcript_usage",
                         "fast_usd",
                         "REAL NOT NULL DEFAULT 0 CHECK(fast_usd>=0)",
                     ),
@@ -135,6 +146,7 @@ impl SqliteStore {
             }
             _ => return Err(StoreError::Invalid("unsupported database version")),
         }
+        tx.execute_batch(include_str!("usage_sync.sql"))?;
         tx.execute(
             "CREATE INDEX IF NOT EXISTS turns_created_at ON turns(created_at)",
             [],

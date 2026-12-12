@@ -1495,6 +1495,11 @@ pub(crate) async fn upload_transcript(
             cli,
             model,
             effort: telemetry.effort,
+            reported_cost_usd: telemetry.usage.and_then(|u| u.total_cost_usd),
+            cache_creation_1h_tokens: telemetry
+                .usage
+                .map_or(0, |u| u.cache_creation_1h_input_tokens),
+            speed: telemetry.speed,
             cost_usd: metrics.cost_usd,
             cache_savings_usd,
             fast_usd,
@@ -1680,12 +1685,13 @@ pub(crate) struct UsageQuery {
     providers: Option<String>,
     account: Option<String>,
     environments: Option<String>,
+    day_starts: Option<String>,
 }
 
 pub(crate) async fn usage(
     State(s): State<AppState>,
     Query(query): Query<UsageQuery>,
-) -> Result<Json<factory_store::UsageReport>, ApiError> {
+) -> Result<Json<crate::usage_api::Report>, ApiError> {
     let providers = match (query.provider, query.providers.as_deref()) {
         (Some(_), Some(_)) => return Err(ApiError::bad_request("use provider or providers")),
         (Some(provider), None) => vec![provider],
@@ -1706,7 +1712,9 @@ pub(crate) async fn usage(
         Some(list) => Some(
             list.split(',')
                 .map(|id| {
-                    valid_id(id)?;
+                    if id != "@t3" {
+                        valid_id(id)?;
+                    }
                     Ok(id.to_owned())
                 })
                 .collect::<Result<Vec<_>, ApiError>>()?,
@@ -1714,23 +1722,33 @@ pub(crate) async fn usage(
     };
     let account = non_empty(query.account);
     if let Some(id) = &account
+        && !id
+            .strip_suffix(":t3")
+            .is_some_and(|name| parse_name::<AgentCli>(name).is_some())
         && !id.split_once(":coord:").is_some_and(|(name, id)| {
             parse_name::<AgentCli>(name).is_some() && valid_provider_instance_id(id)
         })
     {
         return Err(ApiError::bad_request("invalid usage account"));
     }
-    Ok(Json(
-        s.db(move |store| {
-            store.get_scoped_usage(
-                query.window,
-                &providers,
-                account.as_deref(),
-                environments.as_deref(),
-            )
+    let day_starts = query
+        .day_starts
+        .map(|list| {
+            list.split(',')
+                .map(str::parse::<i64>)
+                .collect::<Result<Vec<_>, _>>()
         })
-        .await?,
-    ))
+        .transpose()
+        .map_err(|_| ApiError::bad_request("invalid usage calendar"))?;
+    crate::usage_api::report(
+        s,
+        query.window,
+        providers,
+        account,
+        environments,
+        day_starts,
+    )
+    .await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1820,6 +1838,11 @@ pub(crate) async fn rescan_usage(
                         cli,
                         model,
                         effort: telemetry.effort,
+                        reported_cost_usd: telemetry.usage.and_then(|u| u.total_cost_usd),
+                        cache_creation_1h_tokens: telemetry
+                            .usage
+                            .map_or(0, |u| u.cache_creation_1h_input_tokens),
+                        speed: telemetry.speed,
                         cost_usd: metrics.cost_usd,
                         cache_savings_usd,
                         fast_usd,

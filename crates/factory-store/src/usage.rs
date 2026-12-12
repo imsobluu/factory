@@ -6,6 +6,7 @@ use factory_core::{AgentCli, TranscriptUsageRecord, Uuid};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+mod report;
 
 /// Stored turn target for Coordinator-side transcript rescanning.
 #[derive(Debug, Clone)]
@@ -35,6 +36,15 @@ pub enum UsageWindow {
 
 #[derive(Debug, Default, Serialize)]
 pub struct UsageTotals {
+    pub input_usd: f64,
+    pub cache_read_usd: f64,
+    pub cache_write_usd: f64,
+    pub output_usd: f64,
+    pub speed_premium_usd: f64,
+    pub unpriced_records: u64,
+    pub unpriced_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub t3_records: u64,
     pub total_usd: f64,
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
@@ -100,6 +110,9 @@ pub struct UsageAccount {
 
 #[derive(Debug, Serialize)]
 pub struct UsageReport {
+    pub t3_synced_at: Option<i64>,
+    #[serde(skip)]
+    pub unlisted_models: std::collections::BTreeSet<String>,
     pub managed_only: bool,
     pub window: UsageWindow,
     pub start_at: Option<i64>,
@@ -145,203 +158,7 @@ impl SqliteStore {
         account: Option<&str>,
         environments: Option<&[String]>,
     ) -> Result<UsageReport> {
-        let db = self.connection()?;
-        let end_at: i64 = db.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
-        let days = match window {
-            UsageWindow::Day => Some(1),
-            UsageWindow::Week => Some(7),
-            UsageWindow::Month => Some(30),
-            UsageWindow::Quarter => Some(90),
-            UsageWindow::All => None,
-        };
-        let start_at = days.map(|days| end_at - days * 86_400);
-        let bucket_seconds = if matches!(window, UsageWindow::Day) {
-            3600
-        } else {
-            86_400
-        };
-        // Use the original turn for attribution, even after a rescan on a different
-        // worker. Only include instances still configured for that turn's provider.
-        // Dimension 3 includes both a summary (distinct runs over the entire window)
-        // and sparse time buckets. Dimension 7 always enumerates the full account menu.
-        let groups = list(
-            &db,
-            "WITH dimensions(kind, bucketed) AS (
-                VALUES (0,0), (1,1), (2,0), (3,0), (3,1), (4,0), (5,0), (6,1), (7,0)
-             ),
-             environments(id) AS (SELECT value FROM json_each(?6)),
-             attributed AS (
-                SELECT u.*, coalesce(a.worker_id, u.worker_id) AS recorded_worker,
-                    u.cli || ':' || a.account_id AS account_key,
-                    coalesce(p.display_name, p.label) AS account_label, p.accent_color
-                FROM transcript_usage u
-                JOIN turns a ON a.turn_id=u.turn_id AND a.run_id=u.run_id AND a.cli=u.cli
-                JOIN provider_instances p ON a.account_id GLOB 'coord:*'
-                    AND p.provider=u.cli AND p.id=substr(a.account_id, 7)
-                WHERE u.created_at BETWEEN ?1 AND ?2 AND u.cli IN (SELECT value FROM json_each(?4))
-                    AND (?6 IS NULL OR coalesce(a.worker_id, u.worker_id) IN environments)
-             ),
-             grouped AS (
-                SELECT kind,
-                    CASE kind
-                        WHEN 2 THEN t.cli
-                        WHEN 3 THEN CASE WHEN lower(trim(t.model)) IN ('', 'unknown') THEN NULL ELSE trim(t.model) END
-                        WHEN 4 THEN t.repo
-                        WHEN 5 THEN nullif(trim(t.recorded_worker), '')
-                        WHEN 7 THEN t.account_key
-                    END AS key,
-                    CASE WHEN kind IN (3, 6, 7) THEN t.cli END AS provider,
-                    CASE WHEN bucketed THEN t.created_at / ?3 * ?3 END AS bucket_at,
-                    t.*
-                FROM attributed t CROSS JOIN dimensions
-                WHERE kind=7 OR ?5 IS NULL OR t.account_key=?5
-             )
-             SELECT kind, key, provider, sum(cost_usd), sum(cache_savings_usd),
-                sum(fast_usd), sum(ultrafast_usd), sum(input_tokens),
-                sum(cached_input_tokens), sum(cache_write_tokens), sum(output_tokens),
-                count(DISTINCT run_id), count(*), max(CASE WHEN kind=7 THEN account_label END),
-                max(CASE WHEN kind=7 THEN accent_color END), bucket_at
-             FROM grouped GROUP BY kind, key, provider, bucket_at
-             ORDER BY kind, key, provider, bucket_at NULLS FIRST",
-            params![
-                start_at.unwrap_or(i64::MIN),
-                end_at,
-                bucket_seconds,
-                serde_json::to_string(providers)?,
-                account,
-                environments.map(serde_json::to_string).transpose()?,
-            ],
-            |row| {
-                let input_tokens: u64 = row.get(7)?;
-                let cached_input_tokens: u64 = row.get(8)?;
-                let totals = UsageTotals {
-                    total_usd: row.get(3)?,
-                    cache_savings_usd: row.get(4)?,
-                    fast_usd: row.get(5)?,
-                    ultrafast_usd: row.get(6)?,
-                    input_tokens,
-                    cached_input_tokens,
-                    cache_write_tokens: row.get(9)?,
-                    output_tokens: row.get(10)?,
-                    cache_hit_rate_pct: if input_tokens == 0 {
-                        0.0
-                    } else {
-                        100.0 * cached_input_tokens as f64 / input_tokens as f64
-                    },
-                    run_count: row.get(11)?,
-                    turn_count: row.get(12)?,
-                };
-                let kind: i64 = row.get(0)?;
-                Ok((
-                    kind,
-                    row.get::<_, Option<i64>>(15)?,
-                    UsageGroup {
-                        name: if kind == 7 { row.get(13)? } else { row.get(1)? },
-                        provider: row.get(2)?,
-                        account_id: if kind == 7 { row.get(1)? } else { None },
-                        accent_color: row.get(14)?,
-                        buckets: Vec::new(),
-                        totals,
-                    },
-                ))
-            },
-        )?;
-        let mut report = UsageReport {
-            managed_only: true,
-            window,
-            start_at,
-            end_at,
-            bucket_seconds,
-            totals: UsageTotals::default(),
-            buckets: Vec::new(),
-            breakdowns: UsageBreakdown::default(),
-            accounts: Vec::new(),
-        };
-        let mut provider_costs = BTreeMap::<i64, BTreeMap<String, f64>>::new();
-        let mut provider_tokens = BTreeMap::<i64, BTreeMap<String, u64>>::new();
-        for (kind, start_at, group) in groups {
-            match (kind, start_at) {
-                (0, None) => report.totals = group.totals,
-                (1, Some(start_at)) => report.buckets.push(UsageBucket {
-                    start_at,
-                    cost_by_provider: BTreeMap::new(),
-                    tokens_by_provider: BTreeMap::new(),
-                    totals: group.totals,
-                }),
-                (2, None) => report.breakdowns.provider.push(group),
-                (3, None) => report.breakdowns.model.push(group),
-                (3, Some(start_at)) => {
-                    // NULLS FIRST places the model summary immediately before its series.
-                    let model = report
-                        .breakdowns
-                        .model
-                        .last_mut()
-                        .filter(|m| m.name == group.name && m.provider == group.provider)
-                        .ok_or(crate::StoreError::Invalid("missing model usage summary"))?;
-                    model.buckets.push(ModelUsageBucket {
-                        start_at,
-                        totals: group.totals,
-                    });
-                }
-                (4, None) => report.breakdowns.repo.push(group),
-                (5, None) => report.breakdowns.worker.push(group),
-                (6, Some(start_at)) => {
-                    if let Some(provider) = group.provider {
-                        let total_tokens = group
-                            .totals
-                            .input_tokens
-                            .saturating_add(group.totals.output_tokens);
-                        provider_costs
-                            .entry(start_at)
-                            .or_default()
-                            .insert(provider.clone(), group.totals.total_usd);
-                        provider_tokens
-                            .entry(start_at)
-                            .or_default()
-                            .insert(provider, total_tokens);
-                    }
-                }
-                (7, None) => {
-                    if let (Some(id), Some(provider)) = (&group.account_id, &group.provider) {
-                        report.accounts.push(UsageAccount {
-                            account_id: id.clone(),
-                            provider: provider.clone(),
-                            name: group.name.clone(),
-                            accent_color: group.accent_color.clone(),
-                        });
-                        if account.is_none_or(|selected| selected == id) {
-                            report.breakdowns.account.push(group);
-                        }
-                    }
-                }
-                _ => return Err(crate::StoreError::Invalid("unknown usage breakdown")),
-            }
-        }
-        if let Some(start) = start_at {
-            let mut populated = std::mem::take(&mut report.buckets).into_iter().peekable();
-            report.buckets = (start.div_euclid(bucket_seconds)..=end_at.div_euclid(bucket_seconds))
-                .map(|bucket| {
-                    let start_at = bucket * bucket_seconds;
-                    if populated.peek().is_some_and(|b| b.start_at == start_at)
-                        && let Some(bucket) = populated.next()
-                    {
-                        return bucket;
-                    }
-                    UsageBucket {
-                        start_at,
-                        cost_by_provider: BTreeMap::new(),
-                        tokens_by_provider: BTreeMap::new(),
-                        totals: UsageTotals::default(),
-                    }
-                })
-                .collect();
-        }
-        for bucket in &mut report.buckets {
-            bucket.cost_by_provider = provider_costs.remove(&bucket.start_at).unwrap_or_default();
-            bucket.tokens_by_provider =
-                provider_tokens.remove(&bucket.start_at).unwrap_or_default();
-        }
-        Ok(report)
+        self.usage_report(window, providers, account, environments, None, None)
     }
 
     /// Look up `(repo, worker_id, cli, created_at)` for a recorded turn belonging to `run_id`.
@@ -410,6 +227,9 @@ impl SqliteStore {
             sha: String,
             model: String,
             effort: Option<String>,
+            reported: Option<f64>,
+            cache_creation_1h: u64,
+            speed: Option<String>,
             cost: f64,
             savings: f64,
             fast: f64,
@@ -427,6 +247,10 @@ impl SqliteStore {
         let cache_write = record
             .cache_write_tokens
             .min(record.input_tokens.saturating_sub(cached_input));
+        let cache_creation_1h = record.cache_creation_1h_tokens.min(cache_write);
+        let reported = record
+            .reported_cost_usd
+            .filter(|cost| cost.is_finite() && *cost >= 0.0);
         let cost_usd = if record.cost_usd.is_finite() && record.cost_usd >= 0.0 {
             record.cost_usd
         } else {
@@ -452,7 +276,7 @@ impl SqliteStore {
             .query_row(
                 "SELECT transcript_sha256, model, effort, cost_usd, cache_savings_usd,
                         input_tokens, cached_input_tokens, cache_write_tokens, output_tokens,
-                        fast_usd, ultrafast_usd
+                        fast_usd, ultrafast_usd, reported_cost_usd, cache_creation_1h_tokens, speed
                  FROM transcript_usage WHERE turn_id=?",
                 [&turn_key],
                 |row| {
@@ -468,6 +292,9 @@ impl SqliteStore {
                         out: row.get(8)?,
                         fast: row.get(9)?,
                         ultrafast: row.get(10)?,
+                        reported: row.get(11)?,
+                        cache_creation_1h: row.get(12)?,
+                        speed: row.get(13)?,
                     })
                 },
             )
@@ -485,7 +312,21 @@ impl SqliteStore {
             && prev.cache_write == cache_write
             && prev.out == record.output_tokens
         {
-            return Ok(false);
+            if prev.reported == reported
+                && prev.cache_creation_1h == cache_creation_1h
+                && prev.speed == record.speed
+            {
+                return Ok(false);
+            }
+            // Metadata-only rescans must not touch execution costs, timestamps or attribution.
+            tx.execute(
+                "UPDATE transcript_usage
+                 SET reported_cost_usd=?2, cache_creation_1h_tokens=?3, speed=?4
+                 WHERE turn_id=?1",
+                params![&turn_key, reported, cache_creation_1h, &record.speed],
+            )?;
+            tx.commit()?;
+            return Ok(true);
         }
         let created_at = match record.created_at {
             Some(ts) => ts,
@@ -506,8 +347,9 @@ impl SqliteStore {
                 turn_id, run_id, repo, worker_id, cli, model, effort,
                 cost_usd, cache_savings_usd, fast_usd, ultrafast_usd,
                 input_tokens, cached_input_tokens, cache_write_tokens,
-                output_tokens, transcript_sha256, created_at
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+                output_tokens, transcript_sha256, created_at,
+                reported_cost_usd, cache_creation_1h_tokens, speed
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
              ON CONFLICT(turn_id) DO UPDATE SET
                 repo=excluded.repo,
                 worker_id=excluded.worker_id,
@@ -515,6 +357,9 @@ impl SqliteStore {
                 model=excluded.model,
                 effort=excluded.effort,
                 cost_usd=excluded.cost_usd,
+                reported_cost_usd=excluded.reported_cost_usd,
+                cache_creation_1h_tokens=excluded.cache_creation_1h_tokens,
+                speed=excluded.speed,
                 cache_savings_usd=excluded.cache_savings_usd,
                 fast_usd=excluded.fast_usd,
                 ultrafast_usd=excluded.ultrafast_usd,
@@ -542,6 +387,9 @@ impl SqliteStore {
                 record.output_tokens,
                 &record.transcript_sha256,
                 created_at,
+                reported,
+                cache_creation_1h,
+                &record.speed,
             ],
         )?;
         // Authoritatively sync `turns` and `runs` totals so Proof Packets and live budget checks

@@ -14,6 +14,7 @@ mod reset_credits;
 mod routes;
 #[cfg(test)]
 mod tests;
+mod usage_api;
 
 pub use auth::warn_if_exposed;
 pub use oauth::{OAuthConfigMap, OAuthProviderConfig};
@@ -102,6 +103,7 @@ pub struct AppState {
     update_trigger_last: Arc<Mutex<Option<Instant>>>,
     claim_gate: Arc<RwLock<()>>,
     limits: Arc<limits::Cache>,
+    usage_rates: Arc<usage_api::Cache>,
     local_review: Option<std::sync::Weak<(String, String)>>,
     relay_rates: Arc<Mutex<BTreeMap<String, factory_core::RateLimitSnapshot>>>,
     issues_store: Arc<Mutex<issues::IssuesStore>>,
@@ -161,6 +163,7 @@ impl AppState {
             update_trigger_last: Arc::default(),
             claim_gate: Arc::default(),
             limits: Arc::default(),
+            usage_rates: Arc::default(),
             local_review: None,
             relay_rates: Arc::default(),
             issues_store: Arc::default(),
@@ -393,6 +396,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/stats", get(stats))
         .route("/api/v1/usage", get(usage))
         .route("/api/v1/usage/rescan", post(rescan_usage))
+        .route(
+            "/api/v1/usage/sync",
+            get(usage_api::manifest)
+                .post(usage_api::import_day)
+                .layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route("/api/v1/usage/sync/native", get(usage_api::native_page))
+        .route("/api/v1/usage/rates/refresh", post(usage_api::refresh))
+        .route(
+            "/api/v1/usage/pricing",
+            axum::routing::put(usage_api::save_settings).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
         .route("/api/v1/limits", get(limits))
         .route("/api/v1/limits/refresh", post(refresh_limits))
         .route("/api/v1/findings", get(findings))

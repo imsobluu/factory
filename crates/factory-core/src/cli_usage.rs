@@ -220,6 +220,18 @@ fn tokens(value: &Value) -> Option<CliTokenUsage> {
     (usage.cached_input_tokens <= usage.input_tokens).then_some(usage)
 }
 
+fn usage_speed(value: &Value) -> Option<String> {
+    [
+        &value["speed"],
+        &value["usage"]["speed"],
+        &value["service_tier"],
+        &value["usage"]["service_tier"],
+    ]
+    .into_iter()
+    .find_map(|v| v.as_str().and_then(setting))
+    .map(str::to_owned)
+}
+
 pub fn codex_cli_telemetry(stdout: &str, stderr: &str) -> CliTelemetry {
     let mut telemetry = CliTelemetry::default();
     let mut response_usage = None;
@@ -239,6 +251,10 @@ pub fn codex_cli_telemetry(stdout: &str, stderr: &str) -> CliTelemetry {
                 {
                     telemetry.effort = Some(effort);
                 }
+                if let Some(speed) = usage_speed(&event["response"]).or_else(|| usage_speed(&event))
+                {
+                    telemetry.speed = Some(speed);
+                }
             }
             _ => continue,
         }
@@ -255,6 +271,7 @@ pub fn codex_cli_telemetry(stdout: &str, stderr: &str) -> CliTelemetry {
     if telemetry.usage.is_none() || telemetry.model.is_none() || telemetry.effort.is_none() {
         let legacy = cli_stderr_telemetry(stderr);
         telemetry.fill_settings(legacy.model.as_deref(), legacy.effort.as_deref());
+        telemetry.speed = telemetry.speed.or(legacy.speed);
         telemetry.usage = telemetry.usage.or(legacy.usage);
     }
     if telemetry.model.is_none() || telemetry.effort.is_none() {
@@ -311,11 +328,7 @@ pub fn claude_cli_telemetry(envelope: &Value) -> CliTelemetry {
     CliTelemetry {
         model,
         effort: cli_reasoning_effort(envelope),
-        speed: envelope["speed"]
-            .as_str()
-            .or_else(|| envelope["service_tier"].as_str())
-            .and_then(setting)
-            .map(str::to_owned),
+        speed: usage_speed(envelope),
         usage,
         transcript: None,
     }
@@ -366,6 +379,7 @@ pub fn scan_turn_transcript(cli: AgentCli, content: &str) -> CliTelemetry {
             let mut telemetry = codex_rollout_telemetry(content);
             let stream = codex_cli_telemetry(content, "");
             telemetry.fill_settings(stream.model.as_deref(), stream.effort.as_deref());
+            telemetry.speed = telemetry.speed.or(stream.speed);
             telemetry.usage = telemetry.usage.or(stream.usage);
             telemetry
         }
@@ -381,12 +395,14 @@ pub fn scan_turn_transcript(cli: AgentCli, content: &str) -> CliTelemetry {
                     if event["type"].as_str() == Some("result") {
                         let parsed = claude_cli_telemetry(&event);
                         telemetry.fill_settings(parsed.model.as_deref(), parsed.effort.as_deref());
+                        telemetry.speed = parsed.speed.or(telemetry.speed);
                         telemetry.usage = telemetry.usage.or(parsed.usage);
                     } else if event["type"].as_str() == Some("assistant") {
                         let msg = &event["message"];
                         if let Some(name) = model(&msg["model"]).filter(|m| m != "<synthetic>") {
                             telemetry.model = Some(name);
                         }
+                        telemetry.speed = usage_speed(msg).or(telemetry.speed);
                     }
                 }
                 telemetry
@@ -523,6 +539,39 @@ fn resolves_claude_envelope_model_and_effort() {
     }));
     assert_eq!(telemetry.model.as_deref(), Some("claude-fixture"));
     assert_eq!(telemetry.effort.as_deref(), Some("medium"));
+}
+
+#[test]
+fn transcript_preserves_speed_from_native_events() {
+    for (cli, content, expected) in [
+        (
+            AgentCli::Claude,
+            r#"{"type":"result","usage":{"speed":"fast","service_tier":"standard"}}"#,
+            "fast",
+        ),
+        (
+            AgentCli::Claude,
+            r#"{"type":"assistant","message":{"usage":{"speed":"fast"}}}
+{"type":"result","total_cost_usd":0.8}"#,
+            "fast",
+        ),
+        (
+            AgentCli::Claude,
+            r#"{"type":"assistant","message":{}}
+{"type":"result","usage":{"speed":"fast"}}"#,
+            "fast",
+        ),
+        (
+            AgentCli::Codex,
+            r#"{"type":"response.completed","response":{"service_tier":"priority"}}"#,
+            "priority",
+        ),
+    ] {
+        assert_eq!(
+            scan_turn_transcript(cli, content).speed.as_deref(),
+            Some(expected)
+        );
+    }
 }
 
 #[test]

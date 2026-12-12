@@ -934,6 +934,11 @@ impl Task<'_> {
                 cli: turn.cli,
                 model,
                 effort: telemetry.effort.or_else(|| turn.effort.clone()),
+                reported_cost_usd: telemetry.usage.and_then(|u| u.total_cost_usd),
+                cache_creation_1h_tokens: telemetry
+                    .usage
+                    .map_or(0, |u| u.cache_creation_1h_input_tokens),
+                speed: telemetry.speed,
                 cost_usd: metrics.cost_usd,
                 cache_savings_usd,
                 fast_usd,

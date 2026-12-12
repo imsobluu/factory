@@ -5,6 +5,7 @@ mod providers;
 mod queue;
 mod secrets;
 mod usage;
+pub mod usage_sync;
 
 pub use factory_core::TranscriptUsageRecord;
 pub use limits::LimitsReport;

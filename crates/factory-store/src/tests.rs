@@ -317,6 +317,9 @@ fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
                     cli: t.cli,
                     model: t.model.clone(),
                     effort: t.effort.clone(),
+                    reported_cost_usd: None,
+                    cache_creation_1h_tokens: 0,
+                    speed: None,
                     cost_usd: t.usage.cost_usd,
                     cache_savings_usd: 0.0,
                     fast_usd: 0.0,
@@ -331,9 +334,30 @@ fn usage_migrates_legacy_turns_and_keeps_worker_attribution_across_retries() {
                 .unwrap()
         );
     }
+    // Upgrade existing transcript rows without treating estimated cost as a provider bill.
+    store
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE transcript_usage DROP COLUMN reported_cost_usd;
+         ALTER TABLE transcript_usage DROP COLUMN cache_creation_1h_tokens;
+         ALTER TABLE transcript_usage DROP COLUMN speed;",
+        )
+        .unwrap();
     drop(store);
 
     let reopened = SqliteStore::open(&f.path).unwrap();
+    let legacy_rows: i64 = reopened
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM transcript_usage
+         WHERE reported_cost_usd IS NULL AND cache_creation_1h_tokens=0 AND speed IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_rows, 3);
     assert_eq!(
         reopened
             .get_run(run.run_id)
@@ -539,7 +563,10 @@ fn account_usage_preserves_credential_choice_through_retries_renames_and_rescans
             input_tokens: t.usage.input_tokens,
             cached_input_tokens: 30,
             output_tokens: 5,
-            cache_write_tokens: 0,
+            cache_write_tokens: 7,
+            reported_cost_usd: None,
+            cache_creation_1h_tokens: 0,
+            speed: None,
             cost_usd: t.usage.cost_usd,
             cache_savings_usd: 0.5,
             fast_usd: 0.0,
@@ -559,6 +586,30 @@ fn account_usage_preserves_credential_choice_through_retries_renames_and_rescans
             usage.ultrafast_usd = 1.25;
             assert!(store.upsert_transcript_usage(&usage).unwrap());
             assert!(!store.upsert_transcript_usage(&usage).unwrap());
+
+            // A richer parser can recover metadata without changing SHA or budget.
+            usage.reported_cost_usd = Some(0.42);
+            assert!(store.upsert_transcript_usage(&usage).unwrap());
+            usage.cache_creation_1h_tokens = 3;
+            assert!(store.upsert_transcript_usage(&usage).unwrap());
+            usage.speed = Some("fast".to_owned());
+            assert!(store.upsert_transcript_usage(&usage).unwrap());
+            assert!(!store.upsert_transcript_usage(&usage).unwrap());
+            let raw: (f64, u64, String, f64) = store
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT reported_cost_usd, cache_creation_1h_tokens, speed, turns.cost_usd
+                 FROM transcript_usage JOIN turns USING (turn_id) WHERE turn_id=?",
+                    [t.turn_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(raw, (0.42, 3, "fast".into(), t.usage.cost_usd));
+            assert_eq!(
+                store.get_run(run.run_id).unwrap().unwrap().usage.cost_usd,
+                6.0
+            );
         }
     }
     let mut invalid = turn(TurnRole::Builder);

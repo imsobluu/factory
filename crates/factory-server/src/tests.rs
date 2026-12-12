@@ -906,6 +906,9 @@ async fn fleet_worker_lifecycle_end_to_end() {
                 cli: t.cli,
                 model: t.model.clone(),
                 effort: t.effort.clone(),
+                reported_cost_usd: Some(t.usage.cost_usd),
+                cache_creation_1h_tokens: 0,
+                speed: None,
                 cost_usd: t.usage.cost_usd,
                 cache_savings_usd: 0.0,
                 fast_usd: 0.0,
@@ -934,6 +937,9 @@ async fn fleet_worker_lifecycle_end_to_end() {
         assert_eq!(
             usage["totals"],
             json!({
+                "input_usd": 0.0, "cache_read_usd": 0.0, "cache_write_usd": 0.0,
+                "output_usd": 0.0, "speed_premium_usd": 0.0, "unpriced_records": 0,
+                "unpriced_tokens": 0, "reasoning_tokens": 0, "t3_records": 0,
                 "total_usd": 0.75, "input_tokens": 1500, "cached_input_tokens": 900,
                 "cache_write_tokens": 0, "output_tokens": 250, "cache_hit_rate_pct": 60.0,
                 "cache_savings_usd": 0.0, "fast_usd": 0.0, "ultrafast_usd": 0.0,
@@ -947,6 +953,19 @@ async fn fleet_worker_lifecycle_end_to_end() {
         assert_eq!(rows["model"][1]["provider"], "codex");
         assert_eq!(rows["repo"][0]["name"], "factory");
         assert_eq!(rows["worker"][0]["name"], "macbook-pro");
+    }
+    let (_, page) = fx.get("/api/v1/usage/sync/native").await;
+    assert!(page["next"].is_null());
+    assert_eq!(page["events"].as_array().unwrap().len(), 2);
+    for event in page["events"].as_array().unwrap() {
+        assert_eq!(event["origin"], "factory");
+        assert_eq!(event["event_id"].as_str().unwrap().len(), 64);
+        assert_eq!(event["session_id"].as_str().unwrap().len(), 64);
+        assert!(
+            event.get("repo").is_none()
+                && event.get("run_id").is_none()
+                && event.get("worker_id").is_none()
+        );
     }
     let (_, combined) = fx.get("/api/v1/usage?providers=claude,codex").await;
     assert_eq!(combined["totals"]["run_count"], 1);
@@ -6382,5 +6401,155 @@ async fn reset_credits_require_a_current_grant_and_one_explicit_confirmation_per
         json!({"program":"cedar_ember","grant_id":"weekly_01","request_id":claude_request})
     );
     mock.abort();
+    fx.stop().await;
+}
+#[tokio::test]
+async fn usage_sync_is_private_idempotent_and_never_billed_or_reexported() {
+    let fx = Fx::start(Some("test-sync"), |_| {}).await;
+    let store = &fx.handle.as_ref().unwrap().state.store;
+    let ts = providers::now_epoch();
+    let day = ts / 86400;
+    store
+        .upsert_provider_instance(&oauth_record("one", ts, None))
+        .unwrap();
+    let source = "a".repeat(64);
+    let manifest = format!("/api/v1/usage/sync?source={source}");
+    let batch = format!("{manifest}&day={day}");
+    let denied = fx
+        .http
+        .get(format!("{}{manifest}", fx.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), Status::UNAUTHORIZED);
+    let (_, info) = fx.get(&manifest).await;
+    assert_eq!(info["instances"], json!([{"id":"one","provider":"codex"}]));
+    let shared = json!({"event_id":"b".repeat(64),"provider":"claude","model":"new-model",
+        "instance_id":null,"session_id":"c".repeat(64),"timestamp_ms":ts*1000,"speed":"standard",
+        "model_calls":1,"uncached_input_tokens":50,"cached_input_tokens":30,
+        "cache_creation_tokens":20,"output_tokens":50,"reasoning_tokens":10});
+    let bound = json!({"event_id":"d".repeat(64),"provider":"codex","model":"other",
+        "instance_id":"one","session_id":"e".repeat(64),"timestamp_ms":ts*1000,
+        "reported_cost_usd":1.0,"speed":"fast","model_calls":1,"output_tokens":2});
+    let payload = json!([shared, bound]);
+    for _ in 0..2 {
+        let (code, res) = fx.post(&batch, payload.clone()).await;
+        assert_eq!(code, Status::OK, "{res}");
+        assert_eq!(res["count"], 2);
+    }
+    let (_, info) = fx.get(&manifest).await;
+    assert_eq!(
+        info["days"][day.to_string()],
+        sha256(&serde_json::to_vec(&payload).unwrap())
+    );
+    let mut replay = shared.clone();
+    replay["origin"] = json!("factory");
+    let mut invalid = bound.clone();
+    invalid["instance_id"] = json!("gone");
+    for malformed in [
+        json!([]),
+        json!([replay]),
+        json!([shared, shared]),
+        json!([invalid]),
+    ] {
+        assert_eq!(fx.post(&batch, malformed).await.0, Status::BAD_REQUEST);
+    }
+    // Another Mac may have an identical copy. The event must count once.
+    let duplicate = batch.replace(&source, &"f".repeat(64));
+    assert_eq!(fx.post(&duplicate, json!([shared])).await.0, Status::OK);
+    let starts = (0..7)
+        .rev()
+        .map(|n| ts - 60 - n * 86400 - i64::from(n > 3) * 3600)
+        .collect::<Vec<_>>();
+    let calendar = starts
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let (_, daily) = fx
+        .get(&format!("/api/v1/usage?window=7d&day_starts={calendar}"))
+        .await;
+    assert_eq!(daily["start_at"], starts[0]);
+    assert_eq!(daily["buckets"].as_array().unwrap().len(), 7);
+    assert_eq!(daily["buckets"][6]["turn_count"], 2);
+    assert_eq!(
+        fx.get("/api/v1/usage?window=7d&day_starts=0,1").await.0,
+        Status::BAD_REQUEST
+    );
+    let (_, r) = fx.get("/api/v1/usage?environments=%40t3").await;
+    assert_eq!(r["totals"]["t3_records"], 2);
+    assert_eq!(r["totals"]["unpriced_tokens"], 150);
+    assert_eq!(r["totals"]["reasoning_tokens"], 10);
+    assert_eq!(r["totals"]["fast_usd"], 1.0);
+    assert_eq!(r["totals"]["total_usd"], 1.0);
+    assert_eq!(r["accounts"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        fx.get("/api/v1/usage?environments=local").await.1["totals"]["turn_count"],
+        0
+    );
+    assert_eq!(
+        fx.get("/api/v1/usage?account=codex:coord:one").await.1["totals"]["turn_count"],
+        1
+    );
+    assert_eq!(
+        fx.get("/api/v1/usage/sync/native").await.1,
+        json!({"events":[],"next":null})
+    );
+    assert_eq!(fx.get("/api/v1/runs").await.1, json!([]));
+    let settings = json!({"usage_model_aliases":{"new-model":"canonical"},
+        "usage_price_overrides":{"canonical":{"input_cost_per_million_tokens":10.0,
+        "cache_read_cost_per_million_tokens":1.0,"cache_write_cost_per_million_tokens":20.0,
+        "output_cost_per_million_tokens":40.0}}});
+    let save = fx
+        .req(reqwest::Method::PUT, "/api/v1/usage/pricing")
+        .json(&settings)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save.status(), Status::OK);
+    let (_, r) = fx.get("/api/v1/usage?account=claude:t3").await;
+    assert_eq!(r["pricing"]["settings"], settings);
+    assert_eq!(r["totals"]["unpriced_tokens"], 0);
+    assert_eq!(r["breakdowns"]["model"][0]["name"], "canonical");
+    assert!((r["totals"]["total_usd"].as_f64().unwrap() - 0.00293).abs() < 1e-12);
+    let mut cheaper = bound;
+    cheaper["reported_cost_usd"] = json!(0.5);
+    assert_eq!(
+        fx.post(&batch, json!([shared, cheaper])).await.0,
+        Status::OK
+    );
+    assert_eq!(
+        fx.get("/api/v1/usage?provider=codex").await.1["totals"]["total_usd"],
+        0.5
+    );
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn usage_pricing_loads_cached_rates_and_rejects_negative_overrides() {
+    let fx = Fx::start(Some("test-rates"), |_| {}).await;
+    let store = &fx.handle.as_ref().unwrap().state.store;
+    store
+        .set_usage_price_data(
+            "catalog",
+            br#"{"model":{"input_cost_per_token":0.000003,"output_cost_per_token":0.000004}}"#,
+        )
+        .unwrap();
+    let db = fx.dir.path().join("state.db");
+    let saved = factory_store::SqliteStore::open(&db).unwrap();
+    assert!(saved.usage_price_data("catalog").unwrap().is_some());
+    let (_, info) = fx.post("/api/v1/usage/rates/refresh", Value::Null).await;
+    assert_eq!(info["known_models"], 1);
+    assert_eq!(info["status"], "fresh");
+    let bad = json!({"usage_price_overrides":{"bad":{"input_cost_per_million_tokens":-1,"output_cost_per_million_tokens":1}}});
+    assert_eq!(
+        fx.req(reqwest::Method::PUT, "/api/v1/usage/pricing")
+            .json(&bad)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        Status::BAD_REQUEST
+    );
     fx.stop().await;
 }

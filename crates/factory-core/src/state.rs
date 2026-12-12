@@ -593,6 +593,10 @@ pub struct TranscriptUsageRecord {
     pub model: String,
     pub effort: Option<String>,
     pub cost_usd: f64,
+    /// Raw inputs for historical repricing, independent of the run's recorded cost.
+    pub reported_cost_usd: Option<f64>,
+    pub cache_creation_1h_tokens: u64,
+    pub speed: Option<String>,
     pub cache_savings_usd: f64,
     pub fast_usd: f64,
     pub ultrafast_usd: f64,
