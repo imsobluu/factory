@@ -10,6 +10,7 @@ mod oauth;
 mod providers;
 mod reaper;
 mod release;
+mod reset_credits;
 mod routes;
 #[cfg(test)]
 mod tests;
@@ -110,6 +111,7 @@ pub struct AppState {
     pub oauth_configs: Arc<oauth::OAuthConfigMap>,
     pub(crate) auth_flows: Arc<oauth::AuthFlowStore>,
     pub(crate) oauth_refresh_locks: Arc<oauth::RefreshLockMap>,
+    reset_locks: Arc<oauth::RefreshLockMap>,
 }
 
 fn default_secrets_dir(runs_dir: &std::path::Path) -> PathBuf {
@@ -168,6 +170,7 @@ impl AppState {
             oauth_configs: Arc::new(oauth::OAuthConfigMap::from_env()),
             auth_flows: Arc::default(),
             oauth_refresh_locks: Arc::default(),
+            reset_locks: Arc::default(),
         }
     }
 
@@ -336,6 +339,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/providers/{id}/test",
             post(providers::test_provider),
+        )
+        .route(
+            "/api/v1/providers/{id}/reset-credits/consume",
+            post(reset_credits::consume),
         )
         .merge(provider_routes())
         .route(

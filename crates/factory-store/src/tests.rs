@@ -1891,6 +1891,14 @@ fn provider_instances_migrate_crud_ordering_and_health() {
     assert_eq!(health1.cooldown_until, Some(5000));
     assert_eq!(health1.last_error.as_deref(), Some("still failing"));
     assert_eq!(health1.last_refreshed_at, Some(4500));
+    // A remote reset must not erase a concurrent health change or newer quota hit.
+    assert!(!store.clear_provider_cooldown(&cooled).unwrap());
+    store
+        .record_provider_cooldown("codex-b", 6000, Some("still failing"))
+        .unwrap();
+    assert!(!store.clear_provider_cooldown(&health1).unwrap());
+    let latest = store.get_provider_instance("codex-b").unwrap().unwrap();
+    assert_eq!(latest.cooldown_until, Some(6000));
 
     // Record health clearing cooldown and error.
     assert!(

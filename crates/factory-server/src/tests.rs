@@ -25,11 +25,11 @@ impl Fx {
         tweak: impl FnOnce(&mut FactoryConfig),
         with_release: bool,
     ) -> Self {
-        Self::start_full(token, tweak, with_release, None).await
+        Self::start_full(token, tweak, with_release, None, true).await
     }
 
     async fn start_with_oauth(token: Option<&str>, oauth_configs: OAuthConfigMap) -> Self {
-        Self::start_full(token, |_| {}, false, Some(oauth_configs)).await
+        Self::start_full(token, |_| {}, false, Some(oauth_configs), true).await
     }
 
     async fn start_full(
@@ -37,6 +37,7 @@ impl Fx {
         tweak: impl FnOnce(&mut FactoryConfig),
         with_release: bool,
         oauth_configs: Option<OAuthConfigMap>,
+        poll_provider_limits: bool,
     ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = SqliteStore::open(dir.path().join("state.db")).expect("store");
@@ -70,7 +71,7 @@ impl Fx {
             drain_file: with_release.then(|| dir.path().join("drain")),
             update_trigger_file: None,
             oauth_configs,
-            poll_provider_limits: true,
+            poll_provider_limits,
         })
         .await
         .expect("start server");
@@ -6066,4 +6067,320 @@ exit 1
     let homes = fs::read_to_string(dir.path().join("homes")).unwrap();
     assert_eq!(homes.lines().count(), 2);
     assert!(homes.lines().all(|home| !Path::new(home).exists()));
+}
+
+#[tokio::test]
+async fn rejected_renewal_drops_cached_resets_and_blocks_an_unexpired_bearer() {
+    use axum::extract::Request;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
+    let app = Router::new().fallback(any(move |req: Request| {
+        let observed = observed.clone();
+        async move {
+            if req.uri().path() == "/oauth/token" {
+                return (Status::UNAUTHORIZED, Json(json!({"error":"invalid_grant"})))
+                    .into_response();
+            }
+            observed.fetch_add(1, Ordering::Relaxed);
+            Json(match req.uri().path() {
+                "/backend-api/wham/usage" => json!({"rate_limit":{
+                    "primary_window":{"used_percent":25,"limit_window_seconds":18000}
+                }}),
+                "/backend-api/wham/rate-limit-reset-credits" => json!({"credits":[
+                    {"id":"banked", "status":"available", "reset_type":"codex_rate_limits",
+                     "expires_at":"2099-01-01T00:00:00Z"}
+                ]}),
+                _ => json!({"code":"reset"}),
+            })
+            .into_response()
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let fx = Fx::start_full(
+        Some("fixture-coordinator"),
+        |_| {},
+        false,
+        Some(mock_oauth_configs(&origin)),
+        false,
+    )
+    .await;
+    let s = &fx.handle.as_ref().unwrap().state;
+    let now = providers::now_epoch();
+    let mut rec = oauth_record("rejected", now, Some(now + 7200));
+    rec.account_fingerprint = Some(providers::fingerprint_secret("fixture-account"));
+    s.secrets
+        .put(
+            rec.provider,
+            &rec.id,
+            &ProviderSecretPayload::OAuth {
+                access_token: "fixture-access".into(),
+                refresh_token: Some("fixture-refresh".into()),
+                id_token: None,
+                account_id: Some("workspace".into()),
+                expires_at: rec.expires_at,
+                extra: Default::default(),
+            },
+        )
+        .unwrap();
+    s.store.upsert_provider_instance(&rec).unwrap();
+    s.limits.origin.set(origin).unwrap();
+    limits::refresh(s, true).await.unwrap();
+    let (_, report) = fx.get("/api/v1/limits").await;
+    assert_eq!(
+        report["provider_instances"][0]["plan_limits"]["reset_credits"]["available_count"],
+        1
+    );
+    let before = requests.load(Ordering::Relaxed);
+
+    // Move the broker clock into the renewal window, keeping the token usable
+    // on the polling and redemption paths unless the rejection is honored.
+    assert!(
+        oauth::ensure_fresh_oauth_token(s, &rec, now + 7100)
+            .await
+            .is_err()
+    );
+    let (_, report) = fx.get("/api/v1/limits").await;
+    assert!(report["provider_instances"][0]["plan_limits"]["reset_credits"].is_null());
+    s.store
+        .record_provider_cooldown(&rec.id, now + 600, Some("quota hit"))
+        .unwrap();
+    limits::refresh(s, true).await.unwrap();
+    let (_, report) = fx.get("/api/v1/limits").await;
+    let plan = &report["provider_instances"][0]["plan_limits"];
+    assert!(plan["error"].as_str().unwrap().contains("Reconnect"));
+    assert!(plan["reset_credits"].is_null());
+    let (_, reply) = fx.post("/api/v1/providers/rejected/reset-credits/consume", json!({
+        "account_fingerprint":rec.account_fingerprint, "credit_id":"banked", "request_id":Uuid::new_v4()
+    })).await;
+    assert_eq!(reply, json!({"code":"unavailable"}));
+    assert_eq!(requests.load(Ordering::Relaxed), before);
+    assert_eq!(
+        s.store
+            .get_provider_instance(&rec.id)
+            .unwrap()
+            .unwrap()
+            .cooldown_until,
+        Some(now + 600)
+    );
+    fx.stop().await;
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn reset_credits_require_a_current_grant_and_one_explicit_confirmation_per_account() {
+    use axum::{extract::Request, http::Method};
+    use tokio::sync::Notify;
+
+    // Only the two explicit requests below should contend for a debit lock.
+    let fx = Fx::start_full(Some("fixture-coordinator"), |_| {}, false, None, false).await;
+    let s = &fx.handle.as_ref().unwrap().state;
+    let now = providers::now_epoch();
+    let org = Uuid::new_v4();
+    let fingerprint = providers::fingerprint_secret("fixture-account");
+    for (id, provider) in [
+        ("codex", AgentCli::Codex),
+        ("alias", AgentCli::Codex),
+        ("switched", AgentCli::Codex),
+        ("disabled", AgentCli::Codex),
+        ("claude", AgentCli::Claude),
+        ("bad-org", AgentCli::Claude),
+        ("other", AgentCli::Antigravity),
+    ] {
+        let mut rec = oauth_record(id, now, Some(now + 7200));
+        rec.provider = provider;
+        rec.account_fingerprint = Some(fingerprint.clone());
+        rec.enabled = id != "disabled";
+        rec.cooldown_until = Some(now + 1800);
+        rec.last_error = Some("quota hit".into());
+        s.store.upsert_provider_instance(&rec).unwrap();
+        s.secrets
+            .put(
+                provider,
+                id,
+                &ProviderSecretPayload::OAuth {
+                    access_token: format!("fixture-{id}"),
+                    refresh_token: None,
+                    id_token: None,
+                    account_id: Some(match id {
+                        "claude" => org.to_string(),
+                        "bad-org" => "../malformed".into(),
+                        _ => "workspace".into(),
+                    }),
+                    expires_at: rec.expires_at,
+                    extra: Default::default(),
+                },
+            )
+            .unwrap();
+    }
+
+    let posts = Arc::new(Mutex::new(Vec::new()));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let app = Router::new().fallback(any({
+        let posts = posts.clone();
+        let started = started.clone();
+        let release = release.clone();
+        move |request: Request| {
+            let posts = posts.clone();
+            let started = started.clone();
+            let release = release.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                if request.method() == Method::GET {
+                    return match path.as_str() {
+                        "/backend-api/wham/rate-limit-reset-credits" => Json(json!({"credits": [
+                            {"id":"credit-1","reset_type":"codex_rate_limits","status":"available","expires_at":"2099-01-01T00:00:00Z"}
+                        ]})).into_response(),
+                        "/api/oauth/usage" => Json(json!({"cedar_ember":{"eligible":true,
+                            "next_grant_id":"session","grants":[
+                                {"id":"session","usable_now":true,"resets_left":1,"type":"session"},
+                                {"id":"weekly_01","usable_now":true,"resets_left":2,"type":"weekly"}
+                            ]}})).into_response(),
+                        _ => Status::NOT_FOUND.into_response(),
+                    };
+                }
+                let (parts, body) = request.into_parts();
+                let data: Value = serde_json::from_slice(&axum::body::to_bytes(body, 2048).await.unwrap()).unwrap();
+                let is_first = {
+                    let mut log = posts.lock().unwrap();
+                    log.push((path.clone(), parts.headers, data));
+                    log.len() == 1
+                };
+                if is_first {
+                    started.notify_one();
+                    release.notified().await;
+                    return (Status::BAD_GATEWAY, "private upstream error").into_response();
+                }
+                if path.contains("/organizations/") {
+                    Json(json!({"result":"already_used"})).into_response()
+                } else {
+                    Json(json!({"code":"reset","extra":"private upstream data"})).into_response()
+                }
+            }
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    s.limits
+        .origin
+        .set(format!("http://{}", listener.local_addr().unwrap()))
+        .unwrap();
+    let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let path = |id: &str| format!("/api/v1/providers/{id}/reset-credits/consume");
+    let request_id = Uuid::new_v4();
+    let body =
+        json!({"credit_id":"credit-1","request_id":request_id, "account_fingerprint":fingerprint});
+    let codex = path("codex");
+    let unauthenticated = fx
+        .http
+        .post(format!("{}{codex}", fx.base))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status(), Status::UNAUTHORIZED);
+    // A reconnect can replace the account between opening the dialog and
+    // confirming, even when the provider returns the same grant ID.
+    let mut switched = s.store.get_provider_instance("switched").unwrap().unwrap();
+    switched.account_fingerprint = Some(providers::fingerprint_secret("replacement"));
+    s.store.upsert_provider_instance(&switched).unwrap();
+    assert_eq!(
+        fx.post(&path("switched"), body.clone()).await.1,
+        json!({"code":"unavailable"})
+    );
+    for blank in [None, Some(" "), Some("")] {
+        let mut missing = body.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("account_fingerprint");
+        if let Some(value) = blank {
+            missing["account_fingerprint"] = json!(value);
+        }
+        assert!(fx.post(&codex, missing).await.0.is_client_error());
+    }
+    for id in ["disabled", "bad-org", "other"] {
+        assert_eq!(
+            fx.post(&path(id), body.clone()).await.1,
+            json!({"code":"unavailable"})
+        );
+    }
+    assert_eq!(
+        fx.post(&path("missing"), body.clone()).await.0,
+        Status::NOT_FOUND
+    );
+    assert!(
+        fx.post(
+            &codex,
+            json!({"credit_id":"credit-1","request_id":"bad","account_fingerprint":fingerprint})
+        )
+        .await
+        .0
+        .is_client_error()
+    );
+    assert_eq!(
+        fx.post(
+            &codex,
+            json!({"credit_id":"stale","request_id":request_id,"account_fingerprint":fingerprint})
+        )
+        .await
+        .1,
+        json!({"code":"no_credit"})
+    );
+    assert!(posts.lock().unwrap().is_empty());
+
+    let (first, overlap) = tokio::join!(fx.post(&codex, body.clone()), async {
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+        let result = fx.post(&path("alias"), body.clone()).await;
+        release.notify_one();
+        result
+    });
+    assert_eq!(first.1, json!({"code":"unavailable"}));
+    assert_eq!(overlap.1, json!({"code":"cooldown"}));
+    assert_eq!(posts.lock().unwrap().len(), 1);
+    let record = |id| s.store.get_provider_instance(id).unwrap().unwrap();
+    assert_eq!(record("codex").cooldown_until, Some(now + 1800));
+
+    // A manual retry after an uncertain response must reuse the same idempotency key.
+    assert_eq!(fx.post(&codex, body).await.1, json!({"code":"reset"}));
+    assert!(record("codex").cooldown_until.is_none());
+    assert!(record("codex").last_error.is_none());
+    assert!(record("alias").cooldown_until.is_some());
+    let claude_request = Uuid::new_v4();
+    let chosen = json!({"credit_id":"weekly_01","request_id":claude_request,"account_fingerprint":fingerprint});
+    assert_eq!(
+        fx.post(&path("claude"), chosen).await.1,
+        json!({"code":"already_redeemed"})
+    );
+    assert!(record("claude").cooldown_until.is_some());
+
+    let log = posts.lock().unwrap().clone();
+    assert_eq!(log.len(), 3);
+    for (url, headers, body) in &log[..2] {
+        assert_eq!(url, "/backend-api/wham/rate-limit-reset-credits/consume");
+        assert_eq!(headers["authorization"], "Bearer fixture-codex");
+        assert_eq!(headers["chatgpt-account-id"], "workspace");
+        assert_eq!(headers["openai-beta"], "codex-1");
+        assert_eq!(headers["originator"], "Codex Desktop");
+        assert_eq!(
+            *body,
+            json!({"credit_id":"credit-1","redeem_request_id":request_id})
+        );
+    }
+    let (url, headers, body) = &log[2];
+    assert_eq!(url, &format!("/api/organizations/{org}/reset_rate_limits"));
+    assert_eq!(headers["authorization"], "Bearer fixture-claude");
+    assert_eq!(headers["anthropic-beta"], "oauth-2025-04-20");
+    assert!(!headers.contains_key("chatgpt-account-id"));
+    assert_eq!(
+        *body,
+        json!({"program":"cedar_ember","grant_id":"weekly_01","request_id":claude_request})
+    );
+    mock.abort();
+    fx.stop().await;
 }

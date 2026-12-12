@@ -217,6 +217,19 @@ impl SqliteStore {
         })
     }
 
+    /// A quota hit or health change while the provider processed a debit must win.
+    pub fn clear_provider_cooldown(&self, before: &ProviderInstanceRecord) -> Result<bool> {
+        self.write(|db| {
+            let changed = db.execute(
+                "UPDATE provider_instances
+                 SET cooldown_until = NULL, last_error = NULL, updated_at = unixepoch()
+                 WHERE id = ?1 AND cooldown_until = ?2 AND last_error IS ?3",
+                params![before.id, before.cooldown_until, before.last_error],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     pub fn record_provider_health(
         &self,
         id: &str,
