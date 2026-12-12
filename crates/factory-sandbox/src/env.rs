@@ -74,168 +74,6 @@ fn env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Scope the official CLI's cached login to its own strict, direct turn.
-pub fn configure_antigravity(
-    spec: &mut SandboxSpec,
-    env: &mut BTreeMap<String, String>,
-) -> Result<(), SandboxError> {
-    if spec.policy.mode != SandboxMode::Strict {
-        return Err(SandboxError::Policy(
-            "Antigravity requires a strict sandbox".into(),
-        ));
-    }
-    let profile_overrides = ["CODEX_HOME", "CLAUDE_CONFIG_DIR"]
-        .into_iter()
-        .flat_map(|key| {
-            env_path(key)
-                .into_iter()
-                .chain(env.get(key).map(PathBuf::from))
-        })
-        .collect::<Vec<_>>();
-    env.retain(|key, _| {
-        matches!(
-            key.as_str(),
-            "PATH"
-                | "HOME"
-                | "USERPROFILE"
-                | "SystemRoot"
-                | "PATHEXT"
-                | "TMPDIR"
-                | "TMP"
-                | "TEMP"
-                | "LANG"
-                | "LC_ALL"
-                | "USER"
-                | "CARGO_TERM_COLOR"
-                | "CARGO_BUILD_JOBS"
-                | "FACTORY_PORT_BASE"
-        )
-    });
-    if let Some(path) = env.get_mut("PATH") {
-        let outside_worktree = std::env::split_paths(path.as_str()).filter(|dir| {
-            dir.is_absolute()
-                && !dir.starts_with(&spec.worktree)
-                && !dir
-                    .canonicalize()
-                    .is_ok_and(|real| real.starts_with(&spec.worktree))
-        });
-        *path = std::env::join_paths(outside_worktree)
-            .ok()
-            .and_then(|path| path.into_string().ok())
-            .filter(|path| !path.is_empty())
-            .ok_or_else(|| SandboxError::Policy("Antigravity requires a host PATH".into()))?;
-    }
-    spec.policy.network = SandboxNetwork::AllowOutbound;
-    let Some(home) = env.get(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) else {
-        return Ok(());
-    };
-    let home = Path::new(home).canonicalize().map_err(SandboxError::Io)?;
-    let google = home.join(".gemini");
-    let profile = google.join("antigravity-cli");
-    let gemini_config = google.join("config");
-    let settings = profile.join("settings.json");
-    let mut foreign_profiles = [".codex", ".claude", ".claude.json"]
-        .map(|dir| home.join(dir))
-        .to_vec();
-    foreign_profiles.extend(
-        profile_overrides
-            .into_iter()
-            .filter(|path| path.is_absolute()),
-    );
-    let resolved: Vec<_> = foreign_profiles
-        .iter()
-        .filter_map(|path| path.canonicalize().ok())
-        .collect();
-    foreign_profiles.extend(resolved);
-    let foreign = |path: &PathBuf| {
-        let real = path.canonicalize();
-        foreign_profiles.iter().any(|profile| {
-            path.starts_with(profile) || real.as_ref().is_ok_and(|p| p.starts_with(profile))
-        })
-    };
-    if foreign(&spec.worktree) {
-        return Err(SandboxError::Policy(
-            "Antigravity worktree overlaps another provider profile".into(),
-        ));
-    }
-    spec.policy.writable.retain(|path| !foreign(path));
-    spec.policy.readable.retain(|path| !foreign(path));
-    // bwrap could otherwise rebind a protected config file under a masked profile.
-    spec.policy.deny_read.extend(
-        spec.policy
-            .deny_write
-            .iter()
-            .filter(|path| foreign(path))
-            .cloned(),
-    );
-    let profile_real = profile.canonicalize().ok();
-    let profile_is_local = profile.symlink_metadata().map_or(true, |meta| {
-        meta.is_dir()
-            && profile_real
-                .as_ref()
-                .is_some_and(|real| real.starts_with(&home))
-    });
-    let allow_profile = profile_is_local && !foreign(&profile);
-    let gemini_config_real = gemini_config.canonicalize().ok();
-    let gemini_config_is_local = gemini_config.symlink_metadata().map_or(true, |meta| {
-        meta.is_dir()
-            && gemini_config_real
-                .as_ref()
-                .is_some_and(|real| real.starts_with(&home))
-    });
-    let allow_gemini_config = gemini_config_is_local && !foreign(&gemini_config);
-    let config_dir = home.join(".config/antigravity");
-    let config_dir_is_local = config_dir.symlink_metadata().map_or(true, |meta| {
-        meta.is_dir()
-            && config_dir
-                .canonicalize()
-                .ok()
-                .is_some_and(|real| real.starts_with(&home))
-    });
-    let allow_config_dir = config_dir_is_local && !foreign(&config_dir);
-    spec.policy.deny_read.extend(foreign_profiles);
-    // agy needs read/write access to its own CLI state directory (logs, cache, DB,
-    // and Linux file-based token storage) and read-only access to ~/.gemini/config
-    // (auth/user settings in agy >= 1.5), while keeping settings.json read-only and
-    // sibling ~/.gemini directories denied.
-    spec.policy.deny_read.retain(|path| {
-        path != &profile
-            && profile_real.as_ref().is_none_or(|real| path != real)
-            && path != &gemini_config
-            && gemini_config_real.as_ref().is_none_or(|real| path != real)
-    });
-    if allow_profile {
-        spec.policy.readable.push(profile.clone());
-        spec.policy.writable.push(profile.clone());
-    }
-    if allow_gemini_config {
-        spec.policy.readable.push(gemini_config.clone());
-        spec.policy.deny_write.push(gemini_config);
-    }
-    if allow_config_dir {
-        spec.policy.readable.push(config_dir.clone());
-        spec.policy.writable.push(config_dir);
-    }
-    let settings_are_local = settings.symlink_metadata().is_ok_and(|meta| {
-        #[cfg(unix)]
-        if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
-            return false;
-        }
-        meta.is_file() && settings.canonicalize().ok().as_ref() == Some(&settings)
-    });
-    if settings_are_local
-        && !spec.policy.deny_read.iter().any(|path| {
-            let path = path.canonicalize().unwrap_or_else(|_| path.clone());
-            path != profile && settings.starts_with(&path)
-        })
-    {
-        spec.policy.readable.push(settings.clone());
-        spec.policy.deny_write.push(settings);
-    }
-    spec.policy.deny_read.push(google);
-    Ok(())
-}
-
 /// Synthetic `SSH_CONNECTION` value matching T3 Code Nightly `antigravityAuthSupport.ts` so `agy`
 /// uses file-based token storage inside `GEMINI_HOME` instead of macOS Keychain or ambient `~/.gemini`.
 pub const ANTIGRAVITY_SYNTHETIC_SSH_CONNECTION: &str = "127.0.0.1 1 127.0.0.1 22";
@@ -829,15 +667,6 @@ pub fn build_default_policy(
 ) -> SandboxPolicy {
     let home = std::env::home_dir();
     let h = |rel: &str| home.as_ref().map(|h| h.join(rel));
-    let codex_roots: Vec<PathBuf> = h(".codex")
-        .into_iter()
-        .chain(env_path("CODEX_HOME"))
-        .collect();
-    let claude_roots: Vec<PathBuf> = h(".claude")
-        .into_iter()
-        .chain(env_path("CLAUDE_CONFIG_DIR"))
-        .collect();
-
     let mut writable = vec![worktree.to_path_buf()];
     #[cfg(unix)]
     writable.extend(
@@ -879,29 +708,20 @@ pub fn build_default_policy(
         .into_iter()
         .filter_map(h),
     );
-    writable.extend(codex_roots.iter().chain(&claude_roots).cloned());
-
-    let mut deny_read: Vec<PathBuf> = holdouts_roots.to_vec();
-    deny_read.extend(
-        [
-            ".ssh",
-            ".aws",
-            ".gnupg",
-            ".config/gh",
-            ".config/glab-cli",
-            ".config/gcloud",
-            ".gemini/antigravity-cli",
-            ".kube",
-            ".netrc",
-            ".npmrc",
-            ".git-credentials",
-            ".docker/config.json",
-            ".cargo/credentials",
-            ".cargo/credentials.toml",
-        ]
+    let mut deny_read = holdouts_roots.to_vec();
+    deny_read.extend(AMBIENT_DENY_READ_REL.iter().filter_map(|rel| h(rel)));
+    for path in ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_HOME"]
         .into_iter()
-        .filter_map(h),
-    );
+        .filter_map(env_path)
+        .filter(|p| p.is_absolute())
+    {
+        push_unique(&mut deny_read, path);
+    }
+    if let Some(xdg) = env_path("XDG_CONFIG_HOME").filter(|p| p.is_absolute()) {
+        for dir in ["antigravity", "gh", "glab-cli", "gcloud"] {
+            push_unique(&mut deny_read, xdg.join(dir));
+        }
+    }
     if let Some(root) = factory_root {
         deny_read.extend([root.join("state"), root.join("runs")]);
     }
@@ -941,15 +761,6 @@ pub fn build_default_policy(
         .into_iter()
         .filter_map(h),
     );
-    for root in &codex_roots {
-        deny_write.extend(["config.toml", "rules", "hooks"].map(|s| root.join(s)));
-    }
-    for root in &claude_roots {
-        deny_write.extend(
-            ["settings.json", "settings.local.json", "hooks", "commands"].map(|s| root.join(s)),
-        );
-    }
-
     SandboxPolicy {
         mode,
         readable: vec![],
@@ -1024,13 +835,16 @@ mod tests {
         for d in ["/sib", "/repo/.git", "/f", "/f/worktrees/r/1/.git"] {
             assert!(p.deny_write.contains(&PathBuf::from(d)), "{d}");
         }
+        assert!(p.deny_write.contains(&home.join(".cargo/bin")));
         for d in [
-            ".cargo/bin",
-            ".codex/hooks",
-            ".claude/settings.json",
-            ".claude/commands",
+            ".codex",
+            ".claude",
+            ".claude.json",
+            ".gemini",
+            ".config/antigravity",
         ] {
-            assert!(p.deny_write.contains(&home.join(d)), "{d}");
+            assert!(p.deny_read.contains(&home.join(d)), "{d}");
+            assert!(!p.writable.contains(&home.join(d)), "{d}");
         }
         assert_eq!(p.writable[0], PathBuf::from("/f/worktrees/r/1"));
     }
@@ -1091,50 +905,6 @@ mod tests {
         for d in ["state", "runs", "worktrees", "factory.local.toml", ".git"] {
             assert!(p.deny_write.contains(&root.join(d)), "{d}");
         }
-    }
-
-    #[test]
-    fn configure_antigravity_allows_own_cli_dir_and_protects_siblings() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().canonicalize().unwrap();
-        let profile = home.join(".gemini/antigravity-cli");
-        let gemini_config = home.join(".gemini/config");
-        std::fs::create_dir_all(&profile).unwrap();
-        std::fs::create_dir_all(&gemini_config).unwrap();
-        let settings = profile.join("settings.json");
-        std::fs::write(&settings, "{}").unwrap();
-        let wt = home.join("worktree");
-        std::fs::create_dir_all(&wt).unwrap();
-        let mut policy = build_default_policy(
-            &wt,
-            &[],
-            None,
-            None,
-            &[],
-            SandboxMode::Strict,
-            SandboxNetwork::Denied,
-        );
-        policy.deny_read.push(profile.clone());
-        let mut spec = SandboxSpec {
-            worktree: wt,
-            policy,
-        };
-        let mut env = BTreeMap::from([
-            ("HOME".into(), home.display().to_string()),
-            ("PATH".into(), "/usr/bin".into()),
-        ]);
-        configure_antigravity(&mut spec, &mut env).unwrap();
-        assert!(!spec.policy.deny_read.contains(&profile));
-        assert!(spec.policy.readable.contains(&profile));
-        assert!(spec.policy.writable.contains(&profile));
-        assert!(!spec.policy.deny_read.contains(&gemini_config));
-        assert!(spec.policy.readable.contains(&gemini_config));
-        assert!(spec.policy.deny_write.contains(&gemini_config));
-        assert!(!spec.policy.writable.contains(&gemini_config));
-        assert!(spec.policy.deny_write.contains(&settings));
-        assert!(spec.policy.deny_read.contains(&home.join(".gemini")));
-        assert!(spec.policy.deny_read.contains(&home.join(".codex")));
-        assert!(spec.policy.deny_read.contains(&home.join(".claude")));
     }
 
     fn test_spec(worktree: &Path, mode: SandboxMode) -> SandboxSpec {

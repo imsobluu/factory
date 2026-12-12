@@ -21,8 +21,6 @@ pub struct FactoryConfig {
     #[serde(default, skip_serializing_if = "BuilderConfig::is_empty")]
     pub builder: BuilderConfig,
     pub proxy: ProxyConfig,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub accounts: BTreeMap<AgentCli, AccountPoolConfig>,
     #[serde(default, skip_serializing_if = "PricingConfig::is_empty")]
     pub pricing: PricingConfig,
     pub server: ServerConfig,
@@ -253,68 +251,6 @@ pub struct ProxyConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AccountPoolConfig {
-    #[serde(default)]
-    pub strategy: AccountStrategy,
-    #[serde(default = "default_account_cooldown")]
-    pub cooldown_sec: u32,
-    pub entries: Vec<ProviderAccount>,
-}
-
-fn default_account_cooldown() -> u32 {
-    300
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AccountStrategy {
-    #[default]
-    Priority,
-    RoundRobin,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ProviderAccount {
-    #[serde(rename = "oauth")]
-    OAuth {
-        id: String,
-        profile: PathBuf,
-    },
-    ApiKey {
-        id: String,
-        key_env: Option<String>,
-    },
-}
-
-impl ProviderAccount {
-    pub fn id(&self) -> &str {
-        match self {
-            Self::OAuth { id, .. } | Self::ApiKey { id, .. } => id,
-        }
-    }
-}
-
-impl AgentCli {
-    pub fn api_key_env(self) -> Option<&'static str> {
-        match self {
-            Self::Codex => Some("OPENAI_API_KEY"),
-            Self::Claude => Some("ANTHROPIC_API_KEY"),
-            Self::Antigravity => None,
-        }
-    }
-
-    pub fn profile_env(self) -> Option<&'static str> {
-        match self {
-            Self::Codex => Some("CODEX_HOME"),
-            Self::Claude => Some("CLAUDE_CONFIG_DIR"),
-            Self::Antigravity => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     pub bind: SocketAddr,
 }
@@ -506,18 +442,11 @@ impl FactoryConfig {
         {
             *path = root.join(expand_home(path));
         }
-        for account in cfg.accounts.values_mut().flat_map(|pool| &mut pool.entries) {
-            if let ProviderAccount::OAuth { profile, .. } = account {
-                *profile = root.join(expand_home(profile));
-            }
-        }
         Ok(cfg)
     }
 
     pub fn catalog_toml(&self) -> Result<String, ConfigError> {
-        let mut catalog = self.clone();
-        catalog.accounts.clear();
-        Ok(toml::to_string(&catalog)?)
+        Ok(toml::to_string(self)?)
     }
 
     /// Resolve the winning rule once, before persisting the run request.
@@ -591,6 +520,12 @@ impl FactoryConfig {
             }
             merge(&mut value, overlay);
         }
+        if value.get("accounts").is_some() {
+            return Err(invalid_field(
+                "accounts",
+                "Remove [accounts] and connect providers in Settings → Providers.",
+            ));
+        }
         let cfg: Self = value.try_into()?;
         let mut names = BTreeSet::new();
         for (index, rule) in cfg.builder.routes.iter().enumerate() {
@@ -624,56 +559,6 @@ impl FactoryConfig {
                 .any(|value| value.as_deref().is_some_and(invalid_cli_value))
         }) {
             return Err(invalid_field("builder", "Invalid builder model or effort."));
-        }
-        for (&cli, pool) in &cfg.accounts {
-            let prefix = cli.api_key_env().ok_or_else(|| {
-                ConfigError::Invalid("Antigravity uses its own cached CLI login".into())
-            })?;
-            let mut ids = BTreeSet::new();
-            let mut env_keys = BTreeSet::new();
-            if pool.cooldown_sec == 0 || !(1..=32).contains(&pool.entries.len()) {
-                return Err(ConfigError::Invalid(format!(
-                    "invalid {cli:?} account pool size or cooldown"
-                )));
-            }
-            for account in &pool.entries {
-                let id = account.id();
-                if id.is_empty()
-                    || id.len() > 64
-                    || !id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                    || !ids.insert(id)
-                {
-                    return Err(ConfigError::Invalid(format!(
-                        "invalid or duplicate {cli:?} account ID"
-                    )));
-                }
-                match account {
-                    ProviderAccount::OAuth { profile, .. } if profile.as_os_str().is_empty() => {
-                        return Err(ConfigError::Invalid(format!(
-                            "empty {cli:?} OAuth profile path"
-                        )));
-                    }
-                    ProviderAccount::ApiKey { key_env, .. } => {
-                        let key = key_env.as_deref().unwrap_or(prefix);
-                        if !(key == prefix
-                            || key
-                                .strip_prefix(prefix)
-                                .is_some_and(|s| s.starts_with('_') && s.len() > 1))
-                            || !key
-                                .bytes()
-                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                            || !env_keys.insert(key)
-                        {
-                            return Err(ConfigError::Invalid(format!(
-                                "invalid or duplicate {cli:?} API key environment variable"
-                            )));
-                        }
-                    }
-                    _ => {}
-                }
-            }
         }
         for (model, rate) in &cfg.pricing.models {
             if model.trim().is_empty()

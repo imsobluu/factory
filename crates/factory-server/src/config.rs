@@ -218,7 +218,7 @@ fn checked_update(
             "Coordinator configuration requires strict sandboxing.",
         ));
     }
-    for field in ["accounts", "proxy", "server"] {
+    for field in ["proxy", "server"] {
         if candidate.get(field) != previous.get(field) {
             return Err(Diagnostic::field(
                 field,

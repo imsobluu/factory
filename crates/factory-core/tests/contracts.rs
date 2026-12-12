@@ -192,54 +192,18 @@ fn host_groups_round_trip_through_catalog_and_local_overlay() {
 }
 
 #[test]
-fn provider_account_overrides_keep_order_and_stay_off_the_catalog() {
-    let base = format!(
-        "{BASE}\n[accounts.codex]\nentries = [{{id = 'pro', kind = 'oauth', profile = 'profile-pro'}}]"
-    );
-    let local = r#"
-        [accounts.codex]
-        strategy = "round_robin"
-        cooldown_sec = 45
-        entries = [
-            {id = "plus", kind = "oauth", profile = "profile-plus"},
-            {id = "api", kind = "api_key", key_env = "OPENAI_API_KEY_BACKUP"},
-        ]
-        [accounts.claude]
-        entries = [{id = "host", kind = "api_key"}]
-    "#;
-    let root = tempdir().unwrap();
-    let config = FactoryConfig::parse_at(root.path(), &base, Some(local)).unwrap();
-    let pool = &config.accounts[&AgentCli::Codex];
-    assert_eq!(pool.strategy, AccountStrategy::RoundRobin);
-    assert_eq!(pool.cooldown_sec, 45);
-    assert_eq!(
-        pool.entries
-            .iter()
-            .map(ProviderAccount::id)
-            .collect::<Vec<_>>(),
-        ["plus", "api"]
-    );
-    assert!(
-        matches!(&pool.entries[0], ProviderAccount::OAuth { profile, .. } if *profile == root.path().join("profile-plus"))
-    );
-    let catalog = config.catalog_toml().unwrap();
-    assert!(
-        FactoryConfig::parse(&catalog, None)
-            .unwrap()
-            .accounts
-            .is_empty()
-    );
-    assert!(!catalog.contains("profile-plus") && !catalog.contains("OPENAI_API_KEY_BACKUP"));
-    assert!(
-        FactoryConfig::parse(
-            &base,
-            Some(&local.replace("OPENAI_API_KEY_BACKUP", "ANTHROPIC_API_KEY"))
-        )
-        .is_err()
-    );
-    assert!(
-        FactoryConfig::parse(&base, Some(&local.replace("id = \"api\"", "id = \"plus\""))).is_err()
-    );
+fn obsolete_provider_accounts_are_rejected_in_all_config_layers() {
+    for accounts in [
+        "[accounts.codex]\nentries = [{id='pro', kind='oauth', profile='personal'}]",
+        "[accounts.claude]\nentries = [{id='work', kind='api_key'}]",
+    ] {
+        for error in [
+            FactoryConfig::parse(&format!("{BASE}\n{accounts}"), None).unwrap_err(),
+            FactoryConfig::parse(BASE, Some(accounts)).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("Settings → Providers"));
+        }
+    }
 }
 
 fn git(root: &Path, args: &[&str]) {
