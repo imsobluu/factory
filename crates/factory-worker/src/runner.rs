@@ -1839,7 +1839,6 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
         no_ui,
         evidence_root: evidence.is_dir().then_some(evidence.as_path()),
         evidence_images: &images,
-        env: Default::default(),
     };
     let review = ManagedReview {
         config: &t.opts.config,
@@ -1994,7 +1993,6 @@ impl ManagedReview<'_> {
                         no_ui,
                         evidence_root: evidence.as_deref(),
                         evidence_images: &images,
-                        env: Default::default(),
                     };
                     let rc = attempt_cfg.roles.get(&role);
                     let next_cli = candidates.get(idx + 1).copied();

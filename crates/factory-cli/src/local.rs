@@ -481,7 +481,6 @@ impl Local {
             no_ui: review.no_ui,
             evidence_root: evidence.is_dir().then_some(evidence.as_path()),
             evidence_images: &images,
-            env: Default::default(),
         };
         let run_id = Uuid::new_v4();
         let (_server, credentials) = self

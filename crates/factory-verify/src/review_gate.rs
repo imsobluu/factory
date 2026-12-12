@@ -2,14 +2,12 @@ use crate::{
     Result, VerifyError,
     git::DiffContext,
     paths::{beneath, open_regular, read_prefix},
-    process::{clean_env, run},
 };
 use factory_core::{
     AgentCli, AntigravityEnvelope, CliTelemetry, REVIEW_OUTPUT_SCHEMA_JSON, RepoConfig,
-    ReviewConfig, ReviewRole, ReviewVerdict, ReviewerRoleConfig, ReviewerSummary, SandboxBackend,
-    SandboxMode, SandboxPlatform, SandboxSpec, SandboxedCommand, antigravity_settings_telemetry,
-    claude_cli_telemetry, cli_quota_error, codex_cli_telemetry, codex_config_telemetry,
-    codex_rollout_telemetry, compile_globs, parse_structured_review, scan_turn_transcript,
+    ReviewConfig, ReviewRole, ReviewerRoleConfig, ReviewerSummary, SandboxBackend, SandboxMode,
+    SandboxNetwork, SandboxPlatform, SandboxSpec, SandboxedCommand, cli_quota_error,
+    codex_cli_telemetry, compile_globs, parse_structured_review, scan_turn_transcript,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,7 +16,6 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::task::JoinSet;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewPlanItem {
@@ -175,70 +172,6 @@ pub struct ReviewGateOptions<'a> {
     pub no_ui: bool,
     pub evidence_root: Option<&'a Path>,
     pub evidence_images: &'a [PathBuf],
-    /// Host-provided CLI/proxy environment. Never populated from repository files.
-    pub env: BTreeMap<String, String>,
-}
-pub type ReviewGateOutput = factory_core::ReviewSummary;
-
-/// Read only settings from the profile this invocation uses.
-pub fn cli_profile_settings(cli: AgentCli, env: &BTreeMap<String, String>) -> CliTelemetry {
-    const LIMIT: u64 = 1024 * 1024;
-    if cli == AgentCli::Antigravity {
-        let Some(home) = env.get("HOME").or_else(|| env.get("USERPROFILE")) else {
-            return CliTelemetry::default();
-        };
-        let mut telemetry = CliTelemetry::default();
-        for rel in [
-            ".gemini/antigravity-cli/settings.json",
-            ".gemini/config/config.json",
-        ] {
-            if let Ok(file) = open_regular(Path::new(home), Path::new(rel))
-                && let Ok(bytes) = read_prefix(file, LIMIT + 1)
-                && bytes.len() as u64 <= LIMIT
-                && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            {
-                let parsed = antigravity_settings_telemetry(&value);
-                telemetry.fill_settings(parsed.model.as_deref(), parsed.effort.as_deref());
-            }
-        }
-        return telemetry;
-    }
-    let (default_dir, filename) = match cli {
-        AgentCli::Codex => (".codex", "config.toml"),
-        AgentCli::Claude => (".claude", "settings.json"),
-        AgentCli::Antigravity => unreachable!(),
-    };
-    let file = if let Some(root) = cli
-        .profile_env()
-        .and_then(|key| env.get(key))
-        .filter(|root| !root.is_empty())
-    {
-        let root = Path::new(root);
-        if !root.is_absolute() {
-            return CliTelemetry::default();
-        }
-        open_regular(root, Path::new(filename))
-    } else if let Some(home) = env.get("HOME").or_else(|| env.get("USERPROFILE")) {
-        open_regular(Path::new(home), &Path::new(default_dir).join(filename))
-    } else {
-        return CliTelemetry::default();
-    };
-    let Some(bytes) = file
-        .ok()
-        .and_then(|file| read_prefix(file, LIMIT + 1).ok())
-        .filter(|bytes| bytes.len() as u64 <= LIMIT)
-    else {
-        return CliTelemetry::default();
-    };
-    match cli {
-        AgentCli::Codex => std::str::from_utf8(&bytes)
-            .map(codex_config_telemetry)
-            .unwrap_or_default(),
-        AgentCli::Claude => serde_json::from_slice(&bytes)
-            .map(|value| claude_cli_telemetry(&value))
-            .unwrap_or_default(),
-        AgentCli::Antigravity => CliTelemetry::default(),
-    }
 }
 
 /// Read the single Codex rollout transcript written inside an isolated `CODEX_HOME`, if any.
@@ -296,11 +229,126 @@ fn managed_transcript_never_follows_a_link_to_another_profile() {
     );
 }
 
-/// Extract model and effort from the single Codex rollout transcript written inside an isolated `CODEX_HOME`.
-pub fn codex_session_telemetry(codex_home: &Path) -> CliTelemetry {
-    read_codex_session_transcript(codex_home)
-        .map(|text| codex_rollout_telemetry(&text))
-        .unwrap_or_default()
+// The worker prepares an isolated OAuth profile or a single-provider loopback
+// relay session for each role. A bare CLI environment cannot authorize a review.
+fn validate_reviewer_access(
+    cli: AgentCli,
+    input: &ReviewerInput,
+    platform: SandboxPlatform,
+    spec: &SandboxSpec,
+) -> Result<()> {
+    let policy = &spec.policy;
+    let strict = policy.mode == SandboxMode::Strict && platform != SandboxPlatform::Disabled;
+    let disabled = policy.mode == SandboxMode::Disabled && platform == SandboxPlatform::Disabled;
+    let env = &input.env;
+    let get = |key: &str| env.get(key).map(String::as_str);
+    let profile_key = match cli {
+        AgentCli::Codex => "CODEX_HOME",
+        AgentCli::Claude => "CLAUDE_CONFIG_DIR",
+        AgentCli::Antigravity => "GEMINI_HOME",
+    };
+    let profile = get(profile_key).map(Path::new).filter(|path| {
+        path.is_absolute()
+            && path.canonicalize().is_ok_and(|real| real == *path)
+            && !path.starts_with(&spec.worktree)
+            && !spec.worktree.starts_with(path)
+    });
+    let denied = || {
+        VerifyError::Invalid(
+            "review requires a managed provider grant and matching sandbox policy".into(),
+        )
+    };
+    let profile = profile.ok_or_else(denied)?;
+    if env.contains_key("FACTORY_MCP_URL")
+        || env.keys().any(|key| {
+            factory_sandbox::is_sensitive_env_key(key)
+                && (input.managed_oauth
+                    || !matches!(key.as_str(), "OPENAI_API_KEY" | "ANTHROPIC_API_KEY"))
+        })
+    {
+        return Err(denied());
+    }
+    if input.managed_oauth {
+        if !strict
+            || !matches!(policy.network, SandboxNetwork::AllowOutbound)
+            || !policy.readable.iter().any(|dir| dir == profile)
+            || [
+                "FACTORY_PROXY_NONCE",
+                "OPENAI_BASE_URL",
+                "ANTHROPIC_BASE_URL",
+            ]
+            .iter()
+            .any(|key| env.contains_key(*key))
+        {
+            return Err(denied());
+        }
+        let args = &input.extra_cli_args;
+        let has_grant = match cli {
+            AgentCli::Codex => {
+                (args == &["-c", "cli_auth_credentials_store=\"file\""]
+                    && open_regular(profile, Path::new("auth.json")).is_ok())
+                    || (args.starts_with(&[
+                        "-c".into(),
+                        "model_provider=\"openai_token_sharing\"".into(),
+                    ]) && args.get(3).is_some_and(|provider| {
+                        provider.starts_with("model_providers.openai_token_sharing=")
+                            && provider.contains("__broker-token")
+                    }))
+            }
+            AgentCli::Claude => {
+                args.is_empty() && open_regular(profile, Path::new(".credentials.json")).is_ok()
+            }
+            AgentCli::Antigravity => {
+                args.is_empty()
+                    && get("AGY_ACP_FORCE_FILE_STORAGE") == Some("1")
+                    && open_regular(
+                        profile,
+                        Path::new("antigravity-acp/antigravity-oauth-token"),
+                    )
+                    .is_ok()
+            }
+        };
+        return has_grant.then_some(()).ok_or_else(denied);
+    }
+    let SandboxNetwork::ProxyOnly(addr) = policy.network else {
+        return Err(denied());
+    };
+    let (key, base, path, other_key, other_base) = match cli {
+        AgentCli::Codex => (
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "openai/v1",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+        ),
+        AgentCli::Claude => (
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "anthropic",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+        ),
+        AgentCli::Antigravity => return Err(denied()),
+    };
+    let nonce = get("FACTORY_PROXY_NONCE")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(denied)?;
+    if !(strict || disabled)
+        || !addr.ip().is_loopback()
+        || get(key) != Some(nonce)
+        || get(base) != Some(&format!("http://{addr}/{path}"))
+        || env.contains_key(other_key)
+        || env.contains_key(other_base)
+        || !input.extra_cli_args.is_empty()
+        || get("CODEX_HOME") != get("CLAUDE_CONFIG_DIR")
+        || !policy.writable.iter().any(|dir| dir == profile)
+        || ["auth.json", ".credentials.json"]
+            .iter()
+            .any(|name| !policy.deny_read.contains(&profile.join(name)))
+    {
+        return Err(denied());
+    }
+    Ok(())
 }
 
 async fn review(
@@ -310,21 +358,10 @@ async fn review(
     config: ReviewerRoleConfig,
     limits: ReviewerInput,
     telemetry: &mut CliTelemetry,
-    sandbox: Option<(&dyn SandboxBackend, &SandboxSpec)>,
+    (backend, spec): (&dyn SandboxBackend, &SandboxSpec),
 ) -> Result<factory_core::StructuredReview> {
-    let direct = cli == AgentCli::Antigravity;
-    if direct && sandbox.is_none() {
-        return Err(VerifyError::Invalid(
-            "Antigravity review requires a strict sandbox".into(),
-        ));
-    }
-    let mut env = if sandbox.is_none() || direct {
-        clean_env()
-    } else {
-        BTreeMap::new()
-    };
-    env.extend(limits.env);
-    let defaults = cli_profile_settings(cli, &env);
+    validate_reviewer_access(cli, &limits, backend.platform(), spec)?;
+    let env = limits.env;
     let tmp = tempfile::tempdir()?;
     let output = tmp.path().join("review.json");
     let mut prompt = format!(
@@ -347,33 +384,49 @@ async fn review(
             images.push(dest);
         }
     }
-    let mut cmd = match cli {
+    if !images.is_empty() && cli != AgentCli::Codex {
+        prompt.push_str(&format!(
+            "\nReview the evidence images listed here: {}",
+            serde_json::to_string(&images)?
+        ));
+    }
+    let path_arg = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| VerifyError::Invalid("non-UTF-8 review argument".into()))
+    };
+    let mut args = match cli {
         AgentCli::Codex => {
             let schema = tmp.path().join("schema.json");
             fs::write(&schema, REVIEW_OUTPUT_SCHEMA_JSON)?;
-            let mut c = tokio::process::Command::new("codex");
-            c.args(["exec", "-C"]).arg(&dir).args(["-s", "read-only"]);
-            if sandbox.is_none() {
-                c.arg("--ephemeral");
-            }
-            c.args(["--json", "--ignore-rules", "--color", "never", "-o"])
-                .arg(&output)
-                .arg("--output-schema")
-                .arg(schema);
+            let mut args = vec![
+                "exec".into(),
+                "-C".into(),
+                path_arg(&dir)?,
+                "-s".into(),
+                "read-only".into(),
+                "--json".into(),
+                "--ignore-rules".into(),
+                "--color".into(),
+                "never".into(),
+                "-o".into(),
+                path_arg(&output)?,
+                "--output-schema".into(),
+                path_arg(&schema)?,
+            ];
             if let Some(effort) = &config.effort {
-                c.arg("-c").arg(format!(
-                    "model_reasoning_effort={}",
-                    serde_json::to_string(effort)?
-                ));
+                args.extend([
+                    "-c".into(),
+                    format!("model_reasoning_effort={}", serde_json::to_string(effort)?),
+                ]);
             }
             for img in &images {
-                c.arg("-i").arg(img);
+                args.extend(["-i".into(), path_arg(img)?]);
             }
-            c
+            args
         }
         AgentCli::Claude => {
-            let mut c = tokio::process::Command::new("claude");
-            c.args([
+            let mut args = vec![
                 "-p",
                 "--setting-sources",
                 "user",
@@ -388,111 +441,70 @@ async fn review(
                 "json",
                 "--json-schema",
                 REVIEW_OUTPUT_SCHEMA_JSON,
-            ]);
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
             if !images.is_empty() {
-                c.arg("--add-dir").arg(&image_dir);
-                prompt.push_str(&format!(
-                    "\nReview the evidence images listed here: {}",
-                    serde_json::to_string(&images)?
-                ));
+                args.extend(["--add-dir".into(), path_arg(&image_dir)?]);
             }
-            if let Some(effort) = &config.effort {
-                c.args(["--effort", effort]);
-            }
-            c
+            args
         }
-        AgentCli::Antigravity => {
-            if !images.is_empty() {
-                prompt.push_str(&format!(
-                    "\nReview the evidence images listed here: {}",
-                    serde_json::to_string(&images)?
-                ));
-            }
-            let mut c = tokio::process::Command::new("agy");
-            c.args([
-                "-p",
-                &prompt,
-                "--output-format",
-                "json",
-                "--json-schema",
-                REVIEW_OUTPUT_SCHEMA_JSON,
-                "--disable-slash-commands",
-            ]);
-            if let Some(effort) = &config.effort {
-                c.args(["--effort", effort]);
-            }
-            c
-        }
+        AgentCli::Antigravity => vec![
+            "-p".into(),
+            prompt.clone(),
+            "--output-format".into(),
+            "json".into(),
+            "--json-schema".into(),
+            REVIEW_OUTPUT_SCHEMA_JSON.into(),
+            "--disable-slash-commands".into(),
+        ],
     };
+    if cli != AgentCli::Codex
+        && let Some(effort) = &config.effort
+    {
+        args.extend(["--effort".into(), effort.clone()]);
+    }
     if let Some(model) = &config.model {
-        cmd.args(["--model", model]);
+        args.extend(["--model".into(), model.clone()]);
     }
-    if !limits.extra_cli_args.is_empty() {
-        cmd.args(&limits.extra_cli_args);
-    }
+    args.extend(limits.extra_cli_args);
     if cli == AgentCli::Codex {
-        if sandbox.is_some() && !limits.managed_oauth {
-            cmd.args(["-c", "cli_auth_credentials_store=\"file\""]);
+        if !limits.managed_oauth {
+            args.extend(["-c".into(), "cli_auth_credentials_store=\"file\"".into()]);
         }
-        cmd.arg("-");
+        args.push("-".into());
     }
     const LIMIT: usize = 1024 * 1024;
-    let out = if let Some((backend, spec)) = sandbox {
-        if spec.policy.mode != SandboxMode::Strict
-            || backend.platform() == SandboxPlatform::Disabled
-        {
-            return Err(VerifyError::Invalid(
-                "pooled review requires a strict sandbox".into(),
-            ));
-        }
-        let mut spec = spec.clone();
-        spec.policy.deny_write.push(dir.clone());
-        spec.policy.writable.push(tmp.path().canonicalize()?);
-        if direct {
-            spec.policy.writable.retain(|path| !path.starts_with(&dir));
-            if !limits.managed_oauth {
-                factory_sandbox::configure_antigravity(&mut spec, &mut env)?;
-            }
-        }
-        let cmd = cmd.as_std();
-        let args = cmd
-            .get_args()
-            .map(|arg| {
-                arg.to_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| VerifyError::Invalid("non-UTF-8 review argument".into()))
-            })
-            .collect::<Result<_>>()?;
-        backend
-            .run(
-                &spec,
-                SandboxedCommand {
-                    program: cmd.get_program().into(),
-                    args,
-                    cwd: dir,
-                    env: env.clone(),
-                    stdin: (!direct).then(|| prompt.into_bytes()),
-                    timeout: limits.timeout,
-                },
-            )
-            .await
-            .map_err(VerifyError::from)
-    } else {
-        cmd.current_dir(dir).env_clear().envs(&env);
-        run(&mut cmd, Some(prompt.as_bytes()), limits.timeout, LIMIT + 1).await
-    };
+    let mut spec = spec.clone();
+    spec.policy.deny_write.push(dir.clone());
+    spec.policy.writable.retain(|path| !path.starts_with(&dir));
+    spec.policy.writable.push(tmp.path().canonicalize()?);
+    let out = backend
+        .run(
+            &spec,
+            SandboxedCommand {
+                program: cli.binary().into(),
+                args,
+                cwd: dir,
+                env: env.clone(),
+                stdin: (cli != AgentCli::Antigravity).then(|| prompt.into_bytes()),
+                timeout: limits.timeout,
+            },
+        )
+        .await;
     let antigravity = out
         .as_ref()
         .ok()
-        .filter(|out| direct && out.stdout.len() <= LIMIT)
+        .filter(|out| cli == AgentCli::Antigravity && out.stdout.len() <= LIMIT)
         .map(|out| serde_json::from_slice::<AntigravityEnvelope>(&out.stdout));
     if let Ok(out) = &out {
         let stdout_text = String::from_utf8_lossy(&out.stdout);
         let stderr_text = String::from_utf8_lossy(&out.stderr);
         let captured = match cli {
             AgentCli::Codex => {
-                let rollout = sandbox
-                    .and_then(|_| env.get("CODEX_HOME"))
+                let rollout = env
+                    .get("CODEX_HOME")
                     .and_then(|home| read_codex_session_transcript(Path::new(home)));
                 if let Some(raw) = rollout {
                     Some(("jsonl", raw))
@@ -533,7 +545,6 @@ async fn review(
     // Proxied turns can resolve defaults from the inference request before these fallbacks.
     if !env.contains_key("FACTORY_PROXY_NONCE") {
         telemetry.fill_settings(config.model.as_deref(), config.effort.as_deref());
-        telemetry.fill_settings(defaults.model.as_deref(), defaults.effort.as_deref());
     }
     for value in [&mut telemetry.model, &mut telemetry.effort]
         .into_iter()
@@ -593,26 +604,6 @@ struct ReviewerInput {
     managed_oauth: bool,
 }
 
-pub async fn run_sandboxed_review_role(
-    opts: &ReviewGateOptions<'_>,
-    item: &ReviewPlanItem,
-    cli: AgentCli,
-    backend: &dyn SandboxBackend,
-    spec: &SandboxSpec,
-    env: BTreeMap<String, String>,
-) -> Result<(ReviewerSummary, CliTelemetry, bool)> {
-    run_review_role_inner(
-        opts,
-        item,
-        cli,
-        Some((backend, spec)),
-        env,
-        Vec::new(),
-        false,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn run_sandboxed_review_role_with_options(
     opts: &ReviewGateOptions<'_>,
@@ -620,50 +611,6 @@ pub async fn run_sandboxed_review_role_with_options(
     cli: AgentCli,
     backend: &dyn SandboxBackend,
     spec: &SandboxSpec,
-    env: BTreeMap<String, String>,
-    extra_cli_args: Vec<String>,
-    managed_oauth: bool,
-) -> Result<(ReviewerSummary, CliTelemetry, bool)> {
-    run_review_role_inner(
-        opts,
-        item,
-        cli,
-        Some((backend, spec)),
-        env,
-        extra_cli_args,
-        managed_oauth,
-    )
-    .await
-}
-
-pub async fn run_review_role_with_optional_sandbox(
-    opts: &ReviewGateOptions<'_>,
-    item: &ReviewPlanItem,
-    cli: AgentCli,
-    spec: Option<&SandboxSpec>,
-    env: BTreeMap<String, String>,
-) -> Result<(ReviewerSummary, CliTelemetry, bool)> {
-    let spec = spec.filter(|_| cli == AgentCli::Antigravity);
-    let backend = spec
-        .map(|spec| factory_sandbox::default_backend(spec.policy.mode))
-        .transpose()?;
-    run_review_role_inner(
-        opts,
-        item,
-        cli,
-        backend.as_deref().zip(spec),
-        env,
-        Vec::new(),
-        false,
-    )
-    .await
-}
-
-async fn run_review_role_inner(
-    opts: &ReviewGateOptions<'_>,
-    item: &ReviewPlanItem,
-    cli: AgentCli,
-    sandbox: Option<(&dyn SandboxBackend, &SandboxSpec)>,
     env: BTreeMap<String, String>,
     extra_cli_args: Vec<String>,
     managed_oauth: bool,
@@ -703,7 +650,7 @@ async fn run_review_role_inner(
         config,
         input,
         &mut telemetry,
-        sandbox,
+        (backend, spec),
     )
     .await;
     let quota = matches!(result, Err(VerifyError::QuotaLimited));
@@ -731,123 +678,85 @@ fn reviewer_summary(
     }
 }
 
-pub async fn run_review_gate(opts: &ReviewGateOptions<'_>) -> Result<ReviewGateOutput> {
-    run_metered_review_gate(opts)
-        .await
-        .map(|(summary, _)| summary)
-}
-
-pub async fn run_metered_review_gate(
-    opts: &ReviewGateOptions<'_>,
-) -> Result<(ReviewGateOutput, BTreeMap<ReviewRole, CliTelemetry>)> {
-    run_metered_review_gate_with_sandbox(opts, None).await
-}
-
-pub async fn run_metered_review_gate_with_sandbox(
-    opts: &ReviewGateOptions<'_>,
-    spec: Option<&SandboxSpec>,
-) -> Result<(ReviewGateOutput, BTreeMap<ReviewRole, CliTelemetry>)> {
-    let mut jobs = JoinSet::new();
-    let mut results = Vec::new();
-    let root = opts.evidence_root.map(Path::canonicalize).transpose()?;
-    let images = opts
-        .evidence_root
-        .map(|r| filter_safe_evidence_images(opts.evidence_images, r))
-        .unwrap_or_default();
-    let dir = opts.worktree_dir.canonicalize()?;
-    let available = available_reviewer_clis();
-    for item in select_reviewers(
-        opts.repo_config,
-        &opts.diff.changed_files,
-        opts.full,
-        opts.ui,
-        opts.no_ui,
-    ) {
-        let role = item.role;
-        let Some(config) = opts.review_config.roles.get(&role).cloned() else {
-            results.push(ReviewerSummary {
-                role,
-                cli: opts.review_config.default_cli,
-                review: None,
-                error: Some("missing reviewer configuration".into()),
-            });
-            continue;
-        };
-        let cli = choose_reviewer_cli(
-            Some(&config),
-            opts.review_config,
-            opts.override_cli,
-            opts.builder_cli,
-            &available,
+#[test]
+fn review_requires_provider_scoped_access_and_matching_sandbox_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().canonicalize().unwrap().join("scratch");
+    fs::create_dir(&profile).unwrap();
+    let worktree = root.path().canonicalize().unwrap().join("worktree");
+    let addr = "127.0.0.1:12345".parse().unwrap();
+    let mut spec = SandboxSpec {
+        policy: factory_sandbox::build_default_policy(
+            &worktree,
+            &[],
+            None,
+            None,
+            &[],
+            SandboxMode::Strict,
+            SandboxNetwork::ProxyOnly(addr),
+        ),
+        worktree,
+    };
+    spec.policy.writable.push(profile.clone());
+    spec.policy
+        .deny_read
+        .extend(["auth.json", ".credentials.json"].map(|file| profile.join(file)));
+    let mut input = ReviewerInput {
+        context: String::new(),
+        evidence_root: None,
+        images: vec![],
+        timeout: Duration::from_secs(5),
+        env: BTreeMap::new(),
+        extra_cli_args: vec![],
+        managed_oauth: false,
+    };
+    let strict = SandboxPlatform::LinuxBwrap;
+    let disabled = SandboxPlatform::Disabled;
+    let codex = AgentCli::Codex;
+    assert!(validate_reviewer_access(codex, &input, strict, &spec).is_err());
+    input.env = BTreeMap::from([
+        ("CODEX_HOME".into(), profile.display().to_string()),
+        ("CLAUDE_CONFIG_DIR".into(), profile.display().to_string()),
+        ("OPENAI_BASE_URL".into(), format!("http://{addr}/openai/v1")),
+        ("OPENAI_API_KEY".into(), "scoped-fixture".into()),
+        ("FACTORY_PROXY_NONCE".into(), "scoped-fixture".into()),
+    ]);
+    assert!(validate_reviewer_access(codex, &input, strict, &spec).is_ok());
+    assert!(validate_reviewer_access(AgentCli::Claude, &input, strict, &spec).is_err());
+    assert!(validate_reviewer_access(codex, &input, disabled, &spec).is_err());
+    spec.policy.mode = SandboxMode::Disabled;
+    assert!(validate_reviewer_access(codex, &input, strict, &spec).is_err());
+    assert!(validate_reviewer_access(codex, &input, disabled, &spec).is_ok());
+    for key in [
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "FACTORY_PROXY_NONCE",
+        "ANTHROPIC_API_KEY",
+        "FACTORY_MCP_URL",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ] {
+        let old = input.env.insert(key.into(), "unscoped".into());
+        assert!(
+            validate_reviewer_access(codex, &input, disabled, &spec).is_err(),
+            "{key}"
         );
-        if spec.is_some()
-            && opts.review_config.cross_model_diversity
-            && opts.builder_cli == Some(cli)
-        {
-            results.push(reviewer_summary(
-                role,
-                cli,
-                Err(VerifyError::Invalid(
-                    "no different reviewer CLI available".into(),
-                )),
-            ));
-            continue;
+        input.env.remove(key);
+        if let Some(value) = old {
+            input.env.insert(key.into(), value);
         }
-        let limits = ReviewerInput {
-            context: serde_json::to_string(&(opts.diff, &item.matched_files))?,
-            evidence_root: root.clone(),
-            images: images.clone(),
-            env: opts.env.clone(),
-            timeout: Duration::from_secs(opts.review_config.default_timeout_sec.into()),
-            extra_cli_args: Vec::new(),
-            managed_oauth: false,
-        };
-        let dir = dir.clone();
-        let spec = spec.filter(|_| cli == AgentCli::Antigravity).cloned();
-        jobs.spawn(async move {
-            let mut telemetry = CliTelemetry::default();
-            let result = match spec
-                .as_ref()
-                .map(|spec| factory_sandbox::default_backend(spec.policy.mode))
-                .transpose()
-            {
-                Ok(backend) => {
-                    review(
-                        dir,
-                        cli,
-                        role,
-                        config,
-                        limits,
-                        &mut telemetry,
-                        backend.as_deref().zip(spec.as_ref()),
-                    )
-                    .await
-                }
-                Err(error) => Err(error.into()),
-            };
-            let summary = reviewer_summary(role, cli, result);
-            (summary, telemetry)
-        });
     }
-    let mut telemetry = BTreeMap::new();
-    while let Some(job) = jobs.join_next().await {
-        let (summary, usage) = job.map_err(|e| VerifyError::Invalid(e.to_string()))?;
-        telemetry.insert(summary.role, usage);
-        results.push(summary);
-    }
-    results.sort_by_key(|r| r.role);
-    Ok((
-        ReviewGateOutput {
-            ok: !results.is_empty()
-                && results.iter().all(|r| {
-                    r.review
-                        .as_ref()
-                        .is_some_and(|v| v.verdict == ReviewVerdict::Pass)
-                }),
-            results,
-        },
-        telemetry,
-    ))
+    spec.policy.network = SandboxNetwork::AllowOutbound;
+    assert!(validate_reviewer_access(codex, &input, disabled, &spec).is_err());
+    spec.policy.mode = SandboxMode::Strict;
+    spec.policy.readable.push(profile.clone());
+    spec.policy.deny_read.clear();
+    input.managed_oauth = true;
+    input.env.retain(|key, _| key == "CODEX_HOME");
+    input.extra_cli_args = vec!["-c".into(), "cli_auth_credentials_store=\"file\"".into()];
+    assert!(validate_reviewer_access(codex, &input, strict, &spec).is_err());
+    fs::write(profile.join("auth.json"), "{}").unwrap();
+    assert!(validate_reviewer_access(codex, &input, strict, &spec).is_ok());
+    assert!(validate_reviewer_access(codex, &input, disabled, &spec).is_err());
 }
 
 #[cfg(unix)]
@@ -876,9 +785,14 @@ async fn antigravity_reviewer_uses_structured_output_in_a_read_only_sandbox() {
                 assert_eq!(cmd.program, Path::new("agy"));
                 assert_eq!(cmd.cwd, spec.worktree);
                 let home = Path::new(&cmd.env["HOME"]);
-                let settings = home.join(".gemini/antigravity-cli/settings.json");
-                assert!(spec.policy.readable.contains(&settings));
-                assert!(spec.policy.deny_write.contains(&settings));
+                let profile = Path::new(&cmd.env["GEMINI_HOME"]);
+                assert!(spec.policy.readable.contains(&profile.to_path_buf()));
+                assert!(
+                    spec.policy
+                        .deny_write
+                        .contains(&profile.join("antigravity-cli/settings.json"))
+                );
+                assert_eq!(cmd.env["AGY_ACP_FORCE_FILE_STORAGE"], "1");
                 assert!(spec.policy.deny_read.contains(&home.join("other-profile")));
                 assert!(spec.policy.deny_read.contains(&home.join(".gemini")));
                 assert_eq!(cmd.env["PATH"], "/usr/bin");
@@ -913,13 +827,19 @@ async fn antigravity_reviewer_uses_structured_output_in_a_read_only_sandbox() {
 
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
-    fs::write(home.join(".gemini/antigravity-cli/settings.json"), "{}").unwrap();
+    fs::create_dir(&home).unwrap();
+    let profile = dir.path().join("profile");
+    fs::create_dir_all(profile.join("antigravity-acp")).unwrap();
+    fs::write(
+        profile.join("antigravity-acp/antigravity-oauth-token"),
+        "{}",
+    )
+    .unwrap();
     let home = home.canonicalize().unwrap();
     let worktree = dir.path().join("checkout");
     fs::create_dir(&worktree).unwrap();
     let worktree = worktree.canonicalize().unwrap();
-    let spec = SandboxSpec {
+    let mut spec = SandboxSpec {
         worktree: worktree.clone(),
         policy: factory_sandbox::build_default_policy(
             &worktree,
@@ -965,7 +885,6 @@ async fn antigravity_reviewer_uses_structured_output_in_a_read_only_sandbox() {
         no_ui: true,
         evidence_root: None,
         evidence_images: &[],
-        env: BTreeMap::new(),
     };
     let item = select_reviewers(repo, &diff.changed_files, false, false, true).remove(0);
     let role = cfg.review.roles.get(&item.role);
@@ -993,8 +912,7 @@ async fn antigravity_reviewer_uses_structured_output_in_a_read_only_sandbox() {
         ),
         cli
     );
-    assert!(!run_review_gate(&opts).await.unwrap().ok);
-    let env = BTreeMap::from([
+    let mut env = BTreeMap::from([
         ("HOME".into(), home.display().to_string()),
         (
             "CODEX_HOME".into(),
@@ -1005,10 +923,37 @@ async fn antigravity_reviewer_uses_structured_output_in_a_read_only_sandbox() {
         ("ANTHROPIC_API_KEY".into(), "fixture".into()),
         ("GEMINI_API_KEY".into(), "fixture".into()),
     ]);
-    let (summary, telemetry, _) =
-        run_sandboxed_review_role(&opts, &item, cli, &Fixture, &spec, env)
-            .await
-            .unwrap();
+    let (unmanaged, _, _) = run_sandboxed_review_role_with_options(
+        &opts,
+        &item,
+        cli,
+        &Fixture,
+        &spec,
+        env.clone(),
+        vec![],
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(unmanaged.review.is_none());
+    factory_sandbox::configure_managed_antigravity(
+        &mut spec,
+        &mut env,
+        profile.canonicalize().unwrap(),
+    )
+    .unwrap();
+    let (summary, telemetry, _) = run_sandboxed_review_role_with_options(
+        &opts,
+        &item,
+        cli,
+        &Fixture,
+        &spec,
+        env.clone(),
+        vec![],
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(summary.review.unwrap().summary, "fixture");
     assert_eq!(telemetry.model.as_deref(), Some("gemini-fixture"));
     let usage = telemetry.usage.unwrap();
@@ -1020,13 +965,16 @@ async fn antigravity_reviewer_uses_structured_output_in_a_read_only_sandbox() {
         ),
         (20, 8, 5)
     );
-    let (summary, _, _) = run_sandboxed_review_role(
+    spec.policy.mode = SandboxMode::Disabled;
+    let (summary, _, _) = run_sandboxed_review_role_with_options(
         &opts,
         &item,
         cli,
         &factory_sandbox::DisabledBackend,
         &spec,
-        BTreeMap::new(),
+        env,
+        vec![],
+        true,
     )
     .await
     .unwrap();

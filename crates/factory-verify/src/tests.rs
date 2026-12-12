@@ -651,8 +651,8 @@ fn fixture_cli(root: &Path, name: &str, script: &str) {
 #[cfg(unix)]
 #[test]
 fn host_and_reviewer_cli_protocols() {
-    use factory_core::GitHost;
-    use std::path::PathBuf;
+    use factory_core::{GitHost, ReviewVerdict, SandboxMode, SandboxNetwork, SandboxSpec};
+    use std::{collections::BTreeMap, path::PathBuf};
     const VAR: &str = "FACTORY_VERIFY_TEST_BIN";
     let Some(bin) = std::env::var_os(VAR).map(PathBuf::from) else {
         let tmp = tempfile::tempdir().unwrap();
@@ -831,7 +831,9 @@ esac"#,
         "codex",
         r#"
 test "$1" = exec
-case " $* " in *' -s read-only --ephemeral --json '*) ;; *) exit 23 ;; esac
+case " $* " in *' -s read-only --json '*' -c cli_auth_credentials_store="file" - '*) ;; *) exit 23 ;; esac
+test "$OPENAI_API_KEY" = "$FACTORY_PROXY_NONCE"
+test -z "${ANTHROPIC_API_KEY:-}"
 while test "$#" -gt 0; do
   case "$1" in -o) shift; output=$1 ;; --output-schema) shift; test -f "$1" ;; esac
   shift
@@ -847,6 +849,8 @@ if test "${REVIEW_FIXTURE_QUOTA:-}" = 1; then echo 'Error: rate limit exceeded' 
         "claude",
         r#"
 case " $* " in *' -p --setting-sources user --restricted --tools Read,Grep,Glob --strict-mcp-config --no-session-persistence --permission-prompts none '*) ;; *) exit 24 ;; esac
+test "$ANTHROPIC_API_KEY" = "$FACTORY_PROXY_NONCE"
+test -z "${OPENAI_API_KEY:-}"
 cat > /dev/null
 cat "$REVIEW_FIXTURE"
 "#,
@@ -854,7 +858,7 @@ cat "$REVIEW_FIXTURE"
     let review_config = config().review;
     let diff = collect_diff_context(p, Some("HEAD"), "main", "origin").unwrap();
     let fixture = bin.join("answer");
-    let mut opts = ReviewGateOptions {
+    let opts = ReviewGateOptions {
         worktree_dir: p,
         repo_config: &cfg,
         review_config: &review_config,
@@ -866,15 +870,71 @@ cat "$REVIEW_FIXTURE"
         no_ui: false,
         evidence_root: None,
         evidence_images: &[],
-        env: [("REVIEW_FIXTURE".into(), fixture.to_str().unwrap().into())].into(),
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
+    let addr = "127.0.0.1:13579".parse().unwrap();
+    let worktree = p.canonicalize().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    let mut spec = SandboxSpec {
+        worktree: worktree.clone(),
+        policy: factory_sandbox::build_default_policy(
+            &worktree,
+            &[],
+            None,
+            None,
+            &[],
+            SandboxMode::Disabled,
+            SandboxNetwork::ProxyOnly(addr),
+        ),
+    };
+    spec.policy.writable.push(scratch.clone());
+    spec.policy
+        .deny_read
+        .extend(["auth.json", ".credentials.json"].map(|file| scratch.join(file)));
+    let plan = select_reviewers(&cfg, &diff.changed_files, true, true, false);
+    assert_eq!(plan.len(), 4);
+    let review = |cli, quota: bool| {
+        let mut env = BTreeMap::from([
+            ("REVIEW_FIXTURE".into(), fixture.to_str().unwrap().into()),
+            ("PATH".into(), std::env::var("PATH").unwrap()),
+            ("CODEX_HOME".into(), scratch.to_str().unwrap().into()),
+            ("CLAUDE_CONFIG_DIR".into(), scratch.to_str().unwrap().into()),
+            ("FACTORY_PROXY_NONCE".into(), "scoped-fixture".into()),
+        ]);
+        let (key, base, path) = if cli == AgentCli::Codex {
+            ("OPENAI_API_KEY", "OPENAI_BASE_URL", "openai/v1")
+        } else {
+            ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "anthropic")
+        };
+        env.insert(key.into(), "scoped-fixture".into());
+        env.insert(base.into(), format!("http://{addr}/{path}"));
+        if quota {
+            env.insert("REVIEW_FIXTURE_QUOTA".into(), "1".into());
+        }
+        plan.iter()
+            .map(|item| {
+                rt.block_on(run_sandboxed_review_role_with_options(
+                    &opts,
+                    item,
+                    cli,
+                    &factory_sandbox::DisabledBackend,
+                    &spec,
+                    env.clone(),
+                    vec![],
+                    false,
+                ))
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
     fs::write(&fixture, pass).unwrap();
-    let (r, telemetry) = rt.block_on(run_metered_review_gate(&opts)).unwrap();
-    assert!(r.ok, "{:?}", r.results);
-    assert_eq!(r.results.len(), 4);
-    assert_eq!(telemetry.len(), 4);
-    for entry in telemetry.values() {
+    for (summary, entry, quota) in review(AgentCli::Codex, false) {
+        assert_eq!(
+            summary.review.expect("Codex verdict").verdict,
+            ReviewVerdict::Pass
+        );
+        assert!(!quota);
         assert_eq!(entry.model.as_deref(), Some("gpt-5-fixture"));
         let usage = entry.usage.as_ref().unwrap();
         assert_eq!(
@@ -887,23 +947,26 @@ cat "$REVIEW_FIXTURE"
         );
     }
     fs::write(&fixture, "broken").unwrap();
-    let r = rt.block_on(run_review_gate(&opts)).unwrap();
-    let quota = VerifyError::QuotaLimited.to_string();
-    assert!(r.results.iter().all(|v| {
-        v.cli == AgentCli::Codex && v.error.as_ref().is_some_and(|error| error != &quota)
-    }));
-    opts.env.insert("REVIEW_FIXTURE_QUOTA".into(), "1".into());
-    let r = rt.block_on(run_review_gate(&opts)).unwrap();
-    assert!(r.results.iter().all(|v| v.error.as_ref() == Some(&quota)));
-    opts.env.remove("REVIEW_FIXTURE_QUOTA");
-    opts.builder_cli = Some(AgentCli::Codex);
+    for (summary, _, quota) in review(AgentCli::Codex, false) {
+        assert!(summary.error.is_some());
+        assert!(!quota);
+    }
+    for (summary, _, quota) in review(AgentCli::Codex, true) {
+        assert!(quota);
+        assert_eq!(
+            summary.error.unwrap(),
+            VerifyError::QuotaLimited.to_string()
+        );
+    }
     fs::write(&fixture, format!(
         r#"{{"structured_output":{pass},"usage":{{"input_tokens":7,"output_tokens":2}},"total_cost_usd":0.25,"modelUsage":{{"claude-fixture":{{"outputTokens":2}}}}}}"#
     )).unwrap();
-    let (r, telemetry) = rt.block_on(run_metered_review_gate(&opts)).unwrap();
-    assert!(r.ok);
-    assert_eq!(telemetry.len(), 4);
-    for entry in telemetry.values() {
+    for (summary, entry, quota) in review(AgentCli::Claude, false) {
+        assert_eq!(
+            summary.review.expect("Claude verdict").verdict,
+            ReviewVerdict::Pass
+        );
+        assert!(!quota);
         assert_eq!(entry.model.as_deref(), Some("claude-fixture"));
         let usage = entry.usage.as_ref().unwrap();
         assert_eq!(
@@ -926,13 +989,16 @@ cat "$REVIEW_FIXTURE"
         ),
     ] {
         fs::write(&fixture, response).unwrap();
-        let r = rt.block_on(run_review_gate(&opts)).unwrap();
-        assert_eq!(r.ok, ok);
-        assert!(
-            r.results
-                .iter()
-                .all(|v| v.cli == AgentCli::Claude && v.error.is_some() == err)
-        );
+        for (summary, _, quota) in review(AgentCli::Claude, false) {
+            assert_eq!(
+                summary
+                    .review
+                    .is_some_and(|v| v.verdict == ReviewVerdict::Pass),
+                ok
+            );
+            assert_eq!(summary.error.is_some(), err);
+            assert!(!quota);
+        }
     }
 }
 

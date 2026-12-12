@@ -208,26 +208,6 @@ pub fn cli_reasoning_effort(value: &Value) -> Option<String> {
     .find_map(model)
 }
 
-pub fn codex_config_telemetry(contents: &str) -> CliTelemetry {
-    let Ok(config) = toml::from_str::<toml::Table>(contents) else {
-        return CliTelemetry::default();
-    };
-    let profile = config
-        .get("profile")
-        .and_then(toml::Value::as_str)
-        .and_then(|name| config.get("profiles")?.get(name)?.as_table());
-    let mut telemetry = CliTelemetry::default();
-    for table in profile.into_iter().chain([&config]) {
-        telemetry.fill_settings(
-            table.get("model").and_then(toml::Value::as_str),
-            table
-                .get("model_reasoning_effort")
-                .and_then(toml::Value::as_str),
-        );
-    }
-    telemetry
-}
-
 fn tokens(value: &Value) -> Option<CliTokenUsage> {
     let mut usage: CliTokenUsage = serde_json::from_value(value.clone()).ok()?;
     if let Some(cached) = value
@@ -426,22 +406,6 @@ pub fn scan_turn_transcript(cli: AgentCli, content: &str) -> CliTelemetry {
     telemetry
 }
 
-/// Extract configured default model and effort from Antigravity settings/config JSON.
-pub fn antigravity_settings_telemetry(value: &Value) -> CliTelemetry {
-    let user_settings = &value["userSettings"];
-    let mut telemetry = CliTelemetry::default();
-    telemetry.fill_settings(
-        model(&value["model"])
-            .or_else(|| model(&user_settings["model"]))
-            .or_else(|| model(&value["defaultModel"]))
-            .as_deref(),
-        cli_reasoning_effort(value)
-            .or_else(|| cli_reasoning_effort(user_settings))
-            .as_deref(),
-    );
-    telemetry
-}
-
 #[derive(Debug, Deserialize)]
 pub struct AntigravityEnvelope {
     status: String,
@@ -532,17 +496,7 @@ fn resolves_codex_settings_without_losing_metered_usage() {
         r#"{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":3}}"#,
         "OpenAI Codex v1\n--------\nmodel: gpt-fixture\nreasoning effort: high\n--------",
     );
-    let config = codex_config_telemetry(
-        r#"model = "gpt-base"
-model_reasoning_effort = "medium"
-profile = "fixture"
-[profiles.fixture]
-model = "gpt-profile"
-model_reasoning_effort = "low""#,
-    );
-    assert_eq!(config.model.as_deref(), Some("gpt-profile"));
-    assert_eq!(config.effort.as_deref(), Some("low"));
-    telemetry.fill_settings(config.model.as_deref(), config.effort.as_deref());
+    telemetry.fill_settings(Some("gpt-other"), Some("low"));
     assert_eq!(telemetry.model.as_deref(), Some("gpt-fixture"));
     assert_eq!(telemetry.effort.as_deref(), Some("high"));
     assert_eq!(telemetry.usage.unwrap().output_tokens, 3);
@@ -572,17 +526,11 @@ fn resolves_claude_envelope_model_and_effort() {
 }
 
 #[test]
-fn resolves_codex_rollout_and_antigravity_settings_models() {
+fn resolves_codex_rollout_model() {
     let rollout = codex_rollout_telemetry(
         r#"{"type":"session_meta","payload":{"id":"abc"}}
 {"type":"turn_context","payload":{"model":"gpt-6.2-sol","effort":"high"}}"#,
     );
     assert_eq!(rollout.model.as_deref(), Some("gpt-6.2-sol"));
     assert_eq!(rollout.effort.as_deref(), Some("high"));
-
-    let agy_settings = antigravity_settings_telemetry(&serde_json::json!({
-        "userSettings": { "model": "gemini-4-neon", "effort": "medium" }
-    }));
-    assert_eq!(agy_settings.model.as_deref(), Some("gemini-4-neon"));
-    assert_eq!(agy_settings.effort.as_deref(), Some("medium"));
 }
