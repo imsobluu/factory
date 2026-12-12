@@ -1615,11 +1615,8 @@ async fn start_cli_login(
         .unwrap_or_else(|| PathBuf::from(provider.binary()));
 
     let mut cmd = tokio::process::Command::new(&binary);
+    factory_core::isolate_provider_login(cmd.as_std_mut(), temp_dir.path());
     cmd.current_dir(temp_dir.path())
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_SSE_PORT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

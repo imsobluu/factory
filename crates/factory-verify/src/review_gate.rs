@@ -1,7 +1,7 @@
 use crate::{
     Result, VerifyError,
     git::DiffContext,
-    paths::{open_regular, read_prefix},
+    paths::{beneath, open_regular, read_prefix},
     process::{clean_env, run},
 };
 use factory_core::{
@@ -243,23 +243,24 @@ pub fn cli_profile_settings(cli: AgentCli, env: &BTreeMap<String, String>) -> Cl
 
 /// Read the single Codex rollout transcript written inside an isolated `CODEX_HOME`, if any.
 pub fn read_codex_session_transcript(codex_home: &Path) -> Option<String> {
-    fn walk(dir: &Path, depth: usize) -> Option<String> {
+    fn walk(root: &Path, relative: &Path, depth: usize) -> Option<String> {
         if depth > 6 {
             return None;
         }
-        let entries = fs::read_dir(dir).ok()?;
+        let entries = fs::read_dir(beneath(root, relative).ok()?).ok()?;
         for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = entry.metadata() else {
+            let path = relative.join(entry.file_name());
+            let Ok(kind) = entry.file_type() else {
                 continue;
             };
-            if meta.is_dir() {
-                if let Some(found) = walk(&path, depth + 1) {
+            if kind.is_dir() {
+                if let Some(found) = walk(root, &path, depth + 1) {
                     return Some(found);
                 }
-            } else if meta.is_file()
+            } else if kind.is_file()
                 && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
-                && let Ok(text) = fs::read_to_string(&path)
+                && let Ok(file) = open_regular(root, &path)
+                && let Ok(text) = std::io::read_to_string(file)
                 && !text.trim().is_empty()
             {
                 return Some(text);
@@ -267,7 +268,32 @@ pub fn read_codex_session_transcript(codex_home: &Path) -> Option<String> {
         }
         None
     }
-    walk(&codex_home.join("sessions"), 0)
+    if !fs::symlink_metadata(codex_home).ok()?.is_dir() {
+        return None;
+    }
+    walk(codex_home, Path::new("sessions"), 0)
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_transcript_never_follows_a_link_to_another_profile() {
+    use std::os::unix::fs::symlink;
+    let profile = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let transcript = external.path().join("turn.jsonl");
+    fs::write(&transcript, "unrelated").unwrap();
+    let sessions = profile.path().join("sessions");
+    symlink(external.path(), &sessions).unwrap();
+    assert_eq!(read_codex_session_transcript(profile.path()), None);
+    fs::remove_file(&sessions).unwrap();
+    fs::create_dir(&sessions).unwrap();
+    symlink(&transcript, sessions.join("other.jsonl")).unwrap();
+    assert_eq!(read_codex_session_transcript(profile.path()), None);
+    fs::write(sessions.join("turn.jsonl"), "managed").unwrap();
+    assert_eq!(
+        read_codex_session_transcript(profile.path()).as_deref(),
+        Some("managed")
+    );
 }
 
 /// Extract model and effort from the single Codex rollout transcript written inside an isolated `CODEX_HOME`.

@@ -172,11 +172,8 @@ async fn run_delegated_cli_auth_job_with_timeouts(
     let binary = bin_override.unwrap_or_else(|| PathBuf::from(job.provider.binary()));
 
     let mut cmd = tokio::process::Command::new(&binary);
+    factory_core::isolate_provider_login(cmd.as_std_mut(), temp_dir.path());
     cmd.current_dir(temp_dir.path())
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_SSE_PORT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1293,6 +1290,8 @@ mod tests {
             &format!(
                 r#"#!/bin/sh
 set -eu
+test "$HOME" = "$CLAUDE_CONFIG_DIR"
+test "$XDG_CONFIG_HOME" = "$HOME"
 printf '%s' "$CLAUDE_CONFIG_DIR" > "{observed}"
 if [ "$1" != "auth" ] || [ "$2" != "login" ] || [ "$3" != "--claudeai" ]; then
   echo "unexpected args: $*" >&2
@@ -1405,6 +1404,8 @@ exit 0
             &format!(
                 r#"#!/bin/sh
 set -eu
+test "$HOME" = "$GEMINI_HOME"
+test "$XDG_CONFIG_HOME" = "$HOME"
 printf '%s' "$GEMINI_HOME" > "{observed}"
 if [ "$1" != "acp" ] || [ "$2" != "--gemini-dir" ] || [ "$4" != "--app-data-dir" ] || [ "$5" != "antigravity-acp" ] || [ "$6" != "--login" ]; then
   echo "unexpected args: $*" >&2
@@ -1524,6 +1525,8 @@ exit 0
             &format!(
                 r#"#!/bin/sh
 set -eu
+test "$HOME" = "$CLAUDE_CONFIG_DIR"
+test "$XDG_CONFIG_HOME" = "$HOME"
 printf '%s' "$CLAUDE_CONFIG_DIR" > "{observed}"
 echo "http://127.0.0.1:4199/oauth/start?client_id=loopback-test"
 read -r _never

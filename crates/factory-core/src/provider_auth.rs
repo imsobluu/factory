@@ -5,6 +5,37 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+/// Settings sign-ins run in a fresh home with no inherited provider credentials.
+/// The coordinator and delegated workers use the same environment allowlist.
+pub fn isolate_provider_login(command: &mut std::process::Command, home: &std::path::Path) {
+    command.env_clear();
+    for key in [
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "SystemRoot",
+        "WINDIR",
+        "PATHEXT",
+        "COMSPEC",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "XDG_CONFIG_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+    ] {
+        command.env(key, home);
+    }
+}
+
 /// Live operational health of a Coordinator-managed provider instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
