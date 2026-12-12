@@ -1853,6 +1853,7 @@ test('Milestone 1B OAuth client API, safe URL validation, interactive flow panel
   );
   assert.deepEqual(JSON.parse(calls[0][1].body), startReq);
   assert.deepEqual(JSON.parse(calls[1][1].body), { provider: 'codex', method: 'oauth_device_code' });
+  assert.equal(calls[2][1].cache, 'no-store');
   assert.deepEqual(JSON.parse(calls[3][1].body), {
     code_or_url: 'https://console.example.com/callback?code=abc&state=xyz',
   });
@@ -1947,6 +1948,7 @@ test('Milestone 1B OAuth client API, safe URL validation, interactive flow panel
     }),
   ));
   assert.match(failedFlowHtml, /OAuth state mismatch/);
+  assert.doesNotMatch(failedFlowHtml, /Complete sign-in in your browser/);
   assert.match(failedFlowHtml, /Dismiss/);
 
   // 5. Sidebar provider health indicator shows amber dot for expired, red dot for error, and none when healthy.
@@ -2006,6 +2008,92 @@ test('Milestone 1B OAuth client API, safe URL validation, interactive flow panel
     assert.doesNotMatch(src, /\b(innerHTML|outerHTML|document\.write|eval)\b/, `${relPath} must not use unsafe DOM/eval APIs`);
   }
   assert.ok(webRoot.length > 0);
+});
+
+test('device approval polling survives fleet rerenders, retries outages and reports missing flows', async (t) => {
+  const { act, createElement } = await import('react');
+  const { createRoot } = await import('react-dom/client');
+  const { ProviderAuthFlowPanel } = await vite.ssrLoadModule('/src/components/settings/ProvidersSettingsSection.tsx');
+  const { ApiError } = await vite.ssrLoadModule('/src/api/client.ts');
+
+  // Mount the real effects. The panel only needs inert nodes and a clock.
+  const noop = () => {};
+  const nodes = [];
+  const doc = {
+    nodeType: 9, addEventListener: noop,
+    createTextNode: (text) => ({ nodeType: 3, nodeValue: text }),
+    createElement(tag) {
+      const node = {
+        nodeType: 1, ownerDocument: doc, tagName: tag.toUpperCase(), namespaceURI: 'http://www.w3.org/1999/xhtml',
+        addEventListener: noop, setAttribute: noop, removeAttribute: noop,
+        appendChild: noop, removeChild: noop, insertBefore: noop,
+      };
+      nodes.push(node);
+      return node;
+    },
+    createElementNS: (_, tag) => doc.createElement(tag),
+  };
+  globalThis.window = { document: doc, HTMLIFrameElement: class {} };
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const root = createRoot(doc.createElement('div'));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    delete globalThis.window;
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  });
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const advance = (ms) => act(async () => t.mock.timers.tick(ms));
+  const polls = [];
+  const updates = [];
+  const client = {
+    pollProviderAuth(id, signal) {
+      const poll = Promise.withResolvers();
+      signal.addEventListener('abort', () => poll.reject(signal.reason));
+      polls.push({ ...poll, signal, id });
+      return poll.promise;
+    },
+  };
+  const flow = {
+    flow_id: 'first', provider: 'codex', method: 'oauth_device_code', status: 'pending_device_code',
+    poll_interval_sec: 5, expires_at: Math.floor(Date.now() / 1000) + 600,
+  };
+  const render = (generation, id = flow.flow_id, status = flow.status) => act(async () => root.render(createElement(ProviderAuthFlowPanel, {
+    meta: { id: 'codex' }, client, flow: { ...flow, flow_id: id, status },
+    onFlowUpdate: (next) => updates.push([generation, next.status]), onCancel: noop,
+  })));
+
+  await render(0);
+  for (let generation = 1; generation <= 4; generation++) {
+    await advance(3000);
+    await render(generation);
+  }
+  assert.equal(polls.length, 1);
+  assert.equal(polls[0].signal.aborted, false);
+  await act(async () => polls[0].resolve({ ...flow, status: 'completed' }));
+  assert.deepEqual(updates, [[4, 'completed']]);
+
+  await render(5, 'second');
+  await advance(5000);
+  await act(async () => polls[1].reject(new ApiError(503, 'unavailable')));
+  assert.ok(nodes.some((node) => node.textContent?.includes('Retrying automatically')));
+  await advance(5000);
+  assert.equal(polls[2].id, 'second');
+  await advance(45_000);
+  assert.equal(polls[2].signal.aborted, true);
+  await advance(5000);
+  assert.equal(polls[3].signal.aborted, false);
+  await render(6, 'third');
+  assert.equal(polls[3].signal.aborted, true);
+  await advance(5000);
+  await act(async () => polls[4].reject(new ApiError(404, 'flow not found')));
+  assert.deepEqual(updates, [[4, 'completed'], [6, 'expired']]);
+  await render(7, 'third', 'expired');
+  await advance(5000);
+  assert.equal(polls.length, 5);
+  await render(8, 'fourth');
+  await advance(5000);
+  await act(async () => root.render(null));
+  assert.equal(polls[5].signal.aborted, true);
 });
 
 test('Milestone 2B live provider models API, ModelEffortPicker priority + dynamic efforts, and quota auto-resume wait indicators', async (t) => {

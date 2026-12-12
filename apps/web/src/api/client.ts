@@ -209,7 +209,7 @@ export function createFactoryClient({ baseUrl = '', token }: FactoryClientOption
       return res.flow;
     },
     async pollProviderAuth(flowId: string, signal?: AbortSignal): Promise<ProviderAuthFlowSnapshot> {
-      const res = await json<{ flow: ProviderAuthFlowSnapshot }>(authFlowPath(flowId), { signal });
+      const res = await json<{ flow: ProviderAuthFlowSnapshot }>(authFlowPath(flowId), { signal, cache: 'no-store' });
       return res.flow;
     },
     async completeProviderAuth(

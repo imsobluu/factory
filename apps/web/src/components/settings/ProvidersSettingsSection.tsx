@@ -16,9 +16,9 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useId, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import type { FactoryClient } from '../../api/client';
+import { ApiError, type FactoryClient } from '../../api/client';
 import { useFactory } from '../../store/FactoryContext';
 import type {
   AgentCli,
@@ -675,6 +675,7 @@ export function ProvidersSettingsSection({
 
             {activeFlowEntry && (
               <ProviderAuthFlowPanel
+                key={activeFlowEntry.flow.flow_id}
                 meta={meta}
                 flow={activeFlowEntry.flow}
                 reconnectLabel={activeFlowEntry.reconnectLabel}
@@ -891,6 +892,7 @@ export function ProviderAuthFlowPanel({
   const [codeOrUrl, setCodeOrUrl] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [pollError, setPollError] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -937,6 +939,26 @@ export function ProviderAuthFlowPanel({
     }
   }, [flow.flow_id, flow.status, safeAuthHref]);
 
+  // Fleet heartbeats rerender the parent with a fresh callback. They must
+  // neither restart the poll interval nor abort an exchange in progress.
+  const reportPoll = useEffectEvent((next: ProviderAuthFlowSnapshot) => {
+    setPollError(null);
+    onFlowUpdate(next);
+  });
+  const reportPollError = useEffectEvent((reason: unknown) => {
+    const status = reason instanceof ApiError ? reason.status : 0;
+    if (status === 404 || status === 410 || Date.now() >= flow.expires_at * 1000) {
+      onFlowUpdate({ ...flow, status: 'expired', error: 'This sign-in is no longer available. Start a new sign-in.' });
+    } else if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+      const error = status === 401 || status === 403
+        ? 'Check your coordinator access, then start a new sign-in.'
+        : 'The coordinator rejected this sign-in. Start a new sign-in.';
+      onFlowUpdate({ ...flow, status: 'failed', error });
+    } else {
+      setPollError('Unable to check sign-in with the coordinator. Retrying automatically…');
+    }
+  });
+
   useEffect(() => {
     if (!client || !isPollingStatus) return;
     let active = true;
@@ -946,16 +968,19 @@ export function ProviderAuthFlowPanel({
       if (!active || inFlight) return;
       const controller = new AbortController();
       inFlight = controller;
+      // A successful device approval can involve two 20-second upstream calls.
+      const timeout = setTimeout(() => controller.abort(), 45_000);
       void client
         .pollProviderAuth(flow.flow_id, controller.signal)
         .then((next) => {
           if (!active || controller.signal.aborted) return;
-          onFlowUpdate(next);
+          reportPoll(next);
         })
-        .catch(() => {
-          // Transient poll errors are ignored while awaiting provider authorization.
+        .catch((reason) => {
+          if (active) reportPollError(reason);
         })
         .finally(() => {
+          clearTimeout(timeout);
           if (inFlight === controller) inFlight = null;
         });
     };
@@ -966,7 +991,7 @@ export function ProviderAuthFlowPanel({
       clearInterval(timer);
       inFlight?.abort();
     };
-  }, [client, flow.flow_id, isPollingStatus, pollIntervalMs, onFlowUpdate]);
+  }, [client, flow.flow_id, isPollingStatus, pollIntervalMs]);
 
   async function handleCompleteSubmit(event: FormEvent) {
     event.preventDefault();
@@ -1030,8 +1055,11 @@ export function ProviderAuthFlowPanel({
         </button>
       </div>
 
-      {flow.instructions && (
+      {flowStatus.pending && flow.instructions && (
         <p className="text-xs leading-relaxed text-fg-secondary">{flow.instructions}</p>
+      )}
+      {isPollingStatus && pollError && (
+        <p role="status" className="text-xs text-queued">{pollError}</p>
       )}
 
       {flow.status === 'pending_device_code' && (
