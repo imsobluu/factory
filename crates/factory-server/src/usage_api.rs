@@ -11,7 +11,11 @@ use factory_core::{
     AgentCli, Uuid,
     usage_pricing::{RateTable, UsagePricingSettings},
 };
-use factory_store::{UsageReport, UsageWindow, usage_sync::NativePage};
+use factory_store::{
+    UsageReport, UsageWindow,
+    usage_profiles::{self, Override, Scan},
+    usage_sync::NativePage,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -293,14 +297,40 @@ pub(crate) async fn manifest(
 ) -> Result<Json<Value>, ApiError> {
     s.db(move |db| {
         let days = db.usage_days(&q.source)?;
-        let instances: Vec<_> = db
-            .list_provider_instances()?
-            .into_iter()
-            .map(|p| json!({"id":p.id,"provider":p.provider}))
-            .collect();
-        Ok(Json(json!({"version":1,"days":days,"instances":instances})))
+        let records = db.list_provider_instances()?;
+        let instances: Vec<_> = records
+            .iter()
+            .map(|p| json!({"id":p.id,"provider":p.provider})).collect();
+        let keys: Vec<_> = records.iter().filter_map(usage_profiles::identity_key).collect();
+        Ok(Json(json!({"version":1,"days":days,"instances":instances,
+            "profile_mapping":1,"identity_keys":keys,"profiles":db.usage_profiles(Some(&q.source))?})))
     })
     .await
+}
+
+pub(crate) async fn profiles(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let profiles = s.db(|db| db.usage_profiles(None)).await?;
+    Ok(Json(json!({"profiles":profiles})))
+}
+
+pub(crate) async fn register_profiles(
+    State(s): State<AppState>,
+    Json(scan): Json<Scan>,
+) -> Result<Json<Value>, ApiError> {
+    let (profiles, changed) = s.db(move |db| db.register_usage_profiles(scan)).await?;
+    if changed {
+        s.emit("usage_synced", json!({}));
+    }
+    Ok(Json(json!({"profiles":profiles})))
+}
+
+pub(crate) async fn set_profile(
+    State(s): State<AppState>,
+    Json(patch): Json<Override>,
+) -> Result<Json<Value>, ApiError> {
+    let profiles = s.db(move |db| db.set_usage_profile(&patch)).await?;
+    s.emit("usage_synced", json!({}));
+    Ok(Json(json!({"profiles":profiles})))
 }
 
 pub(crate) async fn import_day(

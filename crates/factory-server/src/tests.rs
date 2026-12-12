@@ -6553,3 +6553,231 @@ async fn usage_pricing_loads_cached_rates_and_rejects_negative_overrides() {
     );
     fx.stop().await;
 }
+#[tokio::test]
+async fn usage_profiles_match_by_session_and_remap_history_without_reuploading() {
+    const PATH: &str = "/api/v1/usage/sync/profiles";
+    let fx = Fx::start(Some("test-sync"), |_| {}).await;
+    let db = &fx.handle.as_ref().unwrap().state.store;
+    let ts = providers::now_epoch();
+    for (id, provider) in [
+        ("one", AgentCli::Codex),
+        ("two", AgentCli::Codex),
+        ("other", AgentCli::Claude),
+    ] {
+        let mut record = oauth_record(id, ts, None);
+        record.provider = provider;
+        record.display_identity = Some(format!("{id}@example.org"));
+        record.account_fingerprint = Some(providers::fingerprint_secret(&format!("codex:{id}")));
+        db.upsert_provider_instance(&record).unwrap();
+    }
+    assert_eq!(
+        fx.http
+            .get(format!("{}{PATH}", fx.base))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        Status::UNAUTHORIZED
+    );
+    let source = "a".repeat(64);
+    let folder = "b".repeat(64);
+    let second = "c".repeat(64);
+    let manifest = format!("/api/v1/usage/sync?source={source}");
+    let (_, info) = fx.get(&manifest).await;
+    assert_eq!(info["profile_mapping"], 1);
+    assert!(!info.to_string().contains("@example.org"));
+    let version = |id: &str| {
+        info["identity_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["id"] == id)
+            .unwrap()["version"]
+            .clone()
+    };
+    let shared = json!({"profile_id":folder,"provider":"codex","name":"Shared Codex",
+        "configured":true,"shared":true,"session_matching":true});
+    let single = json!({"profile_id":second,"provider":"codex","name":"Two",
+        "configured":true,"shared":false,"session_matching":false});
+    let scan = json!({"source":source,"profiles":[shared,single]});
+    let (status, registry) = fx.post(PATH, scan.clone()).await;
+    assert_eq!(status, Status::OK, "{registry}");
+    assert_eq!(registry["profiles"][0]["reason"], "shared");
+    assert_eq!(registry["profiles"][1]["reason"], "name");
+    assert_eq!(registry["profiles"][1]["suggested_instance_id"], "two");
+    assert!(registry["profiles"][1]["instance_id"].is_null());
+    let event = |key: &str| {
+        json!({"event_id":key.repeat(64),"provider":"codex","profile_id":folder,
+        "model":"model","session_id":key.repeat(64),"timestamp_ms":ts*1000,"speed":"standard",
+        "model_calls":1,"uncached_input_tokens":100})
+    };
+    let mut first = event("1");
+    first["instance_id"] = json!("one");
+    first["session_version"] = version("one");
+    let mut next = event("2");
+    next["instance_id"] = json!("two");
+    next["session_version"] = version("two");
+    let mut unnamed = event("4");
+    unnamed["profile_id"] = json!(second);
+    let payload = json!([first, next, event("3"), unnamed]);
+    let url = format!("{manifest}&day={}", ts / 86400);
+    assert_eq!(fx.post(&url, payload.clone()).await.0, Status::OK);
+    let mut bad = payload;
+    bad[1]["session_version"] = version("one");
+    assert_eq!(fx.post(&url, bad).await.0, Status::BAD_REQUEST);
+    let counts = |r: &Value| {
+        r["breakdowns"]["account"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| {
+                (
+                    a["account_id"].as_str().unwrap().to_string(),
+                    a["turn_count"].as_u64().unwrap(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let report = "/api/v1/usage?environments=%40t3";
+    let initial = counts(&fx.get(report).await.1);
+    assert_eq!(initial["codex:coord:one"], 1);
+    assert_eq!(initial["codex:coord:two"], 1);
+    assert_eq!(initial["codex:t3"], 2);
+    let patch = |profile: &str, mode: &str, id: Option<&str>| {
+        fx.req(reqwest::Method::PUT, PATH).json(&json!({
+            "source":source,"profile_id":profile,"mode":mode,"instance_id":id
+        }))
+    };
+    assert_eq!(
+        patch(&folder, "manual", Some("other"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        Status::BAD_REQUEST
+    );
+    assert_eq!(
+        patch(&folder, "manual", Some("one"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        Status::OK
+    );
+    assert_eq!(
+        patch(&second, "manual", Some("one"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        Status::BAD_REQUEST
+    );
+    assert_eq!(fx.post(PATH, scan.clone()).await.0, Status::OK);
+    assert_eq!(counts(&fx.get(report).await.1)["codex:coord:one"], 3);
+    assert_eq!(
+        patch(&folder, "unmapped", None)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        Status::OK
+    );
+    assert_eq!(counts(&fx.get(report).await.1)["codex:t3"], 4);
+    assert_eq!(
+        patch(&folder, "auto", None).send().await.unwrap().status(),
+        Status::OK
+    );
+    assert_eq!(counts(&fx.get(report).await.1), initial);
+    let mut rec = db.get_provider_instance("one").unwrap().unwrap();
+    rec.account_fingerprint = Some("different-account".into());
+    db.upsert_provider_instance(&rec).unwrap();
+    assert_eq!(counts(&fx.get(report).await.1)["codex:t3"], 3);
+    let other_source = "f".repeat(64);
+    let mut other = scan;
+    other["source"] = json!(other_source);
+    assert_eq!(fx.post(PATH, other).await.0, Status::OK);
+    assert_eq!(
+        fx.get(PATH).await.1["profiles"].as_array().unwrap().len(),
+        4
+    );
+    assert_eq!(
+        fx.get(&manifest).await.1["profiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        fx.get("/api/v1/usage/sync/native").await.1["events"],
+        json!([])
+    );
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn usage_profile_identity_conflicts_overrides_and_inactive_folders_are_safe() {
+    let fx = Fx::start(Some("test-sync"), |_| {}).await;
+    let db = &fx.handle.as_ref().unwrap().state.store;
+    let ts = providers::now_epoch();
+    let source = "b".repeat(64);
+    let folder = "a".repeat(64);
+    let second = "c".repeat(64);
+    let mut one = oauth_record("one", ts, None);
+    one.display_identity = Some("one@example.org".into());
+    db.upsert_provider_instance(&one).unwrap();
+    let key = factory_store::usage_profiles::identity_key(&one).unwrap();
+    assert_eq!(key.display_hash, Some(sha256(b"one@example.org")));
+    let profile = json!({"profile_id":folder,"provider":"codex","name":"Different name",
+        "configured":true,"shared":false,"session_matching":false,
+        "detection":{"kind":"identity","instance_id":"one","version":key.version}});
+    let scan = |items: Value| {
+        db.register_usage_profiles(
+            serde_json::from_value(json!({
+                "source":source,"profiles":items
+            }))
+            .unwrap(),
+        )
+    };
+    let patch = |mode: &str, id: Option<&str>| {
+        db.set_usage_profile(
+            &serde_json::from_value(json!({
+                "source":source,"profile_id":second,"mode":mode,"instance_id":id
+            }))
+            .unwrap(),
+        )
+    };
+    assert_eq!(scan(json!([profile])).unwrap().0[0].reason, "identity");
+    assert!(!scan(json!([profile])).unwrap().1);
+    let mut another = profile.clone();
+    another["profile_id"] = json!(second);
+    let pair = json!([profile, another]);
+    let initial = scan(pair.clone()).unwrap().0;
+    assert!(
+        initial
+            .iter()
+            .all(|m| m.instance_id.is_none() && m.reason == "conflict")
+    );
+    assert_eq!(patch("manual", Some("one")).unwrap()[1].reason, "manual");
+    let after = scan(pair).unwrap().0;
+    assert_eq!(after[0].reason, "conflict");
+    assert_eq!(after[1].instance_id.as_deref(), Some("one"));
+    let mut gone = profile.clone();
+    gone["detection"] = json!({"kind":"none"});
+    let inactive = scan(json!([gone])).unwrap().0;
+    assert!(!inactive[1].active);
+    assert!(patch("manual", Some("one")).is_err());
+    assert!(patch("auto", None).is_ok());
+    one.display_identity = Some("changed@example.org".into());
+    db.upsert_provider_instance(&one).unwrap();
+    assert!(scan(json!([profile])).is_err());
+    let mut switched = profile;
+    switched["detection"]["version"] = json!(
+        factory_store::usage_profiles::identity_key(&one)
+            .unwrap()
+            .version
+    );
+    let mapped = scan(json!([switched])).unwrap().0;
+    assert_eq!(mapped[0].reason, "shared");
+    assert_eq!(mapped[0].instance_id, None);
+    fx.stop().await;
+}

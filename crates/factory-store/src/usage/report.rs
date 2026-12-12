@@ -1,7 +1,7 @@
 //! Price each observation before grouping it. Tier thresholds, cache TTLs and
 //! reported costs cannot be reconstructed from daily or per-model sums.
 use super::*;
-use crate::usage_sync::{Event, Native};
+use crate::usage_sync::Native;
 use factory_core::usage_pricing::{PricedUsage, RateTable, UsageEvent, UsagePricingSettings};
 use std::collections::{BTreeSet, HashSet};
 
@@ -300,16 +300,18 @@ impl SqliteStore {
         }
         let mut g = Groups::default();
         let matches = |id: &str| environments.is_none_or(|ids| ids.iter().any(|w| w == id));
-        let (t3_synced_at, snapshots) =
+        let snapshots =
             self.usage_snapshots(start_at, end_at, matches("@t3") && !choices.is_empty())?;
         let mut seen = HashSet::new();
-        for data in snapshots {
-            for e in serde_json::from_slice::<Vec<Event>>(&data)? {
+        let t3_synced_at = snapshots.last;
+        for snapshot in snapshots.days {
+            for e in snapshot.events()? {
                 let at = e.timestamp_ms / 1000;
                 if at > end_at || start_at.is_some_and(|t| at < t) {
                     continue;
                 }
-                if let Some(choice) = choices.get(&(e.provider, e.instance_id))
+                let instance = snapshots.profiles.account(&snapshot.source, &e);
+                if let Some(choice) = choices.get(&(e.provider, instance))
                     && seen.insert(e.event_id)
                 {
                     g.record(

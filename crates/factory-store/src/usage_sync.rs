@@ -3,6 +3,7 @@
 use crate::{
     Result, SqliteStore, StoreError,
     db::{list, named},
+    usage_profiles::ProfileIndex,
 };
 use factory_core::{
     AgentCli, sha256,
@@ -25,11 +26,15 @@ pub struct Event {
     pub session_id: String,
     pub provider: AgentCli,
     pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_version: Option<String>,
     #[serde(flatten)]
     pub usage: UsageEvent,
 }
 
-fn digest(s: &str) -> bool {
+pub(crate) fn digest(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
@@ -85,6 +90,41 @@ pub struct NativeEvent {
 pub struct NativePage {
     pub events: Vec<NativeEvent>,
     pub next: Option<String>,
+}
+
+pub(crate) struct Snapshots {
+    pub last: Option<i64>,
+    pub days: Vec<Snapshot>,
+    pub profiles: ProfileIndex,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Assignment(String, Option<String>, Option<String>);
+
+pub(crate) struct Snapshot {
+    pub source: String,
+    data: Vec<u8>,
+    assignments: Option<Vec<u8>>,
+}
+
+impl Snapshot {
+    pub fn events(&self) -> Result<Vec<Event>> {
+        let mut events: Vec<Event> = serde_json::from_slice(&self.data)?;
+        if let Some(data) = &self.assignments {
+            let assignments: Vec<Option<Assignment>> = serde_json::from_slice(data)?;
+            if assignments.len() != events.len() {
+                return Err(StoreError::Invalid("inconsistent usage assignments"));
+            }
+            for (event, assignment) in events.iter_mut().zip(assignments) {
+                if let Some(Assignment(profile_id, instance_id, version)) = assignment {
+                    event.profile_id = Some(profile_id);
+                    event.instance_id = instance_id;
+                    event.session_version = version;
+                }
+            }
+        }
+        Ok(events)
+    }
 }
 
 pub(crate) struct Native {
@@ -149,14 +189,16 @@ impl SqliteStore {
         {
             return Err(StoreError::Invalid("invalid usage source or day"));
         }
-        let events: Vec<Event> =
+        let mut events: Vec<Event> =
             serde_json::from_slice(body).map_err(|_| StoreError::Invalid("invalid usage data"))?;
         let mut ids = HashSet::new();
         let instances = self.list_provider_instances()?;
+        let profiles = ProfileIndex::load(&*self.connection()?, Some(source))?;
         if events.is_empty()
             || events.len() > 50_000
             || events.iter().any(|e| {
                 !e.valid(day)
+                    || !profiles.valid(source, e)
                     || !ids.insert(&e.event_id)
                     || e.instance_id.as_ref().is_some_and(|id| {
                         !instances
@@ -167,6 +209,19 @@ impl SqliteStore {
         {
             return Err(StoreError::Invalid("invalid or duplicate usage event"));
         }
+        let assignments: Vec<_> = events
+            .iter_mut()
+            .map(|e| {
+                e.profile_id
+                    .take()
+                    .map(|id| Assignment(id, e.instance_id.take(), e.session_version.take()))
+            })
+            .collect();
+        let metadata = assignments
+            .iter()
+            .any(Option::is_some)
+            .then(|| serde_json::to_vec(&assignments))
+            .transpose()?;
         let data = serde_json::to_vec(&events)?;
         let digest = sha256(body);
         self.write(|tx| {
@@ -175,6 +230,14 @@ impl SqliteStore {
                 ON CONFLICT(source,day) DO UPDATE SET digest=excluded.digest, events=excluded.events,
                 updated_at=unixepoch() WHERE digest<>excluded.digest",
                 params![source, day, digest, data])?;
+            if let Some(metadata) = metadata {
+                tx.execute("INSERT INTO usage_attribution(source,day,digest,assignments) VALUES(?,?,?,?)
+                     ON CONFLICT(source,day) DO UPDATE SET digest=excluded.digest,
+                     assignments=excluded.assignments WHERE digest<>excluded.digest",
+                     params![source, day, digest, metadata])?;
+            } else {
+                tx.execute("DELETE FROM usage_attribution WHERE source=? AND day=?", params![source, day])?;
+            }
             Ok(events.len())
         })
     }
@@ -184,7 +247,7 @@ impl SqliteStore {
         start: Option<i64>,
         end: i64,
         include: bool,
-    ) -> Result<(Option<i64>, Vec<Vec<u8>>)> {
+    ) -> Result<Snapshots> {
         let db = self.connection()?;
         let last = db.query_row("SELECT max(updated_at) FROM usage_imports", [], |r| {
             r.get(0)
@@ -193,15 +256,30 @@ impl SqliteStore {
         let days = if include {
             list(
                 &db,
-                "SELECT events FROM usage_imports WHERE day BETWEEN ? AND ?
-                ORDER BY updated_at DESC,day DESC,source",
+                "SELECT source,events,assignments FROM usage_imports
+                LEFT JOIN usage_attribution USING(source,day,digest)
+                WHERE day BETWEEN ? AND ? ORDER BY updated_at DESC,day DESC,source",
                 params![first, end / DAY],
-                |r| r.get(0),
+                |r| {
+                    Ok(Snapshot {
+                        source: r.get(0)?,
+                        data: r.get(1)?,
+                        assignments: r.get(2)?,
+                    })
+                },
             )?
         } else {
             Vec::new()
         };
-        Ok((last, days))
+        Ok(Snapshots {
+            last,
+            days,
+            profiles: if include {
+                ProfileIndex::load(&db, None)?
+            } else {
+                ProfileIndex::default()
+            },
+        })
     }
 
     // Reuse the same managed-turn join for local reports and outbound sync.
@@ -293,6 +371,8 @@ impl SqliteStore {
                     timestamp_ms: row.at * 1000,
                     provider: row.provider,
                     instance_id: Some(row.instance),
+                    profile_id: None,
+                    session_version: None,
                     usage: row.usage,
                 },
             })

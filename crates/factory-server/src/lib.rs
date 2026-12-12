@@ -403,6 +403,13 @@ pub fn build_router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route("/api/v1/usage/sync/native", get(usage_api::native_page))
+        .route(
+            "/api/v1/usage/sync/profiles",
+            get(usage_api::profiles)
+                .post(usage_api::register_profiles)
+                .put(usage_api::set_profile)
+                .layer(DefaultBodyLimit::max(256 * 1024)),
+        )
         .route("/api/v1/usage/rates/refresh", post(usage_api::refresh))
         .route(
             "/api/v1/usage/pricing",

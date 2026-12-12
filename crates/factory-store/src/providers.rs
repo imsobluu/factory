@@ -32,18 +32,21 @@ fn read_provider_instance(r: &Row) -> rusqlite::Result<ProviderInstanceRecord> {
     })
 }
 
+pub(crate) fn instances(db: &rusqlite::Connection) -> Result<Vec<ProviderInstanceRecord>> {
+    list(
+        db,
+        &format!(
+            "SELECT {PROVIDER_INSTANCE_COLUMNS} FROM provider_instances
+                  ORDER BY provider ASC, priority ASC, created_at ASC, id ASC"
+        ),
+        [],
+        read_provider_instance,
+    )
+}
+
 impl SqliteStore {
     pub fn list_provider_instances(&self) -> Result<Vec<ProviderInstanceRecord>> {
-        list(
-            &*self.connection()?,
-            &format!(
-                "SELECT {PROVIDER_INSTANCE_COLUMNS}
-                FROM provider_instances
-                ORDER BY provider ASC, priority ASC, created_at ASC, id ASC"
-            ),
-            [],
-            read_provider_instance,
-        )
+        instances(&*self.connection()?)
     }
 
     pub fn get_provider_instance(&self, id: &str) -> Result<Option<ProviderInstanceRecord>> {
