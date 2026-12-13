@@ -120,6 +120,8 @@ or when the last successful heartbeat expires.
 
 | Command | Purpose |
 | :--- | :--- |
+| `factory qa` / `dispatch` | Replay external QA or queue a labeled issue on the local coordinator |
+| `factory audit` / `evaluate` | Audit protected policy and compare matched recorded runs |
 | `factory doctor` / `status` | Verify tools, sandbox, holdouts, repos, and fleet worker presence |
 | `factory run <repo> [task]` | Execute a typed Blueprint (`bugfix`, `feature`, `security`, `gc`, `compact`) locally or via `--server` |
 | `factory resume <run-id>` | Resume an interrupted or failed local run from its SQLite checkpoint without re-hydrating modified worktrees |
@@ -163,4 +165,4 @@ node --test apps/web/test/smoke.test.mjs
 
 ## Documentation
 
-[Architecture](ARCHITECTURE.md) · [Specification](SPEC.md) · [Agent Guide](AGENTS.md) · [Contributing](CONTRIBUTING.md)
+[Verified delivery pilot](docs/verified-delivery.md) · [Software Factory implementation plan](docs/software-factory-plan.md) · [Architecture](ARCHITECTURE.md) · [Specification](SPEC.md) · [Agent Guide](AGENTS.md) · [Contributing](CONTRIBUTING.md)

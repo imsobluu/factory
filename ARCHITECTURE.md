@@ -113,7 +113,7 @@ flowchart LR
 ### 5. Verification, Holdouts, Review & Landing (`crates/factory-verify`)
 - **Tree-SHA Sealing:** Computes the candidate Git tree SHA via a temporary `GIT_INDEX_FILE` + `git write-tree` before verify, checks invariance after verify/holdout/review/stage/`HEAD^{tree}`, and builds commits from the sealed tree object.
 - **Expanded Anti-Tamper Guard:** Compares `scripts/verify.sh`, `.gitleaks.*`, `.claude/**`, `.codex/**`, `.mcp.json`, linter/compiler configs, and `package.json` test/lint/typecheck/build + `pre*`/`post*` lifecycle scripts against `base_sha`.
-- **Sandboxed External Holdouts:** Resolves `<holdouts_dir>/<repo>/run.sh` (rejecting in-repo scripts), executes inside `SandboxBackend` with network denied, handles `0` (PASS) / `77` (SKIP) / `3` (INFRA_ERROR) exit codes, collects non-symlink evidence, and feeds only sanitized `FACTORY_SYMPTOM_FILE` summaries into repair prompts.
+- **Sandboxed External Holdouts:** Resolves `<holdouts_dir>/<repo>/run.sh` (rejecting in-repo scripts), executes inside `SandboxBackend` with loopback-only networking, handles `0` (PASS) / `77` (SKIP) / `3` (INFRA_ERROR) exit codes, collects non-symlink evidence, and feeds only sanitized `FACTORY_SYMPTOM_FILE` summaries into repair prompts.
 - **Cross-Model Review & Landing:** Runs parallel read-only reviewers (with `--setting-sources user` for Claude) routing opposite CLIs (`codex` <-> `claude`), and lands PRs/MRs via explicit `factory land` pinned to the exact remote head SHA (`gh` on GitHub, `glab` on GitLab).
 
 ### 6. Blueprint Execution & Coordinator Server (`crates/factory-worker`, `crates/factory-server`, `apps/web/`)
@@ -124,3 +124,8 @@ flowchart LR
 - **Settings → Providers** owns account selection, OAuth renewal and API keys. Each builder and reviewer uses an isolated OAuth session or a scoped relay grant. Local commands use a temporary loopback listener backed by the same connection store. A standalone review grant expires when its command ends.
 - The coordinator polls enabled OAuth connections every five minutes, including idle accounts. Managed turns can supply newer quota windows. API key limits come from relay response headers.
 - Usage joins transcript metrics to the recorded turn and its current provider connection. Removing a connection removes it from Usage while retaining run history and budget accounting.
+
+
+## Verified delivery pilot
+
+Local discovery and labeled issue dispatch use coordinator SQLite intake deduplication. A worker reads policy from the pinned base, analyzes candidate Git blobs and evaluates critical mutations in separate sandboxed checkouts. The [trusted verifier controller](verifier/controller.mjs) runs outside Factory's builder environment. A deployment-specific relay connects external holdouts to it. The worker validates the signed case set before recording publication evidence. The operator owns the [deployment and recovery workflow](docs/verified-delivery.md). The native worker remains the execution backend.

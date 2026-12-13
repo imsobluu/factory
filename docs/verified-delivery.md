@@ -1,0 +1,149 @@
+# Verified delivery pilot
+
+Use one trusted repository first. Keep automatic publishing disabled until independent verification has been exercised against a disposable remote. No new service starts at installation. Existing webhooks continue to create local-only work.
+
+## Start with deterministic verification
+
+Commit a reviewed `.factory-policy.json` on the target repository's trusted base. Rules are optional until the file exists. A candidate cannot opt itself out. For a repository using TypeScript and React, start with a small scope.
+
+```json
+{
+  "version": 1,
+  "sources": ["src/**/*.ts", "src/**/*.tsx"],
+  "effect_adapters": [
+    {
+      "path": "src/adapters/connection.ts",
+      "owner": "web",
+      "reason": "Synchronizes the external connection lifetime",
+      "expires": "2027-06-01"
+    }
+  ],
+  "protected_tests": ["tests/contracts/**"],
+  "forbidden_imports": ["database", "internal-api"],
+  "mutations": [
+    {
+      "id": "quantity-boundary",
+      "path": "src/price.js",
+      "from": "n >= 10",
+      "to": "n > 10",
+      "command": "node"
+    }
+  ]
+}
+```
+
+```sh
+factory audit shop --base origin/main
+factory verify shop --base origin/main
+factory gate shop --base origin/main
+```
+
+Audit reads the selected commit. It reports stale flow patterns, unmapped source files in journey-enabled projects, expired guidance, invalid adapters and existing source violations. Verify inspects the changed files in the candidate tree. Omitting its base selects HEAD, useful for uncommitted edits. Use an immutable trusted base SHA in CI. Gate adds external evaluation and independent review.
+
+The parser checks entire changed JS or TS files matching the source globs. It rejects comments, explicit any, empty catch bodies, common focused or skipped test calls, exact prohibited imports and React effect imports or namespace references. Unresolved namespace use is conservative. Dynamic loading and arbitrary indirect data flow are outside the analysis. Scope files with legally required headers separately until the repository has a reviewed exception policy. Move meaningful constraints to assertions, types or tests before removing their comments. Existing files matched by protected test globs are immutable during candidate verification.
+
+Mutation checks run when the declared file changes. Each runs a fresh unmodified control followed by a fresh copy containing one exact replacement. Missing or ambiguous text, broken controls and unrecognized failure modes block the check. Supported commands are `node` (Node test runner), `cargo` (offline tests) and `pytest`. Fixtures must run offline in a fresh checkout. A surviving mutant requires a better behavioral test. Start with a single important boundary.
+
+## Discover and queue work
+
+The following commands run on the coordinator machine against its local Factory root. They share its SQLite queue and require a registered pull worker to consume new jobs.
+
+```sh
+factory dispatch shop --label factory-approved --max-budget-usd 2
+factory qa shop
+factory qa shop --every 1h --enqueue --max-budget-usd 2
+```
+
+Dispatch examines up to 100 open issues from the configured forge and queues at most one new labeled report with a body. Its issue IDs share webhook deduplication. The operator chooses the repository and label. Use a label controlled by maintainers. The dispatcher does not independently verify who applied it. The local QA loop runs in the foreground. Stop it to stop scheduling. One sweep occupies the coordinator's QA slot for up to 20 minutes. Incomplete reservations expire. Each enqueue cap applies per run, not per day.
+
+Provide an external executable `<holdouts_dir>/shop/qa.sh`. Factory runs it under strict sandboxing against two fresh read-only worktrees of the same commit. Use the application's normal interface, deterministic seed data and explicit assertions. Keep QA separate from private final cases. Write a stable sanitized symptom on assertion failure. Use exit 3 for unavailable dependencies and exit 77 for unavailable coverage. Neither queues a repair. The following fixture detects a missing page.
+
+```sh
+#!/bin/sh
+set -eu
+if [ ! -s "$FACTORY_REPO_DIR/public/checkout.html" ]; then
+  printf '%s\n' 'Checkout page missing from the public build' > "$FACTORY_SYMPTOM_FILE"
+  exit 1
+fi
+```
+
+Different observations are recorded as flaky. Identical failures are deduplicated by repository and symptom. Confirming the finding and enqueueing its repair share a transaction. Without `--enqueue`, QA only records findings. Manual `--base` selection is available for discovery but cannot authorize an automatic draft.
+
+For automated intake only T0 and T1 repositories qualify. Adding `--draft-pr` explicitly authorizes draft delivery for those selected jobs. QA also requires `--enqueue`. Draft authorization expires one hour after each enqueue. The worker rechecks the label, open state and title/body digest for dispatched forge issues. A change that triggers security review raises risk and blocks automated delivery. Use ordinary supervised runs for sensitive changes. Never grant the builder forge credentials.
+
+## Configure independent verification
+
+Automated drafts require signed journeys. Manual draft runs require an actual passing external holdout even without a journey catalog. A skipped holdout can still support a local diagnostic run. Inspect the latest verification attempt before using results. All required gates must pass on the same plan and tree.
+
+Use one existing feature map, either JSON or TOML. A minimal JSON map is shown below.
+
+```json
+{"flows":[{"name":"Checkout","paths":["src/**"],"checks":["orders"]}]}
+```
+
+Add these fields to the version 1 policy, replacing the placeholder with 64 hexadecimal characters encoding the verifier's raw Ed25519 public key.
+
+```json
+{
+  "suite": "orders-v1",
+  "verifier_key": "<public-key-hex>",
+  "required": ["orders"],
+  "journeys": [
+    {
+      "id": "orders",
+      "flow": "Checkout",
+      "entries": ["button"],
+      "variants": ["retry", "cancel"],
+      "profiles": ["browser"],
+      "depends_on": []
+    }
+  ]
+}
+```
+
+A case ID has the form `journey/orders/button/retry/browser`. Every flow must have a journey. Mandatory journeys run even for unmapped changes. A matching path adds the linked journeys and their dependencies. Repairs retain prior required cases within the run. The maximum is 256 cases. Replace raw test descriptions with opaque public IDs when the behavior is confidential.
+
+The trusted `run.sh` bridge receives `FACTORY_CHALLENGE` as an exact JSON string. Send it through an authorized local relay to an independent controller. Put the resulting body in `FACTORY_EVIDENCE_DIR/attestation.json` and the raw 64-byte signature in `attestation.sig`. Exit zero only after success. Treat missing or invalid responses as infrastructure errors. Keep keys, private tests and provisioning credentials outside both the candidate and holdout sandbox. Never sign an answer supplied by the candidate. Signed final failures do not feed repair prompts.
+
+Copy [holdout.mjs](../verifier/holdout.mjs), [relay.mjs](../verifier/relay.mjs) and [controller.mjs](../verifier/controller.mjs) into the trusted external fixture directory without any tests or credentials. Use a current Node runtime with built-in fetch. For a relay reachable on the holdout's loopback interface, the bridge can use this script.
+
+```sh
+#!/bin/sh
+exec node "$(dirname "$0")/holdout.mjs" 14667
+```
+
+On the verifier host, register the [relay handler](../verifier/relay.mjs) with a private HTTP listener. Keep it isolated from builders. Use an authenticated tunnel if the listener lives on another host. Check loopback reachability from the sandbox before enabling delivery. An isolated network namespace can have its own loopback interface.
+
+```js
+const authorizeOnce = authorizeAttempt({ stateDir: approvalDirectory, lookup })
+const listener = handler({ authorizeOnce, suite, privateKey, stateDir: slotDirectory })
+```
+
+Supply a trusted `lookup(runId)` that verifies the active lease and repository and returns the independently approved `{ attemptId, expiresAt, plan, cases, suite }`. Use a globally unique attempt ID, Unix milliseconds for expiry and the same sorted case IDs as the plan. Never derive approval from the request body. All replicas must share durable storage with exclusive file creation. Each approval is consumed before evaluation, even on failure. A retry needs a new approval. The listener returns only signed success or a generic error.
+
+The [controller module](../verifier/controller.mjs) exports `verify(raw, { suite, privateKey, stateDir, timeoutMs })`. It returns two buffers named `body` and `signature`. Run it on the verifier side with the original bytes, a trusted Node Ed25519 KeyObject and a private persistent lock directory. The controller depends on independently provisioned services.
+
+- `suite.version` identifies the approved test suite. `suite.resolveArtifact(tree)` must resolve the tree through a trusted build service and return the matching tree and artifact SHA-256. Bind resolution to the authorized repository and run in your relay.
+- `suite.tests` maps public case IDs to private asynchronous checks. Return true only after the intended user action and final outcome are observed. Tests receive a guest handle and cancellation signal.
+- `suite.profiles` maps profile IDs to [managed browser, device or generic guest adapters](../verifier/profiles.mjs). Supply a trusted host with acquire, inspect, seed, release and isClean operations. The inspector returns nonce, tree, image digest, artifact digest and readiness independently of application code. Bind the guest to the requested image and restrict network access to test services.
+- Browser adapters accept a compatible Playwright browser type and an isolated remote browser endpoint. Device adapters accept a WebDriver session factory and trusted host-provided options. Use the generic profile to connect a VM guest client.
+- A timeout or failed reset leaves a lock. Confirm guest shutdown, remove residual data and verify that no active lease owns the slot before clearing it. Controllers sharing a slot must share lock storage.
+
+This checkout supplies the verification logic and adapter interfaces. Deployment still needs a trusted approval lookup, private listener, artifact service, provider credentials, device or VM host implementations and application-specific checks. The controller tests use fixture hosts.
+
+## Inspect and recover
+
+```sh
+factory proof <run-id> --json
+factory resume <run-id>
+```
+
+The worker writes a separate attempt record under the run directory, then includes completed attempts in the Proof Packet. The console inspector shows gate failures. Old packets deserialize without authorizing publication. A local delivery journal allows resume on the same worker to adopt a matching open draft. A changed base, conflicting branch, closed request or uncertain creation outcome stops delivery. Check the forge before taking further action. Never delete a journal to retry an uncertain write. Cross-machine journal transfer is not implemented. Merge remains an explicit owner decision.
+
+## Improve guidance
+
+Compaction counts a recurring finding once per distinct run. Review proposed policy changes separately. For lessons that cannot be enforced in code, add a `guidance` list to the protected policy. Each entry has an ID, blueprint, evidence run UUIDs, owner, expiry date, text and optional retired flag. The builder receives up to eight active matching entries of up to 512 bytes each. Retire advice after encoding it in a check.
+
+Use `factory evaluate experiment.json` to compare recorded runs in the local database. Set `minimum_wins` to a positive integer and supply a `pairs` array. Each pair contains baseline and candidate run UUIDs and a boolean control flag. Include a target and an unrelated control. Use identical requests, routing, base and budgets in clean environments. No publication or unsafe execution is allowed. Missing results, infrastructure errors and failed controls prevent qualification. A regression rejects the proposal. A positive verdict permits human review only. Operators still have to prepare the two variants and run the experiment.
+
+Run `node --test verifier/*.test.mjs` in addition to workspace verification. The [duplicate-order drill](../verifier/orders.test.mjs) starts a disposable loopback HTTP service. A debounced button passes the double-click check while direct retries and concurrent requests still duplicate orders. The corrected service must also reject conflicting payloads and accept distinct keys before signing. This public fixture demonstrates the mechanism. Keep production variants on the private verifier.
