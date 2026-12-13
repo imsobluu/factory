@@ -815,6 +815,7 @@ async fn fixture_credentials(case: &str) -> HttpLeaseCredentialProvider {
     use axum::{Json, Router, routing::post};
     let missing = case == "missing_grant";
     let rotate = case == "account_failover";
+    let supervised = case == "supervised_draft";
     let app = Router::new()
         .route(
             "/api/v1/worker/leases/{run_id}/credentials",
@@ -825,6 +826,7 @@ async fn fixture_credentials(case: &str) -> HttpLeaseCredentialProvider {
                     return axum::http::StatusCode::NO_CONTENT.into_response();
                 }
                 let oauth = match (rotate, provider, req.tried_instance_ids.is_empty()) {
+                    _ if supervised => Some("supervised"),
                     (true, AgentCli::Codex, true) => Some("pro"),
                     (true, AgentCli::Claude, true) => Some("first"),
                     (true, AgentCli::Claude, false) => Some("second"),
