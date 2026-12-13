@@ -172,7 +172,7 @@ async fn run_delegated_cli_auth_job_with_timeouts(
     let binary = bin_override.unwrap_or_else(|| PathBuf::from(job.provider.binary()));
 
     let mut cmd = tokio::process::Command::new(&binary);
-    factory_core::isolate_provider_login(cmd.as_std_mut(), temp_dir.path());
+    factory_core::configure_provider_login(cmd.as_std_mut(), job.provider, temp_dir.path());
     cmd.current_dir(temp_dir.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -181,9 +181,7 @@ async fn run_delegated_cli_auth_job_with_timeouts(
 
     match job.provider {
         AgentCli::Claude => {
-            cmd.args(["auth", "login", "--claudeai"])
-                .env("CLAUDE_CONFIG_DIR", temp_dir.path())
-                .env("BROWSER", "true");
+            cmd.args(["auth", "login", "--claudeai"]);
         }
         AgentCli::Antigravity => {
             cmd.args([
@@ -945,7 +943,7 @@ fn claude_keychain_service_names(dir: &Path) -> Vec<String> {
 #[cfg(target_os = "macos")]
 fn read_claude_keychain_json(dir: &Path) -> Option<Value> {
     for service in claude_keychain_service_names(dir) {
-        let out = std::process::Command::new("security")
+        let out = std::process::Command::new("/usr/bin/security")
             .args(["find-generic-password", "-s", &service, "-w"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -957,7 +955,7 @@ fn read_claude_keychain_json(dir: &Path) -> Option<Value> {
         if !out.status.success() {
             continue;
         }
-        let _ = std::process::Command::new("security")
+        let _ = std::process::Command::new("/usr/bin/security")
             .args(["delete-generic-password", "-s", &service])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -980,7 +978,7 @@ fn read_claude_keychain_json(_dir: &Path) -> Option<Value> {
 #[cfg(target_os = "macos")]
 fn cleanup_claude_keychain(dir: &Path) {
     for service in claude_keychain_service_names(dir) {
-        let _ = std::process::Command::new("security")
+        let _ = std::process::Command::new("/usr/bin/security")
             .args(["delete-generic-password", "-s", &service])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -997,6 +995,11 @@ fn read_claude_cli_credentials(dir: &Path) -> std::result::Result<ExtractedCliCr
         Ok(val) => val,
         Err(file_err) => match read_claude_keychain_json(dir) {
             Some(val) => val,
+            #[cfg(target_os = "macos")]
+            None if matches!(std::fs::symlink_metadata(dir.join(".credentials.json")), Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Err(factory_core::CLAUDE_KEYCHAIN_ERROR.to_owned());
+            }
             None => return Err(file_err),
         },
     };
@@ -1290,8 +1293,13 @@ mod tests {
             &format!(
                 r#"#!/bin/sh
 set -eu
-test "$HOME" = "$CLAUDE_CONFIG_DIR"
-test "$XDG_CONFIG_HOME" = "$HOME"
+test "$XDG_CONFIG_HOME" = "$CLAUDE_CONFIG_DIR"
+test "$TMPDIR" = "$CLAUDE_CONFIG_DIR"
+if [ "$(uname -s)" = Darwin ]; then
+  test "$HOME" != "$CLAUDE_CONFIG_DIR"
+else
+  test "$HOME" = "$CLAUDE_CONFIG_DIR"
+fi
 printf '%s' "$CLAUDE_CONFIG_DIR" > "{observed}"
 if [ "$1" != "auth" ] || [ "$2" != "login" ] || [ "$3" != "--claudeai" ]; then
   echo "unexpected args: $*" >&2
@@ -1525,8 +1533,13 @@ exit 0
             &format!(
                 r#"#!/bin/sh
 set -eu
-test "$HOME" = "$CLAUDE_CONFIG_DIR"
-test "$XDG_CONFIG_HOME" = "$HOME"
+test "$XDG_CONFIG_HOME" = "$CLAUDE_CONFIG_DIR"
+test "$TMPDIR" = "$CLAUDE_CONFIG_DIR"
+if [ "$(uname -s)" = Darwin ]; then
+  test "$HOME" != "$CLAUDE_CONFIG_DIR"
+else
+  test "$HOME" = "$CLAUDE_CONFIG_DIR"
+fi
 printf '%s' "$CLAUDE_CONFIG_DIR" > "{observed}"
 echo "http://127.0.0.1:4199/oauth/start?client_id=loopback-test"
 read -r _never

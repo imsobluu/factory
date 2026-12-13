@@ -1373,7 +1373,7 @@ fn claude_keychain_service_names(dir: &StdPath) -> Vec<String> {
 #[cfg(target_os = "macos")]
 fn read_claude_keychain_json(dir: &StdPath) -> Option<Value> {
     for service in claude_keychain_service_names(dir) {
-        let out = std::process::Command::new("security")
+        let out = std::process::Command::new("/usr/bin/security")
             .args(["find-generic-password", "-s", &service, "-w"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -1385,7 +1385,7 @@ fn read_claude_keychain_json(dir: &StdPath) -> Option<Value> {
         if !out.status.success() {
             continue;
         }
-        let _ = std::process::Command::new("security")
+        let _ = std::process::Command::new("/usr/bin/security")
             .args(["delete-generic-password", "-s", &service])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1408,7 +1408,7 @@ fn read_claude_keychain_json(_dir: &StdPath) -> Option<Value> {
 #[cfg(target_os = "macos")]
 fn cleanup_claude_keychain(dir: &StdPath) {
     for service in claude_keychain_service_names(dir) {
-        let _ = std::process::Command::new("security")
+        let _ = std::process::Command::new("/usr/bin/security")
             .args(["delete-generic-password", "-s", &service])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1440,6 +1440,14 @@ fn read_claude_cli_credentials(dir: &StdPath) -> Result<TokenEndpointResponse, A
         Ok(val) => val,
         Err(file_err) => match read_claude_keychain_json(dir) {
             Some(val) => val,
+            #[cfg(target_os = "macos")]
+            None if matches!(std::fs::symlink_metadata(dir.join(".credentials.json")), Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    factory_core::CLAUDE_KEYCHAIN_ERROR,
+                ));
+            }
             None => return Err(file_err),
         },
     };
@@ -1623,7 +1631,7 @@ async fn start_cli_login(
         .unwrap_or_else(|| PathBuf::from(provider.binary()));
 
     let mut cmd = tokio::process::Command::new(&binary);
-    factory_core::isolate_provider_login(cmd.as_std_mut(), temp_dir.path());
+    factory_core::configure_provider_login(cmd.as_std_mut(), provider, temp_dir.path());
     cmd.current_dir(temp_dir.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1632,9 +1640,7 @@ async fn start_cli_login(
 
     match provider {
         AgentCli::Claude => {
-            cmd.args(["auth", "login", "--claudeai"])
-                .env("CLAUDE_CONFIG_DIR", temp_dir.path())
-                .env("BROWSER", "true");
+            cmd.args(["auth", "login", "--claudeai"]);
         }
         AgentCli::Antigravity => {
             cmd.args([

@@ -1003,6 +1003,25 @@ async fn run_worker(
     }
 }
 
+fn needs_auto_update(current: &str, target: &str) -> bool {
+    let local_base = current
+        .strip_prefix("local.")
+        .and_then(|id| id.rsplit_once('.'))
+        .filter(|(_, digest)| digest.len() == 12 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|(base, _)| base);
+    current != target && local_base != Some(target)
+}
+
+#[test]
+fn local_worker_accepts_the_next_release_but_skips_its_base() {
+    let local = "local.1.2.3.012345abcdef";
+    assert!(!needs_auto_update(local, "1.2.3"));
+    assert!(needs_auto_update(local, "1.2.4"));
+    assert!(needs_auto_update("local.1.2.3.invalid", "1.2.3"));
+    assert!(!needs_auto_update("1.2.3", "1.2.3"));
+    assert!(needs_auto_update("1.2.3", "1.2.4"));
+}
+
 async fn run_daemon(
     cfg: &RemoteWorkerConfig,
     store: Arc<SqliteStore>,
@@ -1197,7 +1216,7 @@ async fn run_daemon(
                 if jobs.is_empty()
                     && let (Some((executable, _lock, client)), Some(update)) =
                         (&updater, beat.update)
-                    && update.target_version != build_id()
+                    && needs_auto_update(build_id(), &update.target_version)
                     && !*shutdown_rx.borrow()
                     && tokio::time::Instant::now() >= retry_upgrade_at
                 {

@@ -36,6 +36,26 @@ pub fn isolate_provider_login(command: &mut std::process::Command, home: &std::p
     }
 }
 
+/// Configure only the trusted Settings login command, never a builder or reviewer.
+pub fn configure_provider_login(
+    command: &mut std::process::Command,
+    provider: AgentCli,
+    dir: &std::path::Path,
+) {
+    isolate_provider_login(command, dir);
+    if provider == AgentCli::Claude {
+        command.env("CLAUDE_CONFIG_DIR", dir).env("BROWSER", "true");
+        // Security.framework resolves the default Keychain via HOME. Claude
+        // scopes both its files and Keychain service name to CLAUDE_CONFIG_DIR.
+        #[cfg(target_os = "macos")]
+        if let Some(home) = std::env::home_dir().filter(|p| p.is_absolute()) {
+            command.env("HOME", home);
+        }
+    }
+}
+
+pub const CLAUDE_KEYCHAIN_ERROR: &str = "Claude sign-in could not access credentials in macOS Keychain. Check that the login keychain is unlocked and retry sign-in.";
+
 /// Live operational health of a Coordinator-managed provider instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -709,6 +729,56 @@ pub fn parse_oauth_callback_input(input: &str) -> Result<(String, Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_login_keeps_configuration_and_secrets_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        for provider in [AgentCli::Claude, AgentCli::Antigravity, AgentCli::Codex] {
+            let mut cmd = std::process::Command::new("fixture");
+            cmd.env("ANTHROPIC_API_KEY", "fixture")
+                .env("FACTORY_SERVER_TOKEN", "fixture");
+            configure_provider_login(&mut cmd, provider, dir.path());
+            let vars: BTreeMap<_, _> = cmd
+                .get_envs()
+                .filter_map(|(k, v)| v.map(|v| (k.to_str().unwrap(), v)))
+                .collect();
+            assert!(!vars.contains_key("ANTHROPIC_API_KEY"));
+            assert!(!vars.contains_key("FACTORY_SERVER_TOKEN"));
+            for key in ["XDG_CONFIG_HOME", "TMPDIR", "USERPROFILE", "APPDATA"] {
+                assert_eq!(vars[key], dir.path());
+            }
+            if provider == AgentCli::Claude {
+                assert_eq!(vars["CLAUDE_CONFIG_DIR"], dir.path());
+            } else {
+                assert!(!vars.contains_key("CLAUDE_CONFIG_DIR"));
+            }
+            if cfg!(target_os = "macos") && provider == AgentCli::Claude {
+                assert_eq!(vars["HOME"], std::env::home_dir().unwrap());
+            } else {
+                assert_eq!(vars["HOME"], dir.path());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn claude_login_resolves_the_same_default_keychain_as_the_host() {
+        let query = || {
+            let mut cmd = std::process::Command::new("/usr/bin/security");
+            cmd.args(["default-keychain", "-d", "user"]);
+            cmd
+        };
+        let host = query().output().unwrap();
+        if !host.status.success() {
+            return; // Headless machines may not have a login keychain.
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = query();
+        configure_provider_login(&mut cmd, AgentCli::Claude, dir.path());
+        let isolated = cmd.output().unwrap();
+        assert!(isolated.status.success());
+        assert!(isolated.stdout == host.stdout);
+    }
 
     #[test]
     fn pkce_s256_matches_rfc7636_test_vector() {

@@ -55,6 +55,7 @@ pub fn cli_quota_error(cli: AgentCli, stdout: &str, stderr: &str) -> bool {
             || message.starts_with("rate limit reached")
             || message.starts_with("rate limit exceeded")
             || message.starts_with("quota exceeded")
+            || message.starts_with("individual quota reached")
             || message.starts_with("insufficient quota")
             || message.starts_with("unexpected status 429")
             || message.starts_with("api error: 429")
@@ -102,6 +103,16 @@ pub fn cli_quota_error(cli: AgentCli, stdout: &str, stderr: &str) -> bool {
 
 #[test]
 fn quota_detection_ignores_agent_text_and_other_cli_failures() {
+    assert!(cli_quota_error(
+        AgentCli::Antigravity,
+        r#"{"status":"ERROR","response":"","error":"Individual quota reached. Resets in 8h."}"#,
+        ""
+    ));
+    assert!(!cli_quota_error(
+        AgentCli::Antigravity,
+        r#"{"status":"SUCCESS","response":"Individual quota reached."}"#,
+        ""
+    ));
     assert!(cli_quota_error(
         AgentCli::Codex,
         r#"{"type":"turn.failed","error":{"code":"usage_limit_reached"}}"#,

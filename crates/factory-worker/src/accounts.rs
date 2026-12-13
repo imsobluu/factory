@@ -303,6 +303,12 @@ pub(crate) fn prepare_managed_oauth_turn_auth(
         AgentCli::Codex => {
             if grant.token_mode.as_deref() == Some("chatgpt_auth_json") {
                 let mut tokens = serde_json::Map::new();
+                // Codex requires this string even for access-only sessions. Only
+                // the coordinator can refresh credentials.
+                tokens.insert(
+                    "refresh_token".into(),
+                    serde_json::Value::String(String::new()),
+                );
                 tokens.insert(
                     "access_token".into(),
                     serde_json::Value::String(grant.access_token),
@@ -331,6 +337,7 @@ pub(crate) fn prepare_managed_oauth_turn_auth(
                 }
                 let payload = serde_json::json!({
                     "auth_mode": "chatgpt",
+                    "last_refresh": chrono::Utc::now(),
                     "tokens": serde_json::Value::Object(tokens),
                 });
                 let bytes = serde_json::to_vec(&payload)?;
@@ -921,8 +928,12 @@ mod managed_oauth_tests {
             0o600
         );
         let raw = std::fs::read_to_string(&auth_json_path).unwrap();
-        assert!(!raw.contains("refresh_token") && !raw.contains("refreshToken"));
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["tokens"]["refresh_token"].as_str(), Some(""));
+        assert!(!raw.contains("refreshToken"));
+        assert_eq!(raw.matches("refresh_token").count(), 1);
+        let refreshed = parsed["last_refresh"].as_str().unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(refreshed).is_ok());
         assert_eq!(parsed["auth_mode"].as_str(), Some("chatgpt"));
         assert_eq!(
             parsed["tokens"]["access_token"].as_str(),
