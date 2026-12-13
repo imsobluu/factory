@@ -9,6 +9,7 @@ import { cases, seed, version } from './catalog.mjs'
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
 const ids = Object.keys(cases)
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
+const dailyLimit = 5
 const day = 86400000
 const fingerprintOf = id => hash(JSON.stringify([id, cases[id].path]))
 
@@ -123,23 +124,41 @@ function publishLocked(dir, run, forge, now) {
   const ledger = join(dir, 'publication.json')
   let prior
   try { prior = JSON.parse(readFileSync(ledger)) } catch (error) { if (error.code !== 'ENOENT') throw error }
-  if (prior?.pending && issues.some(issue => issue.body?.includes('<!-- factory-qa-' + prior.fingerprint + ' -->'))) {
-    prior.pending = false
+  const recent = new Map()
+  function count({ number, time }) {
+    if (!Number.isSafeInteger(number) || number <= 0 || !Number.isFinite(time)) throw Error('Invalid publication record')
+    if (time > now - day) recent.set(number, Math.max(time, recent.get(number) ?? time))
+  }
+  for (const issue of issues) {
+    if (!issue.pull_request && issue.body?.includes('<!-- factory-qa-')) {
+      count({ number: issue.number, time: Date.parse(issue.created_at) })
+    }
+  }
+  for (const record of prior?.history ?? []) count(record)
+  if (prior && (prior.pending || prior.number === undefined)) {
+    const match = issues.find(issue => !issue.pull_request && issue.body?.includes('<!-- factory-qa-' + prior.fingerprint + ' -->'))
+    if (!match) return outcomes.concat(pending.map(({ id }) => ({ id, state: 'held' })))
+    prior = { ...prior, pending: false, number: match.number }
     writeFileSync(ledger, JSON.stringify(prior))
   }
-  if (!pending.length) return outcomes
-  const recent = issues.some(issue => issue.body?.includes('<!-- factory-qa-') && Date.parse(issue.created_at) > now - day)
-  if (recent || (prior && (prior.pending || !(prior.time <= now - day)))) {
-    return outcomes.concat(pending.map(({ id }) => ({ id, state: 'held' })))
+  if (prior) count(prior)
+  for (const { id, item } of pending) {
+    if (recent.size >= dailyLimit) {
+      outcomes.push({ id, state: 'held' })
+      continue
+    }
+    if (forge.current() !== run.base) throw Error('QA base moved before publication')
+    const history = Array.from(recent, ([number, time]) => ({ number, time }))
+    const intent = { time: now, id, run: run.id, fingerprint: item.fingerprint, history }
+    writeFileSync(ledger, JSON.stringify({ ...intent, pending: true }), { mode: 0o600 })
+    const issue = forge.create(item)
+    if (!Number.isSafeInteger(issue.number) || issue.number <= 0) throw Error('Uncertain issue creation')
+    const record = { ...intent, time: Math.max(now, Date.parse(issue.created_at) || now), pending: false, number: issue.number }
+    writeFileSync(ledger, JSON.stringify(record))
+    count(record)
+    outcomes.push({ id, state: 'created', number: issue.number })
   }
-  const { id, item } = pending.shift()
-  if (forge.current() !== run.base) throw Error('QA base moved before publication')
-  const intent = { time: now, id, run: run.id, fingerprint: item.fingerprint }
-  writeFileSync(ledger, JSON.stringify({ ...intent, pending: true }), { mode: 0o600 })
-  const issue = forge.create(item)
-  if (!Number.isSafeInteger(issue.number) || issue.number <= 0) throw Error('Uncertain issue creation')
-  writeFileSync(ledger, JSON.stringify({ ...intent, pending: false, number: issue.number }))
-  return outcomes.concat({ id, state: 'created', number: issue.number }, pending.map(({ id }) => ({ id, state: 'held' })))
+  return outcomes
 }
 
 export function sweep(root, binary, repo, scheduled) {

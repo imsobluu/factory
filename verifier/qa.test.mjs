@@ -64,7 +64,7 @@ test('clean, inconsistent and incomplete samples never publish', t => {
   assert.throws(() => report(dir, sweep), /Changed/)
 })
 
-test('rolling issue cap, branch movement and an uncertain remote write fail closed', t => {
+test('branch movement and an uncertain remote write fail closed', t => {
   const { dir, run, forge, history } = fixture(t)
   history.length = 0
   let check = 0
@@ -73,11 +73,37 @@ test('rolling issue cap, branch movement and an uncertain remote write fail clos
   assert.throws(() => publish(dir, run, { ...forge, create() { throw Error('lost response') } }), /lost/)
   assert.ok(publish(dir, run, forge).every(item => item.state === 'held'))
   assert.equal(history.length, 0)
-  history.push({ title: 'Renamed', number: 7, body: describe('filename', run).marker })
-  assert.deepEqual(publish(dir, run, forge).map(i => i.state), ['known','held'])
-  assert.equal(history.length, 1)
-  publish(dir, run, forge, Date.now() + 86401000)
+  history.push({ title: 'Renamed', number: 7, created_at: new Date().toISOString(), body: describe('filename', run).marker })
+  assert.deepEqual(publish(dir, run, forge).map(i => i.state), ['known','created'])
   assert.equal(history.length, 2)
+})
+
+test('a sweep can file five distinct issues and the sixth waits for a rolling slot', t => {
+  const { dir, run, forge, history } = fixture(t)
+  history.length = 0
+  run.findings = Object.keys(cases)
+  const now = Date.now() + 60000
+  const states = time => publish(dir, run, forge, time).map(item => item.state)
+  assert.deepEqual(states(now), [...Array(5).fill('created'), 'held'])
+  assert.deepEqual(states(now + 86400000 - 1), [...Array(5).fill('known'), 'held'])
+  assert.deepEqual(states(now + 86400000), [...Array(5).fill('known'), 'created'])
+  assert.equal(history.length, 6)
+})
+
+test('local receipts and GitHub share a quota across sweeps without double counting', t => {
+  const { dir, run, forge, history } = fixture(t)
+  const now = Date.now() + 60000
+  const earlier = { number: 2, time: now - 1000, pending: false }
+  writeFileSync(join(dir, 'publication.json'), JSON.stringify(earlier))
+  for (const number of [2, 3, 4]) {
+    history.push({ number, body: '<!-- factory-qa-old -->', created_at: new Date(earlier.time).toISOString() })
+  }
+  run.findings = ['boundary', 'resume', 'integrity']
+  assert.deepEqual(publish(dir, run, forge, now).map(i => i.state), ['created', 'created', 'held'])
+  history.length = 0
+  run.findings = ['integrity']
+  assert.equal(publish(dir, run, forge, now + 21600000)[0].state, 'held')
+  assert.equal(publish(dir, run, forge, earlier.time + 86400000)[0].state, 'created')
 })
 
 test('concurrent publisher cannot double file', t => {
