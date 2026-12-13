@@ -1309,3 +1309,41 @@ fn supervised_issue_pins_content_and_preserves_risk() {
         assert!(!f.cli(&args).arg(flag).output().unwrap().status.success());
     }
 }
+
+#[test]
+fn discovery_json_pairs_independent_evidence_and_rejects_flaky_observations() {
+    if seatbelt_blocked() {
+        return;
+    }
+    let f = Fixture::new();
+    let script_path = f.config.factory.holdouts_dir.join("factory/qa.sh");
+    script(
+        &script_path,
+        r#"printf '{}' > "$FACTORY_EVIDENCE_DIR/qa.json"
+printf '%s' "$FACTORY_REPO_DIR" > "$FACTORY_SYMPTOM_FILE"
+exit 1"#,
+    );
+    let result = f.run(&["qa", "factory", "--base", "HEAD", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(report["status"], "flaky");
+    assert!(report["intake"].is_null());
+    let attempts = report["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_ne!(attempts[0]["id"], attempts[1]["id"]);
+    for attempt in attempts {
+        assert_eq!(attempt["evidence"][0]["filename"], "qa.json");
+        assert_eq!(
+            attempt["evidence"][0]["sha256"],
+            factory_core::sha256(b"{}")
+        );
+        assert!(attempt.get("symptom").is_none());
+    }
+    script(&script_path, "exit 3");
+    assert!(
+        !f.cli(&["qa", "factory", "--base", "HEAD", "--json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}

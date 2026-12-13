@@ -175,21 +175,7 @@ pub enum Command {
         force: bool,
     },
     /// Run a sandboxed QA sweep twice on independent checkouts.
-    Qa {
-        repo: String,
-        #[arg(long)]
-        base: Option<String>,
-        /// Run continuously at this interval. Omit for a single sweep.
-        #[arg(long,value_parser=seconds)]
-        every: Option<u32>,
-        /// Queue reproducible findings on the local coordinator.
-        #[arg(long)]
-        enqueue: bool,
-        #[arg(long, requires = "enqueue")]
-        draft_pr: bool,
-        #[arg(long, required_if_eq("enqueue", "true"))]
-        max_budget_usd: Option<f64>,
-    },
+    Qa(QaArgs),
     /// Queue one eligible open issue per invocation in the local coordinator database.
     Dispatch {
         repo: String,
@@ -362,4 +348,24 @@ pub enum Command {
 }
 fn parse_status(s: &str) -> Result<RunStatus, serde_json::Error> {
     serde_json::from_value(serde_json::Value::String(s.replace('-', "_")))
+}
+
+#[derive(Args)]
+pub struct QaArgs {
+    pub repo: String,
+    #[arg(long)]
+    pub base: Option<String>,
+    /// Run continuously at this interval. Omit for a single sweep.
+    #[arg(long,value_parser=seconds)]
+    pub every: Option<u32>,
+    /// Queue reproducible findings on the local coordinator.
+    #[arg(long)]
+    pub enqueue: bool,
+    #[arg(long, requires = "enqueue")]
+    pub draft_pr: bool,
+    #[arg(long, required_if_eq("enqueue", "true"))]
+    pub max_budget_usd: Option<f64>,
+    /// Emit one machine-readable result per sweep with both evidence manifests.
+    #[arg(long)]
+    pub json: bool,
 }

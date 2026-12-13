@@ -71,6 +71,21 @@ Different observations are recorded as flaky. Identical failures are deduplicate
 
 For automated intake only T0 and T1 repositories qualify. Adding `--draft-pr` explicitly authorizes draft delivery for those selected jobs. QA also requires `--enqueue`. Draft authorization expires one hour after each enqueue. The worker rechecks the label, open state and title/body digest for dispatched forge issues. A change that triggers security review raises risk and blocks automated delivery. Use ordinary supervised runs for sensitive changes. Never grant the builder forge credentials.
 
+### Relay exploration
+
+Use Node 24 and the [Relay probe](../verifier/qa/explore.mjs). Install it with [qa.sh](../verifier/qa/qa.sh) and [catalog.mjs](../verifier/qa/catalog.mjs) in the trusted external Relay holdout directory. Keep the [reporter](../verifier/qa/report.mjs) and a matching catalog on the host. Run from the Factory checkout.
+
+```sh
+factory qa relay --json
+node verifier/qa/report.mjs --root "$PWD"
+```
+
+The first command emits the pinned commit, verdict and both replay manifests without raw symptoms. The second runs a fresh sweep, verifies both evidence digests, records per-invariant fingerprints and audits the coverage map. Reports live under `state/qa/relay`. Match each attempt ID to `runs/<attempt>/evidence/qa.json`. The probe uses synthetic loopback data and simulated storage. It checks chunk boundaries, interruption and retry, checksum failure, overwrite refusal, destination length and restored history. Each replay has a 24-action ceiling. A failing long name triggers a binary search for the first rejected byte length.
+
+The reporter defaults to local findings. For an authorized private GitHub project, pass `--publish OWNER/relay` to the host reporter with authenticated GitHub CLI access. Run only one publishing controller per repository. The reporter checks the current main commit, matches open and closed reports by marker or title, and limits new issues to one per rolling 24 hours. Only catalog text and validated replay metadata enter issues. It never labels issues for automatic fixes, closes them, enqueues a repair or merges changes.
+
+For recurring operation, invoke the reporter from a trusted scheduler with `--scheduled`. It claims one local slot per six-hour UTC window. Disable the scheduler to pause discovery. Remove the publish option to keep discovery local. If publication is interrupted, inspect the issue tracker and `publication.json` before clearing a stale `publisher.lock`. A pending intent blocks new writes until the matching marker appears or an operator verifies that no issue was created and reconciles the ledger. Rerun the sweep after a merge and review the new evidence before closing any issue.
+
 ## Supervise one GitHub bugfix
 
 Review the issue and select the files yourself. Run from an embedded Factory installation with the repository registered and the default branch available on the forge. Preview the request first.

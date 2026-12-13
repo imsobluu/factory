@@ -1,0 +1,100 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { cases, seed, version } from './qa/catalog.mjs'
+import { classify, describe, publish, report, sweep } from './qa/report.mjs'
+
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'factory-replay-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const sample = { version, seed, actions: 20, firstRejected: 179,
+    results: Object.fromEntries(Object.keys(cases).map(id => [id, !['filename', 'direction'].includes(id)])) }
+  const data = JSON.stringify(sample)
+  const sha256 = createHash('sha256').update(data).digest('hex')
+  const attempts = [randomUUID(), randomUUID()].map(id => {
+    const path = join(dir, 'runs', id, 'evidence')
+    mkdirSync(path, { recursive: true })
+    writeFileSync(join(path, 'qa.json'), data)
+    return { id, evidence: [{ filename: 'qa.json', bytes: data.length, sha256 }] }
+  })
+  const sweep = { id: attempts[0].id, attempts, repo: 'relay', base: 'b'.repeat(40), status: 'confirmed' }
+  const run = report(dir, sweep)
+  const history = [{ number: 1, title: cases.direction.title }]
+  const forge = {
+    current: () => sweep.base,
+    issues: () => history,
+    create: ({ title, body }) => {
+      const issue = { title, body, number: history.length + 1, created_at: new Date().toISOString() }
+      history.push(issue)
+      return issue
+    }
+  }
+  return { dir, run, sample, sweep, forge, history }
+}
+
+test('two fresh observations identify separate invariants and reconcile a human issue', t => {
+  const { dir, run, forge, history } = fixture(t)
+  assert.deepEqual(run.findings, ['filename','direction'])
+  assert.equal(new Set(run.observations.map(o => o.fingerprint)).size, 2)
+  assert.deepEqual(publish(dir, run, forge).map(item => item.state), ['known','created'])
+  assert.match(history[1].body, /179 bytes/)
+  assert.match(history[1].body, /reproduced on two/i)
+  history[1].title = 'Edited title'
+  assert.ok(publish(dir, run, forge).every(item => item.state === 'known'))
+  assert.equal(history.length, 2)
+  assert.equal(describe('filename', run).fingerprint, describe('filename', { ...run, base: 'c'.repeat(40) }).fingerprint)
+})
+
+test('clean, inconsistent and incomplete samples never publish', t => {
+  const { dir, sample, sweep } = fixture(t)
+  const clean = { ...sample, firstRejected: null, results: { ...sample.results, direction: true, filename: true } }
+  const pass = classify({ ...sweep, status: 'clean' }, clean, clean)
+  const flaky = classify(sweep, sample, { ...sample, firstRejected: 180 })
+  assert.equal(pass.status, 'clean')
+  assert.equal(flaky.status, 'flaky')
+  assert.deepEqual(publish(dir, pass, null), [])
+  assert.deepEqual(publish(dir, flaky, null), [])
+  assert.throws(() => classify(sweep, sample, { ...sample, results: {} }), /coverage/)
+  assert.throws(() => classify(sweep, sample, { ...sample, actions: 25 }), /coverage/)
+  assert.throws(() => classify({ ...sweep, attempts: [sweep.attempts[0], sweep.attempts[0]] }, sample, sample), /Invalid/)
+  writeFileSync(join(dir, 'runs', sweep.id, 'evidence', 'qa.json'), '{}')
+  assert.throws(() => report(dir, sweep), /Changed/)
+})
+
+test('rolling issue cap, branch movement and an uncertain remote write fail closed', t => {
+  const { dir, run, forge, history } = fixture(t)
+  history.length = 0
+  let check = 0
+  assert.throws(() => publish(dir, run, { ...forge, current: () => ++check === 1 ? run.base : 'new' }), /moved/)
+  assert.equal(history.length, 0)
+  assert.throws(() => publish(dir, run, { ...forge, create() { throw Error('lost response') } }), /lost/)
+  assert.ok(publish(dir, run, forge).every(item => item.state === 'held'))
+  assert.equal(history.length, 0)
+  history.push({ title: 'Renamed', number: 7, body: describe('filename', run).marker })
+  assert.deepEqual(publish(dir, run, forge).map(i => i.state), ['known','held'])
+  assert.equal(history.length, 1)
+  publish(dir, run, forge, Date.now() + 86401000)
+  assert.equal(history.length, 2)
+})
+
+test('concurrent publisher cannot double file', t => {
+  const { dir, run, forge } = fixture(t)
+  const current = forge.current
+  forge.current = () => {
+    assert.throws(() => publish(dir, run, forge), {code: 'EEXIST'})
+    return current()
+  }
+  assert.equal(publish(dir, run, forge).filter(i => i.state === 'created').length, 1)
+})
+
+test('an occupied schedule slot survives controller restarts', t => {
+  const { dir } = fixture(t)
+  const state = join(dir, 'state', 'qa', 'relay')
+  mkdirSync(state, { recursive: true })
+  const slot = Math.floor(Date.now() / 21600000)
+  for (const id of [slot, slot + 1]) writeFileSync(join(state, id + '.slot'), '')
+  assert.equal(sweep(dir, 'must-not-execute', null, true).status, 'already claimed')
+})

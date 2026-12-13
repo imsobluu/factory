@@ -197,25 +197,7 @@ async fn execute(cli: Cli) -> Result<()> {
             )?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
-        Qa {
-            repo,
-            base,
-            every,
-            enqueue,
-            draft_pr,
-            max_budget_usd,
-        } => {
-            Box::pin(discovery::qa(
-                local_ref()?,
-                &repo,
-                base,
-                every,
-                enqueue,
-                draft_pr,
-                max_budget_usd,
-            ))
-            .await?
-        }
+        Qa(args) => Box::pin(discovery::qa(local_ref()?, args)).await?,
         Dispatch {
             repo,
             label,

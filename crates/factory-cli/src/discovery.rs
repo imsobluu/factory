@@ -1,4 +1,4 @@
-use crate::{Local, Result};
+use crate::{Local, Result, args::QaArgs};
 use factory_core::*;
 use factory_verify::*;
 use serde_json::json;
@@ -71,12 +71,20 @@ pub fn dispatch(local: &Local, repo: &str, label: &str, budget: f64, draft: bool
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+struct Observation {
+    id: Uuid,
+    evidence: Vec<EvidenceFile>,
+    #[serde(skip)]
+    symptom: Option<String>,
+}
+
 async fn probe(
     local: &Local,
     meta: &WorktreeMeta,
     config: &RepoConfig,
     attempt: Uuid,
-) -> Result<Option<String>> {
+) -> Result<Observation> {
     let t = RepoTarget {
         name: &meta.repo_name,
         repo_dir: meta.worktree_dir.clone(),
@@ -103,9 +111,9 @@ async fn probe(
         timeout: Duration::from_secs(300),
     })
     .await?;
-    match result.status.as_str() {
-        "PASS" => Ok(None),
-        "FAIL" => Ok(Some(
+    let symptom = match result.status.as_str() {
+        "PASS" => None,
+        "FAIL" => Some(
             result
                 .symptom_summary
                 .filter(|s| {
@@ -114,9 +122,14 @@ async fn probe(
                         && s != "Invalid holdout symptom file"
                 })
                 .ok_or("QA failure lacks a sanitized symptom")?,
-        )),
-        _ => Err("QA infrastructure failed or suite skipped".into()),
-    }
+        ),
+        _ => return Err("QA infrastructure failed or suite skipped".into()),
+    };
+    Ok(Observation {
+        id: attempt,
+        evidence: result.evidence,
+        symptom,
+    })
 }
 
 async fn sweep(
@@ -124,7 +137,7 @@ async fn sweep(
     repo: &str,
     base: Option<String>,
     id: Uuid,
-) -> Result<(String, Option<String>, bool)> {
+) -> Result<(String, Vec<Observation>)> {
     let repo_cfg = local.target(Some(repo), None)?.config;
     let mut opts = ExecutionOptions {
         base,
@@ -146,23 +159,20 @@ async fn sweep(
         remove_worktree(&meta, false, true)?;
         observations.push(result?);
     }
-    let flaky = observations[0] != observations[1];
-    Ok((
-        opts.base.ok_or("missing QA base")?,
-        observations.pop().flatten(),
-        flaky,
-    ))
+    Ok((opts.base.ok_or("missing QA base")?, observations))
 }
 
-pub async fn qa(
-    local: &Local,
-    repo: &str,
-    base: Option<String>,
-    every: Option<u32>,
-    enqueue: bool,
-    draft: bool,
-    budget: Option<f64>,
-) -> Result<()> {
+pub async fn qa(local: &Local, args: QaArgs) -> Result<()> {
+    let QaArgs {
+        repo,
+        base,
+        every,
+        enqueue,
+        draft_pr: draft,
+        max_budget_usd: budget,
+        json,
+    } = args;
+    let repo = repo.as_str();
     if enqueue
         && (!budget.is_some_and(|n| n.is_finite() && n > 0.0)
             || local.target(Some(repo), None)?.config.risk_tier == RiskTier::T2)
@@ -188,19 +198,26 @@ pub async fn qa(
                     }
                     eprintln!("QA {id} infrastructure failure: {e}")
                 }
-                Ok((sha, symptom, flaky)) => {
-                    let status = if flaky {
+                Ok((sha, observations)) => {
+                    let [first, second] = observations.as_slice() else {
+                        return Err("QA requires exactly two observations".into());
+                    };
+                    let symptom = &second.symptom;
+                    let status = if first.symptom != *symptom {
                         "flaky"
                     } else if symptom.is_some() {
                         "confirmed"
                     } else {
                         "clean"
                     };
-                    let summary = symptom.unwrap_or_default();
+                    let summary = symptom.clone().unwrap_or_default();
                     if status != "confirmed" {
                         db.finish_discovery(id, status, &sha, &summary)?;
                     }
-                    println!("QA {id} {sha} {status}");
+                    if !json {
+                        println!("QA {id} {sha} {status}");
+                    }
+                    let mut intake = None;
                     if status == "confirmed" {
                         let event = IntakeEvent {
                             repo: repo.into(),
@@ -224,10 +241,21 @@ pub async fn qa(
                             r.options.execution.base = Some(sha.clone());
                         }
                         let decision = db.confirm_discovery(id, &sha, &event, run.as_ref())?;
-                        println!("{}", serde_json::to_string(&decision)?);
+                        if !json {
+                            println!("{}", serde_json::to_string(&decision)?);
+                        }
+                        intake = Some(decision);
+                    }
+                    if json {
+                        println!(
+                            "{}",
+                            json!({"id":id,"repo":repo,"base":sha,"status":status,"attempts":observations,"intake":intake})
+                        );
                     }
                 }
             }
+        } else if json {
+            println!("{}", json!({"repo":repo,"status":"busy"}));
         } else {
             println!("QA slot already claimed")
         }

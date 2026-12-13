@@ -1,0 +1,173 @@
+import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import { constants, closeSync, fstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { isDeepStrictEqual, parseArgs } from 'node:util'
+import { cases, seed, version } from './catalog.mjs'
+
+const hash = bytes => createHash('sha256').update(bytes).digest('hex')
+const ids = Object.keys(cases)
+const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
+const day = 86400000
+const fingerprintOf = id => hash(JSON.stringify([id, cases[id].path]))
+
+function readAttempt(root, attempt) {
+  const files = attempt.evidence.filter(file => file.filename === 'qa.json')
+  if (!uuid.test(attempt.id) || files.length !== 1) throw Error('Missing replay evidence')
+  const file = join(root, 'runs', attempt.id, 'evidence', 'qa.json')
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 4096) throw Error('Invalid replay file')
+    const bytes = readFileSync(fd)
+    if (hash(bytes) !== files[0].sha256 || bytes.length !== files[0].bytes) throw Error('Changed replay evidence')
+    return JSON.parse(bytes)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+export function classify(sweep, left, right) {
+  if (sweep.repo !== 'relay' || !/^[0-9a-f]{40}$/.test(sweep.base) || !uuid.test(sweep.id)
+    || sweep.attempts.length !== 2 || sweep.id !== sweep.attempts[0].id
+    || sweep.id === sweep.attempts[1].id || !uuid.test(sweep.attempts[1].id)) throw Error('Invalid QA sweep')
+  for (const sample of [left, right]) {
+    if (sample.version !== version || sample.seed !== seed || !Number.isInteger(sample.actions)
+      || sample.actions < 12 || sample.actions > 24 || !isDeepStrictEqual(Object.keys(sample.results), ids)
+      || ids.some(id => typeof sample.results[id] !== 'boolean')
+      || (sample.results.filename ? sample.firstRejected !== null
+        : !Number.isInteger(sample.firstRejected) || sample.firstRejected < 12 || sample.firstRejected > 200)) {
+      throw Error('Incomplete QA coverage')
+    }
+  }
+  if (sweep.status === 'flaky' || !isDeepStrictEqual(left, right)) return { status: 'flaky', findings: [] }
+  const findings = ids.filter(id => !left.results[id])
+  const status = findings.length ? 'confirmed' : 'clean'
+  if (status !== sweep.status) throw Error('Inconsistent QA verdict')
+  return { status, findings }
+}
+
+export function report(root, sweep) {
+  const observations = sweep.attempts.map(attempt => readAttempt(root, attempt))
+  const { status, findings } = classify(sweep, ...observations)
+  return { version, seed, base: sweep.base, id: sweep.id, platform: process.platform, node: process.version,
+    attempts: sweep.attempts.map(a => ({ id: a.id, digest: a.evidence.find(e => e.filename === 'qa.json').sha256 })),
+    status, findings,
+    observations: findings.map(id => {
+      const { path, steps, expected, actual } = cases[id]
+      return { id, path, steps, expected, actual, severity: id === 'integrity' || id === 'overwrite' ? 'high' : 'medium',
+        fingerprint: fingerprintOf(id) }
+    }),
+    firstRejected: observations[0].firstRejected, actions: observations.map(o => o.actions) }
+}
+
+export function describe(id, run) {
+  const item = cases[id]
+  const fingerprint = fingerprintOf(id)
+  const marker = '<!-- factory-qa-' + fingerprint + ' -->'
+  const detail = id === 'filename'
+    ? ' The first failing ASCII name was ' + run.firstRejected + ' bytes. A name one byte shorter worked.' : ''
+  const body = [
+    '### Reproduction', item.steps,
+    '### Expected', item.expected,
+    '### Observed', item.actual + detail,
+    '### Verification',
+    'Reproduced on two fresh read-only checkouts of `' + run.base + '` using synthetic data.',
+    'Area `' + item.path + '` · ' + run.platform + ' · Node ' + run.node + ' · ' + version + ' · seed ' + seed,
+    'Evidence SHA-256 ' + run.attempts.map(a => '`' + a.digest + '`').join(' and '), marker
+  ].join('\n\n')
+  return { title: item.title, body, marker, fingerprint, match: item.match }
+}
+
+function github(repo) {
+  if (!/^[\w-]+\/relay$/i.test(repo)) throw Error('Expected a Relay repository')
+  const api = (suffix, options = [], input) => JSON.parse(execFileSync('gh',
+    ['api', '--hostname', 'github.com', 'repos/' + repo + suffix, ...options],
+    { encoding: 'utf8', timeout: 30000, maxBuffer: 8388608, input }))
+  return {
+    current() {
+      const meta = api('')
+      if (!meta.private || meta.full_name.toLowerCase() !== repo.toLowerCase() || meta.default_branch !== 'main') {
+        throw Error('Expected the configured private repository and main branch')
+      }
+      return api('/commits/main').sha
+    },
+    issues: () => api('/issues?state=all&per_page=100', ['--paginate', '--slurp']).flat(),
+    create: ({ title, body }) => api('/issues', ['--method', 'POST', '--input', '-'], JSON.stringify({title, body}))
+  }
+}
+
+export function publish(dir, run, forge, now = Date.now()) {
+  if (run.status !== 'confirmed' || !run.findings.length) return []
+  const lock = join(dir, 'publisher.lock')
+  writeFileSync(lock, run.id, { flag: 'wx', mode: 0o600 })
+  try {
+    return publishLocked(dir, run, forge, now)
+  } finally {
+    unlinkSync(lock)
+  }
+}
+
+function publishLocked(dir, run, forge, now) {
+  if (forge.current() !== run.base) throw Error('QA base is no longer current')
+  const issues = forge.issues()
+  const outcomes = []
+  const pending = []
+  for (const id of run.findings) {
+    const item = describe(id, run)
+    const known = issues.find(issue => issue.body?.includes(item.marker) || item.match.test(issue.title) || issue.title === item.title)
+    if (known) outcomes.push({ id, state: 'known', number: known.number })
+    else pending.push({ id, item })
+  }
+  const ledger = join(dir, 'publication.json')
+  let prior
+  try { prior = JSON.parse(readFileSync(ledger)) } catch (error) { if (error.code !== 'ENOENT') throw error }
+  if (prior?.pending && issues.some(issue => issue.body?.includes('<!-- factory-qa-' + prior.fingerprint + ' -->'))) {
+    prior.pending = false
+    writeFileSync(ledger, JSON.stringify(prior))
+  }
+  if (!pending.length) return outcomes
+  const recent = issues.some(issue => issue.body?.includes('<!-- factory-qa-') && Date.parse(issue.created_at) > now - day)
+  if (recent || (prior && (prior.pending || !(prior.time <= now - day)))) {
+    return outcomes.concat(pending.map(({ id }) => ({ id, state: 'held' })))
+  }
+  const { id, item } = pending.shift()
+  if (forge.current() !== run.base) throw Error('QA base moved before publication')
+  const intent = { time: now, id, run: run.id, fingerprint: item.fingerprint }
+  writeFileSync(ledger, JSON.stringify({ ...intent, pending: true }), { mode: 0o600 })
+  const issue = forge.create(item)
+  if (!Number.isSafeInteger(issue.number) || issue.number <= 0) throw Error('Uncertain issue creation')
+  writeFileSync(ledger, JSON.stringify({ ...intent, pending: false, number: issue.number }))
+  return outcomes.concat({ id, state: 'created', number: issue.number }, pending.map(({ id }) => ({ id, state: 'held' })))
+}
+
+export function sweep(root, binary, repo, scheduled) {
+  const dir = join(root, 'state', 'qa', 'relay')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  if (scheduled) {
+    const slot = Math.floor(Date.now() / (day / 4))
+    try { writeFileSync(join(dir, slot + '.slot'), '', { flag: 'wx' }) }
+    catch (error) { if (error.code === 'EEXIST') return { status: 'already claimed' }; throw error }
+  }
+  const output = execFileSync(binary, ['--root', root, 'qa', 'relay', '--json'], { encoding: 'utf8', timeout: 720000 })
+  const result = JSON.parse(output)
+  if (result.status === 'busy') return { status: 'busy' }
+  const run = report(root, result)
+  const filename = join(dir, run.id + '.json')
+  writeFileSync(filename, JSON.stringify(run), { flag: 'wx', mode: 0o600 })
+  execFileSync(binary, ['--root', root, 'audit', 'relay', '--base', run.base], { timeout: 60000 })
+  if (repo) {
+    run.issues = publish(dir, run, github(repo))
+    writeFileSync(filename, JSON.stringify(run))
+  }
+  return run
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { values } = parseArgs({ options: {
+    root: { type: 'string' }, factory: { type: 'string', default: 'factory' },
+    publish: { type: 'string' }, scheduled: { type: 'boolean' }
+  } })
+  console.log(JSON.stringify(sweep(resolve(values.root), values.factory, values.publish, values.scheduled)))
+}
