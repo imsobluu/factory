@@ -672,6 +672,20 @@ fn failed_run_resumes_on_same_branch_and_clean_preserves_dirty_work() {
         Some("coord:codex_fixture")
     );
     let wt = f.root.join("worktrees/factory").join(id.to_string());
+    let tree = git(&wt, &["rev-parse", "HEAD^{tree}"]);
+    for flags in [
+        vec!["--renew-verification", &tree],
+        vec!["--draft-pr"],
+        vec!["--renew-verification", &tree, "--draft-pr"],
+    ] {
+        let result = f
+            .cli(&["resume", &id.to_string()])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert_eq!(db.get_run(id).unwrap().unwrap().attempts, 1);
+    }
     script(&holdout, "grep -qx feature value");
     f.run(&["resume", &id.to_string()]);
     let record = db.get_run(id).unwrap().unwrap();

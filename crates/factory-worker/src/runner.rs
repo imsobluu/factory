@@ -157,6 +157,7 @@ fn save_turn_transcript(
 
 #[derive(Clone)]
 pub struct RunTaskOptions {
+    pub(crate) renewal: Option<(String, i64)>,
     pub factory_root: PathBuf,
     pub config: Arc<FactoryConfig>,
     pub request: NewRun,
@@ -171,8 +172,50 @@ pub struct RunTaskOptions {
     pub lease_token: Option<Uuid>,
 }
 impl RunTaskOptions {
+    pub fn renew_verification(
+        &mut self,
+        store: &WorkerStore,
+        tree: String,
+        until: Option<i64>,
+    ) -> Result<()> {
+        let run = &self.request;
+        let previous = store
+            .get_run(run.run_id)?
+            .ok_or_else(|| WorkerError::Invalid("missing run".into()))?;
+        let issue: SupervisedIssue = serde_json::from_value(run.issue.clone().unwrap_or_default())?;
+        let attempt = previous
+            .proof_packet
+            .as_ref()
+            .and_then(|p| p.verification_attempts.last());
+        if !matches!(previous.status, RunStatus::InfraError | RunStatus::Block)
+            || previous.request != *run
+            || !run.options.draft_pr
+            || issue.supervision.approval.is_none()
+            || !attempt.is_some_and(|a| {
+                a.plan.run_id == run.run_id
+                    && a.plan.tree == tree
+                    && Some(&a.plan.base) == run.options.execution.base.as_ref()
+            })
+        {
+            return Err(WorkerError::Invalid(
+                "renewal requires the last protected draft tree after an infrastructure or review block"
+                    .into(),
+            ));
+        }
+        let now = now_epoch_sec();
+        let deadline = until.unwrap_or(now + 3600);
+        if deadline <= now || deadline > now + 3600 {
+            return Err(WorkerError::Invalid(
+                "verification deadline must be within the next hour".into(),
+            ));
+        }
+        self.renewal = Some((tree, deadline));
+        Ok(())
+    }
+
     pub fn new(factory_root: PathBuf, config: Arc<FactoryConfig>, request: NewRun) -> Self {
         Self {
+            renewal: None,
             factory_root,
             config,
             request,
@@ -539,6 +582,11 @@ pub(crate) async fn execute(
     remote: Option<RemoteAttempt>,
 ) -> Result<RunTaskOutcome> {
     lookup(&opts)?;
+    if opts.renewal.is_some() && (!resume || remote.is_some()) {
+        return Err(WorkerError::Invalid(
+            "verification renewal requires local resume".into(),
+        ));
+    }
     opts.factory_root = opts.factory_root.canonicalize()?;
     let exec = &opts.request.options.execution;
     exec.validate(opts.request.options.draft_pr, opts.request.builder, false)
@@ -562,6 +610,10 @@ pub(crate) async fn execute(
         cfg.review.default_timeout_sec = n;
     }
     opts.skip_holdout |= exec.skip_holdout;
+    if opts.renewal.is_some() {
+        cfg.factory.max_repairs = 0;
+        cfg.factory.max_review_fixes = 0;
+    }
     let run = &opts.request;
     let id = run.run_id;
     let defaults = &opts.config.factory;
@@ -1002,6 +1054,9 @@ impl Task<'_> {
         }
     }
     async fn turn(&self, phase: RunPhase, prompt: String) -> Result<String> {
+        if self.opts.renewal.is_some() {
+            return Err(WorkerError::Stopped(RunStatus::Block));
+        }
         let run = &self.opts.request;
         let prompt = if let Some(issue) = delivery::supervised(self)? {
             supervised_prompt(prompt, phase, &issue.supervision)?
@@ -1402,6 +1457,15 @@ async fn phases(
     if checkpoint.base_sha != t.meta.base_sha {
         return Ok(RunStatus::FailBranchDrift);
     }
+    if let Some((tree, deadline)) = &t.opts.renewal {
+        if !checkpoint.implemented || checkpoint.repro.is_none() || t.tree()? != *tree {
+            return Ok(RunStatus::Block);
+        }
+        t.event(
+            RunPhase::WorktreeReady,
+            &format!("Verification only for tree {tree} until {deadline}, no builder turns"),
+        )?;
+    }
     if delivery::supervised(t)?.is_some() && !delivery::issue_eligible(t)? {
         t.event(
             RunPhase::WorktreeReady,
@@ -1664,6 +1728,13 @@ async fn gates(
         t.check_branch()?;
         t.event(RunPhase::Verifying, "verify candidate tree")?;
         let tree = t.tree()?;
+        if t.opts
+            .renewal
+            .as_ref()
+            .is_some_and(|(approved, _)| approved != &tree)
+        {
+            return Ok(RunStatus::FailTreeMutated);
+        }
         if let Some(pinned) = delivery::supervised(t)?
             && !pinned.permits_tree(wt, &t.meta.base_sha, &tree)?
         {
@@ -2096,6 +2167,45 @@ fn reviewer_fallback_clis(
     clis
 }
 
+fn review_scope_from_request(
+    run: &NewRun,
+    supervised: Option<&SupervisedIssue>,
+) -> ReviewScopeContext {
+    let task = (!run.task.trim().is_empty()).then(|| run.task.clone());
+    if let Some(pinned) = supervised {
+        return ReviewScopeContext {
+            task,
+            issue: Some(ReviewIssueContext {
+                number: pinned.issue.number,
+                title: pinned.issue.title.clone(),
+                body: pinned.issue.body.clone(),
+            }),
+            allowed_paths: pinned.supervision.paths.clone(),
+            baseline_tests_locked: true,
+        };
+    }
+    let issue = run
+        .issue
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<IssueInfo>(value.clone()).ok())
+        .map(|info| ReviewIssueContext {
+            number: info.number,
+            title: info.title,
+            body: info.body,
+        });
+    ReviewScopeContext {
+        task,
+        issue,
+        allowed_paths: Vec::new(),
+        baseline_tests_locked: run.blueprint == BlueprintKind::Bugfix,
+    }
+}
+
+fn build_review_scope(t: &Task<'_>) -> Result<ReviewScopeContext> {
+    let pinned = delivery::supervised(t)?;
+    Ok(review_scope_from_request(&t.opts.request, pinned.as_ref()))
+}
+
 async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
     let run = &t.opts.request;
     let builder = t.routing.cli;
@@ -2121,11 +2231,13 @@ async fn reviewers(t: &Task<'_>, diff: &DiffContext) -> Result<ReviewSummary> {
             "No managed reviewer connection. Connect a reviewer in Settings > Providers.".into(),
         )
     })?;
+    let scope = build_review_scope(t)?;
     let opts = ReviewGateOptions {
         worktree_dir: &t.spec.worktree,
         repo_config: t.repo,
         review_config: &t.opts.config.review,
         diff,
+        scope: Some(&scope),
         builder_cli: Some(builder),
         override_cli: execution.reviewer_cli,
         full,
@@ -2255,6 +2367,7 @@ impl ManagedReview<'_> {
             let repo = opts.repo_config.clone();
             let dir = opts.worktree_dir.to_owned();
             let diff = opts.diff.clone();
+            let scope = opts.scope.cloned();
             let images = opts.evidence_images.to_vec();
             let evidence = opts.evidence_root.map(Path::to_owned);
             let proxy_server = self.proxy.clone();
@@ -2280,6 +2393,7 @@ impl ManagedReview<'_> {
                         repo_config: &repo,
                         review_config: &attempt_cfg,
                         diff: &diff,
+                        scope: scope.as_ref(),
                         builder_cli: Some(builder),
                         override_cli: Some(cli),
                         full,
@@ -3945,5 +4059,49 @@ mod reviewer_fallback_tests {
         assert_eq!(received.len(), 3);
         assert_eq!(received[0], "[rpc] step 0");
         assert_eq!(received[2], "[rpc] step 2");
+    }
+
+    #[test]
+    fn review_scope_includes_task_issue_and_supervised_paths() {
+        let mut run = NewRun::new(
+            "relay",
+            "Fix long filenames",
+            BlueprintKind::Bugfix,
+            RiskTier::T2,
+            AgentCli::Codex,
+        );
+        run.issue = Some(serde_json::json!({
+            "host": "github",
+            "number": 3,
+            "title": "Long filename receive fails",
+            "body": "179-byte destination fails.",
+            "url": "https://example.invalid/issues/3",
+            "state": "OPEN",
+            "labels": ["factory-supervised"],
+            "supervision": {
+                "label": "factory-supervised",
+                "paths": [
+                    "desktop/src/core/transfer.rs",
+                    "desktop/src/core/tests/filename_limits.rs"
+                ],
+                "deadline": 1_800_000_000
+            }
+        }));
+        let pinned: SupervisedIssue =
+            serde_json::from_value(run.issue.clone().unwrap()).expect("supervised issue");
+        let scope = review_scope_from_request(&run, Some(&pinned));
+        assert_eq!(scope.task.as_deref(), Some("Fix long filenames"));
+        let issue = scope.issue.expect("issue context");
+        assert_eq!(issue.number, 3);
+        assert_eq!(issue.title, "Long filename receive fails");
+        assert_eq!(issue.body, "179-byte destination fails.");
+        assert_eq!(
+            scope.allowed_paths,
+            vec![
+                "desktop/src/core/transfer.rs",
+                "desktop/src/core/tests/filename_limits.rs"
+            ]
+        );
+        assert!(scope.baseline_tests_locked);
     }
 }

@@ -222,7 +222,17 @@ pub enum Command {
     /// Execute a blueprint locally or enqueue it on a coordinator.
     Run(Box<Run>),
     /// Resume a local run from its recorded request and checkpoint.
-    Resume { run_id: Uuid },
+    Resume {
+        run_id: Uuid,
+        /// Renew a protected draft for one hour on this exact tree, without builder turns.
+        #[arg(long, requires = "draft_pr")]
+        renew_verification: Option<String>,
+        /// Keep a retry within the original approval window (Unix seconds).
+        #[arg(long, requires = "renew_verification")]
+        verification_until: Option<i64>,
+        #[arg(long, requires = "renew_verification")]
+        draft_pr: bool,
+    },
     /// Run a JSON array of repository tasks under the configured build slot limits.
     Fleet {
         tasks: PathBuf,

@@ -15,7 +15,13 @@ pub(super) fn issue_eligible(t: &Task<'_>) -> Result<bool> {
     let Some(issue) = &t.opts.request.issue else {
         return Ok(true);
     };
-    if let Some(pinned) = supervised(t)? {
+    if let Some(mut pinned) = supervised(t)? {
+        if let Some((tree, deadline)) = &t.opts.renewal {
+            if pinned.supervision.approval.is_none() || t.tree()? != *tree {
+                return Ok(false);
+            }
+            pinned.supervision.deadline = *deadline;
+        }
         let run = &t.opts.request;
         let opts = &run.options;
         if let Some(approval) = &pinned.supervision.approval {

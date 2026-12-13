@@ -278,11 +278,19 @@ async fn execute(cli: Cli) -> Result<()> {
                 Box::pin(tasks::dispatch(run, local.as_ref(), Some(&api))).await?;
             }
         }
-        Resume { run_id } => {
+        Resume {
+            run_id,
+            renew_verification,
+            verification_until,
+            ..
+        } => {
             let l = local_ref()?;
             let db = l.store(false)?;
             let r = db.get_run(run_id)?.ok_or("unknown run")?;
-            let (options, _providers) = l.task_options(&db, r.request, None).await?;
+            let (mut options, _providers) = l.task_options(&db, r.request, None).await?;
+            if let Some(tree) = renew_verification {
+                options.renew_verification(db.as_ref(), tree, verification_until)?;
+            }
             tasks::outcome(
                 Box::pin(factory_worker::resume_factory_task(
                     ResumeTaskOptions { options },

@@ -863,6 +863,7 @@ cat "$REVIEW_FIXTURE"
         repo_config: &cfg,
         review_config: &review_config,
         diff: &diff,
+        scope: None,
         builder_cli: Some(AgentCli::Claude),
         override_cli: None,
         full: true,

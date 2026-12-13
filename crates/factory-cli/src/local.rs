@@ -522,6 +522,7 @@ impl Local {
             repo_config: t.config,
             review_config: &cfg,
             diff: &diff,
+            scope: None,
             builder_cli: Some(builder),
             override_cli: review.reviewer_cli,
             full: review.full,
