@@ -1485,11 +1485,7 @@ async fn phases(
                     return Ok(RunStatus::FailTreeMutated);
                 }
                 let mut prompt = build_repro_prompt(run);
-                for _ in prior
-                    .iter()
-                    .filter(|e| e.phase == RunPhase::Reproducing)
-                    .count()..2
-                {
+                for _ in builder_attempts(&prior, RunPhase::Reproducing)..2 {
                     let message = t.turn(RunPhase::Reproducing, prompt.clone()).await?;
                     let gate = verify_repro_fails_on_base(&t.repro_options(), &message, &t.backend)
                         .await?;
@@ -1559,6 +1555,42 @@ async fn phases(
     Err(WorkerError::Invalid("plan lacks verification".into()))
 }
 
+fn builder_attempts(events: &[RunEvent], phase: RunPhase) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            event.phase == phase
+                && (event.message == "builder turn"
+                    || event.message.starts_with("builder turn (repair effort "))
+        })
+        .count()
+}
+
+#[test]
+fn resume_counts_builder_starts_once_per_phase() {
+    let run_id = Uuid::new_v4();
+    let event = |phase, message: &str| RunEvent {
+        sequence: 0,
+        run_id,
+        phase,
+        message: message.into(),
+        created_at: 0,
+    };
+    let events = [
+        event(RunPhase::Reproducing, "builder turn"),
+        event(RunPhase::Reproducing, "provider account active for builder"),
+        event(RunPhase::Repairing, "builder turn (repair effort High)"),
+        event(RunPhase::Repairing, "provider account active for builder"),
+        event(
+            RunPhase::ReviewFixing,
+            "provider account active for builder",
+        ),
+    ];
+    assert_eq!(builder_attempts(&events, RunPhase::Reproducing), 1);
+    assert_eq!(builder_attempts(&events, RunPhase::Repairing), 1);
+    assert_eq!(builder_attempts(&events, RunPhase::ReviewFixing), 0);
+}
+
 fn supervised_prompt(mut prompt: String, phase: RunPhase, scope: &IssueScope) -> Result<String> {
     let paths = &scope.paths;
     let restriction = if scope.approval.is_some() {
@@ -1625,14 +1657,8 @@ async fn gates(
     holdout: bool,
 ) -> Result<RunStatus> {
     let events = t.store.events(t.lease.run_id)?;
-    let mut repairs = events
-        .iter()
-        .filter(|e| e.phase == RunPhase::Repairing)
-        .count();
-    let mut fixes = events
-        .iter()
-        .filter(|e| e.phase == RunPhase::ReviewFixing)
-        .count();
+    let mut repairs = builder_attempts(&events, RunPhase::Repairing);
+    let mut fixes = builder_attempts(&events, RunPhase::ReviewFixing);
     let wt = &t.meta.worktree_dir;
     loop {
         t.check_branch()?;
