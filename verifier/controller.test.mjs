@@ -123,3 +123,14 @@ test('authorization rejects changed plans, expiry and a fresh nonce on a spent a
   approval.expiresAt = Date.now() - 1
   assert.equal(await authorize('late', request), false)
 })
+
+test('revocation after guest cleanup prevents signing a passing result', async t => {
+  const options = await config(t)
+  let active = true
+  options.profile.destroy = async () => {
+    active = false
+    return true
+  }
+  await assert.rejects(verify(challenge, { ...options, current: () => active }), /approval revoked/)
+  assert.deepEqual(await readdir(options.stateDir), [])
+})

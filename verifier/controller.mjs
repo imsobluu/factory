@@ -7,6 +7,8 @@ const identifier = /^[a-zA-Z0-9._-]{1,64}$/
 const sha = /^[a-f0-9]{64}$/
 const gitId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
 
+export class JourneyFailure extends Error {}
+
 function validate(challenge, suite) {
   const { plan, cases, nonce } = challenge
   if (plan.version !== 1 || !gitId.test(plan.tree) || !gitId.test(plan.base)
@@ -48,7 +50,7 @@ async function runCase({ id, suite, artifact, stateDir, nonce, timeoutMs }) {
     await verify()
     await profile.seed({ guest, signal })
     const outcome = await suite.tests.get(id)({ guest, signal })
-    if (outcome !== true) throw Error('journey did not pass')
+    if (outcome !== true) throw new JourneyFailure('journey did not pass')
     await verify()
   }
   try {
@@ -67,7 +69,7 @@ async function runCase({ id, suite, artifact, stateDir, nonce, timeoutMs }) {
   }
 }
 
-export async function verify(raw, { suite, privateKey, stateDir, timeoutMs = 120000 }) {
+export async function verify(raw, { suite, privateKey, stateDir, current, timeoutMs = 120000 }) {
   if (Buffer.byteLength(raw) > 262144 || privateKey.asymmetricKeyType !== 'ed25519') throw Error('invalid verifier input')
   const challenge = JSON.parse(raw)
   validate(challenge, suite)
@@ -78,6 +80,7 @@ export async function verify(raw, { suite, privateKey, stateDir, timeoutMs = 120
   for (const id of cases) {
     await runCase({ id, suite, artifact, stateDir, nonce, timeoutMs })
   }
+  if (current && await current(digest(raw), challenge) !== true) throw Error('approval revoked')
   const body = Buffer.from(JSON.stringify({
     challenge_sha256: digest(raw), artifact_sha256: artifact.sha256, tree: plan.tree, passed: cases,
   }))

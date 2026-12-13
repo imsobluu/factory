@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { verify } from './controller.mjs'
+import { JourneyFailure, verify } from './controller.mjs'
 
 const limit = 262144
 
@@ -25,15 +25,19 @@ export function authorizeAttempt({ stateDir, lookup }) {
       || !isDeepStrictEqual(approval.plan, challenge.plan)
       || !isDeepStrictEqual(approval.cases, challenge.cases)
       || approval.suite !== challenge.suite) return false
-    const key = createHash('sha256').update(approval.attemptId).digest('hex')
-    await mkdir(stateDir, { recursive: true, mode: 0o700 })
-    try {
-      await writeFile(join(stateDir, key + '.used'), hash, { flag: 'wx', mode: 0o600 })
-      return true
-    } catch (error) {
-      if (error.code === 'EEXIST') return false
-      throw error
-    }
+    return consumeAttempt(stateDir, approval.attemptId, hash)
+  }
+}
+
+export async function consumeAttempt(stateDir, attemptId, hash) {
+  const key = createHash('sha256').update(attemptId).digest('hex')
+  await mkdir(stateDir, { recursive: true, mode: 0o700 })
+  try {
+    await writeFile(join(stateDir, key + '.used'), hash, { flag: 'wx', mode: 0o600 })
+    return true
+  } catch (error) {
+    if (error.code === 'EEXIST') return false
+    throw error
   }
 }
 
@@ -48,8 +52,8 @@ export function handler({ authorizeOnce, ...controller }) {
       const { body, signature } = await verify(raw, controller)
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
       res.end(JSON.stringify({ body: body.toString('base64'), signature: signature.toString('base64') }))
-    } catch {
-      fail(503)
+    } catch (error) {
+      fail(error instanceof JourneyFailure ? 422 : 503)
     }
   }
 }
@@ -61,6 +65,7 @@ export async function requestProof({ port, challenge, evidenceDir, send = fetch 
   const response = await send(`http://127.0.0.1:${port}/verify`, {
     method: 'POST', body: challenge, redirect: 'error', signal: AbortSignal.timeout(240000),
   })
+  if (response.status === 422) throw new JourneyFailure('verification failed')
   if (response.status !== 200) throw Error('trusted verifier unavailable or evaluation blocked')
   const packet = JSON.parse(await readLimited(response.body))
   for (const [name, part] of [['attestation.json', packet.body], ['attestation.sig', packet.signature]]) {

@@ -1,3 +1,4 @@
+import { JourneyFailure } from './controller.mjs'
 import { requestProof } from './relay.mjs'
 
 try {
@@ -6,6 +7,6 @@ try {
     challenge: process.env.FACTORY_CHALLENGE,
     evidenceDir: process.env.FACTORY_EVIDENCE_DIR,
   })
-} catch {
-  process.exitCode = 3
+} catch (error) {
+  process.exitCode = error instanceof JourneyFailure ? 1 : 3
 }

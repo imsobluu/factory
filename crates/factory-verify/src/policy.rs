@@ -32,6 +32,7 @@ struct Policy {
     journeys: Vec<Journey>,
     #[serde(default)]
     required: Vec<String>,
+    #[serde(alias = "verifier_ed25519")]
     verifier_key: Option<String>,
     suite: Option<String>,
 }

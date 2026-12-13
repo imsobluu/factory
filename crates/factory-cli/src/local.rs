@@ -363,16 +363,6 @@ impl Local {
             .join(format!("factory-gate-{}", Uuid::new_v4()))
             .join("evidence"))
     }
-    pub async fn holdout(
-        &self,
-        t: &RepoTarget<'_>,
-        evidence: &Path,
-        timeout: Duration,
-        unsafe_no_sandbox: bool,
-    ) -> Result<Vec<PathBuf>> {
-        self.planned_holdout(t, evidence, timeout, unsafe_no_sandbox, None)
-            .await
-    }
     async fn planned_holdout(
         &self,
         t: &RepoTarget<'_>,
@@ -433,13 +423,21 @@ impl Local {
         unsafe_no_sandbox: bool,
     ) -> Result<()> {
         let t = self.target(target.repo.as_deref(), target.cwd.as_deref())?;
-        self.holdout(
+        let base = resolve_commit(&t.repo_dir, "HEAD")?;
+        let tree = compute_worktree_tree_sha(&t.repo_dir)?;
+        let policy = candidate_policy(&t.repo_dir, &base, &tree)?;
+        let plan = holdout_plan(&base, &tree, &policy);
+        self.planned_holdout(
             &t,
             &self.evidence_path(&t.repo_dir, evidence)?,
             Duration::from_secs(300),
             unsafe_no_sandbox,
+            policy.suite.is_some().then_some((&policy, &plan)),
         )
         .await?;
+        if policy.suite.is_some() && compute_worktree_tree_sha(&t.repo_dir)? != tree {
+            return Err("candidate changed during signed verification".into());
+        }
         Ok(())
     }
     pub async fn gate(
@@ -487,21 +485,13 @@ impl Local {
         if dry {
             return Ok(());
         }
+        let base_sha = resolve_commit(&t.repo_dir, &diff.base_ref)?;
         let seal = compute_worktree_tree_sha(&t.repo_dir)?;
-        self.verify(&t, false, unsafe_no_sandbox, &diff.base_ref, timeout)
+        self.verify(&t, false, unsafe_no_sandbox, &base_sha, timeout)
             .await?;
         let evidence = self.evidence_path(&t.repo_dir, evidence)?;
-        let policy = candidate_policy(&t.repo_dir, &diff.base_ref, &seal)?;
-        let mut plan = VerificationPlan::for_candidate(
-            Uuid::new_v4(),
-            BlueprintKind::Feature,
-            &diff.base_ref,
-            &seal,
-            policy.digest.clone(),
-        );
-        plan.required.extend(policy.cases.iter().cloned());
-        plan.required
-            .extend(policy.mutations.iter().map(Mutation::gate));
+        let policy = candidate_policy(&t.repo_dir, &base_sha, &seal)?;
+        let plan = holdout_plan(&base_sha, &seal, &policy);
         if policy.suite.is_some() && review.skip_holdout {
             return Err("mandatory journey coverage cannot be skipped".into());
         }
@@ -563,4 +553,18 @@ impl Local {
         println!("Verified tree {seal}");
         Ok(())
     }
+}
+
+fn holdout_plan(base: &str, tree: &str, policy: &CandidatePolicy) -> VerificationPlan {
+    let mut plan = VerificationPlan::for_candidate(
+        Uuid::new_v4(),
+        BlueprintKind::Feature,
+        base,
+        tree,
+        policy.digest.clone(),
+    );
+    plan.required.extend(policy.cases.iter().cloned());
+    plan.required
+        .extend(policy.mutations.iter().map(Mutation::gate));
+    plan
 }

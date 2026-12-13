@@ -38,7 +38,9 @@ pub(crate) fn names(dir: &Path, args: &[&str]) -> Result<Vec<String>> {
             .collect()
     })
 }
-pub(crate) fn commit(dir: &Path, reference: &str) -> Result<String> {
+pub(crate) use resolve_commit as commit;
+
+pub fn resolve_commit(dir: &Path, reference: &str) -> Result<String> {
     git(
         dir,
         &[

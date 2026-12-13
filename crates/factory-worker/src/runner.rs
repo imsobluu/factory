@@ -1768,6 +1768,7 @@ async fn gates(
             if (holdout || t.opts.request.options.draft_pr || policy.suite.is_some())
                 && !t.opts.skip_holdout
             {
+                t.fence()?;
                 t.event(RunPhase::Holdout, "run external holdout")?;
                 p.holdout = match holdout_check(t, &policy, &plan).await {
                     Ok(h) => h,

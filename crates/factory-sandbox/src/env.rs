@@ -95,6 +95,8 @@ const AMBIENT_DENY_READ_REL: &[&str] = &[
     ".npmrc",
     ".git-credentials",
     ".docker/config.json",
+    ".colima",
+    ".lima",
     ".cargo/credentials",
     ".cargo/credentials.toml",
 ];

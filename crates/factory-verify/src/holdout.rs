@@ -224,6 +224,35 @@ pub async fn run_holdout(opts: &HoldoutRunOptions<'_>) -> Result<HoldoutRunResul
     run_planned_holdout(opts, None).await
 }
 
+fn approve_local_challenge(
+    factory: &Path,
+    repo: &str,
+    challenge: &VerificationChallenge<'_>,
+    raw: &str,
+) -> Result<Option<tempfile::TempPath>> {
+    let approvals = beneath(
+        factory,
+        &Path::new("state/verifier").join(repo).join("approvals"),
+    )?;
+    if !approvals.try_exists()? {
+        return Ok(None);
+    }
+    let file = tempfile::NamedTempFile::new_in(&approvals)?;
+    serde_json::to_writer(
+        file.as_file(),
+        &serde_json::json!({
+            "repo": repo, "runId": challenge.plan.run_id,
+            "expiresAt": chrono::Utc::now().timestamp_millis() + 240_000,
+            "digest": factory_core::sha256(raw.as_bytes()),
+        }),
+    )?;
+    file.as_file().sync_all()?;
+    let path = approvals.join(format!("{}.json", challenge.nonce));
+    let ticket = file.into_temp_path();
+    ticket.persist_noclobber(&path).map_err(|err| err.error)?;
+    Ok(Some(tempfile::TempPath::try_from_path(path)?))
+}
+
 pub async fn run_planned_holdout(
     opts: &HoldoutRunOptions<'_>,
     planned: Option<(&crate::CandidatePolicy, &factory_core::VerificationPlan)>,
@@ -310,9 +339,19 @@ pub async fn run_planned_holdout(
         env.insert(key.into(), value.into());
     }
     env.insert("FACTORY_PORT_BASE".into(), opts.port_base.to_string());
-    if let Some(c) = &challenge {
-        env.insert("FACTORY_CHALLENGE".into(), serde_json::to_string(c)?);
-    }
+    let _approval = if let Some(c) = &challenge {
+        if opts.sandbox_mode != SandboxMode::Strict {
+            return Err(VerifyError::Invalid(
+                "signed verification requires strict isolation".into(),
+            ));
+        }
+        let raw = serde_json::to_string(c)?;
+        let approval = approve_local_challenge(&factory, opts.repo_name, c, &raw)?;
+        env.insert("FACTORY_CHALLENGE".into(), raw);
+        approval
+    } else {
+        None
+    };
     let cmd = SandboxedCommand {
         program: "bash".into(),
         args: vec![arg(&script)?.into(), arg(&repo)?.into()],
@@ -478,6 +517,39 @@ mod attestation_tests {
     use super::*;
     use factory_core::{BlueprintKind, Uuid, VerificationPlan, sha256};
     use ring::signature::{Ed25519KeyPair, KeyPair};
+    #[test]
+    fn local_approval_is_scoped_to_one_exact_challenge_and_removed_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let plan = VerificationPlan::for_candidate(
+            Uuid::new_v4(),
+            BlueprintKind::Feature,
+            "base",
+            "tree",
+            "policy".into(),
+        );
+        let cases = std::collections::BTreeSet::from(["order".to_owned()]);
+        let challenge = VerificationChallenge {
+            plan: &plan,
+            nonce: Uuid::new_v4(),
+            cases: &cases,
+            suite: "orders",
+        };
+        let raw = serde_json::to_string(&challenge).unwrap();
+        let approve = || approve_local_challenge(root.path(), "demo", &challenge, &raw);
+        assert!(approve().unwrap().is_none());
+        let dir = root.path().join("state/verifier/demo/approvals");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{}.json", challenge.nonce));
+        let ticket = approve().unwrap().unwrap();
+        let approval: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(approval["digest"], sha256(raw.as_bytes()));
+        assert_eq!(approval["runId"], plan.run_id.to_string());
+        assert!(approve().is_err());
+        drop(ticket);
+        assert!(!file.exists());
+    }
+
     #[test]
     fn signed_proof_binds_exact_cases_and_fresh_nonce() {
         let dir = tempfile::tempdir().unwrap();
