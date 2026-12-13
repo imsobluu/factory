@@ -168,10 +168,39 @@ factory resume <run-id>
 
 The worker writes a separate attempt record under the run directory, then includes completed attempts in the Proof Packet. The console inspector shows gate failures. Old packets deserialize without authorizing publication. A local delivery journal allows resume on the same worker to adopt a matching open draft. A changed base, conflicting branch, closed request or uncertain creation outcome stops delivery. Check the forge before taking further action. Never delete a journal to retry an uncertain write. Cross-machine journal transfer is not implemented. Merge remains an explicit owner decision.
 
+## Review recurring Relay incidents
+
+Use Node 24 on the trusted host. Run the [report generator](../verifier/qa/improve.mjs) after a QA sweep. It reads local evidence and the local Factory database. It never calls a model, publishes an issue, alters a check or adds text to a prompt.
+
+```sh
+node verifier/qa/improve.mjs --root "$PWD"
+```
+
+Read `state/improvement/relay/latest.json`. The generator keeps dated snapshots alongside it. It verifies the two evidence files against each QA report, counts consecutive failures once across revisions and ignores flaky results. A passing observation on a different revision closes an episode. Three independent failures of the same contract produce one review proposal with reproduction steps, expected behavior and a diagnostic. A damaged replay fails generation and preserves the last valid snapshot. Keep the original reports and evidence together with their timestamps.
+
+Local mode also groups completed Relay BLOCK findings by file, normalized title and issue identity, falling back to task text when no issue exists. To capture a rejection without a reviewer finding, add a row with `repo` set to `relay`, a completed `run` UUID, relative `path` and short `category` to the optional `corrections.json` array beside the report. Regenerate to obtain the incident ID. Owner and reviewer observations need confirmation before they count. Keep private test details out of corrections and resolutions.
+
+Record owner decisions in a private `decisions.json` array beside the report. Replace the example incident with its ID from the report.
+
+```json
+[{
+  "repo": "relay", "id": "decision-1", "incident": "replace-with-incident-id",
+  "category": "filename", "decision": "confirm", "destination": "contract",
+  "owner": "maintainer", "reviewOn": "2027-06-01",
+  "resolution": "Exercise valid destination lengths through the shared receive path."
+}]
+```
+
+Use `confirm` for verified findings, `dismiss` for false positives, `nominate` for an exceptional single incident and `retire` when a check covers it. Append a replacement decision with a new ID and `supersedes` set to the preceding decision ID. Choose one destination from `contract`, `adapter`, `playbook`, `design` or `backlog`. Backlog entries stay out of proposals. Inspect `reviewDue` for outstanding decisions. Review proposals separately, test accepted and rejected examples, audit the baseline and obtain owner approval before changing protected policy.
+
+### Weekly Oracle report
+
+Install the [service](../deploy/oracle/factory-relay-improvement@.service) and [timer](../deploy/oracle/factory-relay-improvement@.timer) in the system unit directory. The instance name is the non-root QA login under `/home`. Under its `.local/share/relay-qa` directory, provide Node 24 at `runtime/bin/node`, the matching `improve.mjs`, `report.mjs` and `catalog.mjs` in `operator`, and the QA root at `controller`. Create `controller/state/improvement/relay` with mode 0700 for that user. Reload systemd, start the service for a smoke test and enable the timer with `--now`. It runs Monday at 01:00 UTC with a persistent catch-up after downtime. Disable the timer with `--now` to pause. The service uses `--qa-only` and an isolated network. It can only see the mounted QA inputs, runtime, operator code and report directory under the home tree. It does not aggregate remote coordinator reviews.
+
 ## Improve guidance
 
-Compaction counts a recurring finding once per distinct run. Review proposed policy changes separately. For lessons that cannot be enforced in code, add a `guidance` list to the protected policy. Each entry has an ID, blueprint, evidence run UUIDs, owner, expiry date, text and optional retired flag. The builder receives up to eight active matching entries of up to 512 bytes each. Retire advice after encoding it in a check.
+Compaction counts a recurring finding once per distinct run. Review proposed policy changes separately. For lessons that cannot be enforced in code, add a `guidance` list to the protected policy. Each entry has an ID, blueprint, evidence run UUIDs, owner, expiry date, text and optional retired flag. The builder receives up to eight active matching entries of up to 512 bytes each. Retire advice after encoding it in a check. Replacements may name a retired lesson of the same blueprint in `supersedes`. Keep that history in the approved policy. Duplicate evidence, missing predecessors, forks and cycles fail validation.
 
-Use `factory evaluate experiment.json` to compare recorded runs in the local database. Set `minimum_wins` to a positive integer and supply a `pairs` array. Each pair contains baseline and candidate run UUIDs and a boolean control flag. Include a target and an unrelated control. Use identical requests, routing, base and budgets in clean environments. No publication or unsafe execution is allowed. Missing results, infrastructure errors and failed controls prevent qualification. A regression rejects the proposal. A positive verdict permits human review only. Operators still have to prepare the two variants and run the experiment.
+Use `factory evaluate experiment.json` to compare recorded runs in the local database. Set `minimum_wins` to a positive integer and supply a `pairs` array. Each pair contains baseline and candidate run UUIDs and a boolean control flag. Include a target and an unrelated control. Use identical requests, routing, base and budgets in clean environments. No publication or unsafe execution is allowed. Missing or inconsistent verification attempts, unavailable gates, infrastructure errors and failed controls prevent qualification. Use different task text for controls and targets. Only a measured failure followed by a verified pass can earn a win. A regression rejects the proposal. A positive verdict permits human review only. Operators still have to prepare the two variants and run the experiment.
 
 Run `node --test verifier/*.test.mjs` in addition to workspace verification. The [duplicate-order drill](../verifier/orders.test.mjs) starts a disposable loopback HTTP service. A debounced button passes the double-click check while direct retries and concurrent requests still duplicate orders. The corrected service must also reject conflicting payloads and accept distinct keys before signing. This public fixture demonstrates the mechanism. Keep production variants on the private verifier.

@@ -18,13 +18,41 @@ struct Pair {
     control: bool,
 }
 
-fn score(record: &RunRecord) -> Result<bool> {
-    let Some(p) = record.proof_packet.as_ref() else {
-        return Ok(false);
-    };
-    let Some(a) = p.verification_attempts.last() else {
-        return Ok(false);
-    };
+fn measured(attempt: Option<&VerificationAttempt>, expected: &VerificationPlan) -> Option<bool> {
+    let attempt = attempt?;
+    if attempt.plan != *expected
+        || attempt.digest != expected.digest().ok()?
+        || expected.version != 1
+        || attempt
+            .results
+            .values()
+            .any(|outcome| !matches!(outcome, GateOutcome::Pass | GateOutcome::Fail))
+    {
+        return None;
+    }
+    if expected
+        .required
+        .iter()
+        .any(|gate| attempt.results.get(gate) == Some(&GateOutcome::Fail))
+    {
+        return Some(false);
+    }
+    attempt.evaluate(expected).is_empty().then_some(true)
+}
+
+fn score(record: &RunRecord) -> Option<bool> {
+    let p = record.proof_packet.as_ref()?;
+    let a = p.verification_attempts.last()?;
+    if p.status != record.status
+        || p.run_id != record.request.run_id
+        || p.repo != record.request.repo
+        || p.blueprint != record.request.blueprint
+        || p.base_sha.as_ref() != Some(&a.plan.base)
+        || p.builder_routing.is_none()
+        || p.holdout.infra_error
+    {
+        return None;
+    }
     let mut plan = VerificationPlan::for_candidate(
         record.request.run_id,
         record.request.blueprint,
@@ -33,10 +61,11 @@ fn score(record: &RunRecord) -> Result<bool> {
         a.plan.policy_digest.clone(),
     );
     plan.required.extend(a.plan.required.iter().cloned());
-    Ok(record.status == RunStatus::Pass
-        && p.status == RunStatus::Pass
-        && !record.request.options.unsafe_no_sandbox
-        && p.publication_blockers(&plan).is_empty())
+    match (measured(Some(a), &plan)?, record.status) {
+        (true, RunStatus::Pass) if p.publication_blockers(&plan).is_empty() => Some(true),
+        (false, RunStatus::Block | RunStatus::FailVerify | RunStatus::FailRepro) => Some(false),
+        _ => None,
+    }
 }
 
 fn verdict(wins: u32, losses: u32, missing: u32, minimum: u32) -> &'static str {
@@ -61,6 +90,8 @@ pub fn evaluate(local: &Local, file: &Path) -> Result<()> {
     let mut seen = BTreeSet::new();
     let (mut wins, mut losses, mut missing) = (0, 0, 0);
     let mut results = vec![];
+    let mut targets = BTreeSet::new();
+    let mut controls = BTreeSet::new();
     for pair in experiment.pairs {
         if !seen.insert(pair.baseline) || !seen.insert(pair.candidate) {
             return Err("duplicate experiment run".into());
@@ -84,6 +115,20 @@ pub fn evaluate(local: &Local, file: &Path) -> Result<()> {
         {
             return Err("incompatible pair or unsafe evaluation options".into());
         }
+        let task = left
+            .task
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if pair.control {
+            controls.insert(task);
+        } else {
+            targets.insert(task);
+        }
+        if !controls.is_disjoint(&targets) {
+            return Err("control task also used as a target".into());
+        }
         let (Some(old), Some(new)) = (&a.proof_packet, &b.proof_packet) else {
             missing += 1;
             continue;
@@ -94,23 +139,22 @@ pub fn evaluate(local: &Local, file: &Path) -> Result<()> {
         {
             return Err("base or routing mismatch".into());
         }
-        if !a.status.is_terminal()
-            || !b.status.is_terminal()
-            || [a.status, b.status].iter().any(|s| {
-                matches!(
-                    s,
-                    RunStatus::InfraError
-                        | RunStatus::Interrupted
-                        | RunStatus::Error
-                        | RunStatus::BudgetExceeded
-                )
-            })
-        {
+        let (Some(before), Some(after)) = (score(&a), score(&b)) else {
             missing += 1;
+            results.push(json!({"baseline":left.run_id,"candidate":right.run_id,"control":pair.control,"incomplete":true,"cost_usd":[a.usage.cost_usd,b.usage.cost_usd]}));
             continue;
+        };
+        if old
+            .verification_attempts
+            .last()
+            .map(|v| &v.plan.policy_digest)
+            != new
+                .verification_attempts
+                .last()
+                .map(|v| &v.plan.policy_digest)
+        {
+            return Err("verification policy mismatch".into());
         }
-        let before = score(&a)?;
-        let after = score(&b)?;
         if before && !after {
             losses += 1
         }
@@ -138,6 +182,32 @@ pub fn evaluate(local: &Local, file: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn absent_or_invalid_attempts_are_not_measured_failures() {
+        let plan = VerificationPlan::for_candidate(
+            Uuid::new_v4(),
+            BlueprintKind::Feature,
+            "base",
+            "tree",
+            "policy".into(),
+        );
+        let mut attempt = VerificationAttempt::new(plan.clone()).unwrap();
+        assert_eq!(measured(None, &plan), None);
+        assert_eq!(measured(Some(&attempt), &plan), None);
+        attempt.record("stack", GateOutcome::Fail);
+        assert_eq!(measured(Some(&attempt), &plan), Some(false));
+        attempt.record("review", GateOutcome::Unavailable);
+        assert_eq!(measured(Some(&attempt), &plan), None);
+        attempt.results = plan
+            .required
+            .iter()
+            .map(|gate| (gate.clone(), GateOutcome::Pass))
+            .collect();
+        assert_eq!(measured(Some(&attempt), &plan), Some(true));
+        attempt.digest.clear();
+        assert_eq!(measured(Some(&attempt), &plan), None);
+    }
+
     #[test]
     fn a_win_cannot_hide_a_regression_or_dropout() {
         assert_eq!(verdict(3, 1, 0, 2), "reject");

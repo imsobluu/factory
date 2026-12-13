@@ -1083,3 +1083,89 @@ fn scan_uses_trusted_policy_includes_and_rechecks_their_contents() {
     let r = scan_repo_secrets(repo.path(), &opts, Some(&store)).unwrap();
     assert!(!r.ok && !r.history_cached);
 }
+
+#[test]
+fn guidance_is_scoped_to_the_approved_base_and_reversible() {
+    use factory_core::BlueprintKind::{Bugfix, Feature};
+    let d = repository();
+    let other = repository();
+    let root = d.path();
+    let file = ".factory-policy.json";
+    let first = serde_json::json!({"id":"one","blueprint":"bugfix","owner":"team",
+        "expires":"2099-01-01","evidence":[Uuid::new_v4()],"text":"Check both callers."});
+    let save = |lessons: serde_json::Value| {
+        write(
+            root,
+            file,
+            serde_json::json!({"version":1,"guidance":lessons}).to_string(),
+        );
+        snapshot(root);
+    };
+    save(serde_json::json!([first]));
+    let base = resolve_commit(root, "HEAD").unwrap();
+    let mut old = first.clone();
+    old["retired"] = true.into();
+    let mut next = first.clone();
+    next["id"] = "two".into();
+    next["supersedes"] = "one".into();
+    next["text"] = "Check the shared contract.".into();
+    save(serde_json::json!([old, next]));
+    assert_eq!(
+        approved_guidance(root, &base, Bugfix).unwrap(),
+        ["Check both callers."]
+    );
+    assert_eq!(
+        approved_guidance(root, "HEAD", Bugfix).unwrap(),
+        ["Check the shared contract."]
+    );
+    assert!(approved_guidance(root, "HEAD", Feature).unwrap().is_empty());
+    assert!(
+        approved_guidance(other.path(), "HEAD", Bugfix)
+            .unwrap()
+            .is_empty()
+    );
+    save(serde_json::json!([first, next]));
+    assert!(audit_policy(root, "HEAD").is_err());
+    save(serde_json::json!([next]));
+    assert!(approved_guidance(root, "HEAD", Bugfix).is_err());
+    next["retired"] = true.into();
+    old["supersedes"] = "two".into();
+    save(serde_json::json!([old, next]));
+    assert!(approved_guidance(root, "HEAD", Bugfix).is_err());
+}
+
+#[test]
+fn a_proposed_boundary_only_applies_after_owner_adoption() {
+    let d = repository();
+    let root = d.path();
+    let before = resolve_commit(root, "HEAD").unwrap();
+    write(
+        root,
+        ".factory-policy.json",
+        r#"{"version":1,"sources":["ui/*.js"],"forbidden_imports":["storage-internals"]}"#,
+    );
+    snapshot(root);
+    let approved = resolve_commit(root, "HEAD").unwrap();
+    write(root, "ui/main.js", "import 'storage-internals'");
+    let bad = compute_worktree_tree_sha(root).unwrap();
+    assert!(
+        candidate_policy(root, &before, &bad)
+            .unwrap()
+            .violations
+            .is_empty()
+    );
+    assert!(
+        !candidate_policy(root, &approved, &bad)
+            .unwrap()
+            .violations
+            .is_empty()
+    );
+    write(root, "ui/main.js", "import 'storage-api'");
+    let good = compute_worktree_tree_sha(root).unwrap();
+    assert!(
+        candidate_policy(root, &approved, &good)
+            .unwrap()
+            .violations
+            .is_empty()
+    );
+}

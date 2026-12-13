@@ -10,7 +10,10 @@ use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType};
 use serde::Deserialize;
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +71,60 @@ struct Lesson {
     text: String,
     #[serde(default)]
     retired: bool,
+    #[serde(default)]
+    supersedes: Option<String>,
+}
+
+fn validate_guidance(policy: &Policy) -> Result<()> {
+    if policy.version != 1 {
+        return Err(invalid("unsupported policy version"));
+    }
+    let lessons: BTreeMap<_, _> = policy
+        .guidance
+        .iter()
+        .map(|item| (&item.id, item))
+        .collect();
+    if lessons.len() != policy.guidance.len() {
+        return Err(invalid("duplicate guidance id"));
+    }
+    let mut replaced = BTreeSet::new();
+    for lesson in &policy.guidance {
+        if !valid_id(&lesson.id)
+            || lesson.owner.trim().is_empty()
+            || lesson.text.trim().is_empty()
+            || lesson.text.len() > 512
+            || lesson.evidence.is_empty()
+            || lesson.evidence.iter().any(|id| id.is_nil())
+            || lesson.evidence.iter().collect::<BTreeSet<_>>().len() != lesson.evidence.len()
+        {
+            return Err(invalid("invalid guidance"));
+        }
+        if let Some(previous) = &lesson.supersedes
+            && (!replaced.insert(previous)
+                || !lessons
+                    .get(previous)
+                    .is_some_and(|old| old.retired && old.blueprint == lesson.blueprint))
+        {
+            return Err(invalid(
+                "guidance must replace a retired lesson in the same blueprint",
+            ));
+        }
+    }
+    let mut visited = 0;
+    for head in lessons.values().filter(|item| !replaced.contains(&item.id)) {
+        let mut cursor = Some(*head);
+        while let Some(item) = cursor {
+            visited += 1;
+            cursor = item
+                .supersedes
+                .as_ref()
+                .and_then(|id| lessons.get(id).copied());
+        }
+    }
+    if visited != lessons.len() {
+        return Err(invalid("cyclic guidance history"));
+    }
+    Ok(())
 }
 
 pub fn approved_guidance(
@@ -79,21 +136,9 @@ pub fn approved_guidance(
         return Ok(vec![]);
     };
     let policy: Policy = serde_json::from_slice(&bytes)?;
-    let mut ids = BTreeSet::new();
+    validate_guidance(&policy)?;
     let mut lessons = vec![];
-    if policy.version != 1 {
-        return Err(invalid("unsupported policy version"));
-    }
     for lesson in policy.guidance {
-        if !valid_id(&lesson.id)
-            || !ids.insert(lesson.id)
-            || lesson.owner.trim().is_empty()
-            || lesson.text.trim().is_empty()
-            || lesson.text.len() > 512
-            || lesson.evidence.is_empty()
-        {
-            return Err(invalid("invalid or duplicate guidance"));
-        }
         if lesson.blueprint == blueprint
             && !lesson.retired
             && lesson.expires > chrono::Utc::now().date_naive()
@@ -151,9 +196,7 @@ pub fn candidate_policy(root: &Path, base: &str, tree: &str) -> Result<Candidate
         });
     };
     let policy: Policy = serde_json::from_slice(&bytes)?;
-    if policy.version != 1 {
-        return Err(invalid("unsupported Factory policy version"));
-    }
+    validate_guidance(&policy)?;
     let mut out = CandidatePolicy {
         digest: sha256(&bytes),
         ..Default::default()
