@@ -84,6 +84,12 @@ pub struct Run {
     pub blueprint: Option<BlueprintKind>,
     #[arg(long, value_parser=clap::value_parser!(u64).range(1..))]
     pub issue: Option<u64>,
+    /// Pin an open GitHub issue with this label for a supervised local bugfix.
+    #[arg(long, requires_all = ["issue", "issue_path"], conflicts_with_all = ["no_gate", "no_ui", "skip_holdout", "allow_config_edit", "unsafe_no_sandbox", "base"])]
+    pub issue_label: Option<String>,
+    /// Exact permitted file for a supervised issue. Repeat for each file.
+    #[arg(long, requires = "issue_label")]
+    pub issue_path: Vec<String>,
     #[arg(long,value_parser=names::<RiskTier>(&["t0","t1","t2"]))]
     pub risk_tier: Option<RiskTier>,
     /// Choose a builder CLI with a connection in Settings > Providers.

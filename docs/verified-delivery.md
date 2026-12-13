@@ -71,6 +71,19 @@ Different observations are recorded as flaky. Identical failures are deduplicate
 
 For automated intake only T0 and T1 repositories qualify. Adding `--draft-pr` explicitly authorizes draft delivery for those selected jobs. QA also requires `--enqueue`. Draft authorization expires one hour after each enqueue. The worker rechecks the label, open state and title/body digest for dispatched forge issues. A change that triggers security review raises risk and blocks automated delivery. Use ordinary supervised runs for sensitive changes. Never grant the builder forge credentials.
 
+## Supervise one GitHub bugfix
+
+Review the issue and select the files yourself. Run from an embedded Factory installation with the repository registered and the default branch available on the forge. Preview the request first.
+
+```sh
+factory run example "Correct saved history" --issue 14 --issue-label factory-supervised \
+  --issue-path ui/history.js --issue-path test/history.test.js --dry-run
+```
+
+Replace `--dry-run` with `--draft-pr` to authorize one execution. Each invocation fetches the current issue anew. The label alone grants no permission. The operator supplies exact paths and the worker checks the issue number, URL, title, body, open state, required label and one-hour deadline before work, before push and again before creating the draft. Removing the label blocks subsequent publication checks. If the issue changes after a push, inspect the remote branch before retrying.
+
+This mode preserves the repository risk tier, forces regression-first implementation and full review, and requires strict sandboxing. Only additions and edits of ordinary non-executable files within the selected paths qualify. Security-sensitive paths are ineligible. The worker checks the sealed tree again on publication and recovery. Existing protected-file rules and external verification still apply. A human reviews and merges the draft. Automated dispatch retains its separate risk, budget and signed-journey requirements.
+
 ## Configure independent verification
 
 Automated drafts require signed journeys. Manual draft runs require an actual passing external holdout even without a journey catalog. A skipped holdout can still support a local diagnostic run. Inspect the latest verification attempt before using results. All required gates must pass on the same plan and tree.

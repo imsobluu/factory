@@ -1232,3 +1232,80 @@ fn protected_policy_and_mutants_apply_even_with_a_repository_hook() {
     let bad = verify();
     assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("REACT_EFFECT"));
 }
+
+#[test]
+fn supervised_issue_pins_content_and_preserves_risk() {
+    let f = Fixture::new();
+    script(
+        &f.executable.with_file_name("gh"),
+        r#"echo '{"number":14,"state":"OPEN","title":"Incorrect value","body":"Regression","labels":["approved"],"url":"https://fixture.invalid/issues/14"}'"#,
+    );
+    let args = [
+        "run",
+        "factory",
+        "--issue",
+        "14",
+        "--issue-label",
+        "approved",
+        "--issue-path",
+        "value",
+        "--dry-run",
+    ];
+    let output = f.run(&args);
+    let plan: Value = serde_json::from_str(output.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(plan["risk_tier"], "t2");
+    assert_eq!(plan["blueprint"], "bugfix");
+    assert_eq!(plan["issue"]["body"], "Regression");
+    assert_eq!(plan["options"]["execution"]["full"], true);
+    assert_eq!(plan["options"]["draft_pr"], false);
+    let pinned: factory_verify::SupervisedIssue =
+        serde_json::from_value(plan["issue"].clone()).unwrap();
+    let repo = &f.config.repos["factory"];
+    let deadline = pinned.supervision.deadline;
+    assert!(!pinned.eligible(repo, &pinned.issue, deadline));
+    for (field, value) in [
+        ("state", serde_json::json!("CLOSED")),
+        ("title", serde_json::json!("Different task")),
+        ("body", serde_json::json!("Different scope")),
+        ("labels", serde_json::json!([])),
+        ("number", serde_json::json!(15)),
+        ("url", serde_json::json!("https://fixture.invalid/pull/14")),
+    ] {
+        let mut live = plan["issue"].clone();
+        live[field] = value;
+        assert!(!pinned.eligible(repo, &serde_json::from_value(live).unwrap(), deadline - 1));
+    }
+    let permitted = || {
+        let tree = git(&f.repo, &["write-tree"]);
+        pinned.permits_tree(&f.repo, "HEAD", &tree).unwrap()
+    };
+    assert!(!permitted());
+    fs::write(f.repo.join("value"), "updated").unwrap();
+    git(&f.repo, &["add", "value"]);
+    assert!(permitted());
+    git(&f.repo, &["update-index", "--chmod=+x", "value"]);
+    assert!(!permitted());
+    git(&f.repo, &["update-index", "--chmod=-x", "value"]);
+    fs::write(f.repo.join("extra"), "unexpected").unwrap();
+    git(&f.repo, &["add", "extra"]);
+    assert!(!permitted());
+    git(&f.repo, &["rm", "-f", "extra", "value"]);
+    assert!(!permitted());
+    std::os::unix::fs::symlink("scripts/verify.sh", f.repo.join("value")).unwrap();
+    git(&f.repo, &["add", "value"]);
+    assert!(!permitted());
+    for forbidden in ["../value", "scripts/verify.sh", "src/token.js", "value*"] {
+        let mut invalid = args;
+        invalid[7] = forbidden;
+        assert!(!f.cli(&invalid).output().unwrap().status.success());
+    }
+    for flag in [
+        "--no-gate",
+        "--no-ui",
+        "--skip-holdout",
+        "--unsafe-no-sandbox",
+        "--allow-config-edit",
+    ] {
+        assert!(!f.cli(&args).arg(flag).output().unwrap().status.success());
+    }
+}

@@ -19,7 +19,7 @@ fn script(path: &Path, contents: &str) {
 }
 
 fn isolated(case: &str) {
-    let dir = if case == "remote" {
+    let dir = if matches!(case, "remote" | "supervised_draft") {
         // Strict bwrap gives the fixture a private /tmp.
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
         fs::create_dir_all(&target).unwrap();
@@ -53,6 +53,13 @@ fn isolated(case: &str) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+#[test]
+fn supervised_draft() {
+    if !seatbelt::seatbelt_blocked() {
+        isolated("supervised_draft");
+    }
+}
+
 macro_rules! cases {
     ($($case:ident),*)=>{$(#[test] fn $case(){isolated(stringify!($case));})*};
 }
@@ -120,7 +127,7 @@ async fn fixture_process() {
     g(&["commit", "-qm", "base"]);
     if matches!(
         case.as_str(),
-        "gitlab_draft" | "recover_draft" | "skipped_draft"
+        "supervised_draft" | "gitlab_draft" | "recover_draft" | "skipped_draft"
     ) {
         let bare = root.join("forge.git");
         g(&["clone", "--bare", ".", bare.to_str().unwrap()]);
@@ -164,7 +171,7 @@ async fn fixture_process() {
     cfg.proxy.bind = ([127, 0, 0, 1], 0).into();
     let factory_root = root.clone();
     let holdout = match case.as_str() {
-        "gitlab_draft" | "recover_draft" => "test -s value",
+        "supervised_draft" | "gitlab_draft" | "recover_draft" => "test -s value",
         "budget" => "exit 1",
         "infra" => "echo private-diagnostic; exit 3",
         "symptom" => {
@@ -224,7 +231,7 @@ async fn fixture_process() {
         "budget"=>"echo invoked >> value",
         "ignored_repro"=>r#"mkdir -p tests; echo 'test ! -f .local-state' > tests/value.sh; touch .local-state"#,
         "green_repro"=>r#"mkdir -p tests; echo 'exit 0' > tests/value.sh"#,
-        "bugfix"|"altered_test"|"security"=>r#"case "$prompt" in
+        "supervised_draft"|"bugfix"|"altered_test"|"security"=>r#"case "$prompt" in
             *'Write a minimal failing'*) mkdir -p tests; echo 'grep -qx patched value' > tests/value.sh ;;
             *) echo patched > value ;;
             esac"#,
@@ -367,7 +374,7 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
     }
     let kind = if matches!(
         case.as_str(),
-        "bugfix" | "green_repro" | "altered_test" | "ignored_repro"
+        "supervised_draft" | "bugfix" | "green_repro" | "altered_test" | "ignored_repro"
     ) {
         BlueprintKind::Bugfix
     } else if case == "compact" {
@@ -412,8 +419,25 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
     }
     run.options.draft_pr = matches!(
         case.as_str(),
-        "gitlab_draft" | "skipped_draft" | "recover_draft"
+        "supervised_draft" | "gitlab_draft" | "skipped_draft" | "recover_draft"
     );
+    if case == "supervised_draft" {
+        run.options.unsafe_no_sandbox = false;
+        run.options.execution.full = true;
+        run.risk_tier = RiskTier::T2;
+        run.issue = Some(serde_json::json!({
+            "host":"github","number":14,"state":"OPEN","title":"Incorrect value",
+            "body":"Regression","labels":["approved"],"url":"https://fixture.invalid/issues/14",
+            "supervision":{"paths":["value","tests/value.sh"],"label":"approved","deadline":chrono::Utc::now().timestamp()+3600}
+        }));
+        script(
+            &bin.join("gh"),
+            r#"case "$*" in
+        'issue view 14 '*) echo '{"number":14,"state":"OPEN","title":"Incorrect value","body":"Regression","labels":["approved"],"url":"https://fixture.invalid/issues/14"}';;
+        'pr create --draft '*"Related issue #14"*) echo 'https://fixture.invalid/pull/15';;
+        *) exit 1;; esac"#,
+        );
+    }
     let store = Arc::new(SqliteStore::open(root.join("db")).unwrap());
     if case == "compact" {
         let seed = NewRun::new(
@@ -600,6 +624,11 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
             p.commit_sha
         );
     }
+    if case == "supervised_draft" {
+        assert_eq!(p.status, RunStatus::Pass, "{p:?}");
+        assert_eq!(p.risk_tier, RiskTier::T2);
+        assert_eq!(p.pr_url.as_deref(), Some("https://fixture.invalid/pull/15"));
+    }
     let expected = match case.as_str() {
         "missing_grant" | "missing_provider" => {
             assert!(turns.is_empty());
@@ -685,7 +714,7 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
     } else {
         assert!(p.commit_sha.is_none());
     }
-    if matches!(case.as_str(), "bugfix" | "security") {
+    if matches!(case.as_str(), "supervised_draft" | "bugfix" | "security") {
         assert_eq!(
             (p.repro.base_failed, p.repro.patched_passed),
             (Some(true), Some(true))

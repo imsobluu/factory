@@ -1,12 +1,43 @@
 use super::*;
 use serde_json::Value;
 
+pub(super) fn supervised(t: &Task<'_>) -> Result<Option<SupervisedIssue>> {
+    t.opts
+        .request
+        .issue
+        .as_ref()
+        .filter(|v| v.get("supervision").is_some())
+        .map(|v| serde_json::from_value(v.clone()).map_err(Into::into))
+        .transpose()
+}
+
 pub(super) fn issue_eligible(t: &Task<'_>) -> Result<bool> {
     let Some(issue) = &t.opts.request.issue else {
         return Ok(true);
     };
-    let Some(expires) = issue.get("expires_at").and_then(Value::as_i64) else {
+    if let Some(pinned) = supervised(t)? {
+        let run = &t.opts.request;
+        let opts = &run.options;
+        return Ok(t.remote.is_none()
+            && issue.get("expires_at").is_none()
+            && run.blueprint == BlueprintKind::Bugfix
+            && opts.execution.full
+            && !opts.execution.no_ui
+            && !opts.execution.no_gate
+            && !opts.execution.skip_holdout
+            && !opts.allow_config_edit
+            && !opts.unsafe_no_sandbox
+            && pinned.eligible(
+                t.repo,
+                &fetch_issue(t.repo, pinned.issue.number)?,
+                now_epoch_sec(),
+            ));
+    }
+    let Some(deadline) = issue.get("expires_at") else {
         return Ok(true);
+    };
+    let Some(expires) = deadline.as_i64() else {
+        return Ok(false);
     };
     if expires <= now_epoch_sec()
         || t.repo.risk_tier == RiskTier::T2
@@ -170,6 +201,11 @@ pub(super) fn publish(t: &Task<'_>, p: &mut ProofPacket) -> Result<RunStatus> {
         .issue
         .as_ref()
         .is_some_and(|v| v.get("expires_at").is_some());
+    if let Some(pinned) = supervised(t)?
+        && !pinned.permits_tree(wt, &m.base_sha, tree)?
+    {
+        return Ok(RunStatus::Block);
+    }
     if !run.options.draft_pr
         || !p.publication_blockers(&plan).is_empty()
         || !policy.violations.is_empty()

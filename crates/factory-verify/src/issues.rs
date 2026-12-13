@@ -94,3 +94,63 @@ pub fn fetch_issue(repo: &RepoConfig, number: u64) -> Result<IssueInfo> {
     };
     Ok(serde_json::from_slice::<Issue>(&checked(&mut cmd)?)?.info(repo.host))
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SupervisedIssue {
+    #[serde(flatten)]
+    pub issue: IssueInfo,
+    pub supervision: IssueScope,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IssueScope {
+    pub label: String,
+    pub paths: Vec<String>,
+    pub deadline: i64,
+}
+
+impl SupervisedIssue {
+    pub fn eligible(&self, repo: &RepoConfig, live: &IssueInfo, now: i64) -> bool {
+        let scope = &self.supervision;
+        repo.host == GitHost::Github
+            && live.host == repo.host
+            && self.issue.number > 0
+            && self.issue.number == live.number
+            && self.issue.url == live.url
+            && live.url.ends_with(&format!("/issues/{}", live.number))
+            && self.issue.title == live.title
+            && self.issue.body == live.body
+            && live.state.eq_ignore_ascii_case("open")
+            && !scope.label.trim().is_empty()
+            && live.labels.contains(&scope.label)
+            && now < scope.deadline
+            && !scope.paths.is_empty()
+            && scope.paths.iter().all(|path| {
+                path.split('/')
+                    .all(|s| !matches!(s, "" | "." | ".." | ".git"))
+                    && path
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+            })
+            && !crate::select_reviewers(repo, &scope.paths, false, false, false)
+                .iter()
+                .any(|item| item.role == factory_core::ReviewRole::Security)
+    }
+
+    pub fn permits_tree(&self, dir: &std::path::Path, base: &str, tree: &str) -> Result<bool> {
+        let changes = crate::git::names(
+            dir,
+            &["diff", "--raw", "-z", "--no-renames", base, tree, "--"],
+        )?;
+        let (entries, remainder) = changes.as_chunks::<2>();
+        Ok(!entries.is_empty()
+            && remainder.is_empty()
+            && entries.iter().all(|[header, path]| {
+                let fields = header.split_whitespace().collect::<Vec<_>>();
+                matches!(
+                    fields.as_slice(),
+                    [":100644", "100644", _, _, "M"] | [":000000", "100644", _, _, "A"]
+                ) && self.supervision.paths.contains(path)
+            }))
+    }
+}

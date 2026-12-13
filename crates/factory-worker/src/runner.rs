@@ -1397,6 +1397,13 @@ async fn phases(
     if checkpoint.base_sha != t.meta.base_sha {
         return Ok(RunStatus::FailBranchDrift);
     }
+    if delivery::supervised(t)?.is_some() && !delivery::issue_eligible(t)? {
+        t.event(
+            RunPhase::WorktreeReady,
+            "supervised issue approval is no longer current",
+        )?;
+        return Ok(RunStatus::Block);
+    }
     if run.options.draft_pr
         && run
             .issue
@@ -1567,6 +1574,15 @@ async fn gates(
         t.check_branch()?;
         t.event(RunPhase::Verifying, "verify candidate tree")?;
         let tree = t.tree()?;
+        if let Some(pinned) = delivery::supervised(t)?
+            && !pinned.permits_tree(wt, &t.meta.base_sha, &tree)?
+        {
+            t.event(
+                RunPhase::Verifying,
+                "candidate exceeds supervised issue scope",
+            )?;
+            return Ok(RunStatus::Block);
+        }
         let mut policy = candidate_policy(wt, &t.meta.base_sha, &tree)?;
         for previous in &p.verification_attempts {
             policy.cases.extend(

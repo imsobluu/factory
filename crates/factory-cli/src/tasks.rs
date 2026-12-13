@@ -31,7 +31,7 @@ impl Run {
         let target = local.target(Some(&self.repo), None)?;
         let cfg = &local.config.factory;
         let builder = self.builder.unwrap_or(cfg.default_builder);
-        let execution = self.execution();
+        let mut execution = self.execution();
         cfg.sandbox_mode.for_run(self.unsafe_no_sandbox)?;
         if self
             .max_budget_usd
@@ -39,7 +39,32 @@ impl Run {
         {
             return Err("budget must be finite and non-negative".into());
         }
-        let issue = self.issue.map(|n| json!(n));
+        let mut blueprint = self.blueprint.unwrap_or(cfg.default_blueprint);
+        let issue = if let (Some(number), Some(label)) = (self.issue, &self.issue_label) {
+            if self.blueprint.is_some_and(|b| b != BlueprintKind::Bugfix) {
+                return Err("supervised issues require the bugfix blueprint".into());
+            }
+            blueprint = BlueprintKind::Bugfix;
+            execution.full = true;
+            let now = chrono::Utc::now().timestamp();
+            let pinned = factory_verify::SupervisedIssue {
+                issue: factory_verify::fetch_issue(target.config, number)?,
+                supervision: factory_verify::IssueScope {
+                    label: label.clone(),
+                    paths: self.issue_path.clone(),
+                    deadline: now + 3600,
+                },
+            };
+            if pinned.issue.number != number || !pinned.eligible(target.config, &pinned.issue, now)
+            {
+                return Err(
+                    "expected an open labeled GitHub issue and exact non-security paths".into(),
+                );
+            }
+            Some(serde_json::to_value(pinned)?)
+        } else {
+            self.issue.map(|n| json!(n))
+        };
         let task = self
             .task
             .clone()
@@ -50,7 +75,7 @@ impl Run {
         let mut run = NewRun::new(
             target.name,
             task,
-            self.blueprint.unwrap_or(cfg.default_blueprint),
+            blueprint,
             self.risk_tier
                 .unwrap_or(target.config.risk_tier)
                 .max(target.config.risk_tier),
@@ -92,6 +117,9 @@ pub fn outcome(o: RunTaskOutcome) -> Result<()> {
 }
 pub async fn dispatch(run: Run, local: Option<&Local>, api: Option<&Api>) -> Result<()> {
     if let Some(api @ Api::Remote { url, .. }) = api {
+        if run.issue_label.is_some() {
+            return Err("supervised issue runs require embedded execution".into());
+        }
         if run.unsafe_no_sandbox || run.allow_config_edit {
             return Err("sandbox and protected-config overrides are local-only".into());
         }
