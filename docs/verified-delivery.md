@@ -73,7 +73,7 @@ For automated intake only T0 and T1 repositories qualify. Adding `--draft-pr` ex
 
 ### Relay exploration
 
-Use Node 24 and the [Relay probe](../verifier/qa/explore.mjs). Install it with [the Rust input checker](../verifier/qa/rust.mjs), [qa.sh](../verifier/qa/qa.sh) and [catalog.mjs](../verifier/qa/catalog.mjs) in the trusted external Relay holdout directory. Keep the [reporter](../verifier/qa/report.mjs) and a matching catalog on the host. Run from the Factory checkout.
+Use Node 24 and the [Relay probe](../verifier/qa/explore.mjs). Install it with [the Rust input checker](../verifier/qa/rust.mjs), [qa.sh](../verifier/qa/qa.sh) and [catalog.mjs](../verifier/qa/catalog.mjs) in the trusted external Relay holdout directory. Keep the [reporter](../verifier/qa/report.mjs), [assessment module](../verifier/qa/pipeline.mjs) and matching catalog together on the host. Run from the Factory checkout.
 
 ```sh
 cargo build --manifest-path "$RELAY/desktop/Cargo.toml" --locked --offline -p relay-core --bin relay-cli
@@ -94,6 +94,12 @@ The reporter defaults to local findings. For an authorized private GitHub projec
 
 For recurring operation, invoke the reporter from a trusted scheduler with `--scheduled`. It claims one local slot per six-hour UTC window. Disable the scheduler to pause discovery. Remove the publish option to keep discovery local. If publication is interrupted, inspect the issue tracker and `publication.json` before clearing a stale `publisher.lock`. A pending intent blocks new writes until the matching marker appears or an operator verifies that no issue was created and reconciles the ledger. Rerun the sweep after a merge and review the new evidence before closing any issue.
 
+### Assess the next action
+
+Use `node verifier/qa/report.mjs --root "$PWD" --assess-only OWNER/relay` for a fresh sweep with read-only GitHub access. On an authorized publisher add `--assess` alongside `--publish OWNER/relay`. The reporter checks the live default tip before and after routing. It derives paths from the trusted catalog. Only one matching issue marker qualifies. Title matches still prevent duplicate publication but require manual triage.
+
+Inspect `assessments` in the saved report for the issue, risk, signed cases and next action. These records never start agents. An open related Factory pull request waits for human review. A post-merge result requires a merge into main whose commit is in the tested history. After updating approved binaries, run a new sweep and check the specific invariant on both attempts before closing the issue.
+
 ## Supervise one GitHub bugfix
 
 Review the issue and select the files yourself. Run from an embedded Factory installation with the repository registered and the default branch available on the forge. Preview the request first.
@@ -105,7 +111,27 @@ factory run example "Correct saved history" --issue 14 --issue-label factory-sup
 
 Replace `--dry-run` with `--draft-pr` to authorize one execution. Each invocation fetches the current issue anew. The label alone grants no permission. The operator supplies exact paths and the worker checks the issue number, URL, title, body, open state, required label and one-hour deadline before work, before push and again before creating the draft. Removing the label blocks subsequent publication checks. If the issue changes after a push, inspect the remote branch before retrying.
 
-This mode preserves the repository risk tier, forces regression-first implementation and full review, and requires strict sandboxing. Only additions and edits of ordinary non-executable files within the selected paths qualify. Security-sensitive paths are ineligible. The worker checks the sealed tree again on publication and recovery. Existing protected-file rules and external verification still apply. A human reviews and merges the draft. Automated dispatch retains its separate risk, budget and signed-journey requirements.
+This mode preserves the repository risk tier, forces regression-first implementation and full review, and requires strict sandboxing. Only additions and edits of ordinary non-executable files within the selected paths qualify. Security-sensitive paths require the additional approval below. The worker checks the sealed tree again on publication and recovery. Existing protected-file rules and external verification still apply. A human reviews and merges the draft. Automated dispatch retains its separate risk, budget and signed-journey requirements.
+
+### Approve a protected Rust change
+
+For a T2 GitHub repository with signed coverage, review the issue, its label and the current default commit. Choose one existing Rust source under `src` followed by one new Rust test under `tests`. Run the assessment locally with those exact paths.
+
+```sh
+factory assess relay --base "$BASE" --issue "$ISSUE" --label factory-supervised \
+  --path "$SOURCE" --path "$TEST"
+```
+
+Check the route, required cases and paths. Only after an operator approves the scope, set `DIGEST` to the returned `approval`. This digest identifies the reviewed inputs. It is public data and grants no access by itself. Keep controller access restricted to trusted operators.
+
+```sh
+factory run relay "Fix the reported defect and add a regression" \
+  --issue "$ISSUE" --issue-label factory-supervised --issue-path "$SOURCE" --issue-path "$TEST" \
+  --approve-scope "$DIGEST" --builder codex --reviewer-cli antigravity \
+  --max-repairs 1 --max-review-fixes 1 --draft-pr --dry-run
+```
+
+Remove only `--dry-run` to start the authorized run. The controller claims each digest once under `state/supervision`. Inspect the recorded run ID on interruption. Resume that run only after reviewing its evidence and any new binary approvals. Changing the title, body, base or file list invalidates the digest. Both the source edit and the new regression must be in the sealed tree. The one-hour deadline applies to resumed runs too. Keep the [device approvals](relay-devices.md) and Linux image pinned to reviewed inputs. An unapproved candidate cannot pass the external checks.
 
 ## Configure independent verification
 

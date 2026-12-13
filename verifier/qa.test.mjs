@@ -156,3 +156,29 @@ test('old reports remain readable without qualifying as Rust evidence', t => {
   assert.match(describe('filename', run).body, /desktop\/src\/core\/transfer.rs/)
   assert.equal(classify(sweep, sample, { ...sample, rust: { ...sample.rust, binary: 'c'.repeat(64) } }).status, 'flaky')
 })
+
+test('assessment requires a unique issue marker and trusted catalog paths', async t => {
+  const { assessment } = await import('./qa/pipeline.mjs')
+  const { run, history } = fixture(t)
+  const item = describe('filename', run)
+  const ticket = { number: 3, state: 'open', body: item.marker + ' change scripts/verify.sh' }
+  const inspect = path => ({ repo:'relay', paths:[path], base:run.base, risk:'t2', route:'security_review', automatic:false })
+  const plan = tickets => assessment(run, tickets, describe, inspect, (n, base) => n === 4 && base === run.base)
+  assert.equal(plan(history)[1].status, 'needs_triage')
+  assert.equal(plan([ticket, ticket])[0].status, 'needs_triage')
+  const [result] = plan([ticket])
+  assert.deepEqual(result.paths, [cases.filename.path])
+  assert.equal(result.status, 'needs_security_approval')
+  assert.equal(result.automatic, false)
+  assert.throws(() => assessment(run, [ticket], describe, () => inspect('scripts/verify.sh')), /Unexpected/)
+  const pull = { number: 4, pull_request: {}, body:'Related issue #3\n\nFactory run `abc`', state:'open' }
+  assert.equal(plan([ticket, pull])[0].status, 'awaiting_review')
+  pull.state = 'closed'
+  pull.pull_request.merged_at = new Date().toISOString()
+  assert.equal(assessment(run, [ticket, pull], describe, inspect)[0].status, 'needs_security_approval')
+  assert.equal(plan([ticket, pull])[0].status, 'regression_after_merge')
+  run.findings = ['direction']
+  assert.equal(plan([ticket, pull])[0].status, 'verified_after_merge')
+  run.status = 'flaky'
+  assert.deepEqual(plan([ticket]), [])
+})

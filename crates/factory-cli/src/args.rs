@@ -90,6 +90,9 @@ pub struct Run {
     /// Exact permitted file for a supervised issue. Repeat for each file.
     #[arg(long, requires = "issue_label")]
     pub issue_path: Vec<String>,
+    /// Explicit local approval of a T2 assessment, bound to the default tip and exact files.
+    #[arg(long, requires_all = ["issue_label", "draft_pr"])]
+    pub approve_scope: Option<String>,
     #[arg(long,value_parser=names::<RiskTier>(&["t0","t1","t2"]))]
     pub risk_tier: Option<RiskTier>,
     /// Choose a builder CLI with a connection in Settings > Providers.
@@ -176,6 +179,18 @@ pub enum Command {
     },
     /// Run a sandboxed QA sweep twice on independent checkouts.
     Qa(QaArgs),
+    /// Assess exact paths against repository policy without starting work.
+    Assess {
+        repo: String,
+        #[arg(long, required = true)]
+        path: Vec<String>,
+        #[arg(long)]
+        base: String,
+        #[arg(long, requires = "label")]
+        issue: Option<u64>,
+        #[arg(long, requires = "issue")]
+        label: Option<String>,
+    },
     /// Queue one eligible open issue per invocation in the local coordinator database.
     Dispatch {
         repo: String,

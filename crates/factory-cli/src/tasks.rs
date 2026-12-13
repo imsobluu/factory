@@ -47,18 +47,47 @@ impl Run {
             blueprint = BlueprintKind::Bugfix;
             execution.full = true;
             let now = chrono::Utc::now().timestamp();
+            let approval = if let Some(digest) = &self.approve_scope {
+                if self.base.is_some()
+                    || self.allow_config_edit
+                    || self.unsafe_no_sandbox
+                    || self.review.no_ui
+                    || self.review.skip_holdout
+                    || self.no_gate
+                    || self.no_commit
+                {
+                    return Err("approved runs require the default tip and all gates".into());
+                }
+                let base = factory_verify::default_tip(target.config)?;
+                let policy = factory_verify::candidate_policy(&target.config.path, &base, &base)?;
+                if !factory_verify::protected_inputs(target.config, &base, &self.issue_path)?
+                    || policy.suite.is_none()
+                    || policy.cases.is_empty()
+                    || !policy.violations.is_empty()
+                {
+                    return Err("scope approval requires an existing protected Rust source, a new regression and signed coverage".into());
+                }
+                execution.base = Some(base.clone());
+                Some(factory_verify::ScopeApproval {
+                    base,
+                    digest: digest.clone(),
+                })
+            } else {
+                None
+            };
             let pinned = factory_verify::SupervisedIssue {
                 issue: factory_verify::fetch_issue(target.config, number)?,
                 supervision: factory_verify::IssueScope {
                     label: label.clone(),
                     paths: self.issue_path.clone(),
                     deadline: now + 3600,
+                    approval,
                 },
             };
             if pinned.issue.number != number || !pinned.eligible(target.config, &pinned.issue, now)
             {
                 return Err(
-                    "expected an open labeled GitHub issue and exact non-security paths".into(),
+                    "expected an open labeled GitHub issue and permitted paths or matching T2 scope approval".into(),
                 );
             }
             Some(serde_json::to_value(pinned)?)
@@ -149,6 +178,9 @@ pub async fn dispatch(run: Run, local: Option<&Local>, api: Option<&Api>) -> Res
         }
         let store = local.store(false)?;
         let (opts, _providers) = local.task_options(&store, request, None).await?;
+        if let Some(digest) = &run.approve_scope {
+            claim_scope(&local.root, digest, opts.request.run_id)?;
+        }
         outcome(run_factory_task(opts, store.as_ref()).await?)?;
     }
     Ok(())
@@ -298,4 +330,38 @@ pub fn clean(
         })?;
     }
     Ok(())
+}
+
+fn claim_scope(root: &Path, digest: &str, id: Uuid) -> Result<()> {
+    use std::io::Write;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid approval digest".into());
+    }
+    let dir = root.join("state/supervision");
+    std::fs::create_dir_all(&dir)?;
+    let mut file = std::fs::File::create_new(dir.join(digest)).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => std::io::Error::new(
+            e.kind(),
+            "scope already claimed. Inspect the original run before resuming",
+        ),
+        _ => e,
+    })?;
+    writeln!(file, "{id}")?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[test]
+fn a_scope_can_only_launch_once_per_controller() {
+    let tmp = tempfile::tempdir().unwrap();
+    let digest = "a".repeat(64);
+    let id = Uuid::new_v4();
+    claim_scope(tmp.path(), &digest, id).unwrap();
+    assert!(claim_scope(tmp.path(), &digest, Uuid::new_v4()).is_err());
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("state/supervision").join(&digest))
+            .unwrap()
+            .trim(),
+        id.to_string()
+    );
 }

@@ -1347,3 +1347,78 @@ exit 1"#,
             .success()
     );
 }
+
+#[test]
+fn protected_assessment_qualifies_only_the_pinned_local_draft() {
+    let mut f = Fixture::new();
+    let repo = f.config.repos.get_mut("factory").unwrap();
+    repo.remote_pattern = Some("example/project".into());
+    repo.security_globs = vec!["src/**".into()];
+    fs::write(
+        f.root.join("factory.toml"),
+        toml::to_string(&f.config).unwrap(),
+    )
+    .unwrap();
+    script(
+        &f.executable.with_file_name("gh"),
+        r#"echo '{"number":14,"state":"OPEN","title":"Incorrect value","body":"Regression","labels":["approved"],"url":"https://github.com/example/project/issues/14"}'"#,
+    );
+    fs::create_dir(f.repo.join("src")).unwrap();
+    fs::write(f.repo.join("src/value.rs"), "fn value() {}").unwrap();
+    fs::write(
+        f.repo.join("feature-map.json"),
+        r#"{"flows":[{"name":"health","paths":["src/**"],"checks":["smoke"]}]}"#,
+    )
+    .unwrap();
+    fs::write(f.repo.join(".factory-policy.json"),json!({
+        "version":1,"suite":"fixture-v1","verifier_key":"00".repeat(32),"required":["smoke"],
+        "journeys":[{"id":"smoke","flow":"health","profiles":["linux"],"entries":["http"],"variants":["ok"]}]
+    }).to_string()).unwrap();
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-qm", "policy"]);
+    let base = git(&f.repo, &["rev-parse", "HEAD"]);
+    let assess = [
+        "assess",
+        "factory",
+        "--base",
+        &base,
+        "--path",
+        "src/value.rs",
+        "--path",
+        "tests/value.rs",
+        "--issue",
+        "14",
+        "--label",
+        "approved",
+    ];
+    let policy: Value = serde_json::from_str(&f.run(&assess)).unwrap();
+    assert_eq!(policy["automatic"], false);
+    assert_eq!(policy["route"], "security_review");
+    let digest = policy["approval"].as_str().unwrap();
+    let args = [
+        "run",
+        "factory",
+        "--issue",
+        "14",
+        "--issue-label",
+        "approved",
+        "--issue-path",
+        "src/value.rs",
+        "--issue-path",
+        "tests/value.rs",
+        "--dry-run",
+        "--draft-pr",
+        "--approve-scope",
+        digest,
+    ];
+    let output = f.run(&args);
+    let plan: Value = serde_json::from_str(output.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(plan["options"]["execution"]["base"], base);
+    assert_eq!(plan["issue"]["supervision"]["approval"]["digest"], digest);
+    assert!(!f.root.join("state/supervision").exists());
+    assert!(!f.cli(&args[..12]).output().unwrap().status.success());
+    git(&f.repo, &["commit", "--allow-empty", "-qm", "advance"]);
+    for cmd in [&assess[..], &args[..]] {
+        assert!(!f.cli(cmd).output().unwrap().status.success());
+    }
+}

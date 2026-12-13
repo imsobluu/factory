@@ -4,6 +4,53 @@ use factory_verify::*;
 use serde_json::json;
 use std::time::Duration;
 
+pub fn assess(
+    local: &Local,
+    repo: &str,
+    paths: &[String],
+    base: &str,
+    issue: Option<(u64, String)>,
+) -> Result<()> {
+    let cfg = local.target(Some(repo), None)?.config;
+    if !valid_scope(paths) || resolve_commit(&cfg.path, base)? != base || default_tip(cfg)? != base
+    {
+        return Err("assessment requires exact files and the current default commit".into());
+    }
+    let policy = candidate_policy(&cfg.path, base, base)?;
+    let protected = security_sensitive(cfg, paths);
+    let route =
+        if policy.suite.is_none() || policy.cases.is_empty() || !policy.violations.is_empty() {
+            "blocked"
+        } else if protected {
+            "security_review"
+        } else if cfg.risk_tier == RiskTier::T2 {
+            "supervised"
+        } else {
+            "budget_and_label_required"
+        };
+    let mut plan = json!({"repo":repo,"base":base,"paths":paths,"risk":cfg.risk_tier,"route":route,
+        "tags":cfg.required_tags,"signed_cases":policy.cases,"automatic":false});
+    if let Some((number, label)) = issue {
+        let live = fetch_issue(cfg, number)?;
+        if live.number != number
+            || !live.state.eq_ignore_ascii_case("open")
+            || label.trim().is_empty()
+            || !live.labels.contains(&label)
+        {
+            return Err("issue is not open with the required label".into());
+        }
+        plan["issue"] = json!(number);
+        if cfg.risk_tier == RiskTier::T2
+            && route == "security_review"
+            && protected_inputs(cfg, base, paths)?
+        {
+            plan["approval"] = json!(scope_digest(cfg, &live, paths, &label, base)?);
+        }
+    }
+    println!("{}", serde_json::to_string(&plan)?);
+    Ok(())
+}
+
 fn candidate(local: &Local, event: &IntakeEvent, budget: f64, draft: bool) -> Result<NewRun> {
     let cfg = local
         .config

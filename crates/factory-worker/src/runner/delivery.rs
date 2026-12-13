@@ -18,6 +18,21 @@ pub(super) fn issue_eligible(t: &Task<'_>) -> Result<bool> {
     if let Some(pinned) = supervised(t)? {
         let run = &t.opts.request;
         let opts = &run.options;
+        if let Some(approval) = &pinned.supervision.approval {
+            if t.remote.is_some()
+                || !opts.draft_pr
+                || run.risk_tier != RiskTier::T2
+                || approval.base != t.meta.base_sha
+                || opts.execution.base.as_ref() != Some(&approval.base)
+                || default_tip(t.repo)? != approval.base
+            {
+                return Ok(false);
+            }
+            let policy = candidate_policy(&t.meta.worktree_dir, &approval.base, &approval.base)?;
+            if policy.suite.is_none() || policy.cases.is_empty() || !policy.violations.is_empty() {
+                return Ok(false);
+            }
+        }
         return Ok(t.remote.is_none()
             && issue.get("expires_at").is_none()
             && run.blueprint == BlueprintKind::Bugfix

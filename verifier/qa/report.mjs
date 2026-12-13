@@ -1,3 +1,4 @@
+import { assessSweep } from './pipeline.mjs'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { constants, closeSync, fstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -96,6 +97,13 @@ function github(repo) {
       }
       return api('/commits/main').sha
     },
+    included(number, base) {
+      if (!Number.isSafeInteger(number) || number <= 0) throw Error('Invalid pull request')
+      const pull = api('/pulls/' + number)
+      const sha = pull.merge_commit_sha
+      if (!pull.merged || pull.base.ref !== 'main' || !/^[0-9a-f]{40}$/.test(sha)) return false
+      return ['identical', 'ahead'].includes(api('/compare/' + sha + '...' + base + '?per_page=1').status)
+    },
     issues: () => api('/issues?state=all&per_page=100', ['--paginate', '--slurp']).flat(),
     create: ({ title, body }) => api('/issues', ['--method', 'POST', '--input', '-'], JSON.stringify({title, body}))
   }
@@ -163,7 +171,9 @@ function publishLocked(dir, run, forge, now) {
   return outcomes
 }
 
-export function sweep(root, binary, repo, scheduled) {
+export function sweep(root, binary, repo, scheduled, assess = false, readOnlyRepo) {
+  if (readOnlyRepo && repo) throw Error('Choose read-only assessment or publication')
+  if (assess && !repo) throw Error('Use --assess-only OWNER/relay for read-only assessment')
   const dir = join(root, 'state', 'qa', 'relay')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   if (scheduled) {
@@ -178,8 +188,13 @@ export function sweep(root, binary, repo, scheduled) {
   const filename = join(dir, run.id + '.json')
   writeFileSync(filename, JSON.stringify(run), { flag: 'wx', mode: 0o600 })
   execFileSync(binary, ['--root', root, 'audit', 'relay', '--base', run.base], { timeout: 60000 })
+  const forge = (repo || readOnlyRepo) && github(repo || readOnlyRepo)
   if (repo) {
-    run.issues = publish(dir, run, github(repo))
+    run.issues = publish(dir, run, forge)
+    writeFileSync(filename, JSON.stringify(run))
+  }
+  if (assess || readOnlyRepo) {
+    run.assessments = assessSweep(root, binary, forge, run, describe)
     writeFileSync(filename, JSON.stringify(run))
   }
   return run
@@ -188,7 +203,7 @@ export function sweep(root, binary, repo, scheduled) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const { values } = parseArgs({ options: {
     root: { type: 'string' }, factory: { type: 'string', default: 'factory' },
-    publish: { type: 'string' }, scheduled: { type: 'boolean' }
+    publish: { type: 'string' }, scheduled: { type: 'boolean' }, assess: { type: 'boolean' }, 'assess-only': { type: 'string' }
   } })
-  console.log(JSON.stringify(sweep(resolve(values.root), values.factory, values.publish, values.scheduled)))
+  console.log(JSON.stringify(sweep(resolve(values.root), values.factory, values.publish, values.scheduled, values.assess, values['assess-only'])))
 }

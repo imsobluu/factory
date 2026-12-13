@@ -1169,3 +1169,70 @@ fn a_proposed_boundary_only_applies_after_owner_adoption() {
             .is_empty()
     );
 }
+
+#[test]
+fn protected_approval_pins_issue_base_and_regression() {
+    let d = repository();
+    let p = d.path();
+    let mut repo = repo_config(p);
+    repo.remote_pattern = Some("example/project".into());
+    repo.security_globs = vec!["desktop/src/**".into()];
+    repo.risk_tier = factory_core::RiskTier::T2;
+    let issue = IssueInfo {
+        host: factory_core::GitHost::Github,
+        number: 3,
+        title: "file".into(),
+        body: "bug".into(),
+        url: "https://github.com/example/project/issues/3".into(),
+        state: "open".into(),
+        labels: vec!["pilot".into()],
+    };
+    let paths: Vec<String> = vec![
+        "desktop/src/core/transfer.rs".into(),
+        "desktop/src/core/tests/long.rs".into(),
+    ];
+    write(p, &paths[0], "before");
+    snapshot(p);
+    let base = git(p, &["rev-parse", "HEAD"]).unwrap();
+    assert!(protected_inputs(&repo, &base, &paths).unwrap());
+    let digest = scope_digest(&repo, &issue, &paths, "pilot", &base).unwrap();
+    let mut pinned = SupervisedIssue {
+        issue: issue.clone(),
+        supervision: IssueScope {
+            label: "pilot".into(),
+            paths: paths.clone(),
+            deadline: 100,
+            approval: None,
+        },
+    };
+    assert!(!pinned.eligible(&repo, &issue, 1));
+    pinned.supervision.approval = Some(ScopeApproval {
+        base: base.clone(),
+        digest,
+    });
+    assert!(pinned.eligible(&repo, &issue, 1));
+    assert!(!pinned.eligible(&repo, &issue, 100));
+    let mut revised = issue.clone();
+    revised.body.push('!');
+    assert!(!pinned.eligible(&repo, &revised, 1));
+    write(p, &paths[0], "after");
+    let tree = compute_worktree_tree_sha(p).unwrap();
+    assert!(!pinned.permits_tree(p, &base, &tree).unwrap());
+    write(p, &paths[1], "regression");
+    let tree = compute_worktree_tree_sha(p).unwrap();
+    assert!(pinned.permits_tree(p, &base, &tree).unwrap());
+    assert!(!pinned.permits_tree(p, "HEAD", &tree).unwrap());
+    write(p, "other", "unexpected");
+    assert!(
+        !pinned
+            .permits_tree(p, &base, &compute_worktree_tree_sha(p).unwrap())
+            .unwrap()
+    );
+    pinned.supervision.paths[0] = "desktop/src/core/other.rs".into();
+    assert!(!pinned.eligible(&repo, &issue, 1));
+    assert!(!protected_scope(&[
+        ".github/src/task.rs".into(),
+        paths[1].clone()
+    ]));
+    assert!(!valid_scope(&[paths[0].clone(), paths[0].clone()]));
+}

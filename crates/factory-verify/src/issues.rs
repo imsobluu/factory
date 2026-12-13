@@ -107,6 +107,114 @@ pub struct IssueScope {
     pub label: String,
     pub paths: Vec<String>,
     pub deadline: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ScopeApproval>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeApproval {
+    pub base: String,
+    pub digest: String,
+}
+
+pub fn security_sensitive(repo: &RepoConfig, paths: &[String]) -> bool {
+    crate::select_reviewers(repo, paths, false, false, false)
+        .iter()
+        .any(|item| item.role == factory_core::ReviewRole::Security)
+}
+
+pub fn valid_scope(paths: &[String]) -> bool {
+    !paths.is_empty()
+        && paths
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            == paths.len()
+        && paths.iter().all(|path| {
+            path.split('/')
+                .all(|s| !matches!(s, "" | "." | "..") && !s.eq_ignore_ascii_case(".git"))
+                && path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+        })
+}
+
+pub fn protected_scope(paths: &[String]) -> bool {
+    let [source, regression] = paths else {
+        return false;
+    };
+    valid_scope(paths)
+        && source.ends_with(".rs")
+        && source.split('/').any(|part| part == "src")
+        && !source.split('/').any(|part| part == "tests")
+        && !source.ends_with("/build.rs")
+        && regression.ends_with(".rs")
+        && regression.split('/').any(|part| part == "tests")
+        && paths
+            .iter()
+            .all(|path| path.split('/').all(|part| !part.starts_with('.')))
+}
+
+pub fn protected_inputs(repo: &RepoConfig, base: &str, paths: &[String]) -> Result<bool> {
+    if !protected_scope(paths) || !security_sensitive(repo, paths) {
+        return Ok(false);
+    }
+    let entries = crate::git::names(
+        &repo.path,
+        &["ls-tree", "-z", base, "--", &paths[0], &paths[1]],
+    )?;
+    Ok(entries.len() == 1
+        && entries[0].starts_with("100644 blob ")
+        && entries[0]
+            .split_once('\t')
+            .is_some_and(|(_, name)| name == paths[0]))
+}
+
+pub fn scope_digest(
+    repo: &RepoConfig,
+    issue: &IssueInfo,
+    paths: &[String],
+    label: &str,
+    base: &str,
+) -> Result<String> {
+    Ok(factory_core::sha256(&serde_json::to_vec(&(
+        "factory-supervision-v1",
+        &repo.remote_pattern,
+        &repo.default_branch,
+        repo.risk_tier,
+        issue.number,
+        &issue.url,
+        &issue.title,
+        &issue.body,
+        paths,
+        label,
+        base,
+    ))?))
+}
+
+pub fn default_tip(repo: &RepoConfig) -> Result<String> {
+    let reference = format!("refs/heads/{}", repo.default_branch);
+    let output = crate::git::git(
+        &repo.path,
+        &[
+            "ls-remote",
+            "--refs",
+            "--",
+            repo.remote.as_deref().unwrap_or("origin"),
+            &reference,
+        ],
+    )?;
+    let (sha, name) = output
+        .split_once('\t')
+        .ok_or_else(|| VerifyError::Invalid("missing default branch".into()))?;
+    if name != reference
+        || !matches!(sha.len(), 40 | 64)
+        || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(VerifyError::Invalid("unexpected default branch".into()));
+    }
+    Ok(sha.to_owned())
 }
 
 impl SupervisedIssue {
@@ -124,17 +232,20 @@ impl SupervisedIssue {
             && !scope.label.trim().is_empty()
             && live.labels.contains(&scope.label)
             && now < scope.deadline
-            && !scope.paths.is_empty()
-            && scope.paths.iter().all(|path| {
-                path.split('/')
-                    .all(|s| !matches!(s, "" | "." | ".." | ".git"))
-                    && path
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
-            })
-            && !crate::select_reviewers(repo, &scope.paths, false, false, false)
-                .iter()
-                .any(|item| item.role == factory_core::ReviewRole::Security)
+            && valid_scope(&scope.paths)
+            && match &scope.approval {
+                None => !security_sensitive(repo, &scope.paths),
+                Some(approval) => {
+                    repo.risk_tier == factory_core::RiskTier::T2
+                        && protected_scope(&scope.paths)
+                        && security_sensitive(repo, &scope.paths)
+                        && repo.remote_pattern.as_ref().is_some_and(|name| {
+                            live.url == format!("https://github.com/{name}/issues/{}", live.number)
+                        })
+                        && scope_digest(repo, live, &scope.paths, &scope.label, &approval.base)
+                            .is_ok_and(|digest| digest == approval.digest)
+                }
+            }
     }
 
     pub fn permits_tree(&self, dir: &std::path::Path, base: &str, tree: &str) -> Result<bool> {
@@ -143,6 +254,19 @@ impl SupervisedIssue {
             &["diff", "--raw", "-z", "--no-renames", base, tree, "--"],
         )?;
         let (entries, remainder) = changes.as_chunks::<2>();
+        if let Some(approval) = &self.supervision.approval
+            && (approval.base != base
+                || !protected_scope(&self.supervision.paths)
+                || entries.len() != 2
+                || !entries.iter().any(|[header, path]| {
+                    path == &self.supervision.paths[0] && header.ends_with(" M")
+                })
+                || !entries.iter().any(|[header, path]| {
+                    path == &self.supervision.paths[1] && header.ends_with(" A")
+                }))
+        {
+            return Ok(false);
+        }
         Ok(!entries.is_empty()
             && remainder.is_empty()
             && entries.iter().all(|[header, path]| {
