@@ -10,7 +10,7 @@ import { classify, describe, publish, report, sweep } from './qa/report.mjs'
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'factory-replay-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const sample = { version, seed, actions: 20, firstRejected: 179,
+  const sample = { version, seed, rust: { source: 'a'.repeat(64), binary: 'b'.repeat(64) }, actions: 20, firstRejected: 179,
     results: Object.fromEntries(Object.keys(cases).map(id => [id, !['filename', 'direction'].includes(id)])) }
   const data = JSON.stringify(sample)
   const sha256 = createHash('sha256').update(data).digest('hex')
@@ -123,4 +123,36 @@ test('an occupied schedule slot survives controller restarts', t => {
   const slot = Math.floor(Date.now() / 21600000)
   for (const id of [slot, slot + 1]) writeFileSync(join(state, id + '.slot'), '')
   assert.equal(sweep(dir, 'must-not-execute', null, true).status, 'already claimed')
+})
+
+test('the QA CLI must match both the approved executable and the sealed Rust inputs', async t => {
+  const { approvedCli, rustBuild } = await import('./qa/rust.mjs')
+  const { dir } = fixture(t)
+  const core = join(dir, 'desktop/src/core')
+  mkdirSync(core, { recursive: true })
+  for (const file of ['Cargo.toml','Cargo.lock','src/core/Cargo.toml','src/core/lib.rs','src/core/transfer.rs','src/core/cli.rs']) {
+    writeFileSync(join(dir, 'desktop', file), file)
+  }
+  const binary = join(dir, 'relay-cli')
+  writeFileSync(binary, 'approved')
+  const build = rustBuild(dir, binary)
+  writeFileSync(join(dir, 'relay-cli.json'), JSON.stringify(build))
+  assert.deepEqual(approvedCli(dir, dir).build, build)
+  writeFileSync(binary, 'changed')
+  assert.throws(() => approvedCli(dir, dir), /Stale/)
+  writeFileSync(binary, 'approved')
+  writeFileSync(join(core, 'transfer.rs'), 'changed')
+  assert.throws(() => approvedCli(dir, dir), /Stale/)
+})
+
+test('old reports remain readable without qualifying as Rust evidence', t => {
+  const { sweep, sample, run } = fixture(t)
+  const legacy = { ...sample, version: 'relay-qa-1', rust: undefined }
+  assert.throws(() => classify(sweep, legacy, legacy), /coverage/)
+  assert.equal(classify(sweep, legacy, legacy, legacy.version).status, 'confirmed')
+  assert.throws(() => classify(sweep, sample, { ...sample, rust: undefined }), /coverage/)
+  assert.equal(describe('filename', run).fingerprint, createHash('sha256')
+    .update(JSON.stringify(['filename','src/transfer.js'])).digest('hex'))
+  assert.match(describe('filename', run).body, /desktop\/src\/core\/transfer.rs/)
+  assert.equal(classify(sweep, sample, { ...sample, rust: { ...sample.rust, binary: 'c'.repeat(64) } }).status, 'flaky')
 })

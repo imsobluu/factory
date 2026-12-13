@@ -28,7 +28,7 @@ function verifiedRuns(root) {
       const bytes = stat.size
       return { id, evidence: [{ filename: 'qa.json', bytes, sha256: digest }] }
     })
-    const run = report(root, { ...saved, repo: 'relay', attempts })
+    const run = report(root, { ...saved, repo: 'relay', attempts }, saved.version)
     if (!isDeepStrictEqual(run.findings, saved.findings)) throw Error('Inconsistent findings')
     return { ...run, time }
   }).sort((a, b) => a.time - b.time || a.id.localeCompare(b.id))

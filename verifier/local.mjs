@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { consumeAttempt, handler } from './relay.mjs'
 import { deviceProfile } from './pair.mjs'
-import { checkBaseline, desktopArtifact, dockerProfile, gitArtifact } from './guest.mjs'
+import { checkBaseline, desktopArtifact, dockerProfile, relayArtifact } from './guest.mjs'
 
 export function localAuthorization(root, repo) {
   async function current(hash, challenge) {
@@ -29,7 +29,7 @@ async function serve(root) {
   const tests = new Map((await import(pathToFileURL(join(root, 'suite.mjs')))).tests)
   const suite = {
     version: config.suite, tests,
-    resolveArtifact: gitArtifact(config.checkout, config.files),
+    resolveArtifact: relayArtifact(config.checkout, config.files, config.rust),
     profiles: new Map([[config.profile, dockerProfile(config)]]),
   }
   if (config.devices) {

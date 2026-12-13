@@ -66,7 +66,7 @@ test('review retries for one issue count once and require owner confirmation', t
   const summary = summarize(rows, rows.map(row => decision(row, 'confirm')))
   assert.equal(summary.proposals.length, 1)
   assert.doesNotMatch(JSON.stringify(summary), /private/)
-  const correction = {repo:'relay',path:'src/transfer.js',run:'a',category:'filename'}
+  const correction = {repo:'relay',path:cases.filename.path,run:'a',category:'filename'}
   const combined = reviews(db, [{ ...correction, run: 'b' }])
   assert.equal(combined.at(-1).source, 'owner')
   const sameIssue = [combined[0], combined[1], combined.at(-1)]
@@ -81,7 +81,7 @@ test('changed replay evidence cannot replace the last valid weekly report', t =>
   mkdirSync(dir, { recursive: true })
   database(join(root, 'state', 'factory.db')).close()
   const results = Object.fromEntries(Object.keys(cases).map(id => [id, id !== 'filename']))
-  const bytes = JSON.stringify({ version, seed, actions: 20, results, firstRejected: 179 })
+  const bytes = JSON.stringify({ version, seed, rust: { source: 'a'.repeat(64), binary: 'b'.repeat(64) }, actions: 20, results, firstRejected: 179 })
   const attempts = [randomUUID(),randomUUID()].map(id => {
     const path = join(root, 'runs', id, 'evidence')
     mkdirSync(path, { recursive: true })

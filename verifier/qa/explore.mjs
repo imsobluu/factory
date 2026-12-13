@@ -1,3 +1,4 @@
+import { approvedCli } from './rust.mjs'
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
@@ -10,10 +11,11 @@ import { cases, seed, version } from './catalog.mjs'
 const env = process.env
 const root = await mkdtemp(join(tmpdir(), 'relay-qa-'))
 const results = {}
+const cli = approvedCli(env.FACTORY_REPO_DIR, import.meta.dirname)
 let actions = 0
-async function child(args, input = '', allowed = [0, 1]) {
+async function child(program, args, input = '', allowed = [0, 1]) {
   if (++actions > 24) throw Error('action budget')
-  const proc = spawn(process.execPath, args, {
+  const proc = spawn(program, args, {
     cwd: env.FACTORY_REPO_DIR, env: { HOME: root, TMPDIR: root, PATH: env.PATH },
     timeout: 10000, killSignal: 'SIGKILL', stdio: ['pipe', 'ignore', 'pipe']
   })
@@ -27,7 +29,7 @@ async function child(args, input = '', allowed = [0, 1]) {
   proc.stdin.end(input)
   const [code, signal] = await closed
   if (signal || !allowed.includes(code)) throw Error('interrupted')
-  return { code, tooLong: diagnostic.includes('ENAMETOOLONG') }
+  return { code, tooLong: /File name too long|os error (?:36|63)\b/.test(diagnostic) }
 }
 
 async function saved(path) {
@@ -69,7 +71,7 @@ async function transfer(size, name, mode) {
   try {
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
-    const receive = () => child(['src/cli.js', 'receive', dest], 'http://127.0.0.1:' + server.address().port + token + '\n')
+    const receive = () => child(cli.path, ['receive', dest], 'http://127.0.0.1:' + server.address().port + token + '\n')
     if (mode === 'overwrite') await writeFile(dest, 'sentinel')
     if (mode === 'filename') {
       await writeFile(dest, '', { flag: 'wx' })
@@ -108,7 +110,7 @@ try {
     else high = mid
   }
   const firstRejected = results.filename ? null : high
-  const history = await child(['--input-type=module', '-e', `
+  const history = await child(process.execPath, ['--input-type=module', '-e', `
     import { readHistory } from './desktop/ui/storage.js'
     const entry = { name: 'example.bin', size: 17, date: 123 }
     const valid = Array.from({ length: 21 }, (_, i) => ({ ...entry, name: String(i) }))
@@ -123,7 +125,7 @@ try {
   `], '', [0, 42])
   results.direction = history.code === 0
   const failures = Object.keys(cases).filter(id => !results[id])
-  await writeFile(join(env.FACTORY_EVIDENCE_DIR, 'qa.json'), JSON.stringify({ version, seed, actions, firstRejected, results }), { flag: 'wx' })
+  await writeFile(join(env.FACTORY_EVIDENCE_DIR, 'qa.json'), JSON.stringify({ version, seed, actions, firstRejected, results, rust: cli.build }), { flag: 'wx' })
   if (failures.length) {
     await writeFile(env.FACTORY_SYMPTOM_FILE, failures.map(id => cases[id].title).join('\n'))
     process.exitCode = 1

@@ -1,3 +1,4 @@
+import { coreDigest } from './qa/rust.mjs'
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 
@@ -31,6 +32,18 @@ export async function desktopArtifact(repo, tree) {
   return (await gitArtifact(repo, files)(tree)).bytes
 }
 
+export function relayArtifact(repo, files, rust) {
+  if (!rust) return gitArtifact(repo, files)
+  return async tree => {
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)) throw Error('Invalid Relay tree')
+    const paths = await execute('git', ['-C', repo, 'ls-tree', '-rz', '--name-only', tree, '--', 'desktop/src/core/'])
+    const inputs = paths.toString().split('\0').filter(Boolean)
+    const artifact = await gitArtifact(repo, [...files, 'desktop/Cargo.lock', 'desktop/Cargo.toml', ...inputs])(tree)
+    if (coreDigest(JSON.parse(artifact.bytes)) !== rust.source) throw Error('Unapproved Relay source')
+    return artifact
+  }
+}
+
 export function gitArtifact(repo, files) {
   const paths = [...new Set(files)].sort()
   if (!paths.length || paths.some(path => !/^[a-zA-Z0-9._/-]+$/.test(path)
@@ -62,7 +75,7 @@ for (const [path, data] of JSON.parse(fs.readFileSync(0))) {
   fs.writeFileSync(path, Buffer.from(data, 'base64'), { flag: 'wx', mode: 0o444 })
 }`
 
-export function dockerProfile({ socket, image, slot }) {
+export function dockerProfile({ socket, image, slot, rust }) {
   if (!/^[a-f0-9]{64}$/.test(image) || !socket.startsWith('/')) throw Error('invalid VM configuration')
   const live = new Map()
   const docker = (args, input, signal) => execute('docker', ['--host', 'unix://' + socket, ...args], input, signal)
@@ -80,6 +93,10 @@ export function dockerProfile({ socket, image, slot }) {
         '--label', 'factory.tree=' + artifact.tree, '--label', 'factory.artifact=' + artifact.sha256,
         '--entrypoint', '/bin/sleep', 'sha256:' + image, '300'], null, signal)
       await docker(['exec', '-i', '-u', '0', name, 'node', '-e', install], artifact.bytes, signal)
+      if (rust) {
+        const checksum = await docker(['exec', name, 'sha256sum', '/usr/local/bin/relay-cli'], null, signal)
+        if (checksum.toString().split(' ')[0] !== rust.binary) throw Error('Unapproved Relay binary')
+      }
       const paths = JSON.parse(artifact.bytes).map(([path]) => path)
       const readback = await docker(['exec', '-i', name, 'node', '-e',
         "const fs=require('node:fs');process.stdout.write(JSON.stringify(JSON.parse(fs.readFileSync(0)).map(p=>[p,fs.readFileSync(p,'base64')])))"],

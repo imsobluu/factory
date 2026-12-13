@@ -11,7 +11,7 @@ const ids = Object.keys(cases)
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
 const dailyLimit = 5
 const day = 86400000
-const fingerprintOf = id => hash(JSON.stringify([id, cases[id].path]))
+const fingerprintOf = id => hash(JSON.stringify([id, id === 'direction' ? cases[id].path : 'src/transfer.js']))
 
 function readAttempt(root, attempt) {
   const files = attempt.evidence.filter(file => file.filename === 'qa.json')
@@ -29,12 +29,14 @@ function readAttempt(root, attempt) {
   }
 }
 
-export function classify(sweep, left, right) {
+export function classify(sweep, left, right, suite = version) {
   if (sweep.repo !== 'relay' || !/^[0-9a-f]{40}$/.test(sweep.base) || !uuid.test(sweep.id)
     || sweep.attempts.length !== 2 || sweep.id !== sweep.attempts[0].id
     || sweep.id === sweep.attempts[1].id || !uuid.test(sweep.attempts[1].id)) throw Error('Invalid QA sweep')
   for (const sample of [left, right]) {
-    if (sample.version !== version || sample.seed !== seed || !Number.isInteger(sample.actions)
+    if (sample.version !== suite || ![version, 'relay-qa-1'].includes(suite)
+      || (suite === version && (!/^[0-9a-f]{64}$/.test(sample.rust?.source) || !/^[0-9a-f]{64}$/.test(sample.rust?.binary)))
+      || sample.seed !== seed || !Number.isInteger(sample.actions)
       || sample.actions < 12 || sample.actions > 24 || !isDeepStrictEqual(Object.keys(sample.results), ids)
       || ids.some(id => typeof sample.results[id] !== 'boolean')
       || (sample.results.filename ? sample.firstRejected !== null
@@ -49,10 +51,10 @@ export function classify(sweep, left, right) {
   return { status, findings }
 }
 
-export function report(root, sweep) {
+export function report(root, sweep, suite = version) {
   const observations = sweep.attempts.map(attempt => readAttempt(root, attempt))
-  const { status, findings } = classify(sweep, ...observations)
-  return { version, seed, base: sweep.base, id: sweep.id, platform: process.platform, node: process.version,
+  const { status, findings } = classify(sweep, ...observations, suite)
+  return { version: suite, rust: observations[0].rust, seed, base: sweep.base, id: sweep.id, platform: process.platform, node: process.version,
     attempts: sweep.attempts.map(a => ({ id: a.id, digest: a.evidence.find(e => e.filename === 'qa.json').sha256 })),
     status, findings,
     observations: findings.map(id => {
@@ -75,7 +77,7 @@ export function describe(id, run) {
     '### Observed', item.actual + detail,
     '### Verification',
     'Reproduced on two fresh read-only checkouts of `' + run.base + '` using synthetic data.',
-    'Area `' + item.path + '` · ' + run.platform + ' · Node ' + run.node + ' · ' + version + ' · seed ' + seed,
+    'Area `' + item.path + '` · ' + run.platform + ' · Rust CLI ' + run.rust.binary + ' · Node harness ' + run.node + ' · ' + version + ' · seed ' + seed,
     'Evidence SHA-256 ' + run.attempts.map(a => '`' + a.digest + '`').join(' and '), marker
   ].join('\n\n')
   return { title: item.title, body, marker, fingerprint, match: item.match }
