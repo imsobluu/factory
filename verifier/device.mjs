@@ -25,7 +25,7 @@ export function sourceDigest(root) {
 }
 
 export function configuration(local, peer, port, lan, digest) {
-  if (!tail(local) || !tail(peer) || peer === local || (lan && !privateIp(lan))
+  if (!tail(local) || !tail(peer) || peer === local || (lan && lan !== local && !privateIp(lan))
     || !Number.isInteger(port) || port < 1024 || port > 65535 || !/^[0-9a-f]{64}$/.test(digest)) {
     throw Error('Invalid device pair, port or source digest')
   }

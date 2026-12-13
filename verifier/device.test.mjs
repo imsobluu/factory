@@ -7,11 +7,15 @@ const proof = '2'.repeat(64)
 const local = '100.64.0.1'
 const peer = '100.127.0.2'
 
-test('device control is restricted to distinct tailnet addresses and private LAN data', () => {
+test('device control is restricted to distinct tailnet addresses and explicitly selected device addresses', () => {
   assert.deepEqual(JSON.parse(configuration(local, peer, 4567, '192.168.0.2', source)),
     [local + ':4567', peer + ':0', '192.168.0.2', source])
   assert.deepEqual(JSON.parse(configuration(peer, local, 4567, null, source)),
     [peer + ':0', local + ':4567', null, source])
+  assert.deepEqual(JSON.parse(configuration(local, peer, 4567, local, source)),
+    [local + ':4567', peer + ':0', local, source])
+  assert.throws(() => configuration(local, peer, 4567, peer, source))
+  assert.throws(() => configuration(local, peer, 4567, '100.99.1.2', source))
   for (const addr of [local, '100.63.0.1', '100.128.0.1', '127.0.0.1', 'localhost']) {
     assert.throws(() => configuration(local, addr, 4567, null, source))
   }
