@@ -912,6 +912,7 @@ fn live_proof(run: &RunRecord) -> ProofPacket {
         status: run.status,
         branch: None,
         base_sha: None,
+        verification_attempts: vec![],
         verified_tree_sha: run.verified_tree_sha.clone(),
         commit_sha: None,
         pr_url: None,

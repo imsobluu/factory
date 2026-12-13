@@ -501,6 +501,7 @@ export interface EvidenceItem {
 }
 
 export interface ProofPacketBody {
+  verification_attempts?: { id: string; plan: { tree: string }; blockers: string[] }[];
   run_id: string;
   repo: string;
   blueprint: BlueprintKind;

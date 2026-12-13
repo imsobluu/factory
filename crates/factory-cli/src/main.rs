@@ -1,6 +1,8 @@
 mod args;
 mod broker_token;
 mod client;
+mod discovery;
+mod evaluate;
 mod format;
 mod local;
 mod tasks;
@@ -195,6 +197,40 @@ async fn execute(cli: Cli) -> Result<()> {
             )?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
+        Qa {
+            repo,
+            base,
+            every,
+            enqueue,
+            draft_pr,
+            max_budget_usd,
+        } => {
+            Box::pin(discovery::qa(
+                local_ref()?,
+                &repo,
+                base,
+                every,
+                enqueue,
+                draft_pr,
+                max_budget_usd,
+            ))
+            .await?
+        }
+        Dispatch {
+            repo,
+            label,
+            max_budget_usd,
+            draft_pr,
+        } => discovery::dispatch(local_ref()?, &repo, &label, max_budget_usd, draft_pr)?,
+        Audit { repo, base } => {
+            let target = local_ref()?.target(Some(&repo), None)?;
+            let findings = factory_verify::audit_policy(&target.repo_dir, &base)?;
+            println!("{}", serde_json::to_string_pretty(&findings)?);
+            if !findings.is_empty() {
+                return Err("policy audit found drift".into());
+            }
+        }
+        Evaluate { manifest } => evaluate::evaluate(local_ref()?, &manifest)?,
         Issues {
             repo,
             cwd,
@@ -312,6 +348,7 @@ async fn execute(cli: Cli) -> Result<()> {
         Verify {
             target,
             skip_repo_hook,
+            base,
             unsafe_no_sandbox,
         } => {
             let l = local_ref()?;
@@ -319,7 +356,7 @@ async fn execute(cli: Cli) -> Result<()> {
                 &l.target(target.repo.as_deref(), target.cwd.as_deref())?,
                 skip_repo_hook,
                 unsafe_no_sandbox,
-                "HEAD",
+                &base,
                 Duration::from_secs(300),
             ))
             .await?;

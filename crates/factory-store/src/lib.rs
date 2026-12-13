@@ -1,5 +1,6 @@
 //! Bundled SQLite coordinator store. Each mutation is a short, synchronous transaction.
 mod db;
+mod discovery;
 mod limits;
 mod providers;
 mod queue;
@@ -444,46 +445,7 @@ impl StateStore for SqliteStore {
         self.write(|db| reap(db))
     }
     fn record_intake(&self, e: &IntakeEvent, candidate: Option<&NewRun>) -> Result<IntakeDecision> {
-        if e.repo.trim().is_empty()
-            || candidate.is_some_and(|r| r.repo != e.repo || r.blueprint != BlueprintKind::Bugfix)
-        {
-            return Err(StoreError::Invalid(
-                "invalid intake repository or candidate blueprint",
-            ));
-        }
-        let fingerprint = e.fingerprint();
-        let score = e.actionability_score();
-        self.write(|db| {
-            let (occurrences, mut last_run_id) = db.query_row(
-                "INSERT INTO intake_dedupe(fingerprint, source, repo, actionability_score)
-                    VALUES(?,?,?,?)
-                    ON CONFLICT(fingerprint) DO UPDATE
-                    SET occurrences=occurrences+1, last_seen_at=unixepoch(),
-                    actionability_score=excluded.actionability_score
-                    RETURNING occurrences, last_run_id",
-                params![fingerprint, name(e.source)?, e.repo, score],
-                |r| Ok((r.get(0)?, optional_name(r, 1)?)),
-            )?;
-            let mut queued = false;
-            if last_run_id.is_none()
-                && let Some(run) = candidate
-            {
-                enqueue(db, run)?;
-                db.execute(
-                    "UPDATE intake_dedupe SET last_run_id=? WHERE fingerprint=?",
-                    params![run.run_id.to_string(), fingerprint],
-                )?;
-                last_run_id = Some(run.run_id);
-                queued = true;
-            }
-            Ok(IntakeDecision {
-                fingerprint,
-                occurrences,
-                last_run_id,
-                actionability_score: score,
-                queued,
-            })
-        })
+        self.write(|db| record_intake_in(db, e, candidate))
     }
     fn get_stats(&self, repo: Option<&str>, days: u32) -> Result<StoreStats> {
         let mut db = self.connection()?;
@@ -558,7 +520,7 @@ impl StateStore for SqliteStore {
     ) -> Result<Vec<RecurringFinding>> {
         list(
             &*self.connection()?,
-            "SELECT file, title, count(*) AS n
+            "SELECT file, title, count(DISTINCT run_id) AS n
                 FROM findings
                 WHERE (?1 IS NULL OR repo=?1) AND severity='BLOCK' AND created_at>=unixepoch()-?2*86400
                 GROUP BY file, title
@@ -573,6 +535,51 @@ impl StateStore for SqliteStore {
             },
         )
     }
+}
+
+fn record_intake_in(
+    db: &Connection,
+    e: &IntakeEvent,
+    candidate: Option<&NewRun>,
+) -> Result<IntakeDecision> {
+    if e.repo.trim().is_empty()
+        || candidate.is_some_and(|r| r.repo != e.repo || r.blueprint != BlueprintKind::Bugfix)
+    {
+        return Err(StoreError::Invalid(
+            "invalid intake repository or candidate blueprint",
+        ));
+    }
+    let fingerprint = e.fingerprint();
+    let score = e.actionability_score();
+    let (occurrences, mut last_run_id) = db.query_row(
+        "INSERT INTO intake_dedupe(fingerprint, source, repo, actionability_score)
+                    VALUES(?,?,?,?)
+                    ON CONFLICT(fingerprint) DO UPDATE
+                    SET occurrences=occurrences+1, last_seen_at=unixepoch(),
+                    actionability_score=excluded.actionability_score
+                    RETURNING occurrences, last_run_id",
+        params![fingerprint, name(e.source)?, e.repo, score],
+        |r| Ok((r.get(0)?, optional_name(r, 1)?)),
+    )?;
+    let mut queued = false;
+    if last_run_id.is_none()
+        && let Some(run) = candidate
+    {
+        enqueue(db, run)?;
+        db.execute(
+            "UPDATE intake_dedupe SET last_run_id=? WHERE fingerprint=?",
+            params![run.run_id.to_string(), fingerprint],
+        )?;
+        last_run_id = Some(run.run_id);
+        queued = true;
+    }
+    Ok(IntakeDecision {
+        fingerprint,
+        occurrences,
+        last_run_id,
+        actionability_score: score,
+        queued,
+    })
 }
 
 fn validate_turn(turn: &Turn, findings: &[StructuredFinding]) -> Result<()> {
@@ -695,11 +702,30 @@ fn check_proof(
             || p.repo != run.request.repo
             || p.status != status
             || p.blueprint != run.request.blueprint
-            || p.risk_tier != run.request.risk_tier
+            || p.risk_tier < run.request.risk_tier
         {
             return Err(StoreError::Invalid(
                 "proof packet does not identify the completed run",
             ));
+        }
+        if status == RunStatus::Pass && run.request.options.draft_pr {
+            let Some(a) = p.verification_attempts.last() else {
+                return Err(StoreError::Invalid("draft lacks verification attempt"));
+            };
+            let mut expected = VerificationPlan::for_candidate(
+                lease.run_id,
+                run.request.blueprint,
+                &a.plan.base,
+                &a.plan.tree,
+                a.plan.policy_digest.clone(),
+            );
+            expected.required.extend(a.plan.required.iter().cloned());
+            if p.commit_sha.is_none()
+                || p.pr_url.is_none()
+                || !p.publication_blockers(&expected).is_empty()
+            {
+                return Err(StoreError::Invalid("incomplete draft evidence"));
+            }
         }
     } else if status == RunStatus::Pass {
         return Err(StoreError::Invalid("passing run requires proof packet"));

@@ -424,7 +424,16 @@ pub(crate) fn claim(
         [worker_id],
     )?;
     refresh_worker(db, worker_id)?;
-    event(db, id, RunPhase::Queued, "claimed")?;
+    let peers = better_peers
+        .iter()
+        .take(8)
+        .map(|(p, reason)| (&p.id, reason))
+        .collect::<Vec<_>>();
+    let decision = serde_json::json!({
+        "event":"claimed","worker":worker_id,"capacity":worker.capacity,
+        "active_before":worker.active,"resources":worker.resources,"preferred_peers":peers
+    });
+    event(db, id, RunPhase::Queued, &decision.to_string())?;
     let run = get_run(db, id)?.ok_or(StoreError::Invalid("claimed run missing"))?;
     Ok(Some(ClaimedRun {
         run,

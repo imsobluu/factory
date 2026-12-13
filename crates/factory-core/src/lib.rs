@@ -2,6 +2,8 @@
 mod cli_usage;
 mod config;
 mod domain;
+mod eligibility;
+pub use eligibility::*;
 pub mod holdout_bundle;
 mod plan_limits;
 mod provider_auth;

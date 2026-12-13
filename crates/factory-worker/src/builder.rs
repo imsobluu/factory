@@ -873,13 +873,15 @@ pub fn build_implementation_prompt(
 ) -> String {
     let goal = match run.blueprint {
         BlueprintKind::Feature => "Implement the requested feature and cover its behavior.",
-        BlueprintKind::Bugfix => "Fix the underlying defect. Preserve the pinned regression test.",
+        BlueprintKind::Bugfix => {
+            "Fix the underlying defect. Preserve the pinned regression test. Distinguish competing explanations with an observable experiment, correct the shared invariant, remove temporary instrumentation and repeat the original user interaction. Avoid symptom guards, arbitrary sleeps and client-only workarounds."
+        }
         BlueprintKind::Security => {
             "Implement the defensive patch. Preserve the pinned protective assertion."
         }
         BlueprintKind::Gc => "Inspect the reported drift and apply the smallest cleanup.",
         BlueprintKind::Compact => {
-            "Convert the recurring BLOCK findings into a focused static linter rule with tests."
+            "Consolidate independent confirmed mistakes into the smallest enforceable type, boundary, invariant or static check. Include a rejected fixture and an approved alternative. Do not weaken existing policy or make subjective preferences mandatory."
         }
     };
     format!(

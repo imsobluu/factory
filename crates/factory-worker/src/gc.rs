@@ -286,6 +286,49 @@ mod tests {
                 let mut proof = crate::runner::initial_proof(&run);
                 proof.status = status;
                 if published {
+                    use factory_core::{
+                        GateOutcome, ReviewRole, ReviewVerdict, ReviewerSummary, StepSummary,
+                        StructuredReview, VerificationAttempt, VerificationPlan,
+                    };
+                    let verified =
+                        crate::runner::git(&tree.worktree_dir, &["rev-parse", "HEAD^{tree}"])
+                            .unwrap();
+                    let plan = VerificationPlan::for_candidate(
+                        run.run_id,
+                        run.blueprint,
+                        &tree.base_sha,
+                        &verified,
+                        "fixture".into(),
+                    );
+                    let mut attempt = VerificationAttempt::new(plan.clone()).unwrap();
+                    for id in &plan.required {
+                        attempt.record(id, GateOutcome::Pass)
+                    }
+                    proof.verification_attempts.push(attempt);
+                    proof.base_sha = Some(tree.base_sha.clone());
+                    proof.verified_tree_sha = Some(verified);
+                    proof.verify.ok = true;
+                    proof.verify.secrets_ok = true;
+                    proof.verify.tamper_ok = true;
+                    proof.verify.steps.push(StepSummary {
+                        name: "test".into(),
+                        ok: true,
+                        duration_ms: 1,
+                        exit_code: Some(0),
+                    });
+                    proof.holdout.ok = true;
+                    proof.holdout.status = "PASS".into();
+                    proof.review.ok = true;
+                    proof.review.results.push(ReviewerSummary {
+                        role: ReviewRole::Change,
+                        cli: AgentCli::Claude,
+                        error: None,
+                        review: Some(StructuredReview {
+                            verdict: ReviewVerdict::Pass,
+                            summary: "fixture".into(),
+                            findings: vec![],
+                        }),
+                    });
                     proof.branch = Some(tree.branch.clone());
                     proof.commit_sha = Some(tree.base_sha.clone());
                     proof.pr_url = Some("https://example.invalid/team/repo/pull/7".into());

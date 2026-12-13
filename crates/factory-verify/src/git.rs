@@ -219,6 +219,17 @@ pub fn create_worktree_at(
     let remote = config.remote.as_deref().unwrap_or("origin");
     ensure_local_repo(config, remote)?;
     let repo_dir = config.path.canonicalize()?;
+    let common = git(
+        &repo_dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let registration = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(Path::new(&common).join("factory-worktree.lock"))?;
+    registration.lock()?;
     let def = &config.default_branch;
     let base_sha = if let Some(base) = &options.base {
         commit(&repo_dir, base)?

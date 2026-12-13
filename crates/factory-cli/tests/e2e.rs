@@ -1140,3 +1140,95 @@ exit 1"#,
     handle.shutdown().await.unwrap();
     mock.abort();
 }
+
+#[test]
+fn dispatcher_deduplicates_and_freezes_the_selected_issue() {
+    let mut f = Fixture::new();
+    f.config.repos.get_mut("factory").unwrap().risk_tier = factory_core::RiskTier::T1;
+    fs::write(
+        f.root.join("factory.toml"),
+        toml::to_string(&f.config).unwrap(),
+    )
+    .unwrap();
+    script(
+        &f.executable.with_file_name("gh"),
+        r#"echo '[{"number":14,"state":"OPEN","title":"Repeated order","body":"Repeat checkout after response loss","labels":[{"name":"approved"}],"url":"https://fixture.invalid/14"}]'"#,
+    );
+    let args = [
+        "dispatch",
+        "factory",
+        "--label",
+        "approved",
+        "--max-budget-usd",
+        "2",
+    ];
+    assert!(f.run(&args).contains("Queued"));
+    assert!(f.run(&args).contains("No new"));
+    let store = SqliteStore::open(f.root.join("state/factory.db")).unwrap();
+    let runs = store.list_runs(None, None, 10, 0).unwrap();
+    assert_eq!(runs.len(), 1);
+    let request = &runs[0].request;
+    assert!(!request.options.draft_pr);
+    assert_eq!(request.issue.as_ref().unwrap()["number"], 14);
+    assert_eq!(request.options.budget.max_budget_usd, Some(2.));
+}
+
+#[test]
+fn discovery_replays_twice_without_touching_source() {
+    if seatbelt_blocked() {
+        return;
+    }
+    let f = Fixture::new();
+    let before = git(&f.repo, &["show-ref"]);
+    script(
+        &f.config.factory.holdouts_dir.join("factory/qa.sh"),
+        r#"echo 'checkout failed' > "$FACTORY_SYMPTOM_FILE"
+exit 1"#,
+    );
+    let result = f.run(&["qa", "factory", "--base", "HEAD"]);
+    assert!(result.contains("confirmed"), "{result}");
+    assert_eq!(before, git(&f.repo, &["show-ref"]));
+    assert_eq!(fs::read_dir(f.root.join("runs")).unwrap().count(), 2);
+}
+
+#[test]
+fn protected_policy_and_mutants_apply_even_with_a_repository_hook() {
+    if seatbelt_blocked() {
+        return;
+    }
+    let f = Fixture::new();
+    fs::write(f.repo.join(".factory-policy.json"),r#"{
+      "version":1,"sources":["*.js"],"protected_tests":["*.test.cjs"],
+      "mutations":[{"id":"boundary","path":"price.js","command":"node","from":"n >= 10","to":"n > 10"}]
+    }"#).unwrap();
+    fs::write(f.repo.join("price.js"), "module.exports = n => n > 10").unwrap();
+    fs::write(
+        f.repo.join("price.test.cjs"),
+        "require('node:assert')(require('./price')(11))",
+    )
+    .unwrap();
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-qm", "freeze weak test and policy"]);
+    fs::write(f.repo.join("value"), "feature\n").unwrap();
+    fs::write(f.repo.join("price.js"), "module.exports = n => n >= 10").unwrap();
+    let verify = || f.cli(&["verify", "factory"]).output().unwrap();
+    let weak = verify();
+    assert!(!weak.status.success());
+    assert!(
+        String::from_utf8_lossy(&weak.stdout).contains("Survived"),
+        "{weak:?}"
+    );
+    fs::write(
+        f.repo.join("boundary.test.cjs"),
+        "require('node:assert')(require('./price')(10))",
+    )
+    .unwrap();
+    assert!(checked(verify()).contains("Killed"));
+    fs::write(
+        f.repo.join("view.js"),
+        "import {useEffect as go} from 'react'",
+    )
+    .unwrap();
+    let bad = verify();
+    assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("REACT_EFFECT"));
+}

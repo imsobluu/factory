@@ -765,6 +765,7 @@ async fn fleet_worker_lifecycle_end_to_end() {
         status: RunStatus::Block,
         branch: Some("factory/bugfix/x".into()),
         base_sha: Some("abc".into()),
+        verification_attempts: vec![],
         verified_tree_sha: Some("tree".into()),
         commit_sha: None,
         pr_url: None,

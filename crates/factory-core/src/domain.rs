@@ -231,6 +231,8 @@ pub const ACCOUNT_EVENT_PREFIX: &str = "provider account ";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProofPacket {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_attempts: Vec<crate::VerificationAttempt>,
     pub run_id: Uuid,
     pub repo: String,
     pub blueprint: BlueprintKind,

@@ -1,0 +1,237 @@
+use crate::{Local, Result};
+use factory_core::*;
+use factory_verify::*;
+use serde_json::json;
+use std::time::Duration;
+
+fn candidate(local: &Local, event: &IntakeEvent, budget: f64, draft: bool) -> Result<NewRun> {
+    let cfg = local
+        .config
+        .repos
+        .get(&event.repo)
+        .ok_or("unknown discovery repository")?;
+    if !budget.is_finite() || budget <= 0.0 || cfg.risk_tier == RiskTier::T2 {
+        return Err("automatic intake requires a positive finite spend cap and T0/T1 risk".into());
+    }
+    let mut run = NewRun::new(
+        &event.repo,
+        format!("{}\n{}", event.title, event.detail),
+        BlueprintKind::Bugfix,
+        cfg.risk_tier,
+        local.config.factory.default_builder,
+    );
+    run.required_tags = cfg.required_tags.clone();
+    run.options.budget.max_budget_usd = Some(budget);
+    run.options.draft_pr = draft;
+    run.issue = Some(
+        json!({"source":event.source,"external_id":event.external_id,"fingerprint":event.fingerprint(),"expires_at":chrono::Utc::now().timestamp()+3600}),
+    );
+    local.config.route_builder(&mut run, None);
+    Ok(run)
+}
+
+pub fn dispatch(local: &Local, repo: &str, label: &str, budget: f64, draft: bool) -> Result<()> {
+    let target = local.target(Some(repo), None)?;
+    if label.trim().is_empty() {
+        return Err("an approved label is required".into());
+    }
+    let store = local.store(false)?;
+    let (source, host) = match target.config.host {
+        GitHost::Github => (IntakeSourceKind::Github, "github"),
+        GitHost::Gitlab => (IntakeSourceKind::Gitlab, "gitlab"),
+    };
+    for issue in list_issues(target.config, Some(label), 100)? {
+        if !matches!(issue.state.to_lowercase().as_str(), "open" | "opened")
+            || !issue.labels.iter().any(|s| s == label)
+            || issue.body.trim().is_empty()
+        {
+            continue;
+        }
+        let event = IntakeEvent {
+            repo: repo.into(),
+            source,
+            external_id: Some(format!("{host}-issue:{}", issue.number)),
+            title: issue.title.chars().take(512).collect(),
+            detail: issue.body.chars().take(8192).collect(),
+            affected_path: None,
+        };
+        let mut run = candidate(local, &event, budget, draft)?;
+        if let Some(snapshot) = run.issue.as_mut() {
+            snapshot["number"] = json!(issue.number);
+            snapshot["label"] = json!(label);
+            snapshot["revision"] =
+                json!(sha256(&serde_json::to_vec(&(&issue.title, &issue.body))?));
+        }
+        if store.record_intake(&event, Some(&run))?.queued {
+            println!("Queued {} for issue #{}", run.run_id, issue.number);
+            return Ok(());
+        }
+    }
+    println!("No new eligible issues");
+    Ok(())
+}
+
+async fn probe(
+    local: &Local,
+    meta: &WorktreeMeta,
+    config: &RepoConfig,
+    attempt: Uuid,
+) -> Result<Option<String>> {
+    let t = RepoTarget {
+        name: &meta.repo_name,
+        repo_dir: meta.worktree_dir.clone(),
+        config,
+    };
+    let mut spec = holdout_sandbox_spec(local.sandbox_spec(&t, false)?, &local.config, t.name)?;
+    spec.policy.deny_write.push(t.repo_dir.clone());
+    let backend = factory_sandbox::default_backend(SandboxMode::Strict)?;
+    let script = resolve_discovery_script(&local.config.factory.holdouts_dir, t.name, &t.repo_dir)?;
+    let evidence = local
+        .root
+        .join("runs")
+        .join(attempt.to_string())
+        .join("evidence");
+    let result = run_holdout(&HoldoutRunOptions {
+        sandbox: Some((backend.as_ref(), &spec)),
+        sandbox_mode: SandboxMode::Strict,
+        script: &script,
+        repo_name: t.name,
+        repo_dir: &t.repo_dir,
+        factory_root: &local.root,
+        evidence_dir: &evidence,
+        port_base: 24000,
+        timeout: Duration::from_secs(300),
+    })
+    .await?;
+    match result.status.as_str() {
+        "PASS" => Ok(None),
+        "FAIL" => Ok(Some(
+            result
+                .symptom_summary
+                .filter(|s| {
+                    !s.trim().is_empty()
+                        && s != "External holdout failed."
+                        && s != "Invalid holdout symptom file"
+                })
+                .ok_or("QA failure lacks a sanitized symptom")?,
+        )),
+        _ => Err("QA infrastructure failed or suite skipped".into()),
+    }
+}
+
+async fn sweep(
+    local: &Local,
+    repo: &str,
+    base: Option<String>,
+    id: Uuid,
+) -> Result<(String, Option<String>, bool)> {
+    let repo_cfg = local.target(Some(repo), None)?.config;
+    let mut opts = ExecutionOptions {
+        base,
+        ..Default::default()
+    };
+    let mut observations = vec![];
+    for attempt in [id, Uuid::new_v4()] {
+        let meta = create_worktree_at(
+            &local.root.join("worktrees"),
+            repo,
+            repo_cfg,
+            attempt,
+            "discovery",
+            "qa",
+            &opts,
+        )?;
+        opts.base = Some(meta.base_sha.clone());
+        let result = probe(local, &meta, repo_cfg, attempt).await;
+        remove_worktree(&meta, false, true)?;
+        observations.push(result?);
+    }
+    let flaky = observations[0] != observations[1];
+    Ok((
+        opts.base.ok_or("missing QA base")?,
+        observations.pop().flatten(),
+        flaky,
+    ))
+}
+
+pub async fn qa(
+    local: &Local,
+    repo: &str,
+    base: Option<String>,
+    every: Option<u32>,
+    enqueue: bool,
+    draft: bool,
+    budget: Option<f64>,
+) -> Result<()> {
+    if enqueue
+        && (!budget.is_some_and(|n| n.is_finite() && n > 0.0)
+            || local.target(Some(repo), None)?.config.risk_tier == RiskTier::T2)
+    {
+        return Err("QA enqueue requires a positive finite cap and T0/T1 repository".into());
+    }
+    if draft && base.is_some() {
+        return Err("automatic QA drafts require the current default branch".into());
+    }
+    let db = local.store(false)?;
+    loop {
+        let id = Uuid::new_v4();
+        let slot = every.map_or_else(
+            || id.to_string(),
+            |n| format!("{n}-{}", chrono::Utc::now().timestamp() / i64::from(n)),
+        );
+        if db.begin_discovery(repo, &slot, id)? {
+            match sweep(local, repo, base.clone(), id).await {
+                Err(e) => {
+                    db.finish_discovery(id, "infrastructure", "", "")?;
+                    if every.is_none() {
+                        return Err(e);
+                    }
+                    eprintln!("QA {id} infrastructure failure: {e}")
+                }
+                Ok((sha, symptom, flaky)) => {
+                    let status = if flaky {
+                        "flaky"
+                    } else if symptom.is_some() {
+                        "confirmed"
+                    } else {
+                        "clean"
+                    };
+                    let summary = symptom.unwrap_or_default();
+                    if status != "confirmed" {
+                        db.finish_discovery(id, status, &sha, &summary)?;
+                    }
+                    println!("QA {id} {sha} {status}");
+                    if status == "confirmed" {
+                        let event = IntakeEvent {
+                            repo: repo.into(),
+                            source: IntakeSourceKind::Generic,
+                            external_id: Some(format!("qa:{}", sha256(summary.as_bytes()))),
+                            title: "Reproduced QA failure".into(),
+                            detail: summary,
+                            affected_path: None,
+                        };
+                        let mut run = if enqueue {
+                            Some(candidate(
+                                local,
+                                &event,
+                                budget.ok_or("budget required")?,
+                                draft,
+                            )?)
+                        } else {
+                            None
+                        };
+                        if let Some(r) = &mut run {
+                            r.options.execution.base = Some(sha.clone());
+                        }
+                        let decision = db.confirm_discovery(id, &sha, &event, run.as_ref())?;
+                        println!("{}", serde_json::to_string(&decision)?);
+                    }
+                }
+            }
+        } else {
+            println!("QA slot already claimed")
+        }
+        let Some(interval) = every else { return Ok(()) };
+        tokio::time::sleep(Duration::from_secs(interval.into())).await;
+    }
+}

@@ -147,6 +147,10 @@ impl SqliteStore {
             _ => return Err(StoreError::Invalid("unsupported database version")),
         }
         tx.execute_batch(include_str!("usage_sync.sql"))?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS discovery (
+            repo TEXT NOT NULL, occurrence TEXT NOT NULL, token TEXT NOT NULL UNIQUE, status TEXT NOT NULL,
+            expires INTEGER NOT NULL, base TEXT, report TEXT, PRIMARY KEY(repo,occurrence)
+        ) STRICT;")?;
         tx.execute(
             "CREATE INDEX IF NOT EXISTS turns_created_at ON turns(created_at)",
             [],

@@ -14,7 +14,17 @@ use std::{
 };
 
 pub(crate) const NODE_DIRS: [&str; 4] = ["", "frontend", "web", "review-ui"];
-const PROTECTED_FILES: [&str; 13] = [
+const PROTECTED_FILES: [&str; 23] = [
+    ".factory-policy.json",
+    ".gitlab-ci.yml",
+    "jest.config.js",
+    "jest.config.ts",
+    "vitest.config.js",
+    "playwright.config.js",
+    "feature-map.json",
+    "feature-map.toml",
+    "vitest.config.ts",
+    "playwright.config.ts",
     "scripts/verify.sh",
     ".gitleaks.toml",
     ".gitleaksignore",
@@ -29,7 +39,7 @@ const PROTECTED_FILES: [&str; 13] = [
     "eslint.config.mjs",
     "eslint.config.ts",
 ];
-const AGENT_CONFIG_ROOTS: [&str; 2] = [".claude", ".codex"];
+const AGENT_CONFIG_ROOTS: [&str; 4] = [".claude", ".codex", ".github", ".agents"];
 const PACKAGE_FILES: [&str; 4] = [
     "package.json",
     "frontend/package.json",

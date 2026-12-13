@@ -18,3 +18,10 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+oxc_allocator = "=0.146.0"
+oxc_ast = "=0.146.0"
+oxc_parser = "=0.146.0"
+oxc_semantic = "=0.146.0"
+oxc_span = "=0.146.0"
+ring = "0.17"
+toml.workspace = true

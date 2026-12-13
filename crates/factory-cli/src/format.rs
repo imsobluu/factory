@@ -187,6 +187,21 @@ pub fn proof(p: &ProofPacket, finalized: bool) {
         p.status,
         if finalized { "final" } else { "in progress" }
     );
+    for (idx, attempt) in p.verification_attempts.iter().enumerate() {
+        println!(
+            "Verification {}  {}  {}",
+            idx + 1,
+            attempt.plan.tree,
+            if attempt.blockers.is_empty() {
+                "required checks passed".to_owned()
+            } else {
+                attempt.blockers.join(", ")
+            }
+        );
+    }
+    if finalized && p.verification_attempts.is_empty() {
+        println!("No publication evidence recorded")
+    }
     if let Some(routing) = &p.builder_routing {
         println!("{}", routing.summary());
     }

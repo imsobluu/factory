@@ -72,6 +72,8 @@ cases!(
     resume,
     fleet,
     gitlab_draft,
+    recover_draft,
+    skipped_draft,
     zero_budget,
     invalid_budget,
     security,
@@ -116,7 +118,16 @@ async fn fixture_process() {
     );
     g(&["add", "-A"]);
     g(&["commit", "-qm", "base"]);
-    g(&["remote", "add", "origin", repo.to_str().unwrap()]);
+    if matches!(
+        case.as_str(),
+        "gitlab_draft" | "recover_draft" | "skipped_draft"
+    ) {
+        let bare = root.join("forge.git");
+        g(&["clone", "--bare", ".", bare.to_str().unwrap()]);
+        g(&["remote", "add", "origin", bare.to_str().unwrap()]);
+    } else {
+        g(&["remote", "add", "origin", repo.to_str().unwrap()]);
+    }
     let mut cfg = FactoryConfig::parse(include_str!("../../../factory.toml"), None).unwrap();
     if case == "review_fix" {
         cfg = FactoryConfig::parse(
@@ -153,6 +164,7 @@ async fn fixture_process() {
     cfg.proxy.bind = ([127, 0, 0, 1], 0).into();
     let factory_root = root.clone();
     let holdout = match case.as_str() {
+        "gitlab_draft" | "recover_draft" => "test -s value",
         "budget" => "exit 1",
         "infra" => "echo private-diagnostic; exit 3",
         "symptom" => {
@@ -173,6 +185,16 @@ async fn fixture_process() {
             "case \"$*\" in 'mr create --draft '*) echo 'https://fixture.invalid/merge_requests/1';; *) exit 1;; esac",
         );
         script(&bin.join("gh"), "exit 78");
+    }
+    if case == "recover_draft" {
+        script(
+            &bin.join("gh"),
+            r#"case "$*" in
+        'pr create --draft '*) echo created >> "$(git rev-parse --git-common-dir)/requests"; exit 1;;
+        'pr list '*) branch=$(git for-each-ref --format='%(refname:short)' refs/heads/factory | head -1)
+            echo "[{\"headRefName\":\"$branch\",\"baseRefName\":\"main\",\"headRefOid\":\"$(git rev-parse "$branch")\",\"isDraft\":true,\"state\":\"OPEN\",\"url\":\"https://fixture.invalid/pr/1\"}]";;
+        *) exit 1;; esac"#,
+        );
     }
     if case == "slow_scanner" {
         cfg.factory.lease_ttl_sec = 2;
@@ -388,7 +410,10 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
         run.options.execution.no_proxy = true;
         run.options.budget.max_budget_usd = Some(1.);
     }
-    run.options.draft_pr = case == "gitlab_draft";
+    run.options.draft_pr = matches!(
+        case.as_str(),
+        "gitlab_draft" | "skipped_draft" | "recover_draft"
+    );
     let store = Arc::new(SqliteStore::open(root.join("db")).unwrap());
     if case == "compact" {
         let seed = NewRun::new(
@@ -473,7 +498,25 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
         assert_eq!(ports.len(), 2);
         return;
     }
-    let result = if case == "resume" {
+    let result = if case == "recover_draft" {
+        let failed = run_factory_task(opts.clone(), store.as_ref())
+            .await
+            .unwrap();
+        assert!(failed.proof.commit_sha.is_some() && failed.proof.pr_url.is_none());
+        let recovered = resume_factory_task(ResumeTaskOptions { options: opts }, store.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered.proof.pr_url.as_deref(),
+            Some("https://fixture.invalid/pr/1")
+        );
+        assert_eq!(recovered.proof.commit_sha, failed.proof.commit_sha);
+        assert_eq!(
+            fs::read_to_string(repo.join(".git/requests")).unwrap(),
+            "created\n"
+        );
+        recovered
+    } else if case == "resume" {
         store.enqueue(&run).unwrap();
         let meta = factory_verify::create_worktree(
             &root.join("worktrees"),
@@ -550,7 +593,10 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
     if case == "gitlab_draft" {
         assert!(p.pr_url.as_ref().unwrap().contains("merge_requests"));
         assert_eq!(
-            Some(g(&["rev-parse", p.branch.as_ref().unwrap()])),
+            Some(g(&[
+                "rev-parse",
+                &format!("refs/heads/{}", p.branch.as_ref().unwrap())
+            ])),
             p.commit_sha
         );
     }
@@ -580,6 +626,18 @@ echo '{"verdict":"PASS","summary":"ok","findings":[]}'
             assert_eq!(builders, 1);
             assert!(p.holdout.infra_error);
             RunStatus::InfraError
+        }
+        "skipped_draft" => {
+            assert!(p.commit_sha.is_none() && p.pr_url.is_none());
+            assert!(
+                p.verification_attempts
+                    .last()
+                    .unwrap()
+                    .blockers
+                    .iter()
+                    .any(|b| b.contains("Skipped"))
+            );
+            RunStatus::FailVerify
         }
         "tree_mutation" => RunStatus::FailTreeMutated,
         "tamper" => {

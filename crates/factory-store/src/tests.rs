@@ -1402,7 +1402,8 @@ fn proof_completion_and_stats_use_durable_accounting() {
             .top_recurring_block_findings(Some("factory"), 1, 1)
             .unwrap()[0]
             .occurrences,
-        2
+        1,
+        "multiple reviewers of one run are one incident"
     );
     assert!(
         store
@@ -2485,5 +2486,27 @@ fn rollback_safe_migration_adds_m2b_columns_without_bumping_user_version() {
     assert_eq!(
         migrated.get_run(run.run_id).unwrap().unwrap().retry_after,
         None
+    );
+}
+
+#[test]
+fn historical_packet_cannot_authorize_a_new_draft() {
+    let f = Fixture::new();
+    let mut run = new_run("factory");
+    run.options.draft_pr = true;
+    f.store.register_worker(&worker("w", 1)).unwrap();
+    f.store.enqueue(&run).unwrap();
+    let lease = f.store.acquire_lease(run.run_id, "w", 90).unwrap().unwrap();
+    let mut packet = proof(&run, RunStatus::Pass);
+    assert!(packet.verification_attempts.is_empty());
+    packet.pr_url = Some("https://example.invalid/pull/1".into());
+    assert!(
+        f.store
+            .complete_run(&lease, RunStatus::Pass, Some(&packet))
+            .is_err()
+    );
+    assert_eq!(
+        f.store.get_run(run.run_id).unwrap().unwrap().status,
+        RunStatus::Running
     );
 }

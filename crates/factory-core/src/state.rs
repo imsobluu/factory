@@ -51,6 +51,9 @@ impl ExecutionOptions {
         if self.ui && self.no_ui {
             return Err("choose either --ui or --no-ui");
         }
+        if draft_pr && self.skip_holdout {
+            return Err("a draft request requires a passing holdout");
+        }
         if draft_pr && (self.no_commit || self.no_gate) {
             return Err("a draft request requires a reviewed commit");
         }

@@ -218,7 +218,11 @@ impl Local {
         }
         Ok(())
     }
-    fn sandbox_spec(&self, t: &RepoTarget<'_>, unsafe_no_sandbox: bool) -> Result<SandboxSpec> {
+    pub(crate) fn sandbox_spec(
+        &self,
+        t: &RepoTarget<'_>,
+        unsafe_no_sandbox: bool,
+    ) -> Result<SandboxSpec> {
         let mode = self
             .config
             .factory
@@ -274,6 +278,11 @@ impl Local {
             )
             .into());
         }
+        let tree = compute_worktree_tree_sha(wt)?;
+        let policy = candidate_policy(wt, base, &tree)?;
+        if !policy.violations.is_empty() {
+            return Err(policy.violations.join("\n").into());
+        }
         let store = self.store(false)?;
         let scan = scan_repo_secrets(
             wt,
@@ -300,6 +309,20 @@ impl Local {
             Some((backend.as_ref(), &spec)),
         )
         .await?;
+        if result.ok {
+            if compute_worktree_tree_sha(wt)? != tree {
+                return Err("candidate changed during verification".into());
+            }
+            for mutation in &policy.mutations {
+                let verdict = mutation
+                    .check(&tree, backend.as_ref(), &spec, timeout)
+                    .await?;
+                println!("{} {verdict:?}", mutation.gate());
+                if verdict != MutationResult::Killed {
+                    return Err("mutation check did not pass".into());
+                }
+            }
+        }
         println!("Secrets PASS | checks {}", result.mode);
         for s in result.steps {
             println!(
@@ -347,6 +370,17 @@ impl Local {
         timeout: Duration,
         unsafe_no_sandbox: bool,
     ) -> Result<Vec<PathBuf>> {
+        self.planned_holdout(t, evidence, timeout, unsafe_no_sandbox, None)
+            .await
+    }
+    async fn planned_holdout(
+        &self,
+        t: &RepoTarget<'_>,
+        evidence: &Path,
+        timeout: Duration,
+        unsafe_no_sandbox: bool,
+        planned: Option<(&CandidatePolicy, &VerificationPlan)>,
+    ) -> Result<Vec<PathBuf>> {
         let script = resolve_holdout_script(
             std::slice::from_ref(&self.config.factory.holdouts_dir),
             t.name,
@@ -359,17 +393,20 @@ impl Local {
             t.name,
         )?;
         let backend = factory_sandbox::default_backend(spec.policy.mode)?;
-        let r = run_holdout(&HoldoutRunOptions {
-            sandbox: Some((backend.as_ref(), &spec)),
-            sandbox_mode: spec.policy.mode,
-            script: &script,
-            repo_name: t.name,
-            repo_dir: &t.repo_dir,
-            factory_root: &self.root,
-            evidence_dir: evidence,
-            port_base: 22000,
-            timeout,
-        })
+        let r = run_planned_holdout(
+            &HoldoutRunOptions {
+                sandbox: Some((backend.as_ref(), &spec)),
+                sandbox_mode: spec.policy.mode,
+                script: &script,
+                repo_name: t.name,
+                repo_dir: &t.repo_dir,
+                factory_root: &self.root,
+                evidence_dir: evidence,
+                port_base: 22000,
+                timeout,
+            },
+            planned,
+        )
         .await?;
         println!("Holdout {} ({} ms)", r.status, r.duration_ms);
         if let Some(s) = r.symptom_summary {
@@ -384,7 +421,7 @@ impl Local {
                 p
             })
             .collect();
-        if !r.ok {
+        if !r.ok || (planned.is_some() && r.skipped) {
             return Err(format!("holdout {}", r.status).into());
         }
         Ok(files)
@@ -454,7 +491,22 @@ impl Local {
         self.verify(&t, false, unsafe_no_sandbox, &diff.base_ref, timeout)
             .await?;
         let evidence = self.evidence_path(&t.repo_dir, evidence)?;
+        let policy = candidate_policy(&t.repo_dir, &diff.base_ref, &seal)?;
+        let mut plan = VerificationPlan::for_candidate(
+            Uuid::new_v4(),
+            BlueprintKind::Feature,
+            &diff.base_ref,
+            &seal,
+            policy.digest.clone(),
+        );
+        plan.required.extend(policy.cases.iter().cloned());
+        plan.required
+            .extend(policy.mutations.iter().map(Mutation::gate));
+        if policy.suite.is_some() && review.skip_holdout {
+            return Err("mandatory journey coverage cannot be skipped".into());
+        }
         let images = if review.skip_holdout {
+            println!("Diagnostic only. Holdout skipped. Ineligible for publication.");
             if evidence.is_dir() {
                 fs::read_dir(&evidence)?
                     .map(|e| e.map(|f| f.path()))
@@ -463,8 +515,14 @@ impl Local {
                 Vec::new()
             }
         } else {
-            self.holdout(&t, &evidence, timeout, unsafe_no_sandbox)
-                .await?
+            self.planned_holdout(
+                &t,
+                &evidence,
+                timeout,
+                unsafe_no_sandbox,
+                Some((&policy, &plan)),
+            )
+            .await?
         };
         if compute_worktree_tree_sha(&t.repo_dir)? != seal {
             return Err("tree changed during verification".into());

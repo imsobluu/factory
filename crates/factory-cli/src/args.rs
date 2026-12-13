@@ -168,6 +168,40 @@ pub enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Run a sandboxed QA sweep twice on independent checkouts.
+    Qa {
+        repo: String,
+        #[arg(long)]
+        base: Option<String>,
+        /// Run continuously at this interval. Omit for a single sweep.
+        #[arg(long,value_parser=seconds)]
+        every: Option<u32>,
+        /// Queue reproducible findings on the local coordinator.
+        #[arg(long)]
+        enqueue: bool,
+        #[arg(long, requires = "enqueue")]
+        draft_pr: bool,
+        #[arg(long, required_if_eq("enqueue", "true"))]
+        max_budget_usd: Option<f64>,
+    },
+    /// Queue one eligible open issue per invocation in the local coordinator database.
+    Dispatch {
+        repo: String,
+        #[arg(long)]
+        label: String,
+        #[arg(long)]
+        max_budget_usd: f64,
+        #[arg(long)]
+        draft_pr: bool,
+    },
+    /// Audit policy coverage and stale guidance at a pinned commit.
+    Audit {
+        repo: String,
+        #[arg(long, default_value = "HEAD")]
+        base: String,
+    },
+    /// Compare matched recorded runs without promoting policy changes.
+    Evaluate { manifest: PathBuf },
     /// List open issues on the repository's configured host.
     Issues {
         repo: String,
@@ -213,6 +247,9 @@ pub enum Command {
         target: Target,
         #[arg(long)]
         skip_repo_hook: bool,
+        /// Trusted commit for policy and change selection.
+        #[arg(long, default_value = "HEAD")]
+        base: String,
         #[arg(long)]
         unsafe_no_sandbox: bool,
     },

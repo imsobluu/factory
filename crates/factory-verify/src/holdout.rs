@@ -221,6 +221,14 @@ fn build_holdout_policy(
 }
 
 pub async fn run_holdout(opts: &HoldoutRunOptions<'_>) -> Result<HoldoutRunResult> {
+    run_planned_holdout(opts, None).await
+}
+
+pub async fn run_planned_holdout(
+    opts: &HoldoutRunOptions<'_>,
+    planned: Option<(&crate::CandidatePolicy, &factory_core::VerificationPlan)>,
+) -> Result<HoldoutRunResult> {
+    let challenge = planned.and_then(|(policy, plan)| policy.challenge(plan));
     component(opts.repo_name)?;
     let repo = opts.repo_dir.canonicalize()?;
     let script = opts.script.canonicalize()?;
@@ -302,6 +310,9 @@ pub async fn run_holdout(opts: &HoldoutRunOptions<'_>) -> Result<HoldoutRunResul
         env.insert(key.into(), value.into());
     }
     env.insert("FACTORY_PORT_BASE".into(), opts.port_base.to_string());
+    if let Some(c) = &challenge {
+        env.insert("FACTORY_CHALLENGE".into(), serde_json::to_string(c)?);
+    }
     let cmd = SandboxedCommand {
         program: "bash".into(),
         args: vec![arg(&script)?.into(), arg(&repo)?.into()],
@@ -355,6 +366,20 @@ pub async fn run_holdout(opts: &HoldoutRunOptions<'_>) -> Result<HoldoutRunResul
             "holdout replaced evidence directory".into(),
         ));
     }
+    if let (Some(c), Some((policy, _))) = (&challenge, planned) {
+        if !ok || skipped {
+            return Ok(HoldoutRunResult {
+                ok: false,
+                skipped,
+                infra_error,
+                status: status.into(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                symptom_summary: None,
+                evidence: vec![],
+            });
+        }
+        verify_attestation(&dir, policy.verifier_key.as_deref().unwrap_or_default(), c)?;
+    }
     Ok(HoldoutRunResult {
         ok,
         skipped,
@@ -364,4 +389,129 @@ pub async fn run_holdout(opts: &HoldoutRunOptions<'_>) -> Result<HoldoutRunResul
         symptom_summary,
         evidence: evidence(&dir)?,
     })
+}
+
+#[derive(Serialize)]
+pub struct VerificationChallenge<'a> {
+    pub plan: &'a factory_core::VerificationPlan,
+    pub nonce: factory_core::Uuid,
+    pub cases: &'a std::collections::BTreeSet<String>,
+    pub suite: &'a str,
+}
+
+impl crate::CandidatePolicy {
+    pub fn challenge<'a>(
+        &'a self,
+        plan: &'a factory_core::VerificationPlan,
+    ) -> Option<VerificationChallenge<'a>> {
+        self.suite.as_deref().map(|suite| VerificationChallenge {
+            plan,
+            nonce: factory_core::Uuid::new_v4(),
+            cases: &self.cases,
+            suite,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Attestation {
+    challenge_sha256: String,
+    artifact_sha256: String,
+    tree: String,
+    passed: Vec<String>,
+}
+
+fn decode_hex<const N: usize>(text: &str) -> Result<[u8; N]> {
+    let bad = || VerifyError::Invalid("invalid verifier key encoding".into());
+    if text.len() != 2 * N || !text.is_ascii() {
+        return Err(bad());
+    }
+    let mut result = [0; N];
+    for (i, b) in result.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+    }
+    Ok(result)
+}
+
+fn verify_attestation(root: &Path, key: &str, challenge: &VerificationChallenge<'_>) -> Result<()> {
+    let bytes = read_prefix(open_regular(root, Path::new("attestation.json"))?, 131073)?;
+    let signature = read_prefix(open_regular(root, Path::new("attestation.sig"))?, 65)?;
+    if bytes.len() > 131072 || signature.len() != 64 {
+        return Err(VerifyError::Invalid(
+            "invalid verifier response length".into(),
+        ));
+    }
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, decode_hex::<32>(key)?)
+        .verify(&bytes, &signature)
+        .map_err(|_| VerifyError::Invalid("untrusted verifier response".into()))?;
+    let result: Attestation = serde_json::from_slice(&bytes)?;
+    if result.tree != challenge.plan.tree
+        || result.challenge_sha256 != factory_core::sha256(&serde_json::to_vec(challenge)?)
+        || decode_hex::<32>(&result.artifact_sha256).is_err()
+        || result.passed.is_empty()
+        || result.passed.len() != challenge.cases.len()
+        || result
+            .passed
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            != *challenge.cases
+    {
+        return Err(VerifyError::Invalid(
+            "stale or incomplete verifier response".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn resolve_discovery_script(root: &Path, repo: &str, checkout: &Path) -> Result<PathBuf> {
+    component(repo)?;
+    let file = beneath(root, &Path::new(repo).join("qa.sh"))?;
+    if !file.is_file() || file.canonicalize()?.starts_with(checkout.canonicalize()?) {
+        return Err(VerifyError::Invalid("missing external QA script".into()));
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod attestation_tests {
+    use super::*;
+    use factory_core::{BlueprintKind, Uuid, VerificationPlan, sha256};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    #[test]
+    fn signed_proof_binds_exact_cases_and_fresh_nonce() {
+        let dir = tempfile::tempdir().unwrap();
+        let pair = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let key = pair
+            .public_key()
+            .as_ref()
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect::<String>();
+        let plan = VerificationPlan::for_candidate(
+            Uuid::new_v4(),
+            BlueprintKind::Feature,
+            "base",
+            "tree",
+            "policy".into(),
+        );
+        let cases = std::collections::BTreeSet::from(["order".to_owned()]);
+        let mut c = VerificationChallenge {
+            plan: &plan,
+            nonce: Uuid::new_v4(),
+            cases: &cases,
+            suite: "orders",
+        };
+        for passed in [vec![], vec!["order", "order"], vec!["wrong"], vec!["order"]] {
+            let data=serde_json::to_vec(&serde_json::json!({"challenge_sha256":sha256(&serde_json::to_vec(&c).unwrap()),"tree":"tree","artifact_sha256":sha256(b"artifact"),"passed":passed})).unwrap();
+            fs::write(dir.path().join("attestation.json"), &data).unwrap();
+            fs::write(dir.path().join("attestation.sig"), pair.sign(&data)).unwrap();
+            assert_eq!(
+                verify_attestation(dir.path(), &key, &c).is_ok(),
+                passed == ["order"]
+            );
+        }
+        c.nonce = Uuid::new_v4();
+        assert!(verify_attestation(dir.path(), &key, &c).is_err());
+    }
 }

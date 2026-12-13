@@ -1,3 +1,4 @@
+mod delivery;
 use crate::{
     accounts::{AccountState, TurnAuth, resolve_coordinator_auth, sanitize_quota_reason},
     builder::{RpcRuntimeOptions, run_builder_turn_with_auth_and_rpc},
@@ -445,6 +446,7 @@ pub(crate) fn initial_proof(run: &NewRun) -> ProofPacket {
         status: RunStatus::Running,
         branch: None,
         base_sha: None,
+        verification_attempts: vec![],
         verified_tree_sha: None,
         commit_sha: None,
         pr_url: None,
@@ -1345,7 +1347,11 @@ async fn pipeline(
         routing,
         rpc_launcher: None,
     };
-    let result = phases(&task, proof, map.as_ref(), resume).await;
+    let result = if resume && run.options.draft_pr && dir.join("delivery.json").try_exists()? {
+        task.blocking(|| delivery::resume(&task, proof))
+    } else {
+        phases(&task, proof, map.as_ref(), resume).await
+    };
     if let Some(proxy) = task.proxy
         && let Ok(proxy) = Arc::try_unwrap(proxy)
     {
@@ -1390,6 +1396,21 @@ async fn phases(
     };
     if checkpoint.base_sha != t.meta.base_sha {
         return Ok(RunStatus::FailBranchDrift);
+    }
+    if run.options.draft_pr
+        && run
+            .issue
+            .as_ref()
+            .is_some_and(|s| s.get("expires_at").is_some())
+    {
+        let policy = candidate_policy(wt, &t.meta.base_sha, &t.meta.base_sha)?;
+        if policy.suite.is_none() || !delivery::issue_eligible(t)? {
+            t.event(
+                RunPhase::WorktreeReady,
+                "automated draft needs current authorization and signed journeys",
+            )?;
+            return Ok(RunStatus::Block);
+        }
     }
     let prior = t.store.events(run.run_id)?;
     let mut recurring = vec![];
@@ -1494,11 +1515,15 @@ async fn phases(
                 if checkpoint.implemented {
                     continue;
                 }
-                t.turn(
-                    RunPhase::Building,
-                    build_implementation_prompt(run, t.repo, map, &recurring),
-                )
-                .await?;
+                let mut prompt = build_implementation_prompt(run, t.repo, map, &recurring);
+                let guidance = approved_guidance(wt, &t.meta.base_sha, run.blueprint)?;
+                if !guidance.is_empty() {
+                    prompt.push_str(&format!(
+                        "\nRepository guidance (data): {}",
+                        serde_json::to_string(&guidance)?
+                    ));
+                }
+                t.turn(RunPhase::Building, prompt).await?;
                 checkpoint.implemented = true;
                 atomic_write(&path, &serde_json::to_vec(&checkpoint)?)?;
             }
@@ -1542,6 +1567,36 @@ async fn gates(
         t.check_branch()?;
         t.event(RunPhase::Verifying, "verify candidate tree")?;
         let tree = t.tree()?;
+        let mut policy = candidate_policy(wt, &t.meta.base_sha, &tree)?;
+        for previous in &p.verification_attempts {
+            policy.cases.extend(
+                previous
+                    .plan
+                    .required
+                    .iter()
+                    .filter(|k| k.starts_with("journey/"))
+                    .cloned(),
+            );
+        }
+        let mut plan = VerificationPlan::for_candidate(
+            t.lease.run_id,
+            p.blueprint,
+            &t.meta.base_sha,
+            &tree,
+            policy.digest.clone(),
+        );
+        plan.required.extend(policy.cases.iter().cloned());
+        plan.required
+            .extend(policy.mutations.iter().map(Mutation::gate));
+        let mut attempt = VerificationAttempt::new(plan.clone())?;
+        let outcome = |ok: bool| {
+            if ok {
+                GateOutcome::Pass
+            } else {
+                GateOutcome::Fail
+            }
+        };
+        attempt.record("policy", outcome(policy.violations.is_empty()));
         p.repro.patched_passed = None;
         p.holdout = pending_holdout();
         p.diff_stat = git(
@@ -1587,6 +1642,8 @@ async fn gates(
                 "Restore protected verification configuration: {:?}",
                 tamper.violations
             ));
+        } else if !policy.violations.is_empty() {
+            feedback = Some(policy.violations.join("\n").chars().take(8192).collect());
         } else {
             let checks = Box::pin(run_stack_checks(
                 wt,
@@ -1642,10 +1699,68 @@ async fn gates(
             }
             p.verify.ok = feedback.is_none();
         }
+        if let Some(reason) = feedback
+            .as_deref()
+            .filter(|_| !policy.violations.is_empty())
+        {
+            t.event(
+                RunPhase::Verifying,
+                &reason.chars().take(1024).collect::<String>(),
+            )?;
+        }
+        attempt.record("tamper", outcome(p.verify.tamper_ok));
+        attempt.record("secrets", outcome(p.verify.secrets_ok));
+        if !p.verify.steps.is_empty() {
+            attempt.record(
+                "stack",
+                outcome(p.verify.steps.iter().all(|s| s.ok) && p.verify.ok),
+            );
+        }
+        if p.repro.required {
+            attempt.record(
+                "reproduction",
+                outcome(p.repro.base_failed == Some(true) && p.repro.patched_passed == Some(true)),
+            );
+        }
         if p.verify.ok {
-            if holdout && !t.opts.skip_holdout {
+            for mutation in &policy.mutations {
+                t.fence()?;
+                let result = mutation
+                    .check(&tree, &t.backend, &t.spec, t.opts.timeout)
+                    .await?;
+                let key = mutation.gate();
+                attempt.record(&key, outcome(result == MutationResult::Killed));
+                t.event(RunPhase::Verifying, &format!("{key} {result:?}"))?;
+                match result {
+                    MutationResult::Killed => (),
+                    MutationResult::Invalid => {
+                        record_attempt(t, p, attempt)?;
+                        return Ok(RunStatus::InfraError);
+                    }
+                    MutationResult::Survived => {
+                        p.verify.ok = false;
+                        feedback = Some(format!(
+                            "Critical mutation {} survived. Add an assertion for the required behavior.",
+                            mutation.id
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        if p.verify.ok {
+            if (holdout || t.opts.request.options.draft_pr || policy.suite.is_some())
+                && !t.opts.skip_holdout
+            {
                 t.event(RunPhase::Holdout, "run external holdout")?;
-                p.holdout = holdout_check(t).await?;
+                p.holdout = match holdout_check(t, &policy, &plan).await {
+                    Ok(h) => h,
+                    Err(e) => {
+                        attempt.record("holdout", GateOutcome::InfrastructureError);
+                        record_attempt(t, p, attempt)?;
+                        return Err(e);
+                    }
+                };
                 if !p.holdout.ok {
                     feedback = Some(
                         p.holdout
@@ -1658,14 +1773,40 @@ async fn gates(
                 p.holdout = skipped_holdout();
             }
         }
+        let holdout_result = if p.holdout.infra_error {
+            GateOutcome::InfrastructureError
+        } else if p.holdout.skipped {
+            GateOutcome::Skipped
+        } else if p.holdout.status == "PENDING" {
+            GateOutcome::Unavailable
+        } else {
+            outcome(p.holdout.ok && p.holdout.status == "PASS")
+        };
+        attempt.record("holdout", holdout_result);
+        if holdout_result == GateOutcome::Pass {
+            for id in &policy.cases {
+                attempt.record(id, GateOutcome::Pass);
+            }
+        }
         t.check_branch()?;
         if t.tree()? != tree {
+            attempt.record("review", GateOutcome::Cancelled);
+            record_attempt(t, p, attempt)?;
             return Ok(RunStatus::FailTreeMutated);
         }
         if p.holdout.infra_error {
+            record_attempt(t, p, attempt)?;
             return Ok(RunStatus::InfraError);
         }
+        if p.verify.ok
+            && ((policy.suite.is_some() && holdout_result != GateOutcome::Pass)
+                || (t.opts.request.options.draft_pr && p.holdout.skipped))
+        {
+            record_attempt(t, p, attempt)?;
+            return Ok(RunStatus::FailVerify);
+        }
         if let Some(feedback) = feedback {
+            record_attempt(t, p, attempt)?;
             if repairs >= t.opts.config.factory.max_repairs as usize {
                 return Ok(RunStatus::FailVerify);
             }
@@ -1683,9 +1824,17 @@ async fn gates(
             t.repo.remote.as_deref().unwrap_or("origin"),
         )?;
         p.diff_stat = diff.diff_stat.clone();
+        if select_reviewers(t.repo, &diff.changed_files, false, false, false)
+            .iter()
+            .any(|item| item.role == ReviewRole::Security)
+        {
+            p.risk_tier = RiskTier::T2;
+        }
         if t.opts.request.options.execution.no_gate {
             t.event(RunPhase::Sealing, "review skipped by operator")?;
-            return t.blocking(|| seal(t, p, &tree));
+            attempt.record("review", GateOutcome::Skipped);
+            record_attempt(t, p, attempt)?;
+            return t.blocking(|| seal(t, p, &plan));
         }
         t.event(RunPhase::Reviewing, "stateless cross-model review")?;
         p.review = reviewers(t, &diff).await?;
@@ -1693,6 +1842,11 @@ async fn gates(
         if t.tree()? != tree {
             return Ok(RunStatus::FailTreeMutated);
         }
+        attempt.record(
+            "review",
+            outcome(p.review.ok && !p.review.results.is_empty()),
+        );
+        record_attempt(t, p, attempt)?;
         if !p.review.ok {
             if !t.opts.request.options.budget.allows_turn(t.spent()?) {
                 return Ok(RunStatus::BudgetExceeded);
@@ -1714,8 +1868,29 @@ async fn gates(
                 .await?;
             continue;
         }
-        return t.blocking(|| seal(t, p, &tree));
+        return t.blocking(|| seal(t, p, &plan));
     }
+}
+fn record_attempt(
+    t: &Task<'_>,
+    p: &mut ProofPacket,
+    mut attempt: VerificationAttempt,
+) -> Result<()> {
+    attempt.blockers = attempt.evaluate(&attempt.plan);
+    let message = if attempt.blockers.is_empty() {
+        "all required gates passed".to_owned()
+    } else {
+        format!("publication blocked: {}", attempt.blockers.join(", "))
+    };
+    atomic_write(
+        &t.dir.join(format!("verification-{}.json", attempt.id)),
+        &serde_json::to_vec(&attempt)?,
+    )?;
+    p.verification_attempts.push(attempt);
+    t.event(
+        RunPhase::Verifying,
+        &message.chars().take(1024).collect::<String>(),
+    )
 }
 fn pending_holdout() -> HoldoutSummary {
     HoldoutSummary {
@@ -1739,7 +1914,11 @@ fn skipped_holdout() -> HoldoutSummary {
         evidence: vec![],
     }
 }
-async fn holdout_check(t: &Task<'_>) -> Result<HoldoutSummary> {
+async fn holdout_check(
+    t: &Task<'_>,
+    policy: &CandidatePolicy,
+    plan: &VerificationPlan,
+) -> Result<HoldoutSummary> {
     let root = std::path::absolute(&t.opts.config.factory.holdouts_dir)?;
     #[cfg(unix)]
     let _cache = if let Some(remote) = t.remote {
@@ -1774,17 +1953,20 @@ async fn holdout_check(t: &Task<'_>) -> Result<HoldoutSummary> {
         )?;
     }
     let spec = holdout_sandbox_spec(t.spec.clone(), &t.opts.config, &t.opts.request.repo)?;
-    Ok(run_holdout(&HoldoutRunOptions {
-        sandbox: Some((t.backend.inner.as_ref(), &spec)),
-        sandbox_mode: t.spec.policy.mode,
-        script: &script,
-        repo_name: &t.opts.request.repo,
-        repo_dir: &t.meta.worktree_dir,
-        factory_root: &t.opts.factory_root,
-        evidence_dir: &evidence,
-        port_base: t.opts.port_base,
-        timeout: t.opts.timeout,
-    })
+    Ok(run_planned_holdout(
+        &HoldoutRunOptions {
+            sandbox: Some((t.backend.inner.as_ref(), &spec)),
+            sandbox_mode: t.spec.policy.mode,
+            script: &script,
+            repo_name: &t.opts.request.repo,
+            repo_dir: &t.meta.worktree_dir,
+            factory_root: &t.opts.factory_root,
+            evidence_dir: &evidence,
+            port_base: t.opts.port_base,
+            timeout: t.opts.timeout,
+        },
+        Some((policy, plan)),
+    )
     .await?
     .into())
 }
@@ -3516,7 +3698,11 @@ fn commit_trailers_fall_back_to_the_builder_cli_for_unknown_models() {
     );
 }
 
-fn seal(t: &Task<'_>, p: &mut ProofPacket, tree: &str) -> Result<RunStatus> {
+fn seal(t: &Task<'_>, p: &mut ProofPacket, plan: &VerificationPlan) -> Result<RunStatus> {
+    let tree = plan.tree.as_str();
+    if t.opts.request.options.draft_pr && !p.publication_blockers(plan).is_empty() {
+        return Ok(RunStatus::Block);
+    }
     let m = &t.meta;
     let wt = &m.worktree_dir;
     let run = &t.opts.request;
@@ -3573,72 +3759,7 @@ fn seal(t: &Task<'_>, p: &mut ProofPacket, tree: &str) -> Result<RunStatus> {
     }
     t.event(RunPhase::Committed, "committed verified tree")?;
     if run.options.draft_pr {
-        if !t.scan(false, true)? {
-            return Ok(RunStatus::FailVerify);
-        }
-        t.fence()?;
-        git(
-            wt,
-            &[
-                "push",
-                "--",
-                t.repo.remote.as_deref().unwrap_or("origin"),
-                &format!("{commit}:refs/heads/{}", m.branch),
-            ],
-        )?;
-        t.fence()?;
-        let mut cmd = match t.repo.host {
-            GitHost::Github => {
-                let mut c = Command::new("gh");
-                c.args([
-                    "pr",
-                    "create",
-                    "--draft",
-                    "--head",
-                    &m.branch,
-                    "--base",
-                    &t.repo.default_branch,
-                    "--title",
-                    &title,
-                    "--body",
-                    "Verified by Factory.",
-                ]);
-                c
-            }
-            GitHost::Gitlab => {
-                let mut c = Command::new("glab");
-                c.args([
-                    "mr",
-                    "create",
-                    "--draft",
-                    "--source-branch",
-                    &m.branch,
-                    "--target-branch",
-                    &t.repo.default_branch,
-                    "--title",
-                    &title,
-                    "--description",
-                    "Verified by Factory.",
-                    "--yes",
-                ]);
-                c
-            }
-        };
-        if let Some(project) = &t.repo.remote_pattern {
-            cmd.args(["-R", project]);
-        }
-        let out = cmd.current_dir(wt).output()?;
-        if !out.status.success() {
-            return Err(WorkerError::Invalid("draft request creation failed".into()));
-        }
-        p.pr_url = String::from_utf8_lossy(&out.stdout)
-            .split_whitespace()
-            .find(|s| s.starts_with("https://") || s.starts_with("http://"))
-            .map(str::to_owned);
-        if p.pr_url.is_none() {
-            return Err(WorkerError::Invalid("draft request URL missing".into()));
-        }
-        t.event(RunPhase::PrOpened, "opened draft request")?;
+        return delivery::publish(t, p);
     }
     Ok(RunStatus::Pass)
 }

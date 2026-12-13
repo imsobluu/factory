@@ -407,6 +407,10 @@ function Metadata({
   const quotaWait = runQuotaWaitLabel(run);
   const rows: readonly [string, string][] = [
     ['Run ID', run.run_id],
+    ...(proof?.verification_attempts ?? []).map(({ plan, blockers }, index): [string, string] => [
+      `Verification ${index + 1} · ${plan.tree.slice(0, 8)}`,
+      blockers.length ? blockers.join(', ') : 'Required checks passed',
+    ]),
     ['Repository', run.repo],
     ['Blueprint', run.blueprint],
     ['Risk tier', run.risk_tier.toUpperCase()],
