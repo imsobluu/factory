@@ -142,7 +142,7 @@ The [controller module](../verifier/controller.mjs) exports `verify(raw, { suite
 - Browser adapters accept a compatible Playwright browser type and an isolated remote browser endpoint. Device adapters accept a WebDriver session factory and trusted host-provided options. Use the generic profile to connect a VM guest client.
 - A timeout or failed reset leaves a lock. Confirm guest shutdown, remove residual data and verify that no active lease owns the slot before clearing it. Controllers sharing a slot must share lock storage.
 
-This checkout supplies the verification logic and adapter interfaces. Deployment still needs a trusted approval lookup, private listener, artifact service, provider credentials, device or VM host implementations and application-specific checks. The controller tests use fixture hosts.
+For Relay, see [native device setup and approval](relay-devices.md). The local controller supports a Linux container host and a reserved macOS and Windows pair. Other applications supply their own trusted profiles and private checks.
 
 ## Inspect and recover
 

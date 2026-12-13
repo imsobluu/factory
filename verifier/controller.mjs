@@ -28,6 +28,7 @@ function validate(challenge, suite) {
 async function runCase({ id, suite, artifact, stateDir, nonce, timeoutMs }) {
   const profile = suite.profiles.get(id.split('/').at(-1))
   const { slot, image } = profile
+  timeoutMs = profile.timeoutMs ?? timeoutMs
   if (typeof slot !== 'string' || !identifier.test(slot) || !sha.test(image)) throw Error('invalid environment profile')
   const lock = join(stateDir, digest(slot) + '.lock')
   const lease = await open(lock, 'wx', 0o600)
@@ -52,9 +53,10 @@ async function runCase({ id, suite, artifact, stateDir, nonce, timeoutMs }) {
     const outcome = await suite.tests.get(id)({ guest, signal })
     if (outcome !== true) throw new JourneyFailure('journey did not pass')
     await verify()
+    return profile.evidence?.(guest)
   }
   try {
-    await Promise.race([work(), new Promise((_, reject) => {
+    return await Promise.race([work(), new Promise((_, reject) => {
       signal.addEventListener('abort', () => {
         timedOut = true
         reject(Error('verification timed out'))
@@ -77,12 +79,17 @@ export async function verify(raw, { suite, privateKey, stateDir, current, timeou
   const artifact = await suite.resolveArtifact(plan.tree)
   if (artifact.tree !== plan.tree || !sha.test(artifact.sha256)) throw Error('wrong artifact')
   await mkdir(stateDir, { recursive: true, mode: 0o700 })
+  let artifactDigest = artifact.sha256
   for (const id of cases) {
-    await runCase({ id, suite, artifact, stateDir, nonce, timeoutMs })
+    const evidence = await runCase({ id, suite, artifact, stateDir, nonce, timeoutMs })
+    if (evidence !== undefined) {
+      if (!sha.test(evidence)) throw Error('Invalid device evidence')
+      artifactDigest = digest(artifactDigest + evidence)
+    }
   }
   if (current && await current(digest(raw), challenge) !== true) throw Error('approval revoked')
   const body = Buffer.from(JSON.stringify({
-    challenge_sha256: digest(raw), artifact_sha256: artifact.sha256, tree: plan.tree, passed: cases,
+    challenge_sha256: digest(raw), artifact_sha256: artifactDigest, tree: plan.tree, passed: cases,
   }))
   return { body, signature: sign(null, body, privateKey) }
 }

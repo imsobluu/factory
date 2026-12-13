@@ -49,21 +49,24 @@ export function compare(a, b) {
   return { source: a.source, receipt: a.receipt, macOS: a.binary, windows: b.binary }
 }
 
-async function run([root, binary, local, peer, port, lan]) {
+export async function run([root, binary, local, peer, port, lan], { signal, ready, binding } = {}) {
   if (!port) throw Error('Usage: node device.mjs <desktop> <native-test-binary> <local-tail-ip> <peer-tail-ip> <port> [listener-lan-ip]')
   const source = sourceDigest(root)
-  const config = configuration(local, peer, Number(port), lan, source)
+  const config = configuration(local, peer, Number(port), lan, binding ? hash(source + binding) : source)
   const executable = resolve(binary)
   const fingerprint = hash(readFileSync(executable))
   const child = spawn(executable, ['--exact', 'lan::device::round_trip', '--nocapture', '--format=pretty', '--color=never'], {
-    cwd: root, timeout: 135000, stdio: ['ignore', 'pipe', 'inherit'],
+    cwd: root, signal, timeout: 135000, stdio: ['ignore', 'pipe', 'inherit'],
     env: { ...process.env, RELAY_DEVICE_TEST: config }
   })
   let output = ''
   child.stdout.setEncoding('utf8').on('data', data => {
     output += data
     if (output.length > 16384) child.kill()
-    if (data.includes('RELAY_DEVICE_READY')) console.error('Waiting for paired Windows host')
+    if (output.includes('RELAY_DEVICE_READY') && ready) {
+      ready()
+      ready = null
+    }
   })
   const code = await new Promise((ok, fail) => child.once('error', fail).once('close', ok))
   if (sourceDigest(root) !== source || hash(readFileSync(executable)) !== fingerprint) throw Error('Build changed')

@@ -134,3 +134,28 @@ test('revocation after guest cleanup prevents signing a passing result', async t
   await assert.rejects(verify(challenge, { ...options, current: () => active }), /approval revoked/)
   assert.deepEqual(await readdir(options.stateDir), [])
 })
+
+test('native proof binds evidence following exclusive reservation and verified cleanup', async t => {
+  const options = await config(t)
+  const digest = 'a'.repeat(64)
+  options.profile.evidence = () => digest
+  const { body } = await verify(challenge, options)
+  assert.equal(JSON.parse(body).artifact_sha256, createHash('sha256').update(artifact + digest).digest('hex'))
+  options.profile.evidence = () => 'invalid'
+  await assert.rejects(verify(challenge, options), /Invalid device evidence/)
+  assert.deepEqual(await readdir(options.stateDir), [])
+  const acquired = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  options.profile.evidence = () => digest
+  const seed = options.profile.seed
+  options.profile.seed = async args => { await seed(args); acquired.resolve(); await release.promise }
+  const active = verify(challenge, options)
+  await acquired.promise
+  try {
+    await assert.rejects(verify(challenge, options), /EEXIST/)
+  } finally {
+    release.resolve()
+  }
+  await active
+  assert.deepEqual(await readdir(options.stateDir), [])
+})

@@ -24,6 +24,13 @@ export async function checkBaseline({ checkout, branch, suite }, plan, publicKey
     && (policy.verifier_ed25519 ?? policy.verifier_key) === publicKey
 }
 
+export async function desktopArtifact(repo, tree) {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)) throw Error('Invalid desktop tree')
+  const paths = await execute('git', ['-C', repo, 'ls-tree', '-rz', '--name-only', tree, '--', 'desktop/'])
+  const files = paths.toString().split('\0').filter(path => path && path !== 'desktop/package-mac.sh')
+  return (await gitArtifact(repo, files)(tree)).bytes
+}
+
 export function gitArtifact(repo, files) {
   const paths = [...new Set(files)].sort()
   if (!paths.length || paths.some(path => !/^[a-zA-Z0-9._/-]+$/.test(path)

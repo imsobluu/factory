@@ -1,10 +1,11 @@
 import { createServer } from 'node:http'
 import { createPrivateKey, createPublicKey } from 'node:crypto'
-import { readFile, stat } from 'node:fs/promises'
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { consumeAttempt, handler } from './relay.mjs'
-import { checkBaseline, dockerProfile, gitArtifact } from './guest.mjs'
+import { deviceProfile } from './pair.mjs'
+import { checkBaseline, desktopArtifact, dockerProfile, gitArtifact } from './guest.mjs'
 
 export function localAuthorization(root, repo) {
   async function current(hash, challenge) {
@@ -25,11 +26,19 @@ async function serve(root) {
   if ((await stat(root)).mode & 0o077) throw Error('private verifier directory required')
   const config = JSON.parse(await readFile(join(root, 'config.json'), 'utf8'))
   const privateKey = createPrivateKey(await readFile(join(root, 'signing.pem')))
-  const { tests } = await import(pathToFileURL(join(root, 'suite.mjs')))
+  const tests = new Map((await import(pathToFileURL(join(root, 'suite.mjs')))).tests)
   const suite = {
     version: config.suite, tests,
     resolveArtifact: gitArtifact(config.checkout, config.files),
     profiles: new Map([[config.profile, dockerProfile(config)]]),
+  }
+  if (config.devices) {
+    const evidence = join(root, 'devices')
+    await mkdir(evidence, { mode: 0o700, recursive: true })
+    const pair = deviceProfile(config.devices, tree => desktopArtifact(config.checkout, tree),
+      (nonce, packet) => writeFile(join(evidence, nonce + '.json'), packet, { flag: 'wx', mode: 0o600 }))
+    suite.profiles.set('pair', pair)
+    tests.set('journey/native/ui/roundtrip/pair', pair.check)
   }
   const key = createPublicKey(privateKey).export({ format: 'jwk' })
   const publicKey = Buffer.from(key.x, 'base64url').toString('hex')

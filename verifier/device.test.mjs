@@ -35,3 +35,30 @@ test('paired evidence requires both native platforms and identical sources and r
     assert.throws(() => compare(a, { ...b, [field]: field === 'binary' ? a.binary : 'invalid' }))
   }
 })
+
+import { deviceProfile, evidence } from './pair.mjs'
+import { hash, unpack } from './native.mjs'
+
+test('native packages require exact approval before reserving either host', async () => {
+  const input = Buffer.from(JSON.stringify([['desktop/src/main.rs', 'YQ==']]))
+  const approved = [hash(input)]
+  assert.equal(unpack(input, approved).length, 1)
+  assert.throws(() => unpack(Buffer.concat([input, Buffer.from(' ')]), approved), /approval/)
+  for (const path of ['../test', 'desktop/../../bad', 'desktop/src/.cargo/config.toml', 'desktop/a:b']) {
+    const bad = Buffer.from(JSON.stringify([[path, '']]))
+    assert.throws(() => unpack(bad, [hash(bad)]), /manifest/)
+  }
+  const pair = deviceProfile({ approved }, async () => Buffer.from('changed'))
+  await assert.rejects(pair.provision({ nonce: 'a', artifact: { tree: 'b' } }), /approval/)
+  assert.throws(() => pair.evidence({}), /missing/)
+})
+
+test('a UI result from a different attempt cannot complete the native pair', () => {
+  const binding = 'a'.repeat(64)
+  const mac = { platform: 'darwin', role: 'listen', source, receipt: proof, binary: '3'.repeat(64), binding, ui: '5'.repeat(64) }
+  const win = { ...mac, platform: 'win32', role: 'connect', binary: '4'.repeat(64), ui: '6'.repeat(64) }
+  assert.equal(evidence(mac, win, binding).macUI, mac.ui)
+  assert.throws(() => evidence(mac, { ...win, binding: source }, binding))
+  assert.throws(() => evidence({ ...mac, ui: undefined }, win, binding))
+  assert.throws(() => evidence(mac, { ...win, receipt: binding }, binding))
+})
