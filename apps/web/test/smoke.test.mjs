@@ -2983,3 +2983,36 @@ test('T3 profile pickers separate providers, preserve overrides, and flag shared
   assert.match(render([manual], { failed: { update: manual, message: 'Conflict' } }), /role="alert"[^>]*>Conflict/);
   assert.match(render([profile], { pending: profile }), /Saving….*<select[^>]*disabled=""/);
 });
+
+test('structured issue snapshots render as issue numbers in the run thread and sidebar', async t => {
+  const { createElement } = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { createFactoryClient } = await vite.ssrLoadModule('/src/api/client.ts');
+  const { FactoryProvider } = await vite.ssrLoadModule('/src/store/FactoryContext.tsx');
+  const { RunThreadView } = await vite.ssrLoadModule('/src/components/RunThreadView.tsx');
+  const { SidebarRunRow } = await vite.ssrLoadModule('/src/components/sidebar/SidebarRunRow.tsx');
+  const run = {
+    run_id: 'example', repo: 'example', task: 'Restore history', status: 'pass', phase: 'complete',
+    blueprint: 'bugfix', risk_tier: 't2', builder: 'codex', options: { execution: {} },
+    created_at: 10, updated_at: 20, proof_packet: null, events: [], turns: [], findings: [],
+    issue: { number: 1, title: 'History', body: 'Private details', supervision: { paths: ['history.js'] } },
+  };
+  const issues = [run.issue, 2, 'ABC-3', null, { number: '4' }, { external_id: 'github-issue:5' },
+    { external_id: 'gitlab-issue:6' }, { external_id: 'qa:abc' }, { number: {} }, { number: -1 }];
+  t.mock.method(globalThis, 'fetch', async url => Response.json(
+    url.endsWith('/runs') ? issues.map(issue => ({ ...run, issue })) : run,
+  ));
+  const client = createFactoryClient({ baseUrl: 'http://localhost' });
+  const rows = await client.runs();
+  assert.deepEqual(rows.map(row => row.issue), [1, 2, 'ABC-3', null, 4, 5, 6, null, null, null]);
+  const detail = await client.run(run.run_id);
+  assert.equal(detail.issue, 1);
+  const thread = renderToStaticMarkup(createElement(FactoryProvider, { initialRuns: [detail] },
+    createElement(RunThreadView, {})));
+  const sidebar = renderToStaticMarkup(createElement(SidebarRunRow, {
+    run: rows[0], variant: 'card', worker: null, nowMs: 20000,
+  }));
+  assert.match(thread, /Issue #1/);
+  assert.match(sidebar, /#1/);
+  assert.doesNotMatch(thread + sidebar, /\[object Object\]|Private details/);
+});

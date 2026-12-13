@@ -8,6 +8,25 @@ import type {
   UsagePricing, UsagePricingSettings, UsageProfile, UsageProfileUpdate, UsageProviderFilter, UsageReport, UsageWindow, Worker,
 } from '../types/factory';
 
+type RunPayload<T extends RunSummary> = Omit<T, 'issue'> & { issue: unknown };
+
+function issueReference(issue: unknown): RunSummary['issue'] {
+  if (typeof issue === 'string' || typeof issue === 'number') return issue;
+  if (!issue || typeof issue !== 'object') return null;
+
+  const number = 'number' in issue ? issue.number : null;
+  if (typeof number === 'number' && Number.isSafeInteger(number) && number > 0) return number;
+  const external = 'external_id' in issue ? issue.external_id : null;
+  const digits = typeof number === 'string' ? number
+    : typeof external === 'string' ? /^(?:github|gitlab)-issue:([1-9]\d*)$/.exec(external)?.[1] : null;
+  return digits && /^[1-9]\d*$/.test(digits) && Number.isSafeInteger(Number(digits)) ? Number(digits) : null;
+}
+
+function decodeRun<T extends { issue: unknown }>(run: T) {
+  const { issue, ...fields } = run;
+  return { ...fields, issue: issueReference(issue) };
+}
+
 const tokenKey = 'factory_server_token';
 
 export function loadSessionToken(): string {
@@ -135,12 +154,12 @@ export function createFactoryClient({ baseUrl = '', token }: FactoryClientOption
       editableConfig('/config', { method: 'PUT', headers: { 'If-Match': etag }, body: JSON.stringify({ toml }), signal }),
     workers: (signal?: AbortSignal) => json<Worker[]>('/workers', { signal }),
     runs: (filters: RunsQuery = {}, signal?: AbortSignal) =>
-      json<RunSummary[]>(query('/runs', filters), { signal }),
+      json<RunPayload<RunSummary>[]>(query('/runs', filters), { signal }).then(rows => rows.map(decodeRun)),
     enqueue: (payload: EnqueuePayload, signal?: AbortSignal) =>
-      json<RunSummary>('/runs', { method: 'POST', body: JSON.stringify(payload), signal }),
+      json<RunPayload<RunSummary>>('/runs', { method: 'POST', body: JSON.stringify(payload), signal }).then(decodeRun),
     plan: (payload: EnqueuePayload, signal?: AbortSignal) =>
       json<PlanResponse>('/runs/plan', { method: 'POST', body: JSON.stringify(payload), signal }),
-    run: (id: string, signal?: AbortSignal) => json<RunDetail>(runPath(id), { signal }),
+    run: (id: string, signal?: AbortSignal) => json<RunPayload<RunDetail>>(runPath(id), { signal }).then(decodeRun),
     proof: (id: string, signal?: AbortSignal) => json<ProofPacket>(`${runPath(id)}/proof`, { signal }),
     async evidence(id: string, filename: string, signal?: AbortSignal): Promise<Blob> {
       if (!filename || filename.startsWith('.') || filename.includes('..') ||
