@@ -33,6 +33,8 @@ jobs:
           pnpm --dir apps/web run typecheck
           pnpm --dir apps/web run build
           node --test apps/web/test/smoke.test.mjs
+      - name: Test independent verifier and order replay
+        run: node --test verifier/*.test.mjs
       - name: Test release and CI helper scripts
         run: |
           python3 -B -m unittest discover -s apps/desktop

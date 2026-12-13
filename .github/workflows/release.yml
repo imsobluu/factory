@@ -34,6 +34,8 @@ jobs:
           pnpm --dir apps/web run typecheck
           pnpm --dir apps/web run build
           node --test apps/web/test/smoke.test.mjs
+      - name: Test independent verifier and order replay
+        run: node --test verifier/*.test.mjs
       - uses: actions/upload-artifact@v4
         with:
           name: web-dist
