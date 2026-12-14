@@ -203,7 +203,7 @@ async fn sweep(
         )?;
         opts.base = Some(meta.base_sha.clone());
         let result = probe(local, &meta, repo_cfg, attempt).await;
-        remove_worktree(&meta, false, true)?;
+        remove_discovery_worktree(&meta)?;
         observations.push(result?);
     }
     Ok((opts.base.ok_or("missing QA base")?, observations))

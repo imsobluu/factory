@@ -87,6 +87,50 @@ fn linked_worktree_fetch_pin_metadata_and_clean_removal() {
     assert!(create_worktree(root.path(), "../repo", &cfg, id, "x", "factory").is_err());
 }
 #[test]
+fn discovery_cleanup_uses_the_fetched_base_and_preserves_new_work() {
+    let upstream = repository();
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    git(
+        root.path(),
+        &["clone", "-q", upstream.path().to_str().unwrap(), "repo"],
+    )
+    .unwrap();
+    let original = resolve_commit(&repo, "HEAD").unwrap();
+    write(upstream.path(), "tracked", "next");
+    snapshot(upstream.path());
+    let create = || {
+        create_worktree(
+            root.path(),
+            "qa-test",
+            &repo_config(&repo),
+            Uuid::new_v4(),
+            "discovery",
+            "qa",
+        )
+        .unwrap()
+    };
+    let meta = create();
+    assert_ne!(meta.base_sha, original);
+    remove_discovery_worktree(&meta).unwrap();
+    assert!(resolve_commit(&repo, &meta.branch).is_err());
+    assert_eq!(resolve_commit(&repo, "HEAD").unwrap(), original);
+    assert!(!meta.meta_path.exists());
+    let changed = create();
+    write(&changed.worktree_dir, "tracked", "keep");
+    assert!(remove_discovery_worktree(&changed).is_err());
+    git(&repo, &["config", "user.email", "test@example.com"]).unwrap();
+    git(&repo, &["config", "user.name", "test"]).unwrap();
+    snapshot(&changed.worktree_dir);
+    assert!(remove_discovery_worktree(&changed).is_err());
+    assert!(changed.worktree_dir.exists() && changed.meta_path.exists());
+    assert_ne!(
+        resolve_commit(&repo, &changed.branch).unwrap(),
+        changed.base_sha
+    );
+}
+
+#[test]
 fn workers_clone_missing_or_empty_repo_and_share_it_across_runs() {
     let source = repository();
     let root = tempfile::tempdir().unwrap();

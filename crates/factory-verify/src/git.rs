@@ -448,6 +448,26 @@ pub async fn remote_branch_deleted(repo: &RepoConfig, branch: &str) -> Result<bo
     Ok(output.status.code() == Some(2))
 }
 
+pub fn remove_discovery_worktree(meta: &WorktreeMeta) -> Result<()> {
+    if meta.branch != format!("qa/discovery-{}", &meta.run_id.simple().to_string()[..8])
+        || unlocked_worktree_head(meta)?.as_ref() != Some(&meta.base_sha)
+    {
+        return Err(VerifyError::Invalid("discovery worktree changed".into()));
+    }
+    remove_worktree(meta, false, false)?;
+    let reference = format!("refs/heads/{}", meta.branch);
+    if names(&meta.repo_dir, &["worktree", "list", "--porcelain", "-z"])?
+        .contains(&format!("branch {reference}"))
+    {
+        return Err(VerifyError::Invalid("discovery branch in use".into()));
+    }
+    git(
+        &meta.repo_dir,
+        &["update-ref", "--no-deref", "-d", &reference, &meta.base_sha],
+    )?;
+    Ok(())
+}
+
 pub fn remove_worktree(meta: &WorktreeMeta, force: bool, delete_branch: bool) -> Result<()> {
     let exists = meta.worktree_dir.try_exists()?;
     if exists
