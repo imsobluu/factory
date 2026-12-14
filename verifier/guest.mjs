@@ -3,16 +3,6 @@ import { createHash, randomUUID } from 'node:crypto'
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 
-const core = 'desktop/src/core'
-const manifests = ['desktop/Cargo.lock', 'desktop/Cargo.toml']
-
-function coreDigest(entries) {
-  const inputs = entries.filter(([name]) => manifests.includes(name) || name.startsWith(core + '/'))
-  if (!manifests.concat(core + '/Cargo.toml', core + '/cli.rs', core + '/transfer.rs', core + '/lib.rs')
-    .every(path => inputs.some(([name]) => name === path))) throw Error('Missing Relay build inputs')
-  return digest(JSON.stringify(inputs))
-}
-
 function execute(program, args, input, signal) {
   return new Promise((resolve, reject) => {
     const child = execFile(program, args, {
@@ -34,23 +24,10 @@ export async function checkBaseline({ checkout, branch, suite }, plan, publicKey
     && (policy.verifier_ed25519 ?? policy.verifier_key) === publicKey
 }
 
-export async function desktopArtifact(repo, tree) {
-  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)) throw Error('Invalid desktop tree')
-  const paths = await execute('git', ['-C', repo, 'ls-tree', '-rz', '--name-only', tree, '--', 'desktop/'])
-  const files = paths.toString().split('\0').filter(path => path && path !== 'desktop/package-mac.sh')
-  return (await gitArtifact(repo, files)(tree)).bytes
-}
-
-export function relayArtifact(repo, files, rust) {
-  if (!rust) return gitArtifact(repo, files)
-  return async tree => {
-    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)) throw Error('Invalid Relay tree')
-    const paths = await execute('git', ['-C', repo, 'ls-tree', '-rz', '--name-only', tree, '--', 'desktop/src/core/'])
-    const inputs = paths.toString().split('\0').filter(Boolean)
-    const artifact = await gitArtifact(repo, [...files, 'desktop/Cargo.lock', 'desktop/Cargo.toml', ...inputs])(tree)
-    if (coreDigest(JSON.parse(artifact.bytes)) !== rust.source) throw Error('Unapproved Relay source')
-    return artifact
-  }
+export async function treeFiles(repo, tree, directory) {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)) throw Error('Invalid tree')
+  const paths = await execute('git', ['-C', repo, '--literal-pathspecs', 'ls-tree', '-rz', '--name-only', tree, '--', directory])
+  return paths.toString().split('\0').filter(Boolean)
 }
 
 export function gitArtifact(repo, files) {
@@ -84,7 +61,10 @@ for (const [path, data] of JSON.parse(fs.readFileSync(0))) {
   fs.writeFileSync(path, Buffer.from(data, 'base64'), { flag: 'wx', mode: 0o444 })
 }`
 
-export function dockerProfile({ socket, image, slot, rust }) {
+export function dockerProfile(options) {
+  const { socket, image, slot, binary } = options
+  if (options.rust || (binary !== undefined && (!/^\/[a-zA-Z0-9_./-]+$/.test(binary?.path)
+    || !/^[a-f0-9]{64}$/.test(binary?.sha256)))) throw Error('Invalid guest binary pin')
   if (!/^[a-f0-9]{64}$/.test(image) || !socket.startsWith('/')) throw Error('invalid VM configuration')
   const live = new Map()
   const docker = (args, input, signal) => execute('docker', ['--host', 'unix://' + socket, ...args], input, signal)
@@ -102,9 +82,9 @@ export function dockerProfile({ socket, image, slot, rust }) {
         '--label', 'factory.tree=' + artifact.tree, '--label', 'factory.artifact=' + artifact.sha256,
         '--entrypoint', '/bin/sleep', 'sha256:' + image, '300'], null, signal)
       await docker(['exec', '-i', '-u', '0', name, 'node', '-e', install], artifact.bytes, signal)
-      if (rust) {
-        const checksum = await docker(['exec', name, 'sha256sum', '/usr/local/bin/relay-cli'], null, signal)
-        if (checksum.toString().split(' ')[0] !== rust.binary) throw Error('Unapproved Relay binary')
+      if (binary) {
+        const checksum = await docker(['exec', name, 'sha256sum', binary.path], null, signal)
+        if (checksum.toString().split(' ')[0] !== binary.sha256) throw Error('Unapproved guest binary')
       }
       const paths = JSON.parse(artifact.bytes).map(([path]) => path)
       const readback = await docker(['exec', '-i', name, 'node', '-e',

@@ -129,3 +129,5 @@ flowchart LR
 ## Verified delivery pilot
 
 Local discovery and labeled issue dispatch use coordinator SQLite intake deduplication. A worker reads policy from the pinned base, analyzes candidate Git blobs and evaluates critical mutations in separate sandboxed checkouts. The [trusted verifier controller](verifier/controller.mjs) runs outside Factory's builder environment. A deployment-specific relay connects external holdouts to it. The worker validates the signed case set before recording publication evidence. The operator owns the [deployment and recovery workflow](docs/verified-delivery.md). The native worker remains the execution backend.
+
+Factory owns the issue-to-draft lifecycle. Application repositories supply protected contracts. Separately reviewed adapters own application drivers, device provisioning and operating instructions. The local signing service accepts a trusted profile factory and checks the approved case set, ticket, baseline and verifier identity. Exploratory reports can inform intake but cannot authorize publication or substitute for a signed candidate result. See the [release scope and exit criteria](docs/software-factory-plan.md).

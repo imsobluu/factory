@@ -1,11 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { localAuthorization } from './local.mjs'
-import { gitArtifact } from './guest.mjs'
+import { localAuthorization, serve } from './local.mjs'
+import { dockerProfile, gitArtifact } from './guest.mjs'
 import { JourneyFailure } from './controller.mjs'
 import { requestProof } from './relay.mjs'
 
@@ -42,4 +42,37 @@ test('failed journeys are distinct from unavailable verification', async () => {
   const opts = { port: 14667, challenge: '{}', evidenceDir: tmpdir() }
   await assert.rejects(requestProof({ ...opts, send: send(422) }), JourneyFailure)
   await assert.rejects(requestProof({ ...opts, send: send(503) }), /unavailable/)
+})
+
+test('a deployment can add cases but cannot drop or replace private checks', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'factory-host-'))
+  t.after(() => rm(root, { recursive:true, force:true }))
+  const { privateKey } = generateKeyPairSync('ed25519')
+  await writeFile(join(root, 'signing.pem'), privateKey.export({format:'pem',type:'pkcs8'}))
+  await writeFile(join(root, 'config.json'), JSON.stringify({repo:'shop',suite:'v1',port:0}))
+  await writeFile(join(root, 'suite.mjs'), "export const tests = [['private', async () => false]]")
+  for (const change of [tests=>tests.clear(), tests=>tests.set('private',async()=>true)]) {
+    await assert.rejects(serve(root, (_, config, tests) => {
+      change(tests)
+      tests.set('extra',async()=>true)
+      return {version:config.suite,tests}
+    }), /Changed private suite/)
+  }
+  const server = await serve(root, (_, config, tests) => {
+    tests.set('extra',async()=>true)
+    return {version:config.suite,tests}
+  })
+  await new Promise(resolve => server.once('listening',resolve))
+  t.after(()=>server.close())
+  assert.equal(server.address().address,'127.0.0.1')
+  const response = await fetch('http://127.0.0.1:'+server.address().port+'/verify',{method:'POST',body:'{}'})
+  assert.equal(response.status,403)
+})
+
+test('legacy or incomplete binary pins cannot silently skip guest verification', () => {
+  const config = {socket:'/vm.sock',image:'a'.repeat(64),slot:'guest'}
+  for (const pin of [{rust:{binary:'b'.repeat(64)}},{binary:{}},{binary:{path:'/bin/example',sha256:'bad'}}]) {
+    assert.throws(()=>dockerProfile({...config,...pin}),/binary pin/)
+  }
+  assert.equal(dockerProfile({...config,binary:{path:'/bin/example',sha256:'b'.repeat(64)}}).slot,'guest')
 })

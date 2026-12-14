@@ -2,7 +2,9 @@
 
 A single-binary Rust software factory for running AI coding agents in isolated worktrees, verifying changes behind fail-closed sandboxes and external holdouts, and assembling auditable **Proof Packets**.
 
-Runs zero-daemon locally, serves a live Coordinator HTTP/SSE API with an embedded Operator Console, or dispatches capability-tagged jobs across macOS, Linux, and Windows pull workers.
+The [current release goal](docs/software-factory-plan.md) is one authorized issue, one verified draft and a human merge decision.
+
+Factory runs zero-daemon locally, serves a live Coordinator HTTP/SSE API with an embedded Operator Console, or dispatches capability-tagged jobs across macOS, Linux, and Windows pull workers.
 
 <p align="center">
   <picture>

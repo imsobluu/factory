@@ -107,42 +107,6 @@ node --test "$RELEASE"/*.test.mjs
 
 For model-authored experiments, a capability may provide `program.operations` mapping names to lists of argument rules. Each argument is a fixed choice, a bounded text string or a safe integer. Specify `program.checks` and provide validated `examples`. Programs have 2–12 instructions, a maximum of 768 bytes, at least one non-check operation and a final check. The adapter implements each operation and an independent reference model. Both host and holdout validate before execution. The generator also recombines previously observed programs. New executable primitives need a reviewed adapter release.
 
-### Relay exploration
-
-Install the private Relay adapter as above. Copy the contents of its `holdout` into the dedicated external Relay QA fixture directory. Keep the entire `operator` directory together on the host. Run the following in a trusted checkout.
-
-```sh
-cargo build --manifest-path "$RELAY/desktop/Cargo.toml" --locked --offline -p relay-core --bin relay-cli
-install -m 700 "$RELAY/desktop/target/debug/relay-cli" "$FIXTURES/relay-cli"
-node "$RELEASE"/operator/relay/rust.mjs "$RELAY" "$FIXTURES/relay-cli" > "$FIXTURES/relay-cli.json"
-```
-
-Set `RELAY` to a reviewed clean checkout and `FIXTURES` to its external QA directory. Run the setup commands on each QA host. Only approve a binary built from that exact revision. Both replays check the executable, workspace manifest, lockfile and complete core source against the private manifest. A changed build requires fresh approval. Keep the same approved binary and manifest alongside any independent host probe that uses this transport. Use a separately pinned Linux image containing `/usr/local/bin/relay-cli` for isolated verification. Put that image’s source and binary hashes in the verifier configuration under `rust`, with only the non-Rust inputs in `files`. The controller checks the sealed Rust inputs and the guest binary before testing. Keep private tests outside the image and the candidate.
-
-```sh
-factory qa relay --json
-node "$RELEASE"/operator/relay/report.mjs --root "$PWD"
-node "$RELEASE"/operator/relay/report.mjs --root "$PWD" --models "$RELAY"
-```
-
-The first command emits the pinned commit, verdict and both replay manifests without raw symptoms. The second runs a fresh exploratory sweep with the fixed regressions plus coverage-guided workflows, verifies both evidence digests, records per-workflow fingerprints and audits the coverage map. Adding `--models "$RELAY"` enables the two-stage experiment above. Reports live under `state/qa/relay`. Match each attempt ID to `runs/<attempt>/evidence/qa.json`. The probe drives the Rust CLI with synthetic loopback data and simulated storage. It checks chunk boundaries, interruption and retry, checksum failure, overwrite refusal, destination length and restored history, followed by generated multi-step transfer and history workflows when `FACTORY_QA_PLAN` is set. Each replay has a 24-action ceiling for fixed checks (100 when exploratory plans are supplied). A failing long name triggers a binary search for the first rejected byte length.
-
-The reporter defaults to local findings. For an authorized private GitHub project, pass `--publish OWNER/relay` to the host reporter with authenticated GitHub CLI access. Run only one publishing controller per repository. The reporter checks the current main commit, matches generated issues by exact workflow and failure marker, matches fixed cases by marker or title, and limits Factory to five new issues per rolling 24 hours across all sweeps. A sweep can use all remaining slots. Later sweeps reconsider held findings only if both replays still reproduce them. Only catalog text and validated replay metadata enter issues. It never labels issues for automatic fixes, closes them, enqueues a repair or merges changes.
-
-For recurring operation, invoke the reporter from a trusted scheduler with `--scheduled`. It claims one local slot per six-hour UTC window. Disable the scheduler to pause discovery. Remove the publish option to keep discovery local. If publication is interrupted, inspect the issue tracker and `publication.json` before clearing a stale `publisher.lock`. A pending intent blocks new writes until the matching marker appears or an operator verifies that no issue was created and reconciles the ledger. Rerun the sweep after a merge and review the new evidence before closing any issue.
-
-Scheduled publishing requires `--models`. On Oracle render [the drop-in](../deploy/oracle/assessment.conf.in) with the service account home and private repository replacing `@HOME@` and `@REPO@`. Install it as `factory-relay-qa.service.d/assessment.conf`, reload systemd and inspect `systemctl show factory-relay-qa.service -p ExecStart` for both `--models` and `--assess`.
-
-### Recurring desktop exploration
-
-The private adapter includes the build, desktop profile, native driver, Linux container and per-user scheduler installers. Follow its README for the approved baseline and rollout. Each platform runs every six hours with fresh webviews and retains its own evidence. An unavailable device needs investigation and cannot supply a pass. Desktop sweeps remain separate from signed delivery, issue publication and qualification.
-
-### Assess the next action
-
-Use `node "$RELEASE"/operator/relay/report.mjs --root "$PWD" --assess-only OWNER/relay` for a fresh sweep with read-only GitHub access. On an authorized publisher add `--assess` alongside `--publish OWNER/relay`. The reporter checks the live default tip before and after routing. It derives paths from the trusted catalog. Only one matching issue marker qualifies. Fixed-case title matches require manual triage. A generated issue requires the original capability version, variant, value and ordered actions to pass on both replays. A different failure on that input leaves the original unresolved. Legacy category-only markers need manual triage.
-
-Inspect `assessments` in the saved report for the issue, risk, signed cases and next action. These records never start agents. An open related Factory pull request waits for human review. A post-merge result requires a merge into main whose commit is in the tested history. After updating approved binaries, run a new sweep and check the specific invariant on both attempts before closing the issue.
-
 ## Supervise one GitHub bugfix
 
 Review the issue and select the files yourself. Run from an embedded Factory installation with the repository registered and the default branch available on the forge. Preview the request first.
@@ -161,20 +125,20 @@ This mode preserves the repository risk tier, forces regression-first implementa
 For a T2 GitHub repository with signed coverage, review the issue, its label and the current default commit. Choose one existing Rust source under `src` followed by one new Rust test under `tests`. Run the assessment locally with those exact paths.
 
 ```sh
-factory assess relay --base "$BASE" --issue "$ISSUE" --label factory-supervised \
+factory assess example --base "$BASE" --issue "$ISSUE" --label factory-supervised \
   --path "$SOURCE" --path "$TEST"
 ```
 
 Check the route, required cases and paths. Only after an operator approves the scope, set `DIGEST` to the returned `approval`. This digest identifies the reviewed inputs. It is public data and grants no access by itself. Keep controller access restricted to trusted operators.
 
 ```sh
-factory run relay "Fix the reported defect and add a regression" \
+factory run example "Fix the reported defect and add a regression" \
   --issue "$ISSUE" --issue-label factory-supervised --issue-path "$SOURCE" --issue-path "$TEST" \
   --approve-scope "$DIGEST" --builder codex --reviewer-cli antigravity \
   --max-repairs 1 --max-review-fixes 1 --draft-pr --dry-run
 ```
 
-Remove only `--dry-run` to start the authorized run. The controller claims each digest once under `state/supervision`. Inspect the recorded run ID on interruption. Resume that run only after reviewing its evidence and any new binary approvals. Changing the title, body, base or file list invalidates the digest. Both the source edit and the new regression must be in the sealed tree. The one-hour deadline applies to resumed runs too. Keep the [device approvals](relay-devices.md) and Linux image pinned to reviewed inputs. An unapproved candidate cannot pass the external checks.
+Remove only `--dry-run` to start the authorized run. The controller claims each digest once under `state/supervision`. Inspect the recorded run ID on interruption. Resume that run only after reviewing its evidence and any new binary approvals. Changing the title, body, base or file list invalidates the digest. Both the source edit and the new regression must be in the sealed tree. The one-hour deadline applies to resumed runs too. Keep the device approvals and Linux image pinned to reviewed inputs. An unapproved candidate cannot pass the external checks.
 
 ## Configure independent verification
 
@@ -234,9 +198,18 @@ The [controller module](../verifier/controller.mjs) exports `verify(raw, { suite
 - Browser adapters accept a compatible Playwright browser type and an isolated remote browser endpoint. Device adapters accept a WebDriver session factory and trusted host-provided options. Use the generic profile to connect a VM guest client.
 - A timeout or failed reset leaves a lock. Confirm guest shutdown, remove residual data and verify that no active lease owns the slot before clearing it. Controllers sharing a slot must share lock storage.
 
-For Relay, see [native device setup and approval](relay-devices.md). The local controller supports a Linux container host and a reserved macOS and Windows pair. Other applications supply their own trusted profiles and private checks.
+The [local verifier](../verifier/local.mjs) accepts a trusted suite factory from the deployment entry point. The deployment supplies artifact selection, profiles, binary pins and any native device checks. Keep those modules and the private test suite outside the candidate and QA planner. The shared controller checks the authorized cases and baseline before signing. Installing an exploratory adapter never installs a signing service.
 
 ## Inspect and recover
+
+Run these read-only checks in the relevant Factory root.
+
+```sh
+factory automation status
+factory qualify example
+```
+
+Qualification counts consecutive eligible supervised bugfixes with distinct verified trees. It stops at a failure, repeated tree, incomplete evidence or ten successes. A shadow run can qualify without opening a draft. This report never enables publication. A local pause marker applies only to the current root. Inspect independent schedulers separately.
 
 ```sh
 factory proof <run-id> --json
@@ -244,35 +217,6 @@ factory resume <run-id>
 ```
 
 The worker writes a separate attempt record under the run directory, then includes completed attempts in the Proof Packet. The console inspector shows gate failures. Old packets deserialize without authorizing publication. A local delivery journal allows resume on the same worker to adopt a matching open draft. A changed base, conflicting branch, closed request or uncertain creation outcome stops delivery. Check the forge before taking further action. Never delete a journal to retry an uncertain write. Cross-machine journal transfer is not implemented. Merge remains an explicit owner decision.
-
-## Review recurring Relay incidents
-
-Use Node 24 on the trusted host. Run the adapter report generator after a QA sweep. It reads local evidence and the local Factory database. It never calls a model, publishes an issue, alters a check or adds text to a prompt.
-
-```sh
-node "$RELEASE"/operator/relay/improve.mjs --root "$PWD"
-```
-
-Read `state/improvement/relay/latest.json`. The generator keeps dated snapshots alongside it. It verifies the two evidence files against each QA report, counts consecutive failures once across revisions and ignores flaky results. A passing observation on a different revision closes an episode. Three independent failures of the same contract produce one review proposal with reproduction steps, expected behavior and a diagnostic. A damaged replay fails generation and preserves the last valid snapshot. Keep the original reports and evidence together with their timestamps.
-
-Local mode also groups completed Relay BLOCK findings by file, normalized title and issue identity, falling back to task text when no issue exists. To capture a rejection without a reviewer finding, add a row with `repo` set to `relay`, a completed `run` UUID, relative `path` and short `category` to the optional `corrections.json` array beside the report. Regenerate to obtain the incident ID. Owner and reviewer observations need confirmation before they count. Keep private test details out of corrections and resolutions.
-
-Record owner decisions in a private `decisions.json` array beside the report. Replace the example incident with its ID from the report.
-
-```json
-[{
-  "repo": "relay", "id": "decision-1", "incident": "replace-with-incident-id",
-  "category": "filename", "decision": "confirm", "destination": "contract",
-  "owner": "maintainer", "reviewOn": "2027-06-01",
-  "resolution": "Exercise valid destination lengths through the shared receive path."
-}]
-```
-
-Use `confirm` for verified findings, `dismiss` for false positives, `nominate` for an exceptional single incident and `retire` when a check covers it. Append a replacement decision with a new ID and `supersedes` set to the preceding decision ID. Choose one destination from `contract`, `adapter`, `playbook`, `design` or `backlog`. Backlog entries stay out of proposals. Inspect `reviewDue` for outstanding decisions. Review proposals separately, test accepted and rejected examples, audit the baseline and obtain owner approval before changing protected policy.
-
-### Weekly Oracle report
-
-Install the [service](../deploy/oracle/factory-relay-improvement@.service) and [timer](../deploy/oracle/factory-relay-improvement@.timer) in the system unit directory. The instance name is the non-root QA login under `/home`. Under its `.local/share/relay-qa` directory, provide Node 24 at `runtime/bin/node`, the installed adapter host modules in `operator`, and the QA root at `controller`. Create `controller/state/improvement/relay` with mode 0700 for that user. Reload systemd, start the service for a smoke test and enable the timer with `--now`. It runs Monday at 01:00 UTC with a persistent catch-up after downtime. Disable the timer with `--now` to pause. The service uses `--qa-only` and an isolated network. It can only see the mounted QA inputs, runtime, operator code and report directory under the home tree. It does not aggregate remote coordinator reviews.
 
 ## Improve guidance
 

@@ -1,11 +1,10 @@
 import { createServer } from 'node:http'
 import { createPrivateKey, createPublicKey } from 'node:crypto'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { readFile, stat } from 'node:fs/promises'
+import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { consumeAttempt, handler } from './relay.mjs'
-import { deviceProfile } from './pair.mjs'
-import { checkBaseline, desktopArtifact, dockerProfile, relayArtifact } from './guest.mjs'
+import { checkBaseline } from './guest.mjs'
 
 export function localAuthorization(root, repo) {
   async function current(hash, challenge) {
@@ -22,24 +21,15 @@ export function localAuthorization(root, repo) {
   }
 }
 
-async function serve(root) {
+export async function serve(root, createSuite) {
   if ((await stat(root)).mode & 0o077) throw Error('private verifier directory required')
   const config = JSON.parse(await readFile(join(root, 'config.json'), 'utf8'))
   const privateKey = createPrivateKey(await readFile(join(root, 'signing.pem')))
   const tests = new Map((await import(pathToFileURL(join(root, 'suite.mjs')))).tests)
-  const suite = {
-    version: config.suite, tests,
-    resolveArtifact: relayArtifact(config.checkout, config.files, config.rust),
-    profiles: new Map([[config.profile, dockerProfile(config)]]),
-  }
-  if (config.devices) {
-    const evidence = join(root, 'devices')
-    await mkdir(evidence, { mode: 0o700, recursive: true })
-    const pair = deviceProfile(config.devices, tree => desktopArtifact(config.checkout, tree),
-      (nonce, packet) => writeFile(join(evidence, nonce + '.json'), packet, { flag: 'wx', mode: 0o600 }))
-    suite.profiles.set('pair', pair)
-    tests.set('journey/native/ui/roundtrip/pair', pair.check)
-  }
+  const required = new Map(tests)
+  const suite = await createSuite(root, config, tests)
+  if (suite.version !== config.suite || suite.tests !== tests || !tests.size
+    || [...required].some(([id,check]) => tests.get(id) !== check)) throw Error('Changed private suite')
   const key = createPublicKey(privateKey).export({ format: 'jwk' })
   const publicKey = Buffer.from(key.x, 'base64url').toString('hex')
   const { authorizeOnce, current } = localAuthorization(root, config.repo)
@@ -51,9 +41,5 @@ async function serve(root) {
     stateDir: join(root, 'slots'), timeoutMs: 60000,
   }))
   server.maxConnections = 8
-  server.listen(config.port, '127.0.0.1')
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  await serve(resolve(process.argv[2]))
+  return server.listen(config.port, '127.0.0.1')
 }
