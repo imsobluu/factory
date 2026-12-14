@@ -1,10 +1,11 @@
+import { specs } from './relay-profile.mjs'
 import { execFileSync } from 'node:child_process'
 import { cases } from './catalog.mjs'
 
 export function assessment(run, tickets, describe, inspect, included = () => false) {
   if (run.status === 'flaky') return []
   const items = []
-  for (const [id, spec] of Object.entries(cases)) {
+  for (const [id, spec] of Object.entries({ ...cases, ...specs(run.exploration) })) {
     const { marker } = describe(id, run)
     const matches = tickets.filter(ticket => !ticket.pull_request && ticket.body?.includes(marker))
     const failed = run.findings.includes(id)

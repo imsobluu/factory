@@ -134,6 +134,7 @@ async fn probe(
     meta: &WorktreeMeta,
     config: &RepoConfig,
     attempt: Uuid,
+    plan: Option<&str>,
 ) -> Result<Observation> {
     let t = RepoTarget {
         name: &meta.repo_name,
@@ -149,17 +150,20 @@ async fn probe(
         .join("runs")
         .join(attempt.to_string())
         .join("evidence");
-    let result = run_holdout(&HoldoutRunOptions {
-        sandbox: Some((backend.as_ref(), &spec)),
-        sandbox_mode: SandboxMode::Strict,
-        script: &script,
-        repo_name: t.name,
-        repo_dir: &t.repo_dir,
-        factory_root: &local.root,
-        evidence_dir: &evidence,
-        port_base: 24000,
-        timeout: Duration::from_secs(300),
-    })
+    let result = run_discovery_holdout(
+        &HoldoutRunOptions {
+            sandbox: Some((backend.as_ref(), &spec)),
+            sandbox_mode: SandboxMode::Strict,
+            script: &script,
+            repo_name: t.name,
+            repo_dir: &t.repo_dir,
+            factory_root: &local.root,
+            evidence_dir: &evidence,
+            port_base: 24000,
+            timeout: Duration::from_secs(300),
+        },
+        plan,
+    )
     .await?;
     let symptom = match result.status.as_str() {
         "PASS" => None,
@@ -187,6 +191,7 @@ async fn sweep(
     repo: &str,
     base: Option<String>,
     id: Uuid,
+    plan: Option<&str>,
 ) -> Result<(String, Vec<Observation>)> {
     let repo_cfg = local.target(Some(repo), None)?.config;
     let mut opts = ExecutionOptions {
@@ -205,7 +210,7 @@ async fn sweep(
             &opts,
         )?;
         opts.base = Some(meta.base_sha.clone());
-        let result = probe(local, &meta, repo_cfg, attempt).await;
+        let result = probe(local, &meta, repo_cfg, attempt, plan).await;
         remove_discovery_worktree(&meta)?;
         observations.push(result?);
     }
@@ -214,6 +219,7 @@ async fn sweep(
 
 pub async fn qa(local: &Local, args: QaArgs) -> Result<()> {
     let QaArgs {
+        plan_json,
         repo,
         base,
         every,
@@ -243,7 +249,7 @@ pub async fn qa(local: &Local, args: QaArgs) -> Result<()> {
             |n| format!("{n}-{}", chrono::Utc::now().timestamp() / i64::from(n)),
         );
         if db.begin_discovery(repo, &slot, id)? {
-            match sweep(local, repo, base.clone(), id).await {
+            match sweep(local, repo, base.clone(), id, plan_json.as_deref()).await {
                 Err(e) => {
                     db.finish_discovery(id, "infrastructure", "", "")?;
                     if every.is_none() {

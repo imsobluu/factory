@@ -391,6 +391,9 @@ fn parse_status(s: &str) -> Result<RunStatus, serde_json::Error> {
 
 #[derive(Args)]
 pub struct QaArgs {
+    /// Bounded JSON input shared by both isolated QA attempts.
+    #[arg(long, conflicts_with_all = ["every", "enqueue"])]
+    pub plan_json: Option<String>,
     pub repo: String,
     #[arg(long)]
     pub base: Option<String>,

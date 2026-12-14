@@ -1196,10 +1196,18 @@ fn discovery_replays_twice_without_touching_source() {
     let before = git(&f.repo, &["show-ref"]);
     script(
         &f.config.factory.holdouts_dir.join("factory/qa.sh"),
-        r#"echo 'checkout failed' > "$FACTORY_SYMPTOM_FILE"
+        r#"[ "$FACTORY_QA_PLAN" = '{"seed":17}' ] || exit 3
+echo 'checkout failed' > "$FACTORY_SYMPTOM_FILE"
 exit 1"#,
     );
-    let result = f.run(&["qa", "factory", "--base", "HEAD"]);
+    let result = f.run(&[
+        "qa",
+        "factory",
+        "--base",
+        "HEAD",
+        "--plan-json",
+        r#"{"seed":17}"#,
+    ]);
     assert!(result.contains("confirmed"), "{result}");
     assert_eq!(before, git(&f.repo, &["show-ref"]));
     assert_eq!(fs::read_dir(f.root.join("runs")).unwrap().count(), 2);

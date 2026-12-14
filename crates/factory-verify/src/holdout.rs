@@ -257,6 +257,29 @@ pub async fn run_planned_holdout(
     opts: &HoldoutRunOptions<'_>,
     planned: Option<(&crate::CandidatePolicy, &factory_core::VerificationPlan)>,
 ) -> Result<HoldoutRunResult> {
+    execute_holdout(opts, planned, None).await
+}
+
+pub async fn run_discovery_holdout(
+    opts: &HoldoutRunOptions<'_>,
+    plan: Option<&str>,
+) -> Result<HoldoutRunResult> {
+    if let Some(raw) = plan
+        && (raw.len() > 16384
+            || !serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|value| value.is_object()))
+    {
+        return Err(VerifyError::Invalid(
+            "QA plan must be a JSON object up to 16 KiB".into(),
+        ));
+    }
+    execute_holdout(opts, None, plan).await
+}
+
+async fn execute_holdout(
+    opts: &HoldoutRunOptions<'_>,
+    planned: Option<(&crate::CandidatePolicy, &factory_core::VerificationPlan)>,
+    discovery: Option<&str>,
+) -> Result<HoldoutRunResult> {
     let challenge = planned.and_then(|(policy, plan)| policy.challenge(plan));
     component(opts.repo_name)?;
     let repo = opts.repo_dir.canonicalize()?;
@@ -339,6 +362,9 @@ pub async fn run_planned_holdout(
         env.insert(key.into(), value.into());
     }
     env.insert("FACTORY_PORT_BASE".into(), opts.port_base.to_string());
+    if let Some(plan) = discovery {
+        env.insert("FACTORY_QA_PLAN".into(), plan.into());
+    }
     let _approval = if let Some(c) = &challenge {
         if opts.sandbox_mode != SandboxMode::Strict {
             return Err(VerifyError::Invalid(

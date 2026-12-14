@@ -1,7 +1,10 @@
+import { validateResult } from './engine.mjs'
+import { profile, specs } from './relay-profile.mjs'
+import { campaign, readAttempt } from './campaign.mjs'
 import { assessSweep } from './pipeline.mjs'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { constants, closeSync, lstatSync, fstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
@@ -12,33 +15,23 @@ const ids = Object.keys(cases)
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
 const dailyLimit = 5
 const day = 86400000
-const fingerprintOf = id => hash(JSON.stringify([id, id === 'direction' ? cases[id].path : 'src/transfer.js']))
-
-function readAttempt(root, attempt) {
-  const files = attempt.evidence.filter(file => file.filename === 'qa.json')
-  if (!uuid.test(attempt.id) || files.length !== 1) throw Error('Missing replay evidence')
-  const file = join(root, 'runs', attempt.id, 'evidence', 'qa.json')
-  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-  try {
-    const stat = fstatSync(fd)
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 4096) throw Error('Invalid replay file')
-    const bytes = readFileSync(fd)
-    if (hash(bytes) !== files[0].sha256 || bytes.length !== files[0].bytes) throw Error('Changed replay evidence')
-    return JSON.parse(bytes)
-  } finally {
-    closeSync(fd)
-  }
-}
+const fingerprintOf = id => id.startsWith('explore-') ? hash(JSON.stringify(['relay',id])) : hash(JSON.stringify([id, id === 'direction' ? cases[id].path : 'src/transfer.js']))
 
 export function classify(sweep, left, right, suite = version) {
   if (sweep.repo !== 'relay' || !/^[0-9a-f]{40}$/.test(sweep.base) || !uuid.test(sweep.id)
     || sweep.attempts.length !== 2 || sweep.id !== sweep.attempts[0].id
     || sweep.id === sweep.attempts[1].id || !uuid.test(sweep.attempts[1].id)) throw Error('Invalid QA sweep')
   for (const sample of [left, right]) {
+    if (sample.exploration !== undefined || sweep.exploration) {
+      if (suite !== version || !sample.exploration) throw Error('Missing exploration evidence')
+      validateResult(profile, sample.exploration, sweep.exploration?.plan)
+    }
+    const extra = sample.exploration?.plan.items.reduce((n, item) =>
+      n + (item.kind === 'receive' ? item.steps.length + 1 : 1), 0) ?? 0
     if (sample.version !== suite || ![version, 'relay-qa-1'].includes(suite)
       || (suite === version && (!/^[0-9a-f]{64}$/.test(sample.rust?.source) || !/^[0-9a-f]{64}$/.test(sample.rust?.binary)))
       || sample.seed !== seed || !Number.isInteger(sample.actions)
-      || sample.actions < 12 || sample.actions > 24 || !isDeepStrictEqual(Object.keys(sample.results), ids)
+      || sample.actions < 12 + extra || sample.actions > 24 + extra || !isDeepStrictEqual(Object.keys(sample.results), ids)
       || ids.some(id => typeof sample.results[id] !== 'boolean')
       || (sample.results.filename ? sample.firstRejected !== null
         : !Number.isInteger(sample.firstRejected) || sample.firstRejected < 12 || sample.firstRejected > 200)) {
@@ -47,6 +40,7 @@ export function classify(sweep, left, right, suite = version) {
   }
   if (sweep.status === 'flaky' || !isDeepStrictEqual(left, right)) return { status: 'flaky', findings: [] }
   const findings = ids.filter(id => !left.results[id])
+  for (const failure of new Set(left.exploration?.outcomes)) if (failure) findings.push('explore-' + failure)
   const status = findings.length ? 'confirmed' : 'clean'
   if (status !== sweep.status) throw Error('Inconsistent QA verdict')
   return { status, findings }
@@ -55,11 +49,13 @@ export function classify(sweep, left, right, suite = version) {
 export function report(root, sweep, suite = version) {
   const observations = sweep.attempts.map(attempt => readAttempt(root, attempt))
   const { status, findings } = classify(sweep, ...observations, suite)
-  return { version: suite, rust: observations[0].rust, seed, base: sweep.base, id: sweep.id, platform: process.platform, node: process.version,
+  const exploration = observations[0].exploration
+  const catalog = { ...cases, ...specs(exploration) }
+  return { exploration, version: suite, rust: observations[0].rust, seed, base: sweep.base, id: sweep.id, platform: process.platform, node: process.version,
     attempts: sweep.attempts.map(a => ({ id: a.id, digest: a.evidence.find(e => e.filename === 'qa.json').sha256 })),
     status, findings,
     observations: findings.map(id => {
-      const { path, steps, expected, actual } = cases[id]
+      const { path, steps, expected, actual } = catalog[id]
       return { id, path, steps, expected, actual, severity: id === 'integrity' || id === 'overwrite' ? 'high' : 'medium',
         fingerprint: fingerprintOf(id) }
     }),
@@ -67,7 +63,7 @@ export function report(root, sweep, suite = version) {
 }
 
 export function describe(id, run) {
-  const item = cases[id]
+  const item = cases[id] ?? specs(run.exploration)[id]
   const fingerprint = fingerprintOf(id)
   const marker = '<!-- factory-qa-' + fingerprint + ' -->'
   const detail = id === 'filename'
@@ -78,7 +74,7 @@ export function describe(id, run) {
     '### Observed', item.actual + detail,
     '### Verification',
     'Reproduced on two fresh read-only checkouts of `' + run.base + '` using synthetic data.',
-    'Area `' + item.path + '` · ' + run.platform + ' · Rust CLI ' + run.rust.binary + ' · Node harness ' + run.node + ' · ' + version + ' · seed ' + seed,
+    'Area `' + item.path + '` · ' + run.platform + ' · Rust CLI ' + run.rust.binary + ' · Node harness ' + run.node + ' · ' + version + ' · seed ' + (run.exploration?.plan.seed ?? seed),
     'Evidence SHA-256 ' + run.attempts.map(a => '`' + a.digest + '`').join(' and '), marker
   ].join('\n\n')
   return { title: item.title, body, marker, fingerprint, match: item.match }
@@ -127,7 +123,7 @@ function publishLocked(dir, run, forge, now, isPaused) {
   const pending = []
   for (const id of run.findings) {
     const item = describe(id, run)
-    const known = issues.find(issue => issue.body?.includes(item.marker) || item.match.test(issue.title) || issue.title === item.title)
+    const known = issues.find(issue => !issue.pull_request && (issue.body?.includes(item.marker) || item.match?.test(issue.title) || issue.title === item.title))
     if (known) outcomes.push({ id, state: 'known', number: known.number })
     else pending.push({ id, item })
   }
@@ -179,7 +175,7 @@ function paused(root) {
   return lstatSync(join(root, 'state', 'automation.paused'), { throwIfNoEntry: false }) !== undefined
 }
 
-export function sweep(root, binary, repo, scheduled, assess = false, readOnlyRepo) {
+export function sweep(root, binary, repo, scheduled, assess = false, readOnlyRepo, options = {}) {
   if (readOnlyRepo && repo) throw Error('Choose read-only assessment or publication')
   if (assess && !repo) throw Error('Use --assess-only OWNER/relay for read-only assessment')
   if (paused(root)) return { status: 'paused' }
@@ -190,12 +186,9 @@ export function sweep(root, binary, repo, scheduled, assess = false, readOnlyRep
     try { writeFileSync(join(dir, slot + '.slot'), '', { flag: 'wx' }) }
     catch (error) { if (error.code === 'EEXIST') return { status: 'already claimed' }; throw error }
   }
-  const output = execFileSync(binary, ['--root', root, 'qa', 'relay', '--json'], { encoding: 'utf8', timeout: 720000 })
-  const result = JSON.parse(output)
-  if (result.status === 'busy') return { status: 'busy' }
-  const run = report(root, result)
+  const run = campaign({root, binary, repo:'relay', profile, checkout:options.models, verify:(root, sweep) => report(root, sweep)})
+  if (['busy','paused'].includes(run.status)) return run
   const filename = join(dir, run.id + '.json')
-  writeFileSync(filename, JSON.stringify(run), { flag: 'wx', mode: 0o600 })
   execFileSync(binary, ['--root', root, 'audit', 'relay', '--base', run.base], { timeout: 60000 })
   const forge = (repo || readOnlyRepo) && github(repo || readOnlyRepo)
   if (repo) {
@@ -212,7 +205,7 @@ export function sweep(root, binary, repo, scheduled, assess = false, readOnlyRep
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const { values } = parseArgs({ options: {
     root: { type: 'string' }, factory: { type: 'string', default: 'factory' },
-    publish: { type: 'string' }, scheduled: { type: 'boolean' }, assess: { type: 'boolean' }, 'assess-only': { type: 'string' }
+    publish: { type: 'string' }, scheduled: { type: 'boolean' }, assess: { type: 'boolean' }, 'assess-only': { type: 'string' }, models: { type: 'string' }
   } })
-  console.log(JSON.stringify(sweep(resolve(values.root), values.factory, values.publish, values.scheduled, values.assess, values['assess-only'])))
+  console.log(JSON.stringify(sweep(resolve(values.root), values.factory, values.publish, values.scheduled, values.assess, values['assess-only'], values)))
 }

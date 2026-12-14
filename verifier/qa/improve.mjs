@@ -1,3 +1,4 @@
+import { specs } from './relay-profile.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -40,7 +41,8 @@ export function episodes(runs) {
   const records = []
   for (const run of runs) {
     if (run.status === 'flaky') continue
-    for (const id of Object.keys(cases)) {
+    const catalog = { ...cases, ...specs(run.exploration) }
+    for (const id of Object.keys(catalog)) {
       if (!run.findings.includes(id)) {
         const prior = open.get(id)
         if (prior && prior.base !== run.base) {
@@ -56,7 +58,7 @@ export function episodes(runs) {
       const incident = key(id, run.base)
       if (changes.has(incident)) continue
       changes.add(incident)
-      const record = { incident, source: 'qa', category: id, path: cases[id].path,
+      const record = { incident, source: 'qa', category: id, path: catalog[id].path,
         base: run.base, evidence: run.id, observations: 1 }
       records.push(record)
       open.set(id, record)

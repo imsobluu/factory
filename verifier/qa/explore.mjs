@@ -1,3 +1,5 @@
+import { workflows } from './workflows.mjs'
+import { properties } from './relay-profile.mjs'
 import { approvedCli } from './rust.mjs'
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
@@ -14,7 +16,7 @@ const results = {}
 const cli = approvedCli(env.FACTORY_REPO_DIR, import.meta.dirname)
 let actions = 0
 async function child(program, args, input = '', allowed = [0, 1]) {
-  if (++actions > 24) throw Error('action budget')
+  if (++actions > (env.FACTORY_QA_PLAN ? 100 : 24)) throw Error('action budget')
   const proc = spawn(program, args, {
     cwd: env.FACTORY_REPO_DIR, env: { HOME: root, TMPDIR: root, PATH: env.PATH },
     timeout: 10000, killSignal: 'SIGKILL', stdio: ['pipe', 'ignore', 'pipe']
@@ -124,10 +126,12 @@ try {
     else if (saved.length !== 20 || saved[19].name !== '19') process.exit(3)
   `], '', [0, 42])
   results.direction = history.code === 0
-  const failures = Object.keys(cases).filter(id => !results[id])
-  await writeFile(join(env.FACTORY_EVIDENCE_DIR, 'qa.json'), JSON.stringify({ version, seed, actions, firstRejected, results, rust: cli.build }), { flag: 'wx' })
+  const exploration = env.FACTORY_QA_PLAN ? await workflows(env.FACTORY_QA_PLAN, root, cli.path, child, saved) : undefined
+  const failures = Object.keys(cases).filter(id => !results[id]).map(id => cases[id].title)
+  for (const failure of new Set(exploration?.outcomes)) if (failure) failures.push(properties[failure][0])
+  await writeFile(join(env.FACTORY_EVIDENCE_DIR, 'qa.json'), JSON.stringify({ version, seed, actions, firstRejected, results, rust: cli.build, exploration }), { flag: 'wx' })
   if (failures.length) {
-    await writeFile(env.FACTORY_SYMPTOM_FILE, failures.map(id => cases[id].title).join('\n'))
+    await writeFile(env.FACTORY_SYMPTOM_FILE, failures.join('\n'))
     process.exitCode = 1
   }
 } catch {
