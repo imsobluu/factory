@@ -104,6 +104,7 @@ All `/api/v1/*` routes return JSON. Optional bearer auth (`FACTORY_SERVER_TOKEN`
 - `POST /api/v1/workers/:worker_id/heartbeat` — Renew worker presence + active run TTL lease
 - `POST /api/v1/workers/:worker_id/claim` — Atomically claim next queued run matching worker tags & build slots
 - `GET  /api/v1/runs?repo=&status=&limit=` — Paginated run list
+- `POST /api/v1/runs/{run_id}/delivery` — Requires a current lease and draft authorization. Send `lease` and `action` with `"inspect"`, `{"prepare": <proof>}` or `{"request": {"commit": "<sha>"}}`. Returns the immutable proof and a one-way `requested` flag, or null before preparation. Conflicts, stale leases, paused automation and expired approvals fail closed.
 - `POST /api/v1/runs` — Enqueue a new run (`repo`, `task`, `blueprint`, `issue`, `risk_tier`, `builder`, `draft_pr`, `required_tags`)
 - `GET  /api/v1/runs/:run_id` — Full run record + events + turns + findings
 - `GET  /api/v1/runs/:run_id/proof` — Structured `ProofPacket` JSON

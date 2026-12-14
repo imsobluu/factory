@@ -72,7 +72,15 @@ pub(super) fn issue_eligible(t: &Task<'_>) -> Result<bool> {
             .is_some_and(|s| s.starts_with("qa:")));
     };
     let live = fetch_issue(t.repo, number)?;
+    let Some(label) = issue["label"].as_str() else {
+        return Ok(false);
+    };
+    let Some(approval) = label_approval(t.repo, number, label)? else {
+        return Ok(false);
+    };
     Ok(live.number == number
+        && issue["approval"] == serde_json::to_value(approval)?
+        && issue["url"] == live.url
         && matches!(live.state.to_ascii_lowercase().as_str(), "open" | "opened")
         && live.labels.iter().any(|l| issue["label"] == *l)
         && issue["revision"] == sha256(&serde_json::to_vec(&(&live.title, &live.body))?))
@@ -116,7 +124,7 @@ fn matching_draft(repo: &RepoConfig, branch: &str, commit: &str) -> Result<Optio
                 "--head",
                 branch,
                 "--json",
-                "headRefName,baseRefName,headRefOid,isDraft,state,url",
+                "headRefName,baseRefName,headRefOid,isCrossRepository,isDraft,state,url",
             ]);
             c
         }
@@ -151,6 +159,7 @@ fn matching_draft(repo: &RepoConfig, branch: &str, commit: &str) -> Result<Optio
                 if r["headRefName"] == branch
                     && r["baseRefName"] == repo.default_branch
                     && r["headRefOid"] == commit
+                    && r["isCrossRepository"] == false
                     && r["isDraft"] == true
                     && r["state"] == "OPEN" =>
             {
@@ -160,6 +169,8 @@ fn matching_draft(repo: &RepoConfig, branch: &str, commit: &str) -> Result<Optio
                 if r["source_branch"] == branch
                     && r["target_branch"] == repo.default_branch
                     && r["sha"] == commit
+                    && r["source_project_id"].as_u64().is_some()
+                    && r["source_project_id"] == r["target_project_id"]
                     && r["draft"] == true
                     && r["state"] == "opened" =>
             {
@@ -176,8 +187,27 @@ fn matching_draft(repo: &RepoConfig, branch: &str, commit: &str) -> Result<Optio
     ))
 }
 
-pub(super) fn resume(t: &Task<'_>, p: &mut ProofPacket) -> Result<RunStatus> {
-    let saved: ProofPacket = serde_json::from_reader(fs::File::open(t.dir.join("delivery.json"))?)?;
+pub(super) async fn inspect(t: &Task<'_>, resume: bool) -> Result<Option<DeliveryIntent>> {
+    let path = t.dir.join("delivery.json");
+    if let Some(remote) = t.remote {
+        let intent = remote.delivery(DeliveryAction::Inspect).await?;
+        if intent.is_none() && path.try_exists()? {
+            return Err(WorkerError::Invalid(
+                "local delivery lacks coordinator receipt".into(),
+            ));
+        }
+        return Ok(intent);
+    }
+    if resume && path.try_exists()? {
+        return Ok(Some(DeliveryIntent {
+            proof: serde_json::from_reader(fs::File::open(path)?)?,
+            requested: t.dir.join("draft-requested").try_exists()?,
+        }));
+    }
+    Ok(None)
+}
+
+pub(super) fn restore(t: &Task<'_>, p: &mut ProofPacket, saved: ProofPacket) -> Result<RunStatus> {
     if saved.run_id != t.lease.run_id
         || saved.repo != t.opts.request.repo
         || saved.blueprint != t.opts.request.blueprint
@@ -187,10 +217,78 @@ pub(super) fn resume(t: &Task<'_>, p: &mut ProofPacket) -> Result<RunStatus> {
         return Ok(RunStatus::Block);
     }
     *p = saved;
-    publish(t, p)
+    let wt = &t.meta.worktree_dir;
+    let Some(commit) = p.commit_sha.as_deref() else {
+        return Ok(RunStatus::Block);
+    };
+    if git(wt, &["rev-parse", "HEAD"])? == t.meta.base_sha {
+        if git(wt, &["rev-parse", "--abbrev-ref", "HEAD"])? != t.meta.branch
+            || t.tree()? != git(wt, &["rev-parse", "HEAD^{tree}"])?
+            || ref_sha(t, &t.meta.branch)?.as_deref() != Some(commit)
+        {
+            return Err(WorkerError::Invalid(
+                "cannot recover sealed branch, reconcile manually".into(),
+            ));
+        }
+        git(
+            wt,
+            &[
+                "fetch",
+                "--no-tags",
+                "--",
+                t.repo.remote.as_deref().unwrap_or("origin"),
+                &format!("refs/heads/{}", t.meta.branch),
+            ],
+        )?;
+        if git(wt, &["rev-list", "--parents", "-1", "FETCH_HEAD"])?
+            != format!("{commit} {}", t.meta.base_sha)
+            || Some(git(wt, &["rev-parse", "FETCH_HEAD^{tree}"])?) != p.verified_tree_sha
+        {
+            return Ok(RunStatus::FailBranchDrift);
+        }
+        git(wt, &["merge", "--ff-only", "--no-edit", commit])?;
+    }
+    Ok(RunStatus::Pass)
 }
 
-pub(super) fn publish(t: &Task<'_>, p: &mut ProofPacket) -> Result<RunStatus> {
+pub(super) async fn publish(
+    t: &Task<'_>,
+    p: &mut ProofPacket,
+    recovering: bool,
+    requested: bool,
+) -> Result<RunStatus> {
+    let status = t.blocking(|| validate(t, p))?;
+    if status != RunStatus::Pass {
+        return Ok(status);
+    }
+    if !recovering {
+        if let Some(remote) = t.remote {
+            remote
+                .delivery(DeliveryAction::Prepare(Box::new(p.clone())))
+                .await?;
+        }
+        atomic_write(&t.dir.join("delivery.json"), &serde_json::to_vec(p)?)?;
+    }
+    let status = t.blocking(|| push(t, p, recovering, requested))?;
+    if status != RunStatus::Pass || p.pr_url.is_some() {
+        return Ok(status);
+    }
+    if requested || t.dir.join("draft-requested").try_exists()? {
+        return Err(WorkerError::Invalid(
+            "draft request outcome uncertain, reconcile before retry".into(),
+        ));
+    }
+    if let Some(remote) = t.remote {
+        let commit = p
+            .commit_sha
+            .clone()
+            .ok_or_else(|| WorkerError::Invalid("missing commit".into()))?;
+        remote.delivery(DeliveryAction::Request { commit }).await?;
+    }
+    t.blocking(|| create(t, p))
+}
+
+fn validate(t: &Task<'_>, p: &ProofPacket) -> Result<RunStatus> {
     let m = &t.meta;
     let wt = &m.worktree_dir;
     let run = &t.opts.request;
@@ -253,20 +351,26 @@ pub(super) fn publish(t: &Task<'_>, p: &mut ProofPacket) -> Result<RunStatus> {
         return Ok(RunStatus::Block);
     }
     t.fence()?;
-    let intent = t.dir.join("delivery.json");
-    let recovering = intent.try_exists()?;
-    if !recovering {
-        atomic_write(&intent, &serde_json::to_vec(p)?)?
-    }
+    Ok(RunStatus::Pass)
+}
+
+fn push(t: &Task<'_>, p: &mut ProofPacket, recovering: bool, requested: bool) -> Result<RunStatus> {
+    let m = &t.meta;
+    let wt = &m.worktree_dir;
+    let Some(commit) = p.commit_sha.as_ref() else {
+        return Ok(RunStatus::Block);
+    };
     match ref_sha(t, &m.branch)? {
         Some(remote) if recovering && remote == *commit => (),
         Some(_) => return Ok(RunStatus::FailBranchDrift),
+        None if requested => return Ok(RunStatus::FailBranchDrift),
         None => {
             t.fence()?;
             git(
                 wt,
                 &[
                     "push",
+                    &format!("--force-with-lease=refs/heads/{}:", m.branch),
                     "--",
                     t.repo.remote.as_deref().unwrap_or("origin"),
                     &format!("{commit}:refs/heads/{}", m.branch),
@@ -282,16 +386,29 @@ pub(super) fn publish(t: &Task<'_>, p: &mut ProofPacket) -> Result<RunStatus> {
     }
     t.fence()?;
     if recovering && let Some(existing) = matching_draft(t.repo, &m.branch, commit)? {
+        if !requested {
+            return Ok(RunStatus::Block);
+        }
         p.pr_url = Some(existing);
         t.event(RunPhase::PrOpened, "reconciled matching draft")?;
         return Ok(RunStatus::Pass);
     }
+    Ok(RunStatus::Pass)
+}
+
+fn create(t: &Task<'_>, p: &mut ProofPacket) -> Result<RunStatus> {
+    let m = &t.meta;
+    let wt = &m.worktree_dir;
+    let run = &t.opts.request;
+    let (Some(tree), Some(commit), Some(attempt)) = (
+        &p.verified_tree_sha,
+        &p.commit_sha,
+        p.verification_attempts.last(),
+    ) else {
+        return Ok(RunStatus::Block);
+    };
+    let plan = &attempt.plan;
     let marker = t.dir.join("draft-requested");
-    if marker.try_exists()? {
-        return Err(WorkerError::Invalid(
-            "draft request outcome uncertain, reconcile before retry".into(),
-        ));
-    }
     let title = run
         .task
         .lines()

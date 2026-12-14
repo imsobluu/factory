@@ -395,6 +395,7 @@ pub fn build_router(state: AppState) -> Router {
                     .layer(DefaultBodyLimit::max(routes::MAX_TRANSCRIPT_BYTES as usize)),
             ),
         )
+        .route("/api/v1/runs/{run_id}/delivery", post(delivery))
         .route("/api/v1/runs/{run_id}/events", post(append_event))
         .route("/api/v1/runs/{run_id}/turns", post(append_turn))
         .route("/api/v1/runs/{run_id}/complete", post(complete))

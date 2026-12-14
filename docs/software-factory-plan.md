@@ -22,11 +22,14 @@ Accept work in this release when it removes a demonstrated blocker in the path b
 | Delivery | Recheck current issue, base, tree and explicit draft authority. Reconcile a crash against the exact branch and commit. Stop on ambiguity. A human decides whether to merge. |
 | Follow-up | Replay the exact failing input after merge. Record recurrence or verified resolution. A different passing input cannot close the incident. |
 
+## Delivery recovery
+
+Labeled dispatch pins the approving account and event. Coordinator-backed recovery has been exercised with disposable Git remotes, a simulated forge and separate workers. The drills interrupt delivery after push and after draft creation, and require manual reconciliation when the forge cannot confirm a reserved request. They do not count toward repository qualification.
+
 ## Next work, in order
 
-1. **Close delivery gaps.** Verify the actor behind intake approval. Prove that an interrupted push or draft creation can be reconciled after worker loss. The current journal supports recovery on the original worker. Until recovery is proven, stop and reconcile uncertain writes manually.
-2. **Prove the repair.** Attach the distinguishing experiment and before/after journey evidence to the proof packet. Run the negative drills below against the same publication path. Keep failures visible.
-3. **Qualify one repository.** Use `factory qualify <repo>` to audit the existing streak. Count distinct eligible shadow or supervised fixes. Preserve failed attempts and never count clean QA sweeps as deliveries.
+1. **Prove the repair.** Attach the distinguishing experiment and before/after journey evidence to the proof packet. Run the negative drills below against the same publication path. Keep failures visible.
+2. **Qualify one repository.** Use `factory qualify <repo>` to audit the existing streak. Count distinct eligible shadow or supervised fixes. Preserve failed attempts and never count clean QA sweeps as deliveries.
 
 Automatic intake requires a positive finite cap and T0/T1 risk. A T2 project remains supervised. Keep its evidence separate from any lower-risk pilot. Never lower a risk tier to meet the target. Broader feature delivery remains supervised and requires independently agreed acceptance criteria.
 

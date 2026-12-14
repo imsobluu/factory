@@ -1166,16 +1166,22 @@ fn dispatcher_deduplicates_and_freezes_the_selected_issue() {
     .unwrap();
     script(
         &f.executable.with_file_name("gh"),
-        r#"echo '[{"number":14,"state":"OPEN","title":"Repeated order","body":"Repeat checkout after response loss","labels":[{"name":"approved"}],"url":"https://fixture.invalid/14"}]'"#,
+        r#"if [ "$1" = api ]; then echo '[{"event":"labeled","id":4,"label":{"name":"approved"},"actor":{"id":9,"login":"owner"}}]'; exit; fi
+echo '[{"number":14,"state":"OPEN","title":"Repeated order","body":"Repeat checkout after response loss","labels":[{"name":"approved"}],"url":"https://fixture.invalid/14"}]'"#,
     );
     let args = [
         "dispatch",
         "factory",
+        "--approver",
+        "owner",
         "--label",
         "approved",
         "--max-budget-usd",
         "2",
     ];
+    let mut wrong = args;
+    wrong[3] = "other";
+    assert!(f.run(&wrong).contains("No new"));
     assert!(f.run(&args).contains("Queued"));
     assert!(f.run(&args).contains("No new"));
     let store = SqliteStore::open(f.root.join("state/factory.db")).unwrap();
@@ -1183,7 +1189,12 @@ fn dispatcher_deduplicates_and_freezes_the_selected_issue() {
     assert_eq!(runs.len(), 1);
     let request = &runs[0].request;
     assert!(!request.options.draft_pr);
-    assert_eq!(request.issue.as_ref().unwrap()["number"], 14);
+    let issue = request.issue.as_ref().unwrap();
+    assert_eq!(issue["number"], 14);
+    assert_eq!(
+        issue["approval"],
+        json!({"actor":"owner","actor_id":9,"event_id":4})
+    );
     assert_eq!(request.options.budget.max_budget_usd, Some(2.));
 }
 
@@ -1471,4 +1482,156 @@ fn automation_pause_survives_restart_and_resume_is_idempotent() {
     let report: Value = serde_json::from_str(&f.run(&["qualify", "factory"])).unwrap();
     assert_eq!(report["consecutive"], 0);
     assert_eq!(report["publication_authorized"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn draft_survives_worker_loss_after_push_and_after_request() {
+    if seatbelt_blocked() {
+        return;
+    }
+    for (after_request, uncertain) in [(false, false), (true, false), (true, true)] {
+        let first = Fixture::new();
+        let next = Fixture::new();
+        let bare = first.root.join("remote.git");
+        git(
+            &first.repo,
+            &["clone", "--bare", ".", bare.to_str().unwrap()],
+        );
+        let requests = bare.join("requests");
+        let ready = bare.join("ready");
+        if !after_request {
+            script(&bare.join("hooks/post-receive"), "touch ready; sleep 4");
+        }
+        for f in [&first, &next] {
+            git(
+                &f.repo,
+                &["remote", "set-url", "origin", bare.to_str().unwrap()],
+            );
+            fs::write(
+                f.root.join("factory.local.toml"),
+                format!(
+                    "[repos.factory]\npath = {}\n",
+                    serde_json::to_string(&f.repo).unwrap()
+                ),
+            )
+            .unwrap();
+            script(
+                &f._temp.path().join("bin/gh"),
+                &format!(
+                    r#"
+remote='{}'
+case "$*" in
+'pr create --draft '*)
+echo request >> "$remote/requests"
+{}
+echo https://fixture.invalid/pull/1 ;;
+'pr list '*)
+if ! test -f "$remote/requests"; then echo '[]'; exit 0; fi
+branch=$(git for-each-ref --format='%(refname:short)' refs/heads/factory | head -1)
+echo "[{{\"headRefName\":\"$branch\",\"baseRefName\":\"main\",\"headRefOid\":\"$(git rev-parse "$branch")\",\"isCrossRepository\":false,\"isDraft\":true,\"state\":\"OPEN\",\"url\":\"https://fixture.invalid/pull/1\"}}]" ;;
+*) exit 1;; esac"#,
+                    bare.display(),
+                    if after_request {
+                        "touch \"$remote/ready\"; sleep 4"
+                    } else {
+                        ":"
+                    }
+                ),
+            );
+        }
+        if uncertain {
+            script(
+                &next._temp.path().join("bin/gh"),
+                r#"case "$*" in 'pr list '*) echo '[]';; *) exit 1;; esac"#,
+            );
+        }
+        script(&next._temp.path().join("bin/codex"), "exit 72");
+        let db = Arc::new(SqliteStore::open(first.root.join("coordinator.db")).unwrap());
+        let token = Uuid::new_v4().to_string();
+        let mut opts = ServerOptions::new(
+            first.config.clone(),
+            db.clone(),
+            first.root.join("coordinator-runs"),
+        );
+        opts.bind = "127.0.0.1:0".parse().unwrap();
+        opts.server_token = Some(token.clone());
+        opts.poll_provider_limits = false;
+        let handle = start_server(opts).await.unwrap();
+        for provider in [AgentCli::Codex, AgentCli::Claude] {
+            connect(&db, &handle.state.secrets, provider, None);
+        }
+        let url = format!("http://{}", handle.addr);
+        let mut run = factory_core::NewRun::new(
+            "factory",
+            "change value",
+            factory_core::BlueprintKind::Feature,
+            first.config.repos["factory"].risk_tier,
+            AgentCli::Codex,
+        );
+        run.max_attempts = 2;
+        run.options.draft_pr = true;
+        run.required_tags
+            .push(factory_core::DELIVERY_CAPABILITY.into());
+        let id = run.run_id;
+        db.enqueue(&run).unwrap();
+        let start = |f: &Fixture, name: &str| {
+            tokio::process::Command::from(f.cli(&[
+                "worker",
+                "--server",
+                &url,
+                "--worker-id",
+                name,
+                "--poll-ms",
+                "50",
+            ]))
+            .env("FACTORY_SERVER_TOKEN", &token)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+        };
+        for (f, name) in [(&first, "first"), (&next, "next")] {
+            let mut child = start(f, name);
+            tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    assert!(child.try_wait().unwrap().is_none());
+                    db.reap_expired_leases().unwrap();
+                    let record = db.get_run(id).unwrap().unwrap();
+                    if record.status.is_terminal() {
+                        if uncertain {
+                            assert_eq!(name, "next");
+                            assert_eq!(record.status, RunStatus::InfraError);
+                            assert!(
+                                db.events(id)
+                                    .unwrap()
+                                    .iter()
+                                    .any(|e| e.message.contains("draft request outcome uncertain"))
+                            );
+                            break;
+                        }
+                        assert_eq!(
+                            record.status,
+                            RunStatus::Pass,
+                            "{:?}",
+                            db.events(id).unwrap()
+                        );
+                        assert_eq!(name, "next");
+                        assert_eq!(record.attempts, 2);
+                        assert_eq!(
+                            record.proof_packet.unwrap().pr_url.as_deref(),
+                            Some("https://fixture.invalid/pull/1")
+                        );
+                        break;
+                    }
+                    if name == "first" && ready.exists() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{:?}", db.events(id).unwrap()));
+            child.kill().await.unwrap();
+        }
+        assert_eq!(fs::read_to_string(requests).unwrap(), "request\n");
+    }
 }

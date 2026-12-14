@@ -147,6 +147,11 @@ impl SqliteStore {
             _ => return Err(StoreError::Invalid("unsupported database version")),
         }
         tx.execute_batch(include_str!("usage_sync.sql"))?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS delivery_intents (
+            run_id TEXT PRIMARY KEY REFERENCES runs, proof_json TEXT NOT NULL,
+            requested INTEGER NOT NULL DEFAULT 0)",
+        )?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS discovery (
             repo TEXT NOT NULL, occurrence TEXT NOT NULL, token TEXT NOT NULL UNIQUE, status TEXT NOT NULL,
             expires INTEGER NOT NULL, base TEXT, report TEXT, PRIMARY KEY(repo,occurrence)

@@ -199,7 +199,7 @@ async fn fixture_process() {
             r#"case "$*" in
         'pr create --draft '*) echo created >> "$(git rev-parse --git-common-dir)/requests"; exit 1;;
         'pr list '*) branch=$(git for-each-ref --format='%(refname:short)' refs/heads/factory | head -1)
-            echo "[{\"headRefName\":\"$branch\",\"baseRefName\":\"main\",\"headRefOid\":\"$(git rev-parse "$branch")\",\"isDraft\":true,\"state\":\"OPEN\",\"url\":\"https://fixture.invalid/pr/1\"}]";;
+            echo "[{\"headRefName\":\"$branch\",\"baseRefName\":\"main\",\"headRefOid\":\"$(git rev-parse "$branch")\",\"isCrossRepository\":false,\"isDraft\":true,\"state\":\"OPEN\",\"url\":\"https://fixture.invalid/pr/1\"}]";;
         *) exit 1;; esac"#,
         );
     }

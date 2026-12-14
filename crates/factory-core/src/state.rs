@@ -727,3 +727,19 @@ pub trait StateStore: Send + Sync {
         limit: u32,
     ) -> Result<Vec<RecurringFinding>, Self::Error>;
 }
+
+pub const DELIVERY_CAPABILITY: &str = "delivery-v1";
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryAction {
+    Inspect,
+    Prepare(Box<ProofPacket>),
+    Request { commit: String },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeliveryIntent {
+    pub proof: ProofPacket,
+    pub requested: bool,
+}

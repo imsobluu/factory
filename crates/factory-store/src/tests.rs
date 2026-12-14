@@ -2510,3 +2510,74 @@ fn historical_packet_cannot_authorize_a_new_draft() {
         RunStatus::Running
     );
 }
+
+#[test]
+fn only_the_current_lease_can_reserve_one_verified_draft() {
+    let f = Fixture::new();
+    let (_, plain) = f.claimed();
+    assert!(f.store.delivery(&plain, DeliveryAction::Inspect).is_err());
+    let mut run = new_run("other");
+    run.max_attempts = 2;
+    run.options.draft_pr = true;
+    f.store.enqueue(&run).unwrap();
+    let first = f.store.acquire_lease(run.run_id, "w", 90).unwrap().unwrap();
+    let mut packet = proof(&run, RunStatus::Running);
+    assert!(
+        f.store
+            .delivery(&first, DeliveryAction::Prepare(Box::new(packet.clone())))
+            .is_err()
+    );
+    let plan =
+        VerificationPlan::for_candidate(run.run_id, run.blueprint, "base", "tree", "policy".into());
+    let mut attempt = VerificationAttempt::new(plan.clone()).unwrap();
+    for gate in &plan.required {
+        attempt.record(gate, GateOutcome::Pass)
+    }
+    packet.verification_attempts.push(attempt);
+    packet.review.results.push(ReviewerSummary {
+        role: ReviewRole::Qa,
+        cli: AgentCli::Claude,
+        error: None,
+        review: Some(StructuredReview {
+            verdict: ReviewVerdict::Pass,
+            summary: "verified".into(),
+            findings: vec![],
+        }),
+    });
+    let prepare = || DeliveryAction::Prepare(Box::new(packet.clone()));
+    f.store.delivery(&first, prepare()).unwrap();
+    f.expire(&first);
+    let db = SqliteStore::open(&f.path).unwrap();
+    db.reap_expired_leases().unwrap();
+    db.register_worker(&worker("replacement", 1)).unwrap();
+    let second = db
+        .acquire_lease(run.run_id, "replacement", 90)
+        .unwrap()
+        .unwrap();
+    let request = || DeliveryAction::Request {
+        commit: "commit".into(),
+    };
+    assert!(matches!(
+        db.delivery(&first, request()),
+        Err(StoreError::LostLease)
+    ));
+    assert!(db.delivery(&second, prepare()).is_err());
+    assert!(
+        db.delivery(
+            &second,
+            DeliveryAction::Request {
+                commit: "changed".into()
+            }
+        )
+        .is_err()
+    );
+    assert!(db.delivery(&second, request()).unwrap().unwrap().requested);
+    assert!(db.delivery(&second, request()).is_err());
+    packet.status = RunStatus::Pass;
+    packet.pr_url = Some("https://fixture.invalid/pull/1".into());
+    packet.commit_sha = Some("other".into());
+    assert!(
+        db.complete_run(&second, RunStatus::Pass, Some(&packet))
+            .is_err()
+    );
+}

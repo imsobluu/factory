@@ -210,10 +210,18 @@ async fn execute(cli: Cli) -> Result<()> {
         } => discovery::assess(local_ref()?, &repo, &path, &base, issue.zip(label))?,
         Dispatch {
             repo,
+            approver,
             label,
             max_budget_usd,
             draft_pr,
-        } => discovery::dispatch(local_ref()?, &repo, &label, max_budget_usd, draft_pr)?,
+        } => discovery::dispatch(
+            local_ref()?,
+            &repo,
+            &label,
+            &approver,
+            max_budget_usd,
+            draft_pr,
+        )?,
         Audit { repo, base } => {
             let target = local_ref()?.target(Some(&repo), None)?;
             let findings = factory_verify::audit_policy(&target.repo_dir, &base)?;

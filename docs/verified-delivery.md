@@ -49,12 +49,14 @@ Mutation checks run when the declared file changes. Each runs a fresh unmodified
 The following commands run on the coordinator machine against its local Factory root. They share its SQLite queue and require a registered pull worker to consume new jobs.
 
 ```sh
-factory dispatch shop --label factory-approved --max-budget-usd 2
+factory dispatch shop --label factory-approved --approver maintainer-login --max-budget-usd 2
 factory qa shop
 factory qa shop --every 1h --enqueue --max-budget-usd 2
 ```
 
-Dispatch examines up to 100 open issues from the configured forge and queues at most one new labeled report with a body. Its issue IDs share webhook deduplication. The operator chooses the repository and label. Use a label controlled by maintainers. The dispatcher does not independently verify who applied it. The local QA loop runs in the foreground. Stop it to stop scheduling. One sweep occupies the coordinator's QA slot for up to 20 minutes. Incomplete reservations expire. Each enqueue cap applies per run, not per day.
+Dispatch examines up to 100 open issues from the configured forge and queues at most one new labeled report with a body. Its issue IDs share webhook deduplication. Replace `maintainer-login` with a trusted GitHub or GitLab login. Dispatch reads the label event history and pins the latest application, numeric actor ID, login, issue URL and content revision. Workers check the approval before building and again during delivery. Removal or reapplication invalidates the snapshot, even by the same account. The command above queues a shadow run. Only add `--draft-pr` with explicit authorization. Draft dispatch requires a worker advertising `delivery-v1` and allows one reassignment within the original budget and expiry.
+
+The local QA loop runs in the foreground. Stop it to stop scheduling. One sweep occupies the coordinator's QA slot for up to 20 minutes. Incomplete reservations expire. Each enqueue cap applies per run, not per day.
 
 Provide an external executable `<holdouts_dir>/shop/qa.sh`. Factory runs it under strict sandboxing against two fresh read-only worktrees of the same commit. Use the application's normal interface, deterministic seed data and explicit assertions. Keep QA separate from private final cases. Write a stable sanitized symptom on assertion failure. Use exit 3 for unavailable dependencies and exit 77 for unavailable coverage. Neither queues a repair. The following fixture detects a missing page.
 
@@ -216,7 +218,9 @@ factory proof <run-id> --json
 factory resume <run-id>
 ```
 
-The worker writes a separate attempt record under the run directory, then includes completed attempts in the Proof Packet. The console inspector shows gate failures. Old packets deserialize without authorizing publication. A local delivery journal allows resume on the same worker to adopt a matching open draft. A changed base, conflicting branch, closed request or uncertain creation outcome stops delivery. Check the forge before taking further action. Never delete a journal to retry an uncertain write. Cross-machine journal transfer is not implemented. Merge remains an explicit owner decision.
+The worker writes a separate attempt record under the run directory, then includes completed attempts in the Proof Packet. The console inspector shows gate failures. Old packets deserialize without authorizing publication. Local resume uses the original worker’s journal.
+
+For remote drafts the worker uploads evidence and saves the verified packet on the coordinator before pushing. The coordinator reserves draft creation once under the current lease. After lease loss, a replacement can fetch the pushed branch and verify its base, single parent, commit, tree and policy without another builder turn. A reserved request can only be reconciled with one matching open draft from the same project. A missing commit on a fresh worker, changed base, conflicting branch, closed draft or uncertain request stops delivery. Inspect the forge and run events before taking further action. Never delete the journal to retry an uncertain write. Merge remains an explicit owner decision.
 
 ## Improve guidance
 

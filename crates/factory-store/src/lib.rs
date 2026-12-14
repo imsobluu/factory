@@ -1,5 +1,6 @@
 //! Bundled SQLite coordinator store. Each mutation is a short, synchronous transaction.
 mod db;
+mod delivery;
 mod discovery;
 mod limits;
 mod providers;
@@ -709,22 +710,17 @@ fn check_proof(
             ));
         }
         if status == RunStatus::Pass && run.request.options.draft_pr {
-            let Some(a) = p.verification_attempts.last() else {
-                return Err(StoreError::Invalid("draft lacks verification attempt"));
-            };
-            let mut expected = VerificationPlan::for_candidate(
-                lease.run_id,
-                run.request.blueprint,
-                &a.plan.base,
-                &a.plan.tree,
-                a.plan.policy_digest.clone(),
-            );
-            expected.required.extend(a.plan.required.iter().cloned());
-            if p.commit_sha.is_none()
-                || p.pr_url.is_none()
-                || !p.publication_blockers(&expected).is_empty()
+            delivery::check_candidate(&run.request, p)?;
+            let intent = delivery::read(db, lease.run_id)?;
+            if p.pr_url.is_none()
+                || intent.is_some_and(|i| {
+                    !i.requested
+                        || i.proof.commit_sha != p.commit_sha
+                        || i.proof.branch != p.branch
+                        || i.proof.verification_attempts != p.verification_attempts
+                })
             {
-                return Err(StoreError::Invalid("incomplete draft evidence"));
+                return Err(StoreError::Invalid("draft does not match delivery"));
             }
         }
     } else if status == RunStatus::Pass {

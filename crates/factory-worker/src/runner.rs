@@ -1413,11 +1413,24 @@ async fn pipeline(
         routing,
         rpc_launcher: None,
     };
-    let result = if resume && run.options.draft_pr && dir.join("delivery.json").try_exists()? {
-        task.blocking(|| delivery::resume(&task, proof))
-    } else {
-        phases(&task, proof, map.as_ref(), resume).await
-    };
+    let result = async {
+        if !run.options.draft_pr {
+            return phases(&task, proof, map.as_ref(), resume).await;
+        }
+        let saved = delivery::inspect(&task, resume).await?;
+        let recovering = saved.is_some();
+        let requested = saved.as_ref().is_some_and(|i| i.requested);
+        let status = if let Some(intent) = saved {
+            task.blocking(|| delivery::restore(&task, proof, intent.proof))?
+        } else {
+            phases(&task, proof, map.as_ref(), resume).await?
+        };
+        if status != RunStatus::Pass {
+            return Ok(status);
+        }
+        delivery::publish(&task, proof, recovering, requested).await
+    }
+    .await;
     if let Some(proxy) = task.proxy
         && let Ok(proxy) = Arc::try_unwrap(proxy)
     {
@@ -1472,10 +1485,10 @@ async fn phases(
             &format!("Verification only for tree {tree} until {deadline}, no builder turns"),
         )?;
     }
-    if delivery::supervised(t)?.is_some() && !delivery::issue_eligible(t)? {
+    if run.issue.is_some() && !delivery::issue_eligible(t)? {
         t.event(
             RunPhase::WorktreeReady,
-            "supervised issue approval is no longer current",
+            "issue approval is no longer current",
         )?;
         return Ok(RunStatus::Block);
     }
@@ -1486,7 +1499,7 @@ async fn phases(
             .is_some_and(|s| s.get("expires_at").is_some())
     {
         let policy = candidate_policy(wt, &t.meta.base_sha, &t.meta.base_sha)?;
-        if policy.suite.is_none() || !delivery::issue_eligible(t)? {
+        if policy.suite.is_none() {
             t.event(
                 RunPhase::WorktreeReady,
                 "automated draft needs current authorization and signed journeys",
@@ -3985,9 +3998,6 @@ fn seal(t: &Task<'_>, p: &mut ProofPacket, plan: &VerificationPlan) -> Result<Ru
         return Ok(RunStatus::FailTreeMutated);
     }
     t.event(RunPhase::Committed, "committed verified tree")?;
-    if run.options.draft_pr {
-        return delivery::publish(t, p);
-    }
     Ok(RunStatus::Pass)
 }
 

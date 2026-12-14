@@ -1543,6 +1543,27 @@ fn check_lease(lease: &Lease, id: Uuid) -> Result<(), ApiError> {
         .ok_or_else(|| ApiError::bad_request("lease does not belong to this run"))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct DeliveryBody {
+    lease: Lease,
+    action: DeliveryAction,
+}
+
+pub(crate) async fn delivery(
+    State(s): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<DeliveryBody>,
+) -> Result<Json<Option<DeliveryIntent>>, ApiError> {
+    check_lease(&body.lease, id)?;
+    if s.automation_paused() {
+        return Err(ApiError::bad_request("automation paused"));
+    }
+    Ok(Json(
+        s.db(move |st| st.delivery(&body.lease, body.action))
+            .await?,
+    ))
+}
+
 pub(crate) async fn append_event(
     State(s): State<AppState>,
     Path(id): Path<Uuid>,

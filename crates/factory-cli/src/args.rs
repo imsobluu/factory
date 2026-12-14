@@ -208,6 +208,9 @@ pub enum Command {
     /// Queue one eligible open issue per invocation in the local coordinator database.
     Dispatch {
         repo: String,
+        /// Trusted forge login that applied the current approval label.
+        #[arg(long)]
+        approver: String,
         #[arg(long)]
         label: String,
         #[arg(long)]

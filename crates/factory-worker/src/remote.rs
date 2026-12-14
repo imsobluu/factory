@@ -62,6 +62,7 @@ pub fn detect_host_capabilities() -> (String, String, Vec<String>) {
 }
 pub(crate) fn registration(id: &str, cfg: &FactoryConfig) -> WorkerRegistration {
     let (os, arch, mut tags) = detect_host_capabilities();
+    tags.push(DELIVERY_CAPABILITY.into());
     let device = cfg.fleet.devices.get(id);
     if let Some(d) = device {
         tags.extend(d.tags.clone());
@@ -105,6 +106,29 @@ pub(crate) struct RemoteAttempt {
 }
 
 impl RemoteAttempt {
+    pub(crate) async fn delivery(&self, action: DeliveryAction) -> Result<Option<DeliveryIntent>> {
+        if let DeliveryAction::Prepare(p) = &action {
+            self.coordinator
+                .upload_evidence(&self.lease, &self.repo, p, true)
+                .await?;
+        }
+        let intent = self
+            .coordinator
+            .post(
+                &["runs", &self.lease.run_id.to_string(), "delivery"],
+                &json!({"lease":self.lease,"action":action}),
+            )
+            .await?
+            .json::<Option<DeliveryIntent>>()
+            .await?;
+        if !matches!(action, DeliveryAction::Inspect) && intent.is_none() {
+            return Err(WorkerError::Invalid(
+                "missing coordinator delivery receipt".into(),
+            ));
+        }
+        Ok(intent)
+    }
+
     #[cfg(not(unix))]
     pub(crate) fn check_local_holdout_allowed(&self) -> Result<()> {
         match self.holdout_digest.as_deref() {
@@ -432,21 +456,31 @@ impl Coordinator {
             })
             .collect())
     }
-    async fn upload_evidence(&self, claim: &ClaimedRun, proof: &ProofPacket) -> Result<()> {
+    async fn upload_evidence(
+        &self,
+        lease: &Lease,
+        repo: &str,
+        proof: &ProofPacket,
+        strict: bool,
+    ) -> Result<()> {
         if proof.holdout.evidence.is_empty() {
             return Ok(());
         }
-        let id = claim.lease.run_id;
+        let id = lease.run_id;
         let evidence_dir = self
             .cfg
             .factory_root
             .join("runs")
-            .join(format!("{}-{id}", claim.run.request.repo))
+            .join(format!("{}-{id}", repo))
             .join("evidence");
         if !std::fs::symlink_metadata(&evidence_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            if strict {
+                return Err(WorkerError::Invalid("missing delivery evidence".into()));
+            }
             return Ok(());
         }
-        let lease_header = serde_json::to_string(&claim.lease)?;
+        let lease_header = serde_json::to_string(&lease)?;
+        let mut uploaded = 0;
         for item in &proof.holdout.evidence {
             let name = &item.filename;
             if name.is_empty()
@@ -496,6 +530,10 @@ impl Coordinator {
                 req = req.bearer_auth(token);
             }
             req.send().await?.error_for_status()?;
+            uploaded += 1;
+        }
+        if strict && uploaded != proof.holdout.evidence.len() {
+            return Err(WorkerError::Invalid("incomplete delivery evidence".into()));
         }
         Ok(())
     }
@@ -616,8 +654,11 @@ impl Coordinator {
         let id = claim.lease.run_id;
         let record = store.get_run(id)?;
         let proof = record.as_ref().and_then(|r| r.proof_packet.as_ref());
-        if let Some(proof) = proof {
-            self.upload_evidence(claim, proof).await?;
+        if let Some(proof) = proof
+            && !(proof.status == RunStatus::Pass && claim.run.request.options.draft_pr)
+        {
+            self.upload_evidence(&claim.lease, &claim.run.request.repo, proof, false)
+                .await?;
         }
         self.upload_transcripts(claim).await;
         let status = proof.map_or(RunStatus::InfraError, |p| p.status);

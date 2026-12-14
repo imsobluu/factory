@@ -70,6 +70,12 @@ fn candidate(local: &Local, event: &IntakeEvent, budget: f64, draft: bool) -> Re
     run.required_tags = cfg.required_tags.clone();
     run.options.budget.max_budget_usd = Some(budget);
     run.options.draft_pr = draft;
+    if draft {
+        run.required_tags
+            .push(factory_core::DELIVERY_CAPABILITY.into());
+        run.max_attempts = 2;
+        run.options.execution.full = true;
+    }
     run.issue = Some(
         json!({"source":event.source,"external_id":event.external_id,"fingerprint":event.fingerprint(),"expires_at":chrono::Utc::now().timestamp()+3600}),
     );
@@ -77,12 +83,19 @@ fn candidate(local: &Local, event: &IntakeEvent, budget: f64, draft: bool) -> Re
     Ok(run)
 }
 
-pub fn dispatch(local: &Local, repo: &str, label: &str, budget: f64, draft: bool) -> Result<()> {
+pub fn dispatch(
+    local: &Local,
+    repo: &str,
+    label: &str,
+    approver: &str,
+    budget: f64,
+    draft: bool,
+) -> Result<()> {
     let target = local.target(Some(repo), None)?;
     if automation_paused(&local.root) {
         return Err("automation paused".into());
     }
-    if label.trim().is_empty() {
+    if label.trim().is_empty() || approver.trim().is_empty() {
         return Err("an approved label is required".into());
     }
     let store = local.store(false)?;
@@ -97,6 +110,12 @@ pub fn dispatch(local: &Local, repo: &str, label: &str, budget: f64, draft: bool
         {
             continue;
         }
+        let Some(approval) = label_approval(target.config, issue.number, label)? else {
+            continue;
+        };
+        if !approval.actor.eq_ignore_ascii_case(approver) {
+            continue;
+        }
         let event = IntakeEvent {
             repo: repo.into(),
             source,
@@ -108,6 +127,8 @@ pub fn dispatch(local: &Local, repo: &str, label: &str, budget: f64, draft: bool
         let mut run = candidate(local, &event, budget, draft)?;
         if let Some(snapshot) = run.issue.as_mut() {
             snapshot["number"] = json!(issue.number);
+            snapshot["approval"] = json!(approval);
+            snapshot["url"] = json!(issue.url);
             snapshot["label"] = json!(label);
             snapshot["revision"] =
                 json!(sha256(&serde_json::to_vec(&(&issue.title, &issue.body))?));

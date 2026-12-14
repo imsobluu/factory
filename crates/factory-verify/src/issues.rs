@@ -278,3 +278,126 @@ impl SupervisedIssue {
             }))
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelApproval {
+    pub actor: String,
+    pub actor_id: u64,
+    pub event_id: u64,
+}
+
+pub fn label_approval(
+    repo: &RepoConfig,
+    number: u64,
+    label: &str,
+) -> Result<Option<LabelApproval>> {
+    let project = repo.remote_pattern.as_deref().filter(|v| !v.is_empty());
+    if project.is_some_and(|name| {
+        name.split('/').any(|part| {
+            part.is_empty()
+                || matches!(part, "." | "..")
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        })
+    }) {
+        return Err(VerifyError::Invalid("invalid forge project".into()));
+    }
+    let (program, path) = match repo.host {
+        GitHost::Github => (
+            "gh",
+            format!(
+                "repos/{}/issues/{number}/events?per_page=100",
+                project.unwrap_or("{owner}/{repo}")
+            ),
+        ),
+        GitHost::Gitlab => (
+            "glab",
+            format!(
+                "projects/{}/issues/{number}/resource_label_events?per_page=100",
+                project.unwrap_or(":id").replace('/', "%2F")
+            ),
+        ),
+    };
+    let bytes = checked(command(&repo.path, program).args(["api", &path, "--paginate"]))?;
+    latest_approval(repo.host, label, &bytes)
+}
+
+fn latest_approval(host: GitHost, label: &str, bytes: &[u8]) -> Result<Option<LabelApproval>> {
+    let invalid = || VerifyError::Invalid("invalid label history".into());
+    let mut latest = None;
+    let mut seen = std::collections::BTreeSet::new();
+    for page in serde_json::Deserializer::from_slice(bytes).into_iter::<Vec<Value>>() {
+        for row in page? {
+            let (action, actor, login) = match host {
+                GitHost::Github => (&row["event"], &row["actor"], "login"),
+                GitHost::Gitlab => (&row["action"], &row["user"], "username"),
+            };
+            let added = match (host, action.as_str()) {
+                (GitHost::Github, Some("labeled")) | (GitHost::Gitlab, Some("add")) => true,
+                (GitHost::Github, Some("unlabeled")) | (GitHost::Gitlab, Some("remove")) => false,
+                _ => continue,
+            };
+            if row["label"]["name"].as_str().ok_or_else(invalid)? != label {
+                continue;
+            }
+            let event_id = row["id"]
+                .as_u64()
+                .filter(|id| *id > 0)
+                .ok_or_else(invalid)?;
+            if !seen.insert(event_id) {
+                return Err(invalid());
+            }
+            if latest.as_ref().is_some_and(|(id, _)| *id > event_id) {
+                continue;
+            }
+            let approval = if added {
+                Some(LabelApproval {
+                    actor: actor[login]
+                        .as_str()
+                        .filter(|v| !v.trim().is_empty())
+                        .ok_or_else(invalid)?
+                        .to_owned(),
+                    actor_id: actor["id"]
+                        .as_u64()
+                        .filter(|id| *id > 0)
+                        .ok_or_else(invalid)?,
+                    event_id,
+                })
+            } else {
+                None
+            };
+            latest = Some((event_id, approval));
+        }
+    }
+    Ok(latest.and_then(|(_, approval)| approval))
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+    #[test]
+    fn labels_bind_the_last_application_across_pages() -> Result<()> {
+        let add = r#"[{"event":"labeled","id":1,"label":{"name":"ok"},"actor":{"id":5,"login":"owner"}}]"#;
+        let remove = r#"[{"event":"unlabeled","id":2,"label":{"name":"ok"}}]"#;
+        let replace = r#"[{"event":"labeled","id":3,"label":{"name":"ok"},"actor":{"id":6,"login":"other"}}]"#;
+        let read = |s: &str| latest_approval(GitHost::Github, "ok", s.as_bytes());
+        assert_eq!(read(&format!("{remove}{add}"))?, None);
+        assert_eq!(
+            read(&format!("{add}{remove}{replace}"))?.unwrap().actor,
+            "other"
+        );
+        assert!(read(&format!("{add}{add}")).is_err());
+        assert!(read(&add.replace("login", "author")).is_err());
+        let lab = add
+            .replace("event", "action")
+            .replace("labeled", "add")
+            .replace("actor", "user")
+            .replace("login", "username");
+        assert_eq!(
+            latest_approval(GitHost::Gitlab, "ok", lab.as_bytes())?,
+            read(add)?
+        );
+        Ok(())
+    }
+}
