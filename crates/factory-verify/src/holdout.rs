@@ -474,6 +474,30 @@ fn decode_hex<const N: usize>(text: &str) -> Result<[u8; N]> {
 }
 
 fn verify_attestation(root: &Path, key: &str, challenge: &VerificationChallenge<'_>) -> Result<()> {
+    let result = signed_result(root, key, &[])?;
+    if result.challenge_sha256 != factory_core::sha256(&serde_json::to_vec(challenge)?) {
+        return Err(VerifyError::Invalid("stale verifier response".into()));
+    }
+    check_cases(result, &challenge.plan.tree, challenge.cases)
+}
+
+pub fn check_recorded_attestation(
+    root: &Path,
+    policy: &crate::CandidatePolicy,
+    tree: &str,
+    evidence: &[EvidenceItem],
+) -> Result<()> {
+    let key = policy
+        .verifier_key
+        .as_deref()
+        .ok_or_else(|| VerifyError::Invalid("missing verifier key".into()))?;
+    if evidence.is_empty() {
+        return Err(VerifyError::Invalid("missing recorded evidence".into()));
+    }
+    check_cases(signed_result(root, key, evidence)?, tree, &policy.cases)
+}
+
+fn signed_result(root: &Path, key: &str, evidence: &[EvidenceItem]) -> Result<Attestation> {
     let bytes = read_prefix(open_regular(root, Path::new("attestation.json"))?, 131073)?;
     let signature = read_prefix(open_regular(root, Path::new("attestation.sig"))?, 65)?;
     if bytes.len() > 131072 || signature.len() != 64 {
@@ -484,17 +508,35 @@ fn verify_attestation(root: &Path, key: &str, challenge: &VerificationChallenge<
     ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, decode_hex::<32>(key)?)
         .verify(&bytes, &signature)
         .map_err(|_| VerifyError::Invalid("untrusted verifier response".into()))?;
-    let result: Attestation = serde_json::from_slice(&bytes)?;
-    if result.tree != challenge.plan.tree
-        || result.challenge_sha256 != factory_core::sha256(&serde_json::to_vec(challenge)?)
+    for (name, data) in [
+        ("attestation.json", &bytes),
+        ("attestation.sig", &signature),
+    ] {
+        if !evidence.is_empty()
+            && !evidence
+                .iter()
+                .any(|item| item.filename == name && item.sha256 == factory_core::sha256(data))
+        {
+            return Err(VerifyError::Invalid("evidence digest mismatch".into()));
+        }
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn check_cases(
+    result: Attestation,
+    tree: &str,
+    cases: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    if result.tree != tree
         || decode_hex::<32>(&result.artifact_sha256).is_err()
         || result.passed.is_empty()
-        || result.passed.len() != challenge.cases.len()
+        || result.passed.len() != cases.len()
         || result
             .passed
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>()
-            != *challenge.cases
+            != *cases
     {
         return Err(VerifyError::Invalid(
             "stale or incomplete verifier response".into(),
@@ -583,6 +625,24 @@ mod attestation_tests {
                 passed == ["order"]
             );
         }
+        let policy = crate::CandidatePolicy {
+            verifier_key: Some(key.clone()),
+            cases: cases.clone(),
+            ..Default::default()
+        };
+        let mut evidence = ["attestation.json", "attestation.sig"].map(|file| EvidenceItem {
+            filename: file.into(),
+            media_type: "application/octet-stream".into(),
+            sha256: sha256(&fs::read(dir.path().join(file)).unwrap()),
+        });
+        let check = |tree: &str, files: &[EvidenceItem]| {
+            check_recorded_attestation(dir.path(), &policy, tree, files)
+        };
+        assert!(check("tree", &evidence).is_ok());
+        assert!(check("different", &evidence).is_err());
+        assert!(check("tree", &evidence[..1]).is_err());
+        evidence[1].sha256 = sha256(b"changed");
+        assert!(check("tree", &evidence).is_err());
         c.nonce = Uuid::new_v4();
         assert!(verify_attestation(dir.path(), &key, &c).is_err());
     }

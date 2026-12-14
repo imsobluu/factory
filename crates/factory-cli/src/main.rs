@@ -5,6 +5,7 @@ mod discovery;
 mod evaluate;
 mod format;
 mod local;
+mod qualification;
 mod tasks;
 
 use args::{Cli, Command};
@@ -127,6 +128,8 @@ async fn execute(cli: Cli) -> Result<()> {
             )?;
             format::status(&repos, &workers)?;
         }
+        Automation { action } => qualification::control(local_ref()?, action)?,
+        Qualify { repo } => qualification::report(local_ref()?, &repo)?,
         Doctor => local_ref()?.doctor()?,
         Runs {
             repo,

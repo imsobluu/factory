@@ -182,3 +182,23 @@ test('assessment requires a unique issue marker and trusted catalog paths', asyn
   run.status = 'flaky'
   assert.deepEqual(plan([ticket]), [])
 })
+
+test('pausing QA holds the schedule slot for recovery', t => {
+  const { dir } = fixture(t)
+  const marker = join(dir, 'state', 'automation.paused')
+  mkdirSync(join(dir, 'state'), { recursive: true })
+  writeFileSync(marker, '')
+  assert.equal(sweep(dir, 'must-not-execute', null, true).status, 'paused')
+  rmSync(marker)
+  assert.throws(() => sweep(dir, 'missing-qa-binary', null, true), { code: 'ENOENT' })
+})
+
+test('a pause before issue creation can resume without a stranded intent or duplicate', t => {
+  const { dir, run, forge, history } = fixture(t)
+  const held = publish(dir, run, forge, Date.now(), () => true)
+  assert.deepEqual(held.map(i => i.state), ['known', 'held'])
+  assert.equal(history.length, 1)
+  assert.deepEqual(publish(dir, run, forge).map(i => i.state), ['known', 'created'])
+  assert.deepEqual(publish(dir, run, forge).map(i => i.state), ['known', 'known'])
+  assert.equal(history.length, 2)
+})

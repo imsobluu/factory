@@ -129,3 +129,11 @@ impl BudgetPolicy {
                 .is_none_or(|cap| cap.is_finite() && spent_usd < cap)
     }
 }
+
+pub fn automation_marker(root: &std::path::Path) -> PathBuf {
+    root.join("state/automation.paused")
+}
+
+pub fn automation_paused(root: &std::path::Path) -> bool {
+    !matches!(std::fs::symlink_metadata(automation_marker(root)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}

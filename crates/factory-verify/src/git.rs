@@ -606,3 +606,8 @@ pub fn collect_diff_context(
         diff_excerpt: preview,
     })
 }
+
+pub fn commit_tree(repo: &Path, sha: &str) -> Result<String> {
+    let id = resolve_commit(repo, sha)?;
+    git(repo, &["rev-parse", "--verify", &format!("{id}^{{tree}}")])
+}

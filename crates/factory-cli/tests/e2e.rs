@@ -1436,3 +1436,31 @@ fn protected_assessment_qualifies_only_the_pinned_local_draft() {
         assert!(!f.cli(cmd).output().unwrap().status.success());
     }
 }
+
+#[test]
+fn automation_pause_survives_restart_and_resume_is_idempotent() {
+    let f = Fixture::new();
+    for (command, paused) in [
+        ("status", false),
+        ("pause", true),
+        ("pause", true),
+        ("status", true),
+        ("resume", false),
+        ("resume", false),
+        ("status", false),
+    ] {
+        let state: Value = serde_json::from_str(&f.run(&["automation", command])).unwrap();
+        assert_eq!(state["paused"], paused);
+        if paused {
+            let result = f
+                .cli(&["qa", "factory", "--base", "HEAD"])
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("automation paused"));
+        }
+    }
+    let report: Value = serde_json::from_str(&f.run(&["qualify", "factory"])).unwrap();
+    assert_eq!(report["consecutive"], 0);
+    assert_eq!(report["publication_authorized"], false);
+}

@@ -214,6 +214,12 @@ impl AppState {
             .map_err(ApiError::from)
     }
 
+    pub(crate) fn automation_paused(&self) -> bool {
+        self.runs_dir
+            .parent()
+            .is_none_or(factory_core::automation_paused)
+    }
+
     pub(crate) fn is_draining(&self) -> bool {
         self.drain_file.as_ref().is_some_and(|path| {
             // A filesystem error other than absence keeps claims paused.

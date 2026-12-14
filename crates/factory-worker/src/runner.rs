@@ -588,6 +588,9 @@ pub(crate) async fn execute(
         ));
     }
     opts.factory_root = opts.factory_root.canonicalize()?;
+    if automation_paused(&opts.factory_root) {
+        return Err(WorkerError::Invalid("automation paused".into()));
+    }
     let exec = &opts.request.options.execution;
     exec.validate(opts.request.options.draft_pr, opts.request.builder, false)
         .map_err(|s| WorkerError::Invalid(s.into()))?;
@@ -921,6 +924,9 @@ impl Task<'_> {
         }
     }
     fn fence(&self) -> Result<()> {
+        if automation_paused(&self.opts.factory_root) {
+            return Err(WorkerError::Stopped(RunStatus::Interrupted));
+        }
         if self
             .remote
             .is_some_and(|r| *r.cancel.borrow() || r.cancel.has_changed().is_err())

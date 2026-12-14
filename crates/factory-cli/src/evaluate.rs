@@ -40,7 +40,7 @@ fn measured(attempt: Option<&VerificationAttempt>, expected: &VerificationPlan) 
     attempt.evaluate(expected).is_empty().then_some(true)
 }
 
-fn score(record: &RunRecord) -> Option<bool> {
+pub(crate) fn score(record: &RunRecord) -> Option<bool> {
     let p = record.proof_packet.as_ref()?;
     let a = p.verification_attempts.last()?;
     if p.status != record.status

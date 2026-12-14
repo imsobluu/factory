@@ -79,6 +79,9 @@ fn candidate(local: &Local, event: &IntakeEvent, budget: f64, draft: bool) -> Re
 
 pub fn dispatch(local: &Local, repo: &str, label: &str, budget: f64, draft: bool) -> Result<()> {
     let target = local.target(Some(repo), None)?;
+    if automation_paused(&local.root) {
+        return Err("automation paused".into());
+    }
     if label.trim().is_empty() {
         return Err("an approved label is required".into());
     }
@@ -232,6 +235,9 @@ pub async fn qa(local: &Local, args: QaArgs) -> Result<()> {
     let db = local.store(false)?;
     loop {
         let id = Uuid::new_v4();
+        if automation_paused(&local.root) {
+            return Err("automation paused".into());
+        }
         let slot = every.map_or_else(
             || id.to_string(),
             |n| format!("{n}-{}", chrono::Utc::now().timestamp() / i64::from(n)),

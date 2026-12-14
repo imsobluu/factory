@@ -6782,3 +6782,19 @@ async fn usage_profile_identity_conflicts_overrides_and_inactive_folders_are_saf
     assert_eq!(mapped[0].instance_id, None);
     fx.stop().await;
 }
+
+#[tokio::test]
+async fn pause_holds_new_claims_until_operator_resume() {
+    let fx = Fx::start(None, |_| {}).await;
+    fx.register("worker-a", &["rust"]).await;
+    let run = fx.enqueue(json!({"repo":"factory","task":"pending"})).await;
+    let path = automation_marker(fx.dir.path());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, []).unwrap();
+    let route = "/api/v1/workers/worker-a/claim";
+    assert_eq!(fx.post(route, Value::Null).await.0, Status::NO_CONTENT);
+    fs::remove_file(path).unwrap();
+    let (status, claim) = fx.post(route, Value::Null).await;
+    assert_eq!(status, Status::OK);
+    assert_eq!(claim["run"]["run_id"], run["run_id"]);
+}

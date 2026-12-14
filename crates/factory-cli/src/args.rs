@@ -141,10 +141,24 @@ pub struct Run {
     #[command(flatten)]
     pub review: ReviewFlags,
 }
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum AutomationAction {
+    Pause,
+    Resume,
+    Status,
+}
+
 #[derive(Subcommand)]
 pub enum Command {
     /// Show repositories, checks, recent verdicts, and worker availability.
     Status,
+    /// Pause, resume or inspect automation for this local Factory root.
+    Automation {
+        #[arg(value_enum)]
+        action: AutomationAction,
+    },
+    /// Audit up to ten consecutive supervised issue runs without authorizing publication.
+    Qualify { repo: String },
     /// Check this machine's tools, configuration and repository paths.
     Doctor,
     /// List recorded runs, newest first.

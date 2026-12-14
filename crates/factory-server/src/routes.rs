@@ -187,6 +187,7 @@ pub(crate) async fn health(State(s): State<AppState>) -> Result<Json<Value>, Api
         "build_id": build_id(),
         "drain_supported": s.drain_file.is_some(),
         "update_trigger_supported": s.update_trigger_file.is_some(),
+        "automation_paused": s.automation_paused(),
         "draining": draining,
         "drained": drained,
     })))
@@ -666,7 +667,7 @@ pub(crate) async fn claim(
     let id = worker_id.clone();
     let config = snapshot.effective.clone();
     let gate = s.claim_gate.clone().read_owned().await;
-    if s.is_draining() {
+    if s.is_draining() || s.automation_paused() {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let claimed = s

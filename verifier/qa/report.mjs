@@ -1,7 +1,7 @@
 import { assessSweep } from './pipeline.mjs'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { constants, closeSync, fstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { constants, closeSync, lstatSync, fstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
@@ -109,18 +109,18 @@ function github(repo) {
   }
 }
 
-export function publish(dir, run, forge, now = Date.now()) {
+export function publish(dir, run, forge, now = Date.now(), isPaused = () => false) {
   if (run.status !== 'confirmed' || !run.findings.length) return []
   const lock = join(dir, 'publisher.lock')
   writeFileSync(lock, run.id, { flag: 'wx', mode: 0o600 })
   try {
-    return publishLocked(dir, run, forge, now)
+    return publishLocked(dir, run, forge, now, isPaused)
   } finally {
     unlinkSync(lock)
   }
 }
 
-function publishLocked(dir, run, forge, now) {
+function publishLocked(dir, run, forge, now, isPaused) {
   if (forge.current() !== run.base) throw Error('QA base is no longer current')
   const issues = forge.issues()
   const outcomes = []
@@ -158,6 +158,10 @@ function publishLocked(dir, run, forge, now) {
       continue
     }
     if (forge.current() !== run.base) throw Error('QA base moved before publication')
+    if (isPaused()) {
+      outcomes.push({ id, state: 'held' })
+      continue
+    }
     const history = Array.from(recent, ([number, time]) => ({ number, time }))
     const intent = { time: now, id, run: run.id, fingerprint: item.fingerprint, history }
     writeFileSync(ledger, JSON.stringify({ ...intent, pending: true }), { mode: 0o600 })
@@ -171,9 +175,14 @@ function publishLocked(dir, run, forge, now) {
   return outcomes
 }
 
+function paused(root) {
+  return lstatSync(join(root, 'state', 'automation.paused'), { throwIfNoEntry: false }) !== undefined
+}
+
 export function sweep(root, binary, repo, scheduled, assess = false, readOnlyRepo) {
   if (readOnlyRepo && repo) throw Error('Choose read-only assessment or publication')
   if (assess && !repo) throw Error('Use --assess-only OWNER/relay for read-only assessment')
+  if (paused(root)) return { status: 'paused' }
   const dir = join(root, 'state', 'qa', 'relay')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   if (scheduled) {
@@ -190,7 +199,7 @@ export function sweep(root, binary, repo, scheduled, assess = false, readOnlyRep
   execFileSync(binary, ['--root', root, 'audit', 'relay', '--base', run.base], { timeout: 60000 })
   const forge = (repo || readOnlyRepo) && github(repo || readOnlyRepo)
   if (repo) {
-    run.issues = publish(dir, run, forge)
+    run.issues = publish(dir, run, forge, Date.now(), () => paused(root))
     writeFileSync(filename, JSON.stringify(run))
   }
   if (assess || readOnlyRepo) {
