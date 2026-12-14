@@ -1,4 +1,4 @@
-import { coreDigest } from './qa/rust.mjs'
+import { coreDigest } from './qa/relay/rust.mjs'
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 

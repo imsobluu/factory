@@ -1,3 +1,4 @@
+import { findingId } from '../engine.mjs'
 const core = 'desktop/src/core/transfer.rs'
 const storage = 'desktop/ui/storage.js'
 export const profile = {
@@ -28,10 +29,10 @@ export function specs(exploration) {
   if (!exploration) return results
   for (const [index, item] of exploration.plan.items.entries()) {
     for (const failure of profile[item.kind].failures) {
-      const id = 'explore-' + failure
-      if (results[id] && exploration.outcomes[index] !== failure) continue
+      if (exploration.outcomes[index] !== null && exploration.outcomes[index] !== failure) continue
+      const id = findingId(item, failure, profile)
       const [title, expected] = properties[failure]
-      results[id] = { title, expected, actual: title, path: profile[item.kind].path,
+      results[id] = { category: 'explore-' + failure, title, expected, actual: title, path: profile[item.kind].path,
         steps: profile[item.kind].description + '\n\nReplay input: `' + JSON.stringify(item) + '`' }
     }
   }

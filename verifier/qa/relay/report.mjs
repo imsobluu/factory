@@ -1,6 +1,6 @@
-import { validateResult } from './engine.mjs'
+import { findingId, validateResult } from '../engine.mjs'
 import { profile, specs } from './relay-profile.mjs'
-import { campaign, readAttempt } from './campaign.mjs'
+import { campaign, readAttempt } from '../campaign.mjs'
 import { assessSweep } from './pipeline.mjs'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
@@ -40,7 +40,9 @@ export function classify(sweep, left, right, suite = version) {
   }
   if (sweep.status === 'flaky' || !isDeepStrictEqual(left, right)) return { status: 'flaky', findings: [] }
   const findings = ids.filter(id => !left.results[id])
-  for (const failure of new Set(left.exploration?.outcomes)) if (failure) findings.push('explore-' + failure)
+  left.exploration?.outcomes.forEach((failure, i) => {
+    if (failure) findings.push(findingId(left.exploration.plan.items[i], failure, profile))
+  })
   const status = findings.length ? 'confirmed' : 'clean'
   if (status !== sweep.status) throw Error('Inconsistent QA verdict')
   return { status, findings }
@@ -51,7 +53,7 @@ export function report(root, sweep, suite = version) {
   const { status, findings } = classify(sweep, ...observations, suite)
   const exploration = observations[0].exploration
   const catalog = { ...cases, ...specs(exploration) }
-  return { exploration, version: suite, rust: observations[0].rust, seed, base: sweep.base, id: sweep.id, platform: process.platform, node: process.version,
+  return { exploration, identityVersion: 2, version: suite, rust: observations[0].rust, seed, base: sweep.base, id: sweep.id, platform: process.platform, node: process.version,
     attempts: sweep.attempts.map(a => ({ id: a.id, digest: a.evidence.find(e => e.filename === 'qa.json').sha256 })),
     status, findings,
     observations: findings.map(id => {
@@ -123,7 +125,7 @@ function publishLocked(dir, run, forge, now, isPaused) {
   const pending = []
   for (const id of run.findings) {
     const item = describe(id, run)
-    const known = issues.find(issue => !issue.pull_request && (issue.body?.includes(item.marker) || item.match?.test(issue.title) || issue.title === item.title))
+    const known = issues.find(issue => !issue.pull_request && (issue.body?.includes(item.marker) || (!id.startsWith('explore-') && (item.match?.test(issue.title) || issue.title === item.title))))
     if (known) outcomes.push({ id, state: 'known', number: known.number })
     else pending.push({ id, item })
   }
@@ -181,6 +183,7 @@ export function sweep(root, binary, repo, scheduled, assess = false, readOnlyRep
   if (paused(root)) return { status: 'paused' }
   const dir = join(root, 'state', 'qa', 'relay')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
+  if (scheduled && repo && !options.models) throw Error('Scheduled publication requires --models')
   if (scheduled) {
     const slot = Math.floor(Date.now() / (day / 4))
     try { writeFileSync(join(dir, slot + '.slot'), '', { flag: 'wx' }) }

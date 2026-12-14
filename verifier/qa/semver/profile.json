@@ -1,0 +1,9 @@
+{
+  "increment": {
+    "description": "Apply an ordered sequence of version increments and verify each result.",
+    "min": 0, "max": 100000, "edges": [0, 1, 9, 99, 99999],
+    "variants": ["plain", "prefix"],
+    "steps": ["major", "minor", "patch"],
+    "failures": ["wrong-version"]
+  }
+}

@@ -30,7 +30,9 @@ function verifiedRuns(root) {
       return { id, evidence: [{ filename: 'qa.json', bytes, sha256: digest }] }
     })
     const run = report(root, { ...saved, repo: 'relay', attempts }, saved.version)
-    if (!isDeepStrictEqual(run.findings, saved.findings)) throw Error('Inconsistent findings')
+    const recorded = saved.identityVersion === 2 ? run.findings
+      : [...new Set(run.findings.map(id => specs(run.exploration)[id]?.category ?? id))]
+    if (!isDeepStrictEqual(recorded, saved.findings)) throw Error('Inconsistent findings')
     return { ...run, time }
   }).sort((a, b) => a.time - b.time || a.id.localeCompare(b.id))
 }
@@ -58,7 +60,7 @@ export function episodes(runs) {
       const incident = key(id, run.base)
       if (changes.has(incident)) continue
       changes.add(incident)
-      const record = { incident, source: 'qa', category: id, path: catalog[id].path,
+      const record = { incident, source: 'qa', category: catalog[id].category ?? id, path: catalog[id].path,
         base: run.base, evidence: run.id, observations: 1 }
       records.push(record)
       open.set(id, record)

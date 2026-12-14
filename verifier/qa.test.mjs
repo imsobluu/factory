@@ -4,8 +4,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { cases, seed, version } from './qa/catalog.mjs'
-import { classify, describe, publish, report, sweep } from './qa/report.mjs'
+import { cases, seed, version } from './qa/relay/catalog.mjs'
+import { classify, describe, publish, report, sweep } from './qa/relay/report.mjs'
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'factory-replay-'))
@@ -126,7 +126,7 @@ test('an occupied schedule slot survives controller restarts', t => {
 })
 
 test('the QA CLI must match both the approved executable and the sealed Rust inputs', async t => {
-  const { approvedCli, rustBuild } = await import('./qa/rust.mjs')
+  const { approvedCli, rustBuild } = await import('./qa/relay/rust.mjs')
   const { dir } = fixture(t)
   const core = join(dir, 'desktop/src/core')
   mkdirSync(core, { recursive: true })
@@ -158,7 +158,7 @@ test('old reports remain readable without qualifying as Rust evidence', t => {
 })
 
 test('assessment requires a unique issue marker and trusted catalog paths', async t => {
-  const { assessment } = await import('./qa/pipeline.mjs')
+  const { assessment } = await import('./qa/relay/pipeline.mjs')
   const { run, history } = fixture(t)
   const item = describe('filename', run)
   const ticket = { number: 3, state: 'open', body: item.marker + ' change scripts/verify.sh' }

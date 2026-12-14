@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { cases, seed, version } from './qa/catalog.mjs'
-import { episodes, generate, reviews, summarize } from './qa/improve.mjs'
+import { cases, seed, version } from './qa/relay/catalog.mjs'
+import { episodes, generate, reviews, summarize } from './qa/relay/improve.mjs'
 
 const fail = base => ({ base, id: randomUUID(), findings: ['filename'], status: 'confirmed' })
 const clean = base => ({ base, id: randomUUID(), findings: [], status: 'clean' })

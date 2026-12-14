@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { profile } from './relay-profile.mjs'
-import { validatePlan } from './engine.mjs'
+import { validatePlan } from '../engine.mjs'
 
 async function receive(item, dir, cli, child, saved) {
   const names = {ascii:'sample', spaces:'two words', unicode:'こんにちは🌳', long:'é'.repeat(112)}

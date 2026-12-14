@@ -1,0 +1,4 @@
+[Service]
+TimeoutStartSec=26min
+ExecStart=
+ExecStart=@HOME@/.local/share/relay-qa/runtime/bin/node operator/relay/report.mjs --root @HOME@/.local/share/relay-qa/controller --factory @HOME@/.local/bin/factory --models @HOME@/.local/share/relay-qa/relay --scheduled --publish @REPO@ --assess

@@ -1,10 +1,12 @@
-import { randomInt } from 'node:crypto'
+import { createHash, randomInt } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
 const key = item => JSON.stringify([item.kind, item.variant, item.value, item.steps])
+export const workflowId = (item, version = 1) => createHash('sha256').update(JSON.stringify([version,key(item)])).digest('hex')
+export const findingId = (item, failure, profile) => 'explore-' + failure + '-' + workflowId(item, profile?.[item.kind]?.version)
 const fields = (obj, names) => obj && typeof obj === 'object' && !Array.isArray(obj)
   && isDeepStrictEqual(Object.keys(obj).sort(), names.split(' ').sort())
 
@@ -41,8 +43,21 @@ export function memory(profile, dir) {
   for (const name of files) {
     const run = JSON.parse(readFileSync(join(dir, name)))
     if (!run.exploration || run.status === 'flaky') continue
-    validateResult(profile, run.exploration)
-    history.push(run.exploration)
+    const {plan, outcomes} = run.exploration
+    if (!Array.isArray(plan?.items) || !Array.isArray(outcomes) || outcomes.length !== plan.items.length) {
+      throw Error('Incomplete QA history')
+    }
+    const current = {plan: {...plan, items: []}, outcomes: []}
+    for (const [i, item] of plan.items.entries()) {
+      const spec = profile[item.kind]
+      if (!Object.hasOwn(profile, item.kind) || (run.contracts?.[item.kind] ?? 1) !== (spec.version ?? 1)) continue
+      current.plan.items.push(item)
+      current.outcomes.push(outcomes[i])
+    }
+    if (current.plan.items.length) {
+      validateResult(profile, current)
+      history.push(current)
+    }
   }
   return history
 }
@@ -69,8 +84,12 @@ export function generate(profile, history = [], proposals = [], seed = randomInt
   const pick = list => list[draw(list.length)]
   const seen = new Set(history.flatMap(h => h.plan.items.map(key)))
   const regressions = new Map()
+  const executions = new Map()
   for (const {plan, outcomes} of history) outcomes.forEach((failure, i) => {
-    if (failure) regressions.set(failure, plan.items[i])
+    const item = plan.items[i]
+    const id = key(item)
+    executions.set(id, (executions.get(id) ?? 0) + 1)
+    if (failure) regressions.set(id, item)
   })
   const items = []
   const counts = coverage(history)
@@ -79,9 +98,12 @@ export function generate(profile, history = [], proposals = [], seed = randomInt
     items.push(item)
     for (const token of features(item)) counts.set(token, (counts.get(token) ?? 0) + 1)
   }
-  for (const item of [...regressions.values()].slice(0, 6)) add(item)
-  for (const item of proposals.slice(0, 2)) if (!seen.has(key(validateItem(profile, item)))) add(item)
-  for (const [kind, spec] of Object.entries(profile)) {
+  const leastRun = (a,b) => executions.get(key(a)) - executions.get(key(b)) || key(a).localeCompare(key(b))
+  for (const item of [...regressions.values()].sort(leastRun).slice(0, 6)) add(item)
+  for (const item of proposals.slice(0, 2)) add(validateItem(profile, item))
+  const kinds = Object.entries(profile).sort(([a], [b]) => (counts.get(a) ?? 0) - (counts.get(b) ?? 0))
+  for (const [kind, spec] of kinds) {
+    if (items.length === 16) break
     for (let i = 0; i < 4; i++) {
       let best, score = -1
       for (let j = 0; j < 48; j++) {
@@ -95,6 +117,10 @@ export function generate(profile, history = [], proposals = [], seed = randomInt
       }
       if (best && items.length < 16) add(best)
     }
+  }
+  if (!items.length && history.length) {
+    const previous = new Map(history.flatMap(h => h.plan.items.map(item => [key(item), item])))
+    for (const item of [...previous.values()].sort(leastRun).slice(0, 4)) add(item)
   }
   return validatePlan(profile, {version: 1, seed, items})
 }

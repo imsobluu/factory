@@ -13,7 +13,7 @@ import { cases, seed, version } from './catalog.mjs'
 const env = process.env
 const root = await mkdtemp(join(tmpdir(), 'relay-qa-'))
 const results = {}
-const cli = approvedCli(env.FACTORY_REPO_DIR, import.meta.dirname)
+const cli = approvedCli(env.FACTORY_REPO_DIR, join(import.meta.dirname, '..'))
 let actions = 0
 async function child(program, args, input = '', allowed = [0, 1]) {
   if (++actions > (env.FACTORY_QA_PLAN ? 100 : 24)) throw Error('action budget')

@@ -84,37 +84,56 @@ node verifier/qa/campaign.mjs --root "$PWD" --repo shop --profile /path/to/shop-
 node verifier/qa/campaign.mjs --root "$PWD" --repo shop --profile /path/to/shop-profile.json --models /path/to/shop
 ```
 
-[The campaign runner](../verifier/qa/campaign.mjs) loads prior validated reports under `state/qa/<repo>/`, retains previously confirmed failures as regressions, and uses [the coverage-guided generator](../verifier/qa/engine.mjs) to propose novel sequences toward under-explored combinations. Passing `--models <checkout>` adds one bounded black-box proposal (Codex) and one source-informed proposal (Antigravity) via [the sandboxed planner](../verifier/qa/planner.mjs). Invalid proposals or unavailable models never block generated exploration, and every finding still requires identical observations across both fresh read-only checkouts.
+The [campaign runner](../verifier/qa/campaign.mjs) rotates up to six previously failing inputs by replay count, then favors underused capabilities and novel transitions. It falls back to earlier inputs when sampling finds nothing new. A zero `novel` count queues a coverage review. Increment a capability's integer `version` (default 1) before changing its semantics or narrowing its domain. Reports for retired versions stay on disk and leave active regression memory. Treat the seed as generator metadata and keep each workflow independent of its neighbors.
+
+With `--models`, Codex proposes a black-box experiment. Factory runs it twice, then Antigravity receives the observed result and bounded branch excerpts, numbers and operations from the tested commit. The final plan includes the pilot and runs twice on that same commit. Inconsistent results suppress findings. The [planner](../verifier/qa/planner.mjs) allows one request per provider. Missing or invalid replies leave deterministic exploration available. Review `planning` for fallback reasons.
+
+Run `node verifier/qa/proposals.mjs ROOT REPO list` to inspect pending suggestions. Replace `list` with `approve ID` or `dismiss ID` to record a single owner decision. Approval records a design request only. To enable it, implement and independently review a bounded adapter, its tests and versioned profile, then deploy the trusted files outside the checkout. Model output never supplies executable code.
+
+Run `verifier/qa/semver/smoke.sh` with the Factory CLI, Git, npm and Node 24 installed to exercise the actual node-semver CLI bundled with npm in a temporary repository. The script checks version increments against an independent arithmetic model.
 
 For automated intake only T0 and T1 repositories qualify. Adding `--draft-pr` explicitly authorizes draft delivery for those selected jobs. QA also requires `--enqueue`. Draft authorization expires one hour after each enqueue. The worker rechecks the label, open state and title/body digest for dispatched forge issues. A change that triggers security review raises risk and blocks automated delivery. Use ordinary supervised runs for sensitive changes. Never grant the builder forge credentials.
 
 ### Relay exploration
 
-Use Node 24 and the [Relay probe](../verifier/qa/explore.mjs). Install `explore.mjs`, [workflows.mjs](../verifier/qa/workflows.mjs), [history.mjs](../verifier/qa/history.mjs), [relay-profile.mjs](../verifier/qa/relay-profile.mjs), [engine.mjs](../verifier/qa/engine.mjs), [the Rust input checker](../verifier/qa/rust.mjs), [qa.sh](../verifier/qa/qa.sh) and [catalog.mjs](../verifier/qa/catalog.mjs) in the trusted external Relay holdout directory. Keep the [reporter](../verifier/qa/report.mjs), [campaign runner](../verifier/qa/campaign.mjs), [engine](../verifier/qa/engine.mjs), [planner](../verifier/qa/planner.mjs), [assessment module](../verifier/qa/pipeline.mjs), [improvement generator](../verifier/qa/improve.mjs), [profile](../verifier/qa/relay-profile.mjs) and matching catalog together on the host. Run from the Factory checkout.
+Use Node 24 and the [Relay probe](../verifier/qa/relay/explore.mjs). After preparing the approved CLI and digest, run `verifier/qa/relay/install.sh "$FIXTURES" "$OPERATOR"` to install the trusted holdout and host modules. Omit the second argument when running the host from this checkout. Keep the adapter subdirectory layout intact.
 
 ```sh
 cargo build --manifest-path "$RELAY/desktop/Cargo.toml" --locked --offline -p relay-core --bin relay-cli
 install -m 700 "$RELAY/desktop/target/debug/relay-cli" "$FIXTURES/relay-cli"
-node verifier/qa/rust.mjs "$RELAY" "$FIXTURES/relay-cli" > "$FIXTURES/relay-cli.json"
+node verifier/qa/relay/rust.mjs "$RELAY" "$FIXTURES/relay-cli" > "$FIXTURES/relay-cli.json"
 ```
 
 Set `RELAY` to a reviewed clean checkout and `FIXTURES` to its external QA directory. Run the setup commands on each QA host. Only approve a binary built from that exact revision. Both replays check the executable, workspace manifest, lockfile and complete core source against the private manifest. A changed build requires fresh approval. Keep the same approved binary and manifest alongside any independent host probe that uses this transport. Use a separately pinned Linux image containing `/usr/local/bin/relay-cli` for isolated verification. Put that image’s source and binary hashes in the verifier configuration under `rust`, with only the non-Rust inputs in `files`. The controller checks the sealed Rust inputs and the guest binary before testing. Keep private tests outside the image and the candidate.
 
 ```sh
 factory qa relay --json
-node verifier/qa/report.mjs --root "$PWD"
-node verifier/qa/report.mjs --root "$PWD" --models "$RELAY"
+node verifier/qa/relay/report.mjs --root "$PWD"
+node verifier/qa/relay/report.mjs --root "$PWD" --models "$RELAY"
 ```
 
-The first command emits the pinned commit, verdict and both replay manifests without raw symptoms. The second runs a fresh exploratory sweep with the fixed regressions plus coverage-guided workflows, verifies both evidence digests, records per-invariant fingerprints and audits the coverage map. Adding `--models "$RELAY"` includes bounded Codex (black-box) and Antigravity (source-informed) workflow proposals before execution. Reports live under `state/qa/relay`. Match each attempt ID to `runs/<attempt>/evidence/qa.json`. The probe drives the Rust CLI with synthetic loopback data and simulated storage. It checks chunk boundaries, interruption and retry, checksum failure, overwrite refusal, destination length and restored history, followed by generated multi-step transfer and history workflows when `FACTORY_QA_PLAN` is set. Each replay has a 24-action ceiling for fixed checks (100 when exploratory plans are supplied). A failing long name triggers a binary search for the first rejected byte length.
+The first command emits the pinned commit, verdict and both replay manifests without raw symptoms. The second runs a fresh exploratory sweep with the fixed regressions plus coverage-guided workflows, verifies both evidence digests, records per-workflow fingerprints and audits the coverage map. Adding `--models "$RELAY"` enables the two-stage experiment above. Reports live under `state/qa/relay`. Match each attempt ID to `runs/<attempt>/evidence/qa.json`. The probe drives the Rust CLI with synthetic loopback data and simulated storage. It checks chunk boundaries, interruption and retry, checksum failure, overwrite refusal, destination length and restored history, followed by generated multi-step transfer and history workflows when `FACTORY_QA_PLAN` is set. Each replay has a 24-action ceiling for fixed checks (100 when exploratory plans are supplied). A failing long name triggers a binary search for the first rejected byte length.
 
-The reporter defaults to local findings. For an authorized private GitHub project, pass `--publish OWNER/relay` to the host reporter with authenticated GitHub CLI access. Run only one publishing controller per repository. The reporter checks the current main commit, matches open and closed reports by marker or title, and limits Factory to five new issues per rolling 24 hours across all sweeps. A sweep can use all remaining slots. Later sweeps reconsider held findings only if both replays still reproduce them. Only catalog text and validated replay metadata enter issues. It never labels issues for automatic fixes, closes them, enqueues a repair or merges changes.
+The reporter defaults to local findings. For an authorized private GitHub project, pass `--publish OWNER/relay` to the host reporter with authenticated GitHub CLI access. Run only one publishing controller per repository. The reporter checks the current main commit, matches generated issues by exact workflow and failure marker, matches fixed cases by marker or title, and limits Factory to five new issues per rolling 24 hours across all sweeps. A sweep can use all remaining slots. Later sweeps reconsider held findings only if both replays still reproduce them. Only catalog text and validated replay metadata enter issues. It never labels issues for automatic fixes, closes them, enqueues a repair or merges changes.
 
 For recurring operation, invoke the reporter from a trusted scheduler with `--scheduled`. It claims one local slot per six-hour UTC window. Disable the scheduler to pause discovery. Remove the publish option to keep discovery local. If publication is interrupted, inspect the issue tracker and `publication.json` before clearing a stale `publisher.lock`. A pending intent blocks new writes until the matching marker appears or an operator verifies that no issue was created and reconciles the ledger. Rerun the sweep after a merge and review the new evidence before closing any issue.
 
+Scheduled publishing requires `--models`. On Oracle render [the drop-in](../deploy/oracle/assessment.conf.in) with the service account home and private repository replacing `@HOME@` and `@REPO@`. Install it as `factory-relay-qa.service.d/assessment.conf`, reload systemd and inspect `systemctl show factory-relay-qa.service -p ExecStart` for both `--models` and `--assess`.
+
+### Desktop exploration on macOS
+
+With the approved verifier configuration and offline Cargo dependencies, run these commands from the Factory checkout.
+
+```sh
+node verifier/qa/relay/desktop-build.mjs "$RELAY" "$CONFIG" state/desktop-qa/relay
+verifier/qa/relay/desktop-smoke.sh "$RELAY" state/desktop-qa/relay
+```
+
+Only approved desktop sources enter the temporary build. The driver uses the existing device test hook to exercise dialogs and environment settings in a real, hidden Tauri webview. The sandbox checks source and binary digests and launches a fresh incognito webview per input. This local check runs separately from Oracle's headless sweeps and leaves the installed application alone.
+
 ### Assess the next action
 
-Use `node verifier/qa/report.mjs --root "$PWD" --assess-only OWNER/relay` for a fresh sweep with read-only GitHub access. On an authorized publisher add `--assess` alongside `--publish OWNER/relay`. The reporter checks the live default tip before and after routing. It derives paths from the trusted catalog. Only one matching issue marker qualifies. Title matches still prevent duplicate publication but require manual triage.
+Use `node verifier/qa/relay/report.mjs --root "$PWD" --assess-only OWNER/relay` for a fresh sweep with read-only GitHub access. On an authorized publisher add `--assess` alongside `--publish OWNER/relay`. The reporter checks the live default tip before and after routing. It derives paths from the trusted catalog. Only one matching issue marker qualifies. Fixed-case title matches require manual triage. A generated issue requires the original capability version, variant, value and ordered actions to pass on both replays. A different failure on that input leaves the original unresolved. Legacy category-only markers need manual triage.
 
 Inspect `assessments` in the saved report for the issue, risk, signed cases and next action. These records never start agents. An open related Factory pull request waits for human review. A post-merge result requires a merge into main whose commit is in the tested history. After updating approved binaries, run a new sweep and check the specific invariant on both attempts before closing the issue.
 
@@ -222,10 +241,10 @@ The worker writes a separate attempt record under the run directory, then includ
 
 ## Review recurring Relay incidents
 
-Use Node 24 on the trusted host. Run the [report generator](../verifier/qa/improve.mjs) after a QA sweep. It reads local evidence and the local Factory database. It never calls a model, publishes an issue, alters a check or adds text to a prompt.
+Use Node 24 on the trusted host. Run the [report generator](../verifier/qa/relay/improve.mjs) after a QA sweep. It reads local evidence and the local Factory database. It never calls a model, publishes an issue, alters a check or adds text to a prompt.
 
 ```sh
-node verifier/qa/improve.mjs --root "$PWD"
+node verifier/qa/relay/improve.mjs --root "$PWD"
 ```
 
 Read `state/improvement/relay/latest.json`. The generator keeps dated snapshots alongside it. It verifies the two evidence files against each QA report, counts consecutive failures once across revisions and ignores flaky results. A passing observation on a different revision closes an episode. Three independent failures of the same contract produce one review proposal with reproduction steps, expected behavior and a diagnostic. A damaged replay fails generation and preserves the last valid snapshot. Keep the original reports and evidence together with their timestamps.
@@ -247,7 +266,7 @@ Use `confirm` for verified findings, `dismiss` for false positives, `nominate` f
 
 ### Weekly Oracle report
 
-Install the [service](../deploy/oracle/factory-relay-improvement@.service) and [timer](../deploy/oracle/factory-relay-improvement@.timer) in the system unit directory. The instance name is the non-root QA login under `/home`. Under its `.local/share/relay-qa` directory, provide Node 24 at `runtime/bin/node`, the matching `improve.mjs`, `report.mjs`, `campaign.mjs`, `engine.mjs`, `planner.mjs`, `pipeline.mjs`, `relay-profile.mjs` and `catalog.mjs` in `operator`, and the QA root at `controller`. Create `controller/state/improvement/relay` with mode 0700 for that user. Reload systemd, start the service for a smoke test and enable the timer with `--now`. It runs Monday at 01:00 UTC with a persistent catch-up after downtime. Disable the timer with `--now` to pause. The service uses `--qa-only` and an isolated network. It can only see the mounted QA inputs, runtime, operator code and report directory under the home tree. It does not aggregate remote coordinator reviews.
+Install the [service](../deploy/oracle/factory-relay-improvement@.service) and [timer](../deploy/oracle/factory-relay-improvement@.timer) in the system unit directory. The instance name is the non-root QA login under `/home`. Under its `.local/share/relay-qa` directory, provide Node 24 at `runtime/bin/node`, the host modules installed by `relay/install.sh` in `operator`, and the QA root at `controller`. Create `controller/state/improvement/relay` with mode 0700 for that user. Reload systemd, start the service for a smoke test and enable the timer with `--now`. It runs Monday at 01:00 UTC with a persistent catch-up after downtime. Disable the timer with `--now` to pause. The service uses `--qa-only` and an isolated network. It can only see the mounted QA inputs, runtime, operator code and report directory under the home tree. It does not aggregate remote coordinator reviews.
 
 ## Improve guidance
 
