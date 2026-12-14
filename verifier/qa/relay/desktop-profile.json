@@ -1,9 +1,0 @@
-{
-  "desktop": {
-    "description": "Open and dismiss dialogs and select environment options by index in an isolated Relay webview.",
-    "min": 0, "max": 10, "edges": [0, 1, 2, 3, 4, 10],
-    "variants": ["escape", "done"],
-    "steps": ["devices", "receive", "mode", "weather"],
-    "failures": ["interaction"]
-  }
-}

@@ -7,11 +7,6 @@ import { join } from 'node:path'
 import { findingId, generate, memory, validatePlan, validateResult } from './qa/engine.mjs'
 import { planTurn } from './qa/planner.mjs'
 import { campaign, reproduce } from './qa/campaign.mjs'
-import { episodes } from './qa/relay/improve.mjs'
-import { profile } from './qa/relay/relay-profile.mjs'
-import { exercise } from './qa/relay/history.mjs'
-import { classify, describe, publish, sweep } from './qa/relay/report.mjs'
-import { cases, seed, version } from './qa/relay/catalog.mjs'
 
 const cart = {basket:{min:0, max:99, edges:[0,1,98,99], variants:['guest','member'],
   steps:['add','remove','undo'], failures:['wrong-total'], description:'Keep cart totals correct.'}}
@@ -85,40 +80,6 @@ test('fresh matching observations confirm only the planned invariant, disagreeme
   assert.throws(() => reproduce(dir,run,cart),/Changed/)
 })
 
-test('generated history mutations expose a reader that ignores malformed flags', t => {
-  const previous = Object.getOwnPropertyDescriptor(globalThis,'localStorage')
-  t.after(() => {
-    if (previous) Object.defineProperty(globalThis,'localStorage',previous)
-    else delete globalThis.localStorage
-  })
-  const item = {kind:'history',variant:'lan',steps:['reload'],value:21}
-  const mutant = {readHistory:key => JSON.parse(globalThis.localStorage.getItem(key)).filter(Boolean).slice(0,20)}
-  assert.equal(exercise(mutant,item),'filter')
-})
-
-test('a generated failure needs matching evidence, includes exact replay inputs and cannot bypass fixed checks', () => {
-  const item = {kind:'receive',variant:'unicode',steps:['corrupt','interrupt'],value:4097}
-  const plan = {version:1,seed:2,items:[item]}
-  validatePlan(profile,plan)
-  const sample = {version,seed,actions:15,firstRejected:null,results:Object.fromEntries(Object.keys(cases).map(k=>[k,true])),
-    rust:{source:'a'.repeat(64),binary:'b'.repeat(64)},exploration:{plan,outcomes:['recovery']}}
-  const id = randomUUID()
-  const sweep = {id,repo:'relay',base:'c'.repeat(40),attempts:[{id},{id:randomUUID()}],status:'confirmed',exploration:{plan}}
-  const {findings} = classify(sweep,sample,sample)
-  assert.deepEqual(findings,[findingId(item, 'recovery')])
-  assert.ok(describe(findings[0],{...sweep,...sample}).body.includes(JSON.stringify(item)))
-  assert.throws(() => classify(sweep,sample,{...sample,exploration:undefined}))
-  assert.throws(() => classify(sweep,sample,{...sample,results:{}}))
-  assert.equal(classify(sweep,sample,{...sample,exploration:{plan,outcomes:[null]}}).status,'flaky')
-  const open = episodes([
-    { ...sweep, status: 'confirmed', findings, exploration: { plan, outcomes: ['recovery'] } },
-    { ...sweep, id: randomUUID(), base: 'd'.repeat(40), status: 'clean', findings: [], exploration: { plan, outcomes: [null] } }
-  ])
-  assert.equal(open.length, 1)
-  assert.equal(open[0].category, 'explore-recovery')
-  assert.ok(open[0].clearedBy)
-})
-
 test('campaign runs end-to-end for an unrelated project and retains regressions across sweeps', t => {
   const dir = scratch(t)
   const stub = join(dir, 'fake-factory.mjs')
@@ -155,41 +116,7 @@ console.log(JSON.stringify({ id: attempts[0].id, repo, base: 'a'.repeat(40), sta
   assert.ok(second.exploration.plan.items.slice(1).every(item => !first.exploration.plan.items.some(old => JSON.stringify(old) === JSON.stringify(item))))
 })
 
-import { assessment } from './qa/relay/pipeline.mjs'
 import { review } from './qa/proposals.mjs'
-
-test('only the exact passing reproduction verifies a merge and closes its incident', t => {
-  const lan = {kind:'history',variant:'lan',value:2,steps:['reload']}
-  const date = {...lan,variant:'date'}
-  function sample(items, outcomes, base = 'b') {
-    const findings = items.flatMap((item,i) => outcomes[i] ? [findingId(item,outcomes[i])] : [])
-    return {id:randomUUID(),base:base.repeat(40),rust:{binary:'test'},attempts:[],findings,
-      status:findings.length ? 'confirmed':'clean',exploration:{plan:{items},outcomes}}
-  }
-  const first = sample([lan,date],['filter','filter'],'a')
-  const [a,b] = first.findings.map(id => describe(id,first))
-  assert.equal(a.title,b.title)
-  assert.notEqual(a.marker,b.marker)
-  const tickets = [{number:7,title:a.title,body:a.body,state:'closed',created_at:new Date().toISOString()},
-    {number:8,pull_request:{merged_at:'today'},body:'Related issue #7\n\nFactory run `abc`'}]
-  const published = publish(scratch(t),first,{current:()=>first.base,issues:()=>tickets,create:item=>{
-    assert.ok(item.body.includes(b.marker))
-    return {number:9}
-  }})
-  assert.deepEqual(published.map(p=>p.state),['known','created'])
-  function assess(run) {
-    return assessment(run,tickets,describe,path=>({repo:'relay',base:run.base,paths:[path],automatic:false}),()=>true)
-  }
-  const other = sample([date],[null])
-  assert.deepEqual(assess(other),[])
-  assert.ok(!assess(sample([lan],['persistence'])).some(a=>a.status==='verified_after_merge'))
-  assert.equal(assess(sample([lan],['filter']))[0].status,'regression_after_merge')
-  assert.equal(assess(sample([lan],[null]))[0].status,'verified_after_merge')
-  const incidents = episodes([first,other])
-  assert.equal(incidents.length,2)
-  assert.equal(incidents[0].clearedBy,undefined)
-  assert.equal(incidents[1].clearedBy,other.id)
-})
 
 test('same-category regressions rotate past six and retired contracts stay out of active plans', t => {
   const items = Array.from({length:9},(_,value)=>({...proposal,value}))
@@ -249,5 +176,21 @@ test('planner feedback follows pinned replay and proposals require a separate ow
   assert.deepEqual(review(root,'shop'),[])
   assert.throws(()=>review(root,'shop','dismiss',pending[0].id),{code:'EEXIST'})
   assert.throws(()=>campaign({...args,replay:(...params)=>({...replay(...params),base:params[4]?'e'.repeat(40):base})}),/manifest/)
-  assert.throws(()=>sweep(root,'never-run','owner/relay',true),/--models/)
+})
+
+test('programs admit new typed values and require a bounded operation sequence ending with a check', () => {
+  const item = {kind:'basket',variant:'guest',value:2,steps:[['put','pears',2],['total']]}
+  const profile = {basket:{...cart.basket,program:{operations:{put:['text','integer'],total:[]},checks:['total']},examples:[item]}}
+  const first = generate(profile,[],[],1)
+  assert.deepEqual(first.items,[item])
+  const next = generate(profile,[{plan:first,outcomes:[null]}],[],1)
+  assert.notDeepEqual(next.items,[item])
+  for (const steps of [[['put','x',1]], [['total'],['total']], [['put','x',false],['total']],
+    [['put','../file',2],['total']], [['put','x',2],['eval']], [['constructor'],['total']],
+    [...Array(12).fill(['put','y',1]),['total']]]) {
+    assert.throws(()=>validatePlan(profile,{...first,items:[{...item,steps}]}))
+  }
+  const custom = {...item,steps:[['put','林檎',0],['total'],['put','pear',1],['total']]}
+  assert.deepEqual(planTurn('codex',profile,[],'.',()=>({workflow:custom})).item,custom)
+  assert.ok(generate(profile,[],[custom]).items.includes(custom))
 })

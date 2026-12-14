@@ -10,13 +10,31 @@ export const findingId = (item, failure, profile) => 'explore-' + failure + '-' 
 const fields = (obj, names) => obj && typeof obj === 'object' && !Array.isArray(obj)
   && isDeepStrictEqual(Object.keys(obj).sort(), names.split(' ').sort())
 
+function programValid({operations,checks}, steps) {
+  if (steps.length < 2 || steps.length > 12 || Buffer.byteLength(JSON.stringify(steps)) > 768) return false
+  let changed = false
+  for (const step of steps) {
+    if (!Array.isArray(step) || typeof step[0] !== 'string' || !Object.hasOwn(operations,step[0])) return false
+    const args = operations[step[0]]
+    if (args.length !== step.length-1 || !args.every((rule,i) => {
+      const value = step[i+1]
+      if (Array.isArray(rule)) return rule.includes(value)
+      if (rule === 'text') return typeof value === 'string' && /^[\p{L}\p{N} ._()-]{1,40}$/u.test(value)
+      return rule === 'integer' && Number.isSafeInteger(value)
+    })) return false
+    if (!checks.includes(step[0])) changed = true
+  }
+  return changed && checks.includes(steps.at(-1)[0])
+}
+
 export function validateItem(profile, item) {
   if (!fields(item, 'kind variant value steps') || !Object.hasOwn(profile, item.kind)) throw Error('Unknown workflow')
   const spec = profile[item.kind]
   if (typeof item.kind !== 'string' || !spec.variants.includes(item.variant)
     || !Number.isSafeInteger(item.value) || item.value < spec.min || item.value > spec.max
-    || !Array.isArray(item.steps) || !item.steps.length || item.steps.length > 4
-    || item.steps.some(step => !spec.steps.includes(step))) throw Error('Invalid workflow parameters')
+    || !Array.isArray(item.steps) || !item.steps.length
+    || (spec.program ? !programValid(spec.program,item.steps)
+      : item.steps.length > 4 || item.steps.some(step => !spec.steps.includes(step)))) throw Error('Invalid workflow parameters')
   return item
 }
 
@@ -71,8 +89,9 @@ export function coverage(history) {
 }
 
 function features({ kind, variant, steps, value }) {
+  const actions = steps.map(step=>Array.isArray(step)?step[0]:step)
   return [kind, kind + '/' + variant, kind + '/' + Math.floor(Math.log2(value + 1)),
-    ...steps.map((step, i) => [kind, steps[i-1] ?? 'start', step].join('/'))]
+    ...actions.map((step, i) => [kind, actions[i-1] ?? 'start', step].join('/'))]
 }
 
 export function generate(profile, history = [], proposals = [], seed = randomInt(0x100000000)) {
@@ -104,6 +123,21 @@ export function generate(profile, history = [], proposals = [], seed = randomInt
   const kinds = Object.entries(profile).sort(([a], [b]) => (counts.get(a) ?? 0) - (counts.get(b) ?? 0))
   for (const [kind, spec] of kinds) {
     if (items.length === 16) break
+    if (spec.program) {
+      const prior = history.flatMap(h=>h.plan.items.filter(item=>item.kind===kind))
+      const sources = [...spec.examples,...prior.sort(leastRun).slice(0,8)]
+      for (const source of sources) {
+        if (items.length >= 16) break
+        const item = validateItem(profile,source)
+        if (!seen.has(key(item))) { add(item); break }
+        const alternate = pick(sources)
+        const steps = [...item.steps.slice(0,-1),...alternate.steps].slice(-12)
+        if (!programValid(spec.program,steps)) continue
+        const next = {...item,steps,value:pick(spec.edges)}
+        if (!seen.has(key(next))) { add(validateItem(profile,next)); break }
+      }
+      continue
+    }
     for (let i = 0; i < 4; i++) {
       let best, score = -1
       for (let j = 0; j < 48; j++) {

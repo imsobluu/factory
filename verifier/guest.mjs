@@ -1,8 +1,17 @@
-import { coreDigest } from './qa/relay/rust.mjs'
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
+
+const core = 'desktop/src/core'
+const manifests = ['desktop/Cargo.lock', 'desktop/Cargo.toml']
+
+function coreDigest(entries) {
+  const inputs = entries.filter(([name]) => manifests.includes(name) || name.startsWith(core + '/'))
+  if (!manifests.concat(core + '/Cargo.toml', core + '/cli.rs', core + '/transfer.rs', core + '/lib.rs')
+    .every(path => inputs.some(([name]) => name === path))) throw Error('Missing Relay build inputs')
+  return digest(JSON.stringify(inputs))
+}
 
 function execute(program, args, input, signal) {
   return new Promise((resolve, reject) => {
