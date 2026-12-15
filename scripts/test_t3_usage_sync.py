@@ -108,7 +108,7 @@ class SyncTest(unittest.TestCase):
         rows = [scan(NOW, "private-new"), scan(NOW - DAY, "private-yesterday"),
                 scan(20_908 * DAY, "private-old"), scan(20_908 * DAY - 1, "expired"),
                 scan(NOW + 1, "future"), scan(NOW, "factory-usage-v1-echo")]
-        self.scan = dict(version=18, models=["gpt-synthetic"], sessions=["private-session"],
+        self.scan = dict(version=19, models=["gpt-synthetic"], sessions=["private-session"],
                          coveredSince={"codex\0" + str(p): 0 for p in (self.first, self.second)},
                          files={str(self.first / "private.jsonl"): dict(p="codex", r=rows, t=[]),
                                 str(self.second / "private.jsonl"): dict(p="codex", r=[scan(NOW, "private-b")], t=[])})
@@ -136,10 +136,29 @@ class SyncTest(unittest.TestCase):
     def write_cache(self):
         summary = dict(version=1, entries=[dict(summary=dict(readAt="latest", sources=self.sources))])
         (self.state / "usage-summary-cache-v1.json").write_text(json.dumps(summary))
-        (self.state / "usage-scan-cache-v18.json").write_text(json.dumps(self.scan))
+        (self.state / "usage-scan-cache-v19.json").write_text(json.dumps(self.scan))
 
     def sync(self, **kwargs):
         return bridge.sync(self.server, self.state, **kwargs)
+
+    def test_only_current_scan_is_accepted_and_diagnostics_are_private(self):
+        scan = self.state / "usage-scan-cache-v19.json"
+        scan.rename(self.state / "usage-scan-cache-v18.json")
+        summary = self.state / "usage-summary-cache-v1.json"
+        summary.write_text(json.dumps(dict(json.loads(summary.read_text()), scanCacheSize=123)))
+        error = io.StringIO()
+        with redirect_stderr(error):
+            self.assertEqual(bridge.main(["--state-dir", str(self.state), "--apply"]), 1)
+        self.assertIn("scan v19 is missing", error.getvalue())
+        self.assertNotIn(str(self.state), error.getvalue())
+        self.write_cache()
+        scan.write_text(json.dumps(dict(self.scan, version=18)))
+        error = io.StringIO()
+        with redirect_stderr(error):
+            self.assertEqual(bridge.main(["--state-dir", str(self.state), "--apply"]), 1)
+        self.assertIn("requires v19", error.getvalue())
+        self.assertNotIn("private-session", error.getvalue())
+        self.assertEqual(self.api.uploads, [])
 
     def test_round_trip_is_private_idempotent_and_bounded_by_utc_day(self):
         plan = self.sync()

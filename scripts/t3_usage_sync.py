@@ -281,7 +281,7 @@ def main(argv=None):
     try:
         counts = sync(args.server, args.state_dir, args.bind, apply=args.apply, import_only=args.import_only,
                       offline_status=args.offline_status)
-    except SyncError as error:
+    except (SyncError, inbound.ScanError) as error:
         print(error, file=sys.stderr)
         return 1
     except Exception:

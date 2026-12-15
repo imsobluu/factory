@@ -1,6 +1,6 @@
 """Read only T3 Code Nightly's numeric usage caches, never the underlying transcripts.
 
-The v18 scanner interns models and sessions separately. Antigravity v1 interns
+The T3 scanner interns models and sessions separately. Antigravity v1 interns
 both in one table and stores candidates that need resolving across databases.
 File paths and provider IDs are local join keys only, never part of the output.
 """
@@ -16,7 +16,12 @@ import stat
 from collections import Counter
 from pathlib import Path
 
-_SCAN = "usage-scan-cache-v18.json"
+_SCAN_VERSION = 19
+_SCAN = f"usage-scan-cache-v{_SCAN_VERSION}.json"
+_MISSING_SCAN = (
+    f"T3 usage scan v{_SCAN_VERSION} is missing. "
+    "Refresh T3 Usage or update Factory for your T3 version."
+)
 _AG = "usage-antigravity-cache-v1.json"
 _SUMMARY = "usage-summary-cache-v1.json"
 _MAX_BYTES = 128 * 1024 * 1024
@@ -28,6 +33,10 @@ _TOKENS = (
     "uncached_input_tokens", "cached_input_tokens", "cache_creation_tokens",
     "output_tokens", "reasoning_tokens",
 )
+
+
+class ScanError(ValueError):
+    """Fixed messages only. Cache contents and filesystem details stay private."""
 
 
 def _require(condition):
@@ -43,6 +52,8 @@ def _cache(state_dir, name, version, *, optional=False):
     except FileNotFoundError:
         if optional:
             return None
+        if name == _SCAN:
+            raise ScanError(_MISSING_SCAN) from None
         raise ValueError("Selected T3 usage cache is missing") from None
     except OSError:
         raise ValueError("Cannot inspect T3 usage cache") from None
@@ -58,7 +69,10 @@ def _cache(state_dir, name, version, *, optional=False):
         data = json.loads(raw)
     except (OSError, ValueError, RecursionError):
         raise ValueError("Cannot read T3 usage cache") from None
-    _require(isinstance(data, dict) and type(data.get("version")) is int and data["version"] == version)
+    if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != version:
+        if name == _SCAN:
+            raise ScanError(f"Unsupported T3 usage scan format. Factory requires v{_SCAN_VERSION}.")
+        raise ValueError("Invalid or unsupported T3 usage cache data")
     return data
 
 
@@ -92,7 +106,7 @@ def _summary_roots(state_dir, *, require_complete=False):
         if fp["provider"] not in _PROVIDERS:
             continue
         if require_complete and (source.get("status") not in ("ok", "missing") or source.get("refreshing")):
-            raise ValueError("T3 usage scan is incomplete. Refresh Usage before syncing.")
+            raise ScanError("T3 usage scan is incomplete. Refresh Usage before syncing.")
         if source.get("status") in ("ok", "partial"):
             root = _path(fp.get("resolvedHomePath"))
             if _EXPORT not in root.parts:
@@ -102,12 +116,14 @@ def _summary_roots(state_dir, *, require_complete=False):
         # existing days with another scan mid-refresh.
         try:
             meta = (state_dir / _SCAN).lstat()
+        except FileNotFoundError:
+            raise ScanError(_MISSING_SCAN) from None
         except OSError:
-            raise ValueError("Cannot inspect T3 usage scan") from None
+            raise ScanError("Cannot inspect the T3 usage scan. Check local file permissions.") from None
         stamp = data.get("scanCacheMtimeMs")
         if (meta.st_size != data["scanCacheSize"] or type(stamp) not in (int, float)
                 or not abs(stamp - meta.st_mtime_ns / 1_000_000) <= 1):
-            raise ValueError("T3 usage summary is out of date. Refresh Usage before syncing.")
+            raise ScanError("T3 usage summary is out of date. Refresh Usage before syncing.")
     return roots
 
 
@@ -117,9 +133,9 @@ def discover_roots(state_dir: Path, *, require_complete: bool = False) -> list[t
     if roots is not None:
         return sorted(roots)
     if require_complete:
-        raise ValueError("T3 usage summary is missing. Refresh Usage before syncing.")
+        raise ScanError("T3 usage summary is missing. Refresh Usage before syncing.")
     roots = set()
-    scan = _cache(state_dir, _SCAN, 18, optional=True)
+    scan = _cache(state_dir, _SCAN, _SCAN_VERSION, optional=True)
     if scan is not None:
         _require(isinstance(scan.get("sources", {}), dict) and isinstance(scan.get("files"), dict))
         for key, info in scan.get("sources", {}).items():
@@ -169,13 +185,13 @@ def _mapped_roots(state_dir, roots):
 def earliest_complete_ms(state_dir: Path, roots: dict[str, tuple[str, Path]]) -> int:
     """Inclusive lower bound of the common successful scan, before rounding to days.
 
-    Antigravity v1 caches complete databases. The v18 scanner only advances
+    Antigravity v1 caches complete databases. The T3 scanner only advances
     coverage after a successful walk, and when older files are pruned.
     """
     mapped = _mapped_roots(state_dir, roots)
     if not mapped.keys() & {"codex", "claude"}:
         return 0
-    coverage = _cache(state_dir, _SCAN, 18).get("coveredSince")
+    coverage = _cache(state_dir, _SCAN, _SCAN_VERSION).get("coveredSince")
     if not isinstance(coverage, dict):
         raise ValueError("T3 cache has no usage coverage. Refresh Usage before syncing.")
     start = 0
@@ -426,7 +442,7 @@ def read_usage(state_dir: Path, roots: dict[str, tuple[str, Path]], *, since_ms:
                 _merge(prev, event)
 
     if mapped.keys() & {"codex", "claude"}:
-        collect(_scan_events(_cache(state_dir, _SCAN, 18), mapped))
+        collect(_scan_events(_cache(state_dir, _SCAN, _SCAN_VERSION), mapped))
     if "antigravity" in mapped:
         collect(_ag_events(_cache(state_dir, _AG, 1), mapped["antigravity"]))
     return sorted((r for r in events.values() if r["timestamp_ms"] >= since_ms),

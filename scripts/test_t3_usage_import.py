@@ -28,7 +28,7 @@ class UsageImportTests(unittest.TestCase):
         self.codex = self.state / "example" / "sessions"
         self.claude = self.state / "example" / "projects"
         self.ag = self.state / "other" / "conversations"
-        self.scan = dict(version=18, models=["model-fast", "model", "<synthetic>"],
+        self.scan = dict(version=19, models=["model-fast", "model", "<synthetic>"],
                          sessions=["private-session", "factory-usage-v1-private-export"], files={})
         self.databases = dict(version=1, strings=["", "private-session", "gemini-3.7-flash-high",
                                                 "gemini-3.7-flash-low", "gemini-3-flash-agent-b"], databases={})
